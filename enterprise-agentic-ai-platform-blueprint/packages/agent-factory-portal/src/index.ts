@@ -12,4 +12,5 @@ export * from "./portal-edge-web-acl-construct";
 export * from "./portal-external-reader-role-construct";
 export * from "./portal-fleet-reader-role-construct";
 export * from "./portal-identity-construct";
+export * from "./portal-origin-secret-construct";
 export * from "./portal-web-construct";

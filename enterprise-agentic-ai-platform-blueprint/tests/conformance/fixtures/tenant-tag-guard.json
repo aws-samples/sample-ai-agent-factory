@@ -1,0 +1,136 @@
+{
+  "schema": "agenticai.tenant-tag-guard/1.0",
+  "description": "The statements of the tenant-tag guard (SCP-14), exactly as the management stage attaches them. Written from tenantTagGuardStatements() in packages/organizations by the phase 30 conformance suite (run it with AGENTICAI_WRITE_VECTORS=1 to rewrite the file after a change); never edited by hand. The portal reports a shared account as guarded when every one of them is found in a service control policy on the account or on one of its parents.",
+  "policyName": "AgenticAI-SCP-14-TenantTagGuard",
+  "tagKey": "tenant-id",
+  "statements": [
+    {
+      "Sid": "TheTenantTagStaysWithItsTenant",
+      "Effect": "Deny",
+      "Action": [
+        "bedrock-agentcore:TagResource",
+        "bedrock-agentcore:UntagResource"
+      ],
+      "Resource": "arn:aws:bedrock-agentcore:*:*:runtime/*",
+      "Condition": {
+        "ForAnyValue:StringEquals": {
+          "aws:TagKeys": [
+            "tenant-id"
+          ]
+        },
+        "StringNotEquals": {
+          "aws:ResourceTag/tenant-id": "${aws:PrincipalTag/tenant-id}"
+        }
+      }
+    },
+    {
+      "Sid": "TheTenantTagIsSetToItsOwnTenant",
+      "Effect": "Deny",
+      "Action": "bedrock-agentcore:TagResource",
+      "Resource": "arn:aws:bedrock-agentcore:*:*:runtime/*",
+      "Condition": {
+        "Null": {
+          "aws:RequestTag/tenant-id": "false"
+        },
+        "StringNotEquals": {
+          "aws:RequestTag/tenant-id": "${aws:PrincipalTag/tenant-id}"
+        }
+      }
+    },
+    {
+      "Sid": "OnlyATenantPrincipalChangesTheTenantTag",
+      "Effect": "Deny",
+      "Action": [
+        "bedrock-agentcore:TagResource",
+        "bedrock-agentcore:UntagResource"
+      ],
+      "Resource": "arn:aws:bedrock-agentcore:*:*:runtime/*",
+      "Condition": {
+        "ForAnyValue:StringEquals": {
+          "aws:TagKeys": [
+            "tenant-id"
+          ]
+        },
+        "Null": {
+          "aws:PrincipalTag/tenant-id": "true"
+        }
+      }
+    },
+    {
+      "Sid": "TheTenantTagHasOneSpelling",
+      "Effect": "Deny",
+      "Action": [
+        "bedrock-agentcore:TagResource",
+        "bedrock-agentcore:UntagResource"
+      ],
+      "Resource": "arn:aws:bedrock-agentcore:*:*:runtime/*",
+      "Condition": {
+        "ForAnyValue:StringEqualsIgnoreCase": {
+          "aws:TagKeys": [
+            "tenant-id"
+          ]
+        },
+        "ForAllValues:StringNotEquals": {
+          "aws:TagKeys": [
+            "tenant-id"
+          ]
+        }
+      }
+    },
+    {
+      "Sid": "ATenantPrincipalNamesOnlyItsOwnTenant",
+      "Effect": "Deny",
+      "Action": [
+        "iam:TagRole",
+        "iam:TagUser",
+        "sts:TagSession"
+      ],
+      "Resource": "*",
+      "Condition": {
+        "Null": {
+          "aws:PrincipalTag/tenant-id": "false",
+          "aws:RequestTag/tenant-id": "false"
+        },
+        "StringNotEquals": {
+          "aws:RequestTag/tenant-id": "${aws:PrincipalTag/tenant-id}"
+        }
+      }
+    },
+    {
+      "Sid": "ATenantPrincipalDoesNotRemoveATenant",
+      "Effect": "Deny",
+      "Action": [
+        "iam:UntagRole",
+        "iam:UntagUser"
+      ],
+      "Resource": "*",
+      "Condition": {
+        "ForAnyValue:StringEqualsIgnoreCase": {
+          "aws:TagKeys": [
+            "tenant-id"
+          ]
+        },
+        "Null": {
+          "aws:PrincipalTag/tenant-id": "false"
+        }
+      }
+    },
+    {
+      "Sid": "WhatATenantPrincipalCreatesIsItsTenants",
+      "Effect": "Deny",
+      "Action": [
+        "iam:CreateRole",
+        "iam:CreateUser"
+      ],
+      "Resource": "*",
+      "Condition": {
+        "Null": {
+          "aws:PrincipalTag/tenant-id": "false"
+        },
+        "StringNotEquals": {
+          "aws:RequestTag/tenant-id": "${aws:PrincipalTag/tenant-id}"
+        }
+      }
+    }
+  ]
+}

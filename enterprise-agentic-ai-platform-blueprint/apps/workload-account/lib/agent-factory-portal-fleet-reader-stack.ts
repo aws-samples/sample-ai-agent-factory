@@ -7,6 +7,18 @@
  * account's own credentials or deployment role. It reads; it never changes a
  * cell ("central visibility must not become central write access").
  *
+ * A cell can add two sets of reads to the same role, each as one more managed
+ * policy and each off unless the cell says so:
+ *   agenticai/portalPostureReads=true      the security services the account
+ *                                          already has (the portal enables none)
+ *   agenticai/portalDataAccessReads=true   the identity policies of a Runtime's
+ *                                          role, and the settings and tags of
+ *                                          the stores they name
+ *   agenticai/portalRuntimeRoleNamePatterns  narrows the second to roles whose
+ *                                          name matches a pattern
+ * The portal uses a grant only when the cell's entry in `agenticai/portalCells`
+ * of the portal stage says so (`"posture": true`, `"dataAccess": true`).
+ *
  * Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
  * SPDX-License-Identifier: MIT-0
  */
@@ -26,6 +38,20 @@ export interface AgentFactoryPortalFleetReaderStackProps extends StackProps {
   readonly platformAccountId: string;
   readonly externalId: string;
   readonly spansLogGroupNames?: readonly string[];
+  /**
+   * Opt-in: also grant the reads of this account's security services
+   * (Amazon GuardDuty, AWS Security Hub CSPM, Amazon Inspector, IAM Access
+   * Analyzer, AWS Config). The portal reads what is on and enables nothing.
+   */
+  readonly postureReads?: boolean;
+  /**
+   * Opt-in: also grant the reads behind the data-access view of an agent
+   * (the identity policies of a Runtime's role, and the settings and tags of
+   * the stores they name).
+   */
+  readonly dataAccessReads?: boolean;
+  /** Role-name patterns that narrow the data-access grant. Defaults to every role of the account. */
+  readonly runtimeRoleNamePatterns?: readonly string[];
 }
 
 export class AgentFactoryPortalFleetReaderStack extends Stack {
@@ -34,15 +60,43 @@ export class AgentFactoryPortalFleetReaderStack extends Stack {
     id: string,
     props: AgentFactoryPortalFleetReaderStackProps,
   ) {
-    const { environment, platformAccountId, externalId, spansLogGroupNames, ...stackProps } = props;
+    const {
+      environment,
+      platformAccountId,
+      externalId,
+      spansLogGroupNames,
+      postureReads,
+      dataAccessReads,
+      runtimeRoleNamePatterns,
+      ...stackProps
+    } = props;
     super(scope, id, stackProps);
     const reader = new PortalFleetReaderRole(this, "FleetReader", {
       environment,
       platformAccountId,
       externalId,
       spansLogGroupNames,
+      postureReads,
+      dataAccessReads,
+      runtimeRoleNamePatterns,
     });
     new CfnOutput(this, "PortalFleetReaderRoleArn", { value: reader.role.roleArn });
+    // A grant is used only when the portal is told of it. The outputs exist only with the grant,
+    // and say what to set on this cell in the portal stage.
+    if (reader.posturePolicy) {
+      new CfnOutput(this, "PortalFleetReaderPostureReads", {
+        value: "granted",
+        description:
+          'This account grants the posture reads. Set "posture": true on its cells in agenticai/portalCells of the agent-factory-portal stage.',
+      });
+    }
+    if (reader.dataAccessPolicy) {
+      new CfnOutput(this, "PortalFleetReaderDataAccessReads", {
+        value: "granted",
+        description:
+          'This account grants the data-access reads. Set "dataAccess": true on its cells in agenticai/portalCells of the agent-factory-portal stage.',
+      });
+    }
   }
 }
 

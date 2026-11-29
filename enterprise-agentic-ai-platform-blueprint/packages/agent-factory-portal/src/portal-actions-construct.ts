@@ -191,6 +191,10 @@ export interface PortalActionsProps {
   /** Directory holding the built API bundle (same bundle as the read API). */
   readonly codePath: string;
   readonly httpApi: HttpApi;
+  /**
+   * The authorizer of the read API's data routes (`PortalApi.authorizer`):
+   * origin secret, token and caller header. Every write route uses it.
+   */
   readonly authorizer: IHttpRouteAuthorizer;
   readonly registryId: string;
   readonly registryArn: string;
@@ -198,7 +202,7 @@ export interface PortalActionsProps {
   readonly identityProvider: string;
   /**
    * The issuer and audiences of the sign-in tokens, the same values the API's
-   * JWT authorizer checks. The action functions verify the bearer token
+   * authorizer function checks. The action functions verify the bearer token
    * themselves with them, so that an event handed to a function directly,
    * with claims of the caller's own making, carries no weight.
    */

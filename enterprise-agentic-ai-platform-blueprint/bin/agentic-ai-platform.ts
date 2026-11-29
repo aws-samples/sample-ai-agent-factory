@@ -641,7 +641,7 @@ switch (stage) {
         "management stage: agenticai/importExistingOrganization=true requires context 'agenticai/existingRootId' (r-xxxx).",
       );
     }
-    new OrgStack(app, "AgenticAI-Management-OrgStack", {
+    const orgStack = new OrgStack(app, "AgenticAI-Management-OrgStack", {
       env: {
         account: process.env.CDK_DEFAULT_ACCOUNT,
         region: deploymentRegion(),
@@ -672,6 +672,30 @@ switch (stage) {
               .filter(Boolean)
           : undefined,
     });
+    // SCP-14, the tenant-tag guard (opt-in): a JSON array of the member
+    // accounts that several tenants share. It is attached directly to those
+    // accounts and to no OU; in an account with one tenant it would refuse
+    // every change of a Runtime's tenant tag. When the stage is deployed
+    // through the scoped execution role, render the management document with
+    // one --scp-account-id for each account named here.
+    // agenticai/tenantTagGuardProtectPrincipalTag=false leaves out the three
+    // statements about a principal's own tenant tag (default: they are in).
+    const tenantTagGuardAccountIds = stringArrayContext(
+      "agenticai/tenantTagGuardAccountIds",
+    );
+    const protectPrincipalTagKey = "agenticai/tenantTagGuardProtectPrincipalTag";
+    const protectPrincipalTenantTag =
+      app.node.tryGetContext(protectPrincipalTagKey) === undefined ||
+      booleanContext(protectPrincipalTagKey);
+    if (tenantTagGuardAccountIds.length > 0) {
+      orgStack.organization.attachTenantTagGuard(tenantTagGuardAccountIds, {
+        protectPrincipalTenantTag,
+      });
+    } else if (!protectPrincipalTenantTag) {
+      throw new Error(
+        `Context '${protectPrincipalTagKey}' needs 'agenticai/tenantTagGuardAccountIds': without an account there is no tenant-tag guard to change.`,
+      );
+    }
     break;
   }
   case "omni-domain": {

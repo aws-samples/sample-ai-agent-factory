@@ -6,15 +6,13 @@ import { Aws, Duration, RemovalPolicy, Stack } from "aws-cdk-lib";
 import {
   CfnRoute,
   CfnStage,
-  CorsHttpMethod,
   HttpApi,
   HttpMethod,
-  HttpNoneAuthorizer,
   HttpRoute,
   IHttpRouteAuthorizer,
 } from "aws-cdk-lib/aws-apigatewayv2";
 import { ITable } from "aws-cdk-lib/aws-dynamodb";
-import { HttpJwtAuthorizer } from "aws-cdk-lib/aws-apigatewayv2-authorizers";
+import { HttpLambdaAuthorizer, HttpLambdaResponseType } from "aws-cdk-lib/aws-apigatewayv2-authorizers";
 import { HttpLambdaIntegration } from "aws-cdk-lib/aws-apigatewayv2-integrations";
 import {
   Effect,
@@ -32,11 +30,11 @@ import {
   Tracing,
 } from "aws-cdk-lib/aws-lambda";
 import { LogGroup, RetentionDays } from "aws-cdk-lib/aws-logs";
+import { ISecret } from "aws-cdk-lib/aws-secretsmanager";
 import { NagSuppressions } from "cdk-nag";
 import { Construct } from "constructs";
 import {
   PortalEnvironment,
-  PORTAL_READ_SCOPE_HEADER,
   PortalIdentityProvider,
   PortalReadScope,
   PortalRole,
@@ -45,6 +43,7 @@ import {
   portalFleetReaderRoleName,
   portalSweepTargetRoleName,
 } from "./naming";
+import { PORTAL_ORIGIN_VERIFY_HEADER } from "./portal-origin-secret-construct";
 
 /** One Workstream cell the portal reads. */
 /** A request budget for one route: sustained requests per second, and the burst above it. */
@@ -53,8 +52,89 @@ export interface PortalRouteThrottle {
   readonly burstLimit: number;
 }
 
-/** The unauthenticated liveness route. */
+/** The liveness route, which needs no token. */
 export const PORTAL_HEALTH_ROUTE_THROTTLE: PortalRouteThrottle = { rateLimit: 5, burstLimit: 10 };
+
+/** The budget every route without one of its own shares (the reads). */
+export const PORTAL_DEFAULT_ROUTE_THROTTLE: PortalRouteThrottle = { rateLimit: 25, burstLimit: 50 };
+
+/** Route key of the liveness route, as the authorizer function compares it. */
+export const PORTAL_HEALTH_ROUTE_KEY = "GET /api/v1/health";
+
+/**
+ * The header in which a caller names the subject of the token it sends. The
+ * authorizer refuses a request whose header differs from the token, and the
+ * edge web ACL counts requests per value of it.
+ */
+export const PORTAL_CALLER_HEADER = "x-portal-caller";
+
+/**
+ * How long API Gateway reuses an authorizer answer for the same header values.
+ *
+ * Measured on a throwaway stack: API Gateway reuses every answer under the
+ * identity-source values, an allow, a refusal (401 or 403) and a failure
+ * (500) alike, and it kept a failure until the end of the TTL. So the TTL is
+ * how long a wrong answer stays. 60 seconds is chosen because:
+ *   - the answers that can be wrong are the failures: the authorizer function
+ *     throttled or timed out, or started without being able to read what it
+ *     needs. Such a 500 stays on one token (for the liveness route, on
+ *     everyone) for at most a minute. At the 300 seconds first proposed it
+ *     would lock a signed-in person out for five;
+ *   - a cached allow is not a risk at any length: each function verifies the
+ *     token again and decides the role itself, so an expired or revoked token
+ *     is refused there whatever the gateway cached;
+ *   - the cost is one authorizer invocation per signed-in person per minute,
+ *     which is small next to that person's requests. A flood of distinct
+ *     header values costs one invocation per value at any setting;
+ *   - no caching at all would invoke the authorizer for every request: its
+ *     concurrency would bound all traffic, and a flood that repeats one set
+ *     of headers would cost an invocation each time instead of one a minute.
+ * It also equals the edge web ACL's counting window, so "wait a minute" holds
+ * for both.
+ */
+export const PORTAL_AUTHORIZER_RESULT_TTL_SECONDS = 60;
+
+/**
+ * Timeout of the authorizer function, in seconds.
+ *
+ * A timeout is a failure, and API Gateway keeps a failure for the result TTL.
+ * The function's longest request is one more pass over the origin secrets
+ * and one fetch of the issuer's signing keys, 6.5 seconds by its own time
+ * limits (a conformance test reads them from the function's source). The
+ * timeout must be above that and below the 10 seconds API Gateway waits for
+ * an authorizer (a fixed quota of HTTP APIs).
+ */
+export const PORTAL_AUTHORIZER_TIMEOUT_SECONDS = 8;
+
+/**
+ * Reserved concurrency of the authorizer function: its guaranteed share of
+ * the account's concurrency, and the most a flood of distinct header values
+ * can take from the other functions of the account.
+ *
+ * A throttled authorizer is a failure API Gateway keeps for the result TTL,
+ * where a throttled function behind a route only fails that one request. So
+ * the authorizer is given more room than the read function (20): when many
+ * people arrive at once it is the functions that turn requests away for a
+ * moment, not the authorizer that pins an error on a person for a minute.
+ * Once its execution environments are warm an answer needs no call to
+ * another service (the secrets and the keys are held), so a few of them
+ * serve many distinct callers; the limit matters while they start, because
+ * each reads the secrets and the keys first.
+ * The value is a judgement, not a measurement: what a person without a
+ * cached answer gets while a flood of distinct header values holds every
+ * execution environment has not been measured.
+ */
+export const PORTAL_AUTHORIZER_RESERVED_CONCURRENCY = 50;
+
+/** Identity sources of the authorizer of every data route. A request missing one is answered 401 by API Gateway. */
+export const PORTAL_CALLER_IDENTITY_SOURCES: readonly string[] = [
+  `$request.header.${PORTAL_ORIGIN_VERIFY_HEADER}`,
+  "$request.header.Authorization",
+  `$request.header.${PORTAL_CALLER_HEADER}`,
+];
+
+/** Identity source of the authorizer of the liveness route. */
+export const PORTAL_ORIGIN_IDENTITY_SOURCES: readonly string[] = [`$request.header.${PORTAL_ORIGIN_VERIFY_HEADER}`];
 
 /**
  * Gives routes a request budget of their own.
@@ -109,6 +189,31 @@ export interface PortalCell {
   readonly omniDomainUrl?: string;
   /** Region of the cell's Omni space. */
   readonly omniRegion?: string;
+  /**
+   * The cell deployed its fleet reader with the posture reads
+   * (`agenticai/portalPostureReads=true` on the fleet reader stage), so the
+   * portal may read the security services of the cell's account. Without it
+   * the portal asks the cell for none of them and shows "not granted".
+   */
+  readonly posture?: boolean;
+  /**
+   * The cell deployed its fleet reader with the data-access reads
+   * (`agenticai/portalDataAccessReads=true` on the fleet reader stage), so
+   * the portal may read the policies of a Runtime's role and the settings and
+   * tags of the stores they name.
+   */
+  readonly dataAccess?: boolean;
+}
+
+/** What {@link portalCellsEnvironment} leaves out unless it is asked for. */
+export interface PortalCellsEnvironmentOptions {
+  /**
+   * Also say which optional reads each cell granted on its fleet reader
+   * (`posture`, `dataAccess`). Only the read function assumes that role, so
+   * only its PORTAL_CELLS carries them: the action functions are not told,
+   * and their configuration does not change when a cell grants a read.
+   */
+  readonly readGrants?: boolean;
 }
 
 /** Cell configuration as the portal functions read it (PORTAL_CELLS). */
@@ -116,6 +221,7 @@ export function portalCellsEnvironment(
   cells: readonly PortalCell[],
   environment: PortalEnvironment,
   partition: string,
+  options: PortalCellsEnvironmentOptions = {},
 ): Record<string, unknown>[] {
   return cells.map((c) => ({
     tenantId: c.tenantId,
@@ -139,7 +245,44 @@ export function portalCellsEnvironment(
     containmentSpans: c.containment && c.containmentSpans ? true : undefined,
     omniDomainUrl: c.omniDomainUrl,
     omniRegion: c.omniRegion,
+    // A grant is written only as `true`, never as `false`: an absent flag is
+    // what the read function takes as "not granted".
+    posture: options.readGrants && c.posture ? true : undefined,
+    dataAccess: options.readGrants && c.dataAccess ? true : undefined,
   }));
+}
+
+/**
+ * A tag key, as the read function accepts one for a data store's
+ * classification (`_TAG_KEY` in the API's `portal_api/config.py`; keep the
+ * two alike). Narrower than what AWS accepts: it begins with a letter or a
+ * digit.
+ */
+export const PORTAL_TAG_KEY_PATTERN = /^[A-Za-z0-9][A-Za-z0-9 _.:/=+@-]{0,127}$/;
+
+/** The key the read function uses when the deployment names none. */
+export const PORTAL_DATA_CLASSIFICATION_TAG_DEFAULT = "data-classification";
+
+/**
+ * Refuses, at synthesis, a classification tag key the read function would
+ * refuse when it starts: it answers every request with a configuration error
+ * then, so a key that only fails there deploys cleanly and leaves a portal
+ * nobody can use. `aws:` begins the keys AWS reserves, in any spelling. White
+ * space around the key is refused here, where the function would drop it, so
+ * that the deployed value is the key that is looked for.
+ */
+export function assertPortalDataClassificationTag(tagKey: string): void {
+  if (
+    typeof tagKey !== "string" ||
+    !PORTAL_TAG_KEY_PATTERN.test(tagKey) ||
+    tagKey !== tagKey.trim() ||
+    tagKey.toLowerCase().startsWith("aws:")
+  ) {
+    throw new Error(
+      `Portal API: '${String(tagKey)}' is not a tag key for the data classification. ` +
+        "Use 1 to 128 letters, digits, spaces and _ . : / = + @ -, beginning with a letter or a digit and not with aws:.",
+    );
+  }
 }
 
 /** Read-only Registry actions of the portal API in the Platform account. */
@@ -161,12 +304,55 @@ export const PORTAL_API_GUARDRAIL_ACTIONS: readonly string[] = [
   "bedrock:ListTagsForResource",
 ];
 
+/**
+ * The three AWS Organizations reads with which the read API reports whether
+ * the tenant-tag guard (SCP-14 of the `management` stage) is attached to an
+ * account that several tenants share: the account's parents, the service
+ * control policies attached to the account and to each parent, and the
+ * content of those policies. Granted only when the cells hold such an account.
+ */
+export const PORTAL_API_ORGANIZATIONS_ACTIONS: readonly string[] = [
+  "organizations:ListParents",
+  "organizations:ListPoliciesForTarget",
+  "organizations:DescribePolicy",
+];
+
+/** An account and Region in which the cells of more than one tenant are configured. */
+export interface PortalSharedAccount {
+  readonly accountId: string;
+  readonly region: string;
+  /** The tenants configured there, in order. Always more than one. */
+  readonly tenants: readonly string[];
+}
+
+/**
+ * The accounts and Regions that several tenants share: every account and
+ * Region for which the cells name more than one tenant. There the account
+ * does not say whose a Runtime is, and the portal takes the tenant from the
+ * Runtime's `tenant-id` tag. The same rule as the portal's functions apply to
+ * `PORTAL_CELLS` (`tenant_for` in the API's `portal_api/authorities.py`).
+ * Ordered by account, then Region.
+ */
+export function portalSharedAccounts(cells: readonly PortalCell[]): PortalSharedAccount[] {
+  const tenantsByPlace = new Map<string, { accountId: string; region: string; tenants: Set<string> }>();
+  for (const cell of cells) {
+    const place = `${cell.accountId}/${cell.region}`;
+    const entry = tenantsByPlace.get(place) ?? { accountId: cell.accountId, region: cell.region, tenants: new Set() };
+    entry.tenants.add(cell.tenantId);
+    tenantsByPlace.set(place, entry);
+  }
+  return [...tenantsByPlace.values()]
+    .filter((entry) => entry.tenants.size > 1)
+    .map((entry) => ({ accountId: entry.accountId, region: entry.region, tenants: [...entry.tenants].sort() }))
+    .sort((a, b) => a.accountId.localeCompare(b.accountId) || a.region.localeCompare(b.region));
+}
+
 export interface PortalApiProps {
   readonly environment: PortalEnvironment;
   /** Directory holding the built API bundle (handler.py at its root). */
   readonly codePath: string;
   readonly identityProvider: PortalIdentityProvider;
-  /** OIDC issuer for the JWT authorizer. */
+  /** OIDC issuer of the tokens the authorizer function and each API function verify. */
   readonly jwtIssuer: string;
   /** Accepted token audiences. */
   readonly jwtAudience: readonly string[];
@@ -191,8 +377,18 @@ export interface PortalApiProps {
   /** Days without an invocation after which an agent is flagged inactive. */
   readonly inactiveDays?: number;
   readonly cells: readonly PortalCell[];
-  /** Browser origins allowed to call the API. */
+  /**
+   * Browser origins the functions accept (`PORTAL_ALLOWED_ORIGINS`). The web
+   * application calls the API on its own origin, through the distribution, so
+   * the HTTP API itself has no CORS configuration.
+   */
   readonly allowedOrigins: readonly string[];
+  /**
+   * Every generation of the origin secret the authorizer accepts (see
+   * PortalOriginSecrets). The authorizer function may read these and no other
+   * secret.
+   */
+  readonly originSecrets: readonly ISecret[];
   /** Approved model catalogue shown by the portal. */
   readonly modelAllowlist?: readonly {
     readonly modelId: string;
@@ -211,8 +407,7 @@ export interface PortalApiProps {
   readonly logsKey?: IKey;
   /**
    * Registration audit trail. When set, the read API may query it (never
-   * write it) and the HTTP API accepts the write methods of the governed
-   * actions in browser preflight.
+   * write it).
    */
   readonly auditTable?: ITable;
   /**
@@ -228,22 +423,47 @@ export interface PortalApiProps {
    * is never an absent variable.
    */
   readonly readScope?: PortalReadScope;
+  /**
+   * Key of the tag that carries a data store's classification, for the
+   * data-access view (`PORTAL_DATA_CLASSIFICATION_TAG`). The read function
+   * uses `data-classification` when none is given, so the variable is set
+   * only for another key.
+   */
+  readonly dataClassificationTag?: string;
 }
 
 /**
  * The portal's read-only API: one function behind an Amazon API Gateway HTTP
- * API whose JWT authorizer validates every data request before the function
- * runs. The function reads the Platform Registry with its own role and reads
+ * API. The function reads the Platform Registry with its own role and reads
  * each cell by assuming that cell's fleet reader role.
+ *
+ * The API is an origin of the portal's CloudFront distribution and is meant
+ * to be called only through it. An HTTP API has no web ACL and no resource
+ * policy, so the one check that runs before a route is a Lambda authorizer:
+ * the authorizer function refuses a request that does not carry the origin
+ * secret CloudFront adds, verifies the token, and refuses a request whose
+ * `x-portal-caller` header is not the token's subject. Measured: a request it
+ * refuses, and one API Gateway refuses for a missing header, does not use up
+ * a route budget.
+ *
+ * The functions behind the routes do not rely on it: each verifies the token
+ * again and takes nobody's role from the invocation event.
  */
 export class PortalApi extends Construct {
   readonly role: Role;
   readonly handler: LambdaFunction;
   readonly httpApi: HttpApi;
-  /** The JWT authorizer every data route uses. */
+  /** The authorizer every data route uses (origin secret, token, caller header). */
   readonly authorizer: IHttpRouteAuthorizer;
-  /** Base URL the web application calls, ending in `/api/v1`. */
-  readonly apiBaseUrl: string;
+  /** The authorizer function behind both authorizers. */
+  readonly authorizerFunction: LambdaFunction;
+  /**
+   * The API's own endpoint, ending in `/api/v1`. It is an origin: the web
+   * application and every other client call `<portal URL>/api/v1`.
+   */
+  readonly originBaseUrl: string;
+  /** Host name of the API's own endpoint, for the distribution's origin. */
+  readonly originDomainName: string;
 
   constructor(scope: Construct, id: string, props: PortalApiProps) {
     super(scope, id);
@@ -254,11 +474,15 @@ export class PortalApi extends Construct {
     if (props.jwtAudience.length === 0) {
       throw new Error("Portal API: at least one JWT audience is required.");
     }
+    if (props.originSecrets.length === 0) {
+      throw new Error("Portal API: at least one origin secret is required.");
+    }
     for (const cell of props.cells) {
       if (!/^\d{12}$/.test(cell.accountId)) {
         throw new Error(`Portal API: cell ${cell.tenantId}/${cell.agentId} accountId must be 12 digits.`);
       }
     }
+    if (props.dataClassificationTag !== undefined) assertPortalDataClassificationTag(props.dataClassificationTag);
 
     const handlerLogs = new LogGroup(this, "HandlerLogs", {
       retention: props.logRetention ?? RetentionDays.ONE_YEAR,
@@ -378,7 +602,9 @@ export class PortalApi extends Construct {
       );
     }
 
-    const cellsEnv = portalCellsEnvironment(props.cells, props.environment, Aws.PARTITION);
+    // The read function is the one that assumes a cell's fleet reader, so it is the one that is
+    // told which optional reads the cell granted on that role.
+    const cellsEnv = portalCellsEnvironment(props.cells, props.environment, Aws.PARTITION, { readGrants: true });
 
     // Omni Context Graph of the portal's own account (the space's READ access
     // grant for this role is created by operators). Other accounts' spaces
@@ -398,6 +624,44 @@ export class PortalApi extends Construct {
           actions: ["cloudwatch:GetContextGraph"],
           resources: ["*"],
           conditions: { StringEquals: { "aws:RequestedRegion": omniRegions } },
+        }),
+      );
+    }
+
+    // The tenant-tag guard of an account several tenants share: whether the
+    // guard's statements are in a service control policy on the account or
+    // on one of its parents. Three AWS Organizations reads, granted only when
+    // the cells hold such an account, and reported only: who may contain an
+    // agent does not depend on the answer.
+    //
+    // AWS Organizations serves these reads to the management account and to
+    // a member account that is a delegated administrator for an AWS service
+    // (documented), and to no other account whatever this statement says. A
+    // portal whose account is neither reports the guard as unknown.
+    //
+    // The resources are named by type, not `*`. An Organizations ARN carries
+    // the management account id and the organization id, which this stack
+    // does not know, so those two parts are wildcards: the shared accounts by
+    // id, any organizational unit and root (the parents of an account are
+    // not known at synthesis), and any service control policy of the
+    // organization. The role cannot list what is attached to another account
+    // or read a policy of another type. An AWS managed policy (FullAWSAccess)
+    // has no organization in its ARN and is not readable: the reader skips
+    // the policies the list marks as AWS managed.
+    const sharedAccountIds = [...new Set(portalSharedAccounts(props.cells).map((shared) => shared.accountId))];
+    if (sharedAccountIds.length > 0) {
+      const organization = `arn:${Aws.PARTITION}:organizations::*`;
+      policy.addStatements(
+        new PolicyStatement({
+          sid: "PortalReadOrganizationPolicies",
+          effect: Effect.ALLOW,
+          actions: [...PORTAL_API_ORGANIZATIONS_ACTIONS],
+          resources: [
+            ...sharedAccountIds.map((accountId) => `${organization}:account/o-*/${accountId}`),
+            `${organization}:ou/o-*/ou-*`,
+            `${organization}:root/o-*/r-*`,
+            `${organization}:policy/o-*/service_control_policy/p-*`,
+          ],
         }),
       );
     }
@@ -450,6 +714,9 @@ export class PortalApi extends Construct {
           ? { PORTAL_GROUP_TENANT_MAP: JSON.stringify(props.groupTenantMap) }
           : {}),
         PORTAL_READ_SCOPE: props.readScope ?? "tenant",
+        ...(props.dataClassificationTag !== undefined
+          ? { PORTAL_DATA_CLASSIFICATION_TAG: props.dataClassificationTag }
+          : {}),
       },
     });
 
@@ -457,31 +724,97 @@ export class PortalApi extends Construct {
       apiName: `agenticai-portal-${props.environment}`,
       description: "Agent Factory Portal read-only API.",
       createDefaultStage: true,
-      corsPreflight: {
-        allowOrigins: [...props.allowedOrigins],
-        allowMethods: props.auditTable
-          ? [
-              CorsHttpMethod.GET,
-              CorsHttpMethod.POST,
-              CorsHttpMethod.PUT,
-              CorsHttpMethod.DELETE,
-              CorsHttpMethod.OPTIONS,
-            ]
-          : [CorsHttpMethod.GET, CorsHttpMethod.OPTIONS],
-        allowHeaders: ["authorization", "content-type"],
-        // With CORS configured on the API, API Gateway ignores CORS headers set by the
-        // function. The web application reads the file name of a download (the inventory
-        // export, an agent's evidence) from Content-Disposition, and how an answer was scoped
-        // from X-Portal-Read-Scope, so both are exposed here.
-        exposeHeaders: ["content-disposition", PORTAL_READ_SCOPE_HEADER],
-        maxAge: Duration.minutes(10),
-      },
+      // No CORS configuration: the web application calls the API on its own
+      // origin, through the distribution. A CORS configuration would also make
+      // the API depend on the distribution, which now depends on the API.
     });
     const integration = new HttpLambdaIntegration("PortalIntegration", this.handler);
-    const authorizer = (this.authorizer = new HttpJwtAuthorizer("PortalJwt", props.jwtIssuer, {
-      jwtAudience: [...props.jwtAudience],
-      identitySource: ["$request.header.Authorization"],
+
+    // The authorizer function. Its role name is generated (it falls under the
+    // execution policy's stack-name prefix) and its policy holds its own log
+    // and trace writes and the read of the origin secrets, nothing else.
+    const authorizerLogs = new LogGroup(this, "AuthorizerLogs", {
+      retention: props.logRetention ?? RetentionDays.ONE_YEAR,
+      removalPolicy: RemovalPolicy.DESTROY,
+      encryptionKey: props.logsKey,
+    });
+    const authorizerRole = new Role(this, "AuthorizerRole", {
+      description:
+        "Agent Factory Portal API authorizer. Reads the origin secret generations; holds no other authority.",
+      assumedBy: new ServicePrincipal("lambda.amazonaws.com"),
+    });
+    const authorizerPolicy = new ManagedPolicy(this, "AuthorizerPolicy", {
+      description: "Agent Factory Portal API authorizer: the origin secret generations plus its own log and trace writes.",
+      roles: [authorizerRole],
+      statements: [
+        new PolicyStatement({
+          sid: "AuthorizerWriteOwnLogs",
+          effect: Effect.ALLOW,
+          actions: ["logs:CreateLogStream", "logs:PutLogEvents"],
+          resources: [authorizerLogs.logGroupArn, `${authorizerLogs.logGroupArn}:*`],
+        }),
+        new PolicyStatement({
+          sid: "AuthorizerTracing",
+          effect: Effect.ALLOW,
+          actions: ["xray:PutTraceSegments", "xray:PutTelemetryRecords"],
+          resources: ["*"],
+        }),
+        new PolicyStatement({
+          sid: "AuthorizerReadOriginSecrets",
+          effect: Effect.ALLOW,
+          actions: ["secretsmanager:GetSecretValue"],
+          resources: props.originSecrets.map((secret) => secret.secretArn),
+        }),
+      ],
+    });
+    this.authorizerFunction = new LambdaFunction(this, "AuthorizerFunction", {
+      description: "Agent Factory Portal API authorizer: origin secret, token and caller header.",
+      runtime: Runtime.PYTHON_3_13,
+      architecture: Architecture.ARM_64,
+      handler: "authorizer_handler.handler",
+      code: Code.fromAsset(props.codePath),
+      role: authorizerRole.withoutPolicyUpdates(),
+      memorySize: 512,
+      timeout: Duration.seconds(PORTAL_AUTHORIZER_TIMEOUT_SECONDS),
+      reservedConcurrentExecutions: PORTAL_AUTHORIZER_RESERVED_CONCURRENCY,
+      tracing: Tracing.ACTIVE,
+      logGroup: authorizerLogs,
+      // What the function's settings loader reads, and nothing else: the same
+      // token settings as the functions behind it, where the origin secrets
+      // are, and which route needs no token.
+      environment: {
+        PORTAL_IDENTITY_PROVIDER: props.identityProvider,
+        PORTAL_JWT_ISSUER: props.jwtIssuer,
+        PORTAL_JWT_AUDIENCE: stack.toJsonString(props.jwtAudience),
+        ...(props.jwksUrl ? { PORTAL_JWKS_URL: props.jwksUrl } : {}),
+        // ARNs only. The values are read at start and never stand in the
+        // template or in the function's configuration.
+        PORTAL_ORIGIN_SECRET_ARNS: stack.toJsonString(props.originSecrets.map((secret) => secret.secretArn)),
+        PORTAL_HEALTH_ROUTE_KEY,
+      },
+    });
+    this.authorizerFunction.node.addDependency(authorizerPolicy);
+
+    const cache = Duration.seconds(PORTAL_AUTHORIZER_RESULT_TTL_SECONDS);
+    const authorizer = (this.authorizer = new HttpLambdaAuthorizer("PortalCaller", this.authorizerFunction, {
+      authorizerName: "PortalCaller",
+      identitySource: [...PORTAL_CALLER_IDENTITY_SOURCES],
+      // Simple responses ({"isAuthorized": ...}), which come with payload format 2.0.
+      responseTypes: [HttpLambdaResponseType.SIMPLE],
+      resultsCacheTtl: cache,
     }));
+    // The liveness route needs no token, so its authorizer names the origin
+    // secret alone. It is a second authorizer, not a second mode of the first:
+    // API Gateway reuses a cached answer on every route of the same
+    // authorizer, and an answer given for the liveness route must never open
+    // a data route.
+    const originAuthorizer = new HttpLambdaAuthorizer("PortalOrigin", this.authorizerFunction, {
+      authorizerName: "PortalOrigin",
+      identitySource: [...PORTAL_ORIGIN_IDENTITY_SOURCES],
+      // Simple responses ({"isAuthorized": ...}), which come with payload format 2.0.
+      responseTypes: [HttpLambdaResponseType.SIMPLE],
+      resultsCacheTtl: cache,
+    });
     // The read API serves GET only; any other method has no route unless the
     // governed actions add their own routes to their own functions.
     this.httpApi.addRoutes({
@@ -494,7 +827,7 @@ export class PortalApi extends Construct {
       path: "/api/v1/health",
       methods: [HttpMethod.GET],
       integration,
-      authorizer: new HttpNoneAuthorizer(),
+      authorizer: originAuthorizer,
     });
 
     const stage = this.httpApi.defaultStage?.node.defaultChild as CfnStage;
@@ -506,22 +839,26 @@ export class PortalApi extends Construct {
         routeKey: "$context.routeKey",
         status: "$context.status",
         sourceIp: "$context.identity.sourceIp",
-        subject: "$context.authorizer.claims.sub",
+        // What the authorizer function verified ("-" on the liveness route).
+        subject: "$context.authorizer.subject",
         authorizerError: "$context.authorizer.error",
         integrationError: "$context.integrationErrorMessage",
         responseLength: "$context.responseLength",
       }),
     };
     stage.defaultRouteSettings = {
-      throttlingBurstLimit: 50,
-      throttlingRateLimit: 25,
+      throttlingBurstLimit: PORTAL_DEFAULT_ROUTE_THROTTLE.burstLimit,
+      throttlingRateLimit: PORTAL_DEFAULT_ROUTE_THROTTLE.rateLimit,
       detailedMetricsEnabled: true,
     };
     // The one route that reaches the function without a token gets a small budget of its own.
     throttlePortalRoute(this.httpApi, healthRoutes, PORTAL_HEALTH_ROUTE_THROTTLE);
     accessLogs.grantWrite(new ServicePrincipal("apigateway.amazonaws.com"));
 
-    this.apiBaseUrl = `${this.httpApi.apiEndpoint}/api/v1`;
+    this.originBaseUrl = `${this.httpApi.apiEndpoint}/api/v1`;
+    // The default stage serves at the root, so the paths the distribution
+    // forwards (`/api/v1/...`) are the route paths as they are.
+    this.originDomainName = `${this.httpApi.apiId}.execute-api.${stack.region}.${stack.urlSuffix}`;
 
     this.handler.node.addDependency(policy);
     NagSuppressions.addResourceSuppressions(
@@ -530,13 +867,27 @@ export class PortalApi extends Construct {
         {
           id: "AwsSolutions-IAM5",
           reason:
-            "SEC-039: X-Ray segment writes have no resource type; Registry records and Guardrail profiles are created by the Platform pipeline after synthesis, so reads are scoped to the one Registry's records and to this account's Guardrails; log writes are scoped to the function's own log group streams. The policy holds no mutating action other than the function's own log and trace writes.",
+            "SEC-039: X-Ray segment writes have no resource type; Registry records and Guardrail profiles are created by the Platform pipeline after synthesis, so reads are scoped to the one Registry's records and to this account's Guardrails; log writes are scoped to the function's own log group streams. The policy holds no mutating action other than the function's own log and trace writes." +
+            (sharedAccountIds.length > 0
+              ? " SEC-055: the three AWS Organizations reads name each shared account by id, and organizational units, roots and service control policies by type; the management account id and the organization id in those ARNs are not known to this stack, and an account's parents are not known at synthesis."
+              : ""),
         },
       ],
       true,
     );
     NagSuppressions.addResourceSuppressions(
-      this.handler,
+      authorizerPolicy,
+      [
+        {
+          id: "AwsSolutions-IAM5",
+          reason:
+            "SEC-039: X-Ray segment writes have no resource type; log writes are scoped to the function's own log group streams. The secret read names each origin secret generation and no pattern.",
+        },
+      ],
+      true,
+    );
+    NagSuppressions.addResourceSuppressions(
+      [this.handler, this.authorizerFunction],
       [
         {
           id: "AwsSolutions-L1",
@@ -551,14 +902,14 @@ export class PortalApi extends Construct {
         {
           id: "NIST.800.53.R5-LambdaInsideVPC",
           reason:
-            "SEC-009: the function calls AWS service endpoints only (Registry, AgentCore, CloudWatch, CodePipeline, STS) and reaches no VPC resource.",
+            "SEC-009: the functions call AWS service endpoints (Registry, AgentCore, CloudWatch, CodePipeline, STS, Secrets Manager) and the identity provider's public signing keys, and reach no VPC resource.",
         },
       ],
       true,
     );
     if (!props.logsKey) {
       NagSuppressions.addResourceSuppressions(
-        [handlerLogs, accessLogs],
+        [handlerLogs, accessLogs, authorizerLogs],
         [
           {
             id: "NIST.800.53.R5-CloudWatchLogGroupEncrypted",
@@ -569,16 +920,5 @@ export class PortalApi extends Construct {
         true,
       );
     }
-    NagSuppressions.addResourceSuppressions(
-      healthRoutes,
-      [
-        {
-          id: "AwsSolutions-APIG4",
-          reason:
-            "SEC-040: the liveness route returns no data and must be callable before sign-in; every data route uses the JWT authorizer.",
-        },
-      ],
-      true,
-    );
   }
 }

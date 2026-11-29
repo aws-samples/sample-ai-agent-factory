@@ -18,11 +18,26 @@ Examples:
   python3 pipelines/bootstrap/render-cfn-execution-policy.py management \
     --account-id 333333333333 --region eu-west-1 --organization-id o-exampleorg0a
 
+  python3 pipelines/bootstrap/render-cfn-execution-policy.py management \
+    --account-id 333333333333 --region eu-west-1 --organization-id o-exampleorg0a \
+    --scp-account-id 222222222222
+
   python3 pipelines/bootstrap/render-cfn-execution-policy.py audit \
     --account-id 444444444444 --region eu-west-1
 
   python3 pipelines/bootstrap/render-cfn-execution-policy.py hub-role-boundary \
     --account-id 444444444444 --region eu-west-1
+
+  python3 pipelines/bootstrap/render-cfn-execution-policy.py portal \
+    --account-id 111111111111 --region eu-west-1
+
+  python3 pipelines/bootstrap/render-cfn-execution-policy.py portal-extension \
+    --account-id 111111111111 --region eu-west-1
+
+The Agent Factory Portal's execution role in the Platform account takes two
+documents, `portal` and `portal-extension`: the first is within a few
+characters of the managed-policy limit, so what the portal stack has needed
+since is rendered as a second managed policy for the same role. Attach both.
 
 Each rendered document must fit one IAM managed policy (6,144 characters
 without whitespace); the script exits non-zero instead of emitting a document
@@ -38,6 +53,14 @@ yet): create it once, then render with the id and deploy the stage against
 the existing organization. Without `--organization-id` the document carries
 only the Omni organization domain and the LogArchive statements; the Omni hub
 statements it used to carry now render as `audit`.
+
+With `--scp-account-id` (repeatable, needs `--organization-id`) the management
+document also lets the role attach an SCP of the OrgStack directly to the
+named member accounts, and detach it again. The tenant-tag guard (SCP-14,
+context `agenticai/tenantTagGuardAccountIds`) is attached that way: name the
+same accounts here as in that context value. The document has room for about
+three; `--scp-account-id '*'` names every account of the organization
+instead. Without the option the document names no account and is what it was.
 
 Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 SPDX-License-Identifier: MIT-0
@@ -70,6 +93,7 @@ ROLES = (
     "audit",
     "hub-role-boundary",
     "portal",
+    "portal-extension",
     "portal-cell",
 )
 # IAM counts a managed policy's characters without whitespace. Each rendered
@@ -621,7 +645,7 @@ LOG_ARCHIVE_ROLE_ACTIONS = [
     "iam:UpdateRole",
 ]
 
-# `management` stage (OrgStack): the OU hierarchy and SCPs 01-13 through the
+# `management` stage (OrgStack): the OU hierarchy and SCPs 01-14 through the
 # AWS::Organizations::* CloudFormation handlers. Every action below is one
 # those handlers call (their registry schemas list the same set).
 # CloudFormation sends its reserved aws:cloudformation:* tags inside each
@@ -665,8 +689,53 @@ ORGANIZATION_READ_ACTIONS = [
 ]
 
 
+# `--scp-account-id '*'`: every account of the organization, for an
+# organization with more shared accounts than the document has room to name.
+EVERY_ACCOUNT = "*"
+
+
+def scp_account_statement(
+    account: str, organization_id: str, scp_account_ids: Sequence[str]
+) -> dict[str, Any]:
+    """Attaching the OrgStack's SCPs directly to named member accounts.
+
+    The stage attaches some SCPs to accounts, not to an OU: the tenant-tag
+    guard (SCP-14, `agenticai/tenantTagGuardAccountIds`) is attached to the
+    accounts that several tenants share and to nothing else. The Service
+    Authorization Reference lists the policy (required) and the target as
+    resources of AttachPolicy and DetachPolicy, so the role needs both:
+
+    - the policy side stays under ChangeStackOwnedOuAndScp, which requires the
+      stack-name tag, so only an SCP this stack created can be attached or
+      detached, here as there;
+    - the target side is this statement. A member account carries no stack tag
+      to condition on, so the accounts are named one by one, and the list is
+      what keeps the role away from every other account of the organization.
+
+    The document has room for about three named accounts (it is refused when
+    it no longer fits one managed policy). `EVERY_ACCOUNT` trades the list for
+    one pattern: the role can then attach the stack's SCPs to any account.
+
+    Not measured yet: that AWS Organizations authorizes an account target
+    against exactly this ARN. A wrong statement fails the deployment of the
+    stage (AccessDenied on AttachPolicy), not security.
+    """
+    return {
+        "Sid": "AttachStackScpsToAccounts",
+        "Effect": "Allow",
+        "Action": ["organizations:AttachPolicy", "organizations:DetachPolicy"],
+        "Resource": [
+            f"arn:aws:organizations::{account}:account/{organization_id}/{member}"
+            for member in sorted(set(scp_account_ids))
+        ],
+    }
+
+
 def organizations_statements(
-    account: str, organization_id: str, stack_name: str
+    account: str,
+    organization_id: str,
+    stack_name: str,
+    scp_account_ids: Sequence[str] = (),
 ) -> list[dict[str, Any]]:
     """OU and SCP lifecycle for the `management` stage.
 
@@ -674,10 +743,19 @@ def organizations_statements(
     SCP requires CloudFormation's stack-name request tag for `stack_name`, and
     changing or deleting one requires the matching resource tag, so only the
     OUs and SCPs that stack created are ever mutable through this role.
+
+    With `scp_account_ids` the role may also attach those SCPs directly to the
+    named member accounts (`scp_account_statement`). Without, the document
+    names no account.
     """
     root = f"arn:aws:organizations::{account}:root/{organization_id}/*"
     ou = f"arn:aws:organizations::{account}:ou/{organization_id}/*"
     scp = f"arn:aws:organizations::{account}:policy/{organization_id}/service_control_policy/*"
+    account_targets = (
+        [scp_account_statement(account, organization_id, scp_account_ids)]
+        if scp_account_ids
+        else []
+    )
     return [
         {
             # OUs are created directly under the root (the parent is the resource
@@ -700,6 +778,7 @@ def organizations_statements(
                 "StringEquals": {f"aws:ResourceTag/{CFN_STACK_NAME_TAG}": stack_name}
             },
         },
+        *account_targets,
         {
             "Sid": "ReadOuAndScp",
             "Effect": "Allow",
@@ -1161,11 +1240,20 @@ def audit_policy(account: str, region: str) -> dict[str, Any]:
 
 
 def management_policy(
-    account: str, region: str, organization_id: str | None, stack_name: str | None
+    account: str,
+    region: str,
+    organization_id: str | None,
+    stack_name: str | None,
+    scp_account_ids: Sequence[str] = (),
 ) -> dict[str, Any]:
     """Management account document; the OU/SCP lifecycle needs the organization id."""
     organizations = (
-        organizations_statements(account, organization_id, stack_name or MANAGEMENT_STACK_NAME)
+        organizations_statements(
+            account,
+            organization_id,
+            stack_name or MANAGEMENT_STACK_NAME,
+            scp_account_ids,
+        )
         if organization_id
         else []
     )
@@ -1525,8 +1613,72 @@ def portal_policy(account: str, region: str) -> dict[str, Any]:
     }
 
 
+# Secrets the portal stack creates carry this name prefix
+# (`agenticai-portal-<env>/origin-verify/g<generation>`).
+PORTAL_SECRET_NAME_PREFIX = "agenticai-portal-"
+
+
+def portal_extension_policy(account: str, region: str) -> dict[str, Any]:
+    """Second execution policy for the `agent-factory-portal` stage.
+
+    The `portal` document has no room left, so what the portal stack needs
+    beyond it is rendered here and attached to the same CloudFormation
+    execution role as a second managed policy. Statements for later portal
+    features belong in this document too.
+
+    Today it holds the origin secret: the value Amazon CloudFront adds to
+    every request it sends to the portal API, kept as generations of AWS
+    Secrets Manager secrets. Everything else that feature creates (the
+    authorizer function and its role, the API Gateway authorizers, the
+    distribution's API behaviour, the web ACL rules) is covered by `portal`.
+    """
+    return {
+        "Version": "2012-10-17",
+        "Statement": [
+            {
+                # Create and delete a generation, and read it back.
+                # CloudFormation resolves the dynamic reference that hands the
+                # value to the distribution with GetSecretValue. No action
+                # here changes the value or the resource policy of a secret.
+                "Sid": "PortalOriginSecrets",
+                "Effect": "Allow",
+                "Action": [
+                    "secretsmanager:CreateSecret",
+                    "secretsmanager:DeleteSecret",
+                    "secretsmanager:DescribeSecret",
+                    "secretsmanager:GetSecretValue",
+                    "secretsmanager:TagResource",
+                    "secretsmanager:UntagResource",
+                ],
+                "Resource": arn(
+                    "secretsmanager", region, account, f"secret:{PORTAL_SECRET_NAME_PREFIX}*"
+                ),
+            },
+            {
+                # The service generates the value; this action has no
+                # resource type.
+                "Sid": "GenerateOriginSecret",
+                "Effect": "Allow",
+                "Action": "secretsmanager:GetRandomPassword",
+                "Resource": "*",
+                "Condition": {"StringEquals": {"aws:RequestedRegion": region}},
+            },
+        ],
+    }
+
+
 def portal_cell_policy(account: str, region: str) -> dict[str, Any]:
-    """Execution policy for the `agent-factory-portal-fleet-reader` stage."""
+    """Execution policy for the `agent-factory-portal-fleet-reader` stage.
+
+    The document also covers the two sets of reads a cell can add to its
+    reader (`agenticai/portalPostureReads`, `agenticai/portalDataAccessReads`)
+    and needs no statement for them: each is one more managed policy on the
+    reader role that is already here. CloudFormation names such a policy
+    after the stack, so `ManagePortalPolicies` holds creating, changing and
+    deleting it, and `ManagePortalRoles` holds attaching it to the role and
+    detaching it. Give one of those policies a name of its own and this
+    document no longer covers it.
+    """
     return {
         "Version": "2012-10-17",
         "Statement": [
@@ -1577,6 +1729,17 @@ def parse_args() -> argparse.Namespace:
         "policy lets the role create OUs and SCPs only for this stack and "
         "change only the ones it created.",
     )
+    parser.add_argument(
+        "--scp-account-id",
+        action="append",
+        default=[],
+        help="A member account the management stage attaches an SCP to directly "
+        "(repeat for each account; needs --organization-id). Name the accounts "
+        "of agenticai/tenantTagGuardAccountIds. The management policy then "
+        "lets the role attach and detach the stack's own SCPs on exactly "
+        "these accounts. '*' alone names every account of the organization, "
+        "for more accounts than the document has room to name.",
+    )
     parser.add_argument("--application-id", default="demo")
     parser.add_argument("--tenant-id", default="demo")
     parser.add_argument("--agent-id", default="primary")
@@ -1610,6 +1773,30 @@ def parse_args() -> argparse.Namespace:
             args.stack_name = MANAGEMENT_STACK_NAME
         if args.stack_name is not None and not STACK_NAME.fullmatch(args.stack_name):
             parser.error("--stack-name must be a CloudFormation stack name")
+        if args.scp_account_id and not args.organization_id:
+            parser.error("--scp-account-id needs --organization-id")
+        if EVERY_ACCOUNT in args.scp_account_id:
+            if set(args.scp_account_id) != {EVERY_ACCOUNT}:
+                parser.error(
+                    f"--scp-account-id {EVERY_ACCOUNT} already names every account; "
+                    "do not combine it with account ids"
+                )
+            print(
+                f"note: --scp-account-id {EVERY_ACCOUNT} lets the role attach the "
+                "OrgStack's SCPs directly to every account of the organization. "
+                "Name the accounts instead when the document has room for them.",
+                file=sys.stderr,
+            )
+        elif any(not ACCOUNT_ID.fullmatch(item) for item in args.scp_account_id):
+            parser.error(
+                "every --scp-account-id must be a 12-digit AWS account id "
+                f"(or {EVERY_ACCOUNT} alone, for every account)"
+            )
+        if args.account_id in args.scp_account_id:
+            parser.error(
+                "--scp-account-id must name member accounts: a service control policy "
+                "does not bind the management account"
+            )
         if not args.organization_id:
             print(
                 "note: no --organization-id, so the management document carries no "
@@ -1621,6 +1808,8 @@ def parse_args() -> argparse.Namespace:
         parser.error(
             "--organization-id and --stack-name apply only to the management policy"
         )
+    elif args.scp_account_id:
+        parser.error("--scp-account-id applies only to the management policy")
     return args
 
 
@@ -1634,7 +1823,11 @@ def render(args: argparse.Namespace) -> dict[str, Any]:
         return workstream_policy(args.account_id)
     if args.account_role == "management":
         return management_policy(
-            args.account_id, args.region, args.organization_id, args.stack_name
+            args.account_id,
+            args.region,
+            args.organization_id,
+            args.stack_name,
+            args.scp_account_id,
         )
     if args.account_role == "audit":
         return audit_policy(args.account_id, args.region)
@@ -1642,6 +1835,8 @@ def render(args: argparse.Namespace) -> dict[str, Any]:
         return hub_role_boundary_policy(args.account_id, args.region)
     if args.account_role == "portal":
         return portal_policy(args.account_id, args.region)
+    if args.account_role == "portal-extension":
+        return portal_extension_policy(args.account_id, args.region)
     if args.account_role == "portal-cell":
         return portal_cell_policy(args.account_id, args.region)
     return platform_policy(
@@ -1657,13 +1852,22 @@ def render(args: argparse.Namespace) -> dict[str, Any]:
 
 
 def main() -> None:
-    policy = render(parse_args())
+    args = parse_args()
+    policy = render(args)
     size = policy_size(policy)
     if size > IAM_MANAGED_POLICY_MAX_CHARS:
+        named_accounts = [item for item in args.scp_account_id if item != EVERY_ACCOUNT]
+        hint = (
+            f" The accounts named with --scp-account-id ({len(set(named_accounts))}) "
+            f"do not fit: name fewer, or pass --scp-account-id '{EVERY_ACCOUNT}' for "
+            "every account of the organization."
+            if named_accounts
+            else ""
+        )
         raise SystemExit(
             f"rendered policy is {size} characters without whitespace; IAM managed "
             f"policies allow {IAM_MANAGED_POLICY_MAX_CHARS}. Trim or split the role "
-            "before creating the policy."
+            f"before creating the policy.{hint}"
         )
     print(json.dumps(policy, indent=2, sort_keys=True))
 

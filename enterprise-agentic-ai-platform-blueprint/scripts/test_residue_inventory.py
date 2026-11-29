@@ -110,6 +110,9 @@ def test_bucket_matcher(bucket, expected):
         ("bedrock-agentcore-identity!default/oauth2/AgenticAI_D03_prod_demo_primary_inference-3eeb676d", True),
         ("bedrock-agentcore-identity!default/oauth2/iag-provider-1234", False),
         ("prod/database/password", False),
+        # A generation of the portal's origin secret, left behind by a failed teardown.
+        ("agenticai-portal-nonprod/origin-verify/g2", True),
+        ("portal-nonprod/origin-verify/g2", False),
     ],
 )
 def test_secret_matcher(secret, expected):

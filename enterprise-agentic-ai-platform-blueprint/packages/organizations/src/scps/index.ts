@@ -21,6 +21,9 @@
  * logged. SCP-03/04 are VPC-mode controls and need explicit endpoint ids.
  * Organizations allows at most 10 SCPs per target including FullAWSAccess
  * (`SCP_MAX_ATTACHED_PER_TARGET`); the full twelve cannot share one OU.
+ * SCP-14 (the tenant-tag guard for accounts that several tenants share) is
+ * not part of `buildScpSet`: it is attached to named accounts, never to an OU
+ * (see `scp-14-tenant-tag-guard.ts`).
  *
  * Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
  * SPDX-License-Identifier: MIT-0
@@ -39,6 +42,18 @@ import { scp10ToolInvokeAllowlist } from "./scp-10-tool-invoke-allowlist";
 import { scp11RegistryMutationLockdown } from "./scp-11-registry-mutation-lockdown";
 import { scp12DeveloperPlatformTagDeny } from "./scp-12-developer-platform-tag-deny";
 import { scp13OmniTelemetryLockdown } from "./scp-13-omni-telemetry-lockdown";
+
+export {
+  TENANT_TAG_GUARD_DEFAULT_TAG_KEY,
+  TENANT_TAG_GUARD_POLICY_NAME,
+  TENANT_TAG_GUARD_PRINCIPAL_SIDS,
+  TENANT_TAG_GUARD_RUNTIME_RESOURCE,
+  TENANT_TAG_GUARD_RUNTIME_SIDS,
+  scp14TenantTagGuard,
+  tenantTagGuardStatements,
+  type Scp14Options,
+  type TenantTagGuardStatement,
+} from "./scp-14-tenant-tag-guard";
 
 /**
  * A single SCP definition: stable id, display name, rendered JSON body.

@@ -7,6 +7,7 @@ import {
   AllowedMethods,
   CachePolicy,
   Distribution,
+  ErrorResponse,
   Function as CloudFrontFunction,
   FunctionCode,
   FunctionEventType,
@@ -14,11 +15,14 @@ import {
   HeadersFrameOption,
   HeadersReferrerPolicy,
   HttpVersion,
+  OriginProtocolPolicy,
+  OriginRequestPolicy,
+  OriginSslPolicy,
   PriceClass,
   ResponseHeadersPolicy,
   ViewerProtocolPolicy,
 } from "aws-cdk-lib/aws-cloudfront";
-import { S3BucketOrigin } from "aws-cdk-lib/aws-cloudfront-origins";
+import { HttpOrigin, S3BucketOrigin } from "aws-cdk-lib/aws-cloudfront-origins";
 import {
   BlockPublicAccess,
   Bucket,
@@ -27,9 +31,162 @@ import {
 } from "aws-cdk-lib/aws-s3";
 import { LogGroup, RetentionDays } from "aws-cdk-lib/aws-logs";
 import { BucketDeployment, ISource, Source } from "aws-cdk-lib/aws-s3-deployment";
+import { ISecret } from "aws-cdk-lib/aws-secretsmanager";
 import { NagSuppressions } from "cdk-nag";
 import { Construct } from "constructs";
 import { PortalEnvironment } from "./naming";
+import { PORTAL_ORIGIN_VERIFY_HEADER } from "./portal-origin-secret-construct";
+
+/** The path pattern of the distribution's API behaviour. The edge web ACL matches the same prefix. */
+export const PORTAL_API_PATH_PATTERN = "/api/*";
+
+/** The path the web application calls the API on, on its own origin. */
+export const PORTAL_API_BASE_PATH = "/api/v1";
+
+/**
+ * The status codes CloudFront keeps when an origin answers with them, and
+ * lets a distribution set the error caching time for (documented: 404, 414
+ * and the 5xx codes always, 400, 403 and 405 when the origin sends a
+ * Cache-Control header). Each gets a caching time of zero and nothing else
+ * (no page, no other status code), so that an error answered to one person
+ * is never kept and served to the next, and a web ACL block stays the 403 it
+ * is.
+ *
+ * Documented as well: with the managed CachingDisabled policy, which the API
+ * behaviour uses, CloudFront does not keep an error at all. These entries
+ * keep that true whatever cache policy the behaviour is given later. They
+ * are settings of the whole distribution, so an error of the web
+ * application's bucket (a file that is not there) is no longer kept for
+ * CloudFront's default of 10 seconds either.
+ */
+export const PORTAL_UNCACHED_ERROR_CODES: readonly number[] = [400, 403, 404, 405, 414, 500, 501, 502, 503, 504];
+
+/**
+ * The repository that receives onboarding descriptors, as the web application
+ * reads it from `config.json` (`onboardingRepository`).
+ *
+ * The portal holds no credential for it and never calls it. The values only
+ * build a link to the repository host's own new-file page, with the
+ * descriptor filled in, which a person opens signed in as themselves and
+ * turns into a pull request there. Without it the onboarding page offers the
+ * descriptor as a download only.
+ */
+export interface PortalOnboardingRepository {
+  /** The one host whose new-file page the web application can address. */
+  readonly provider: "github";
+  /** The repository's page, `https://<host>/<owner>/<repository>`. */
+  readonly webUrl: string;
+  /** The branch the new-file page starts from. */
+  readonly branch: string;
+  /** Path of a descriptor in the repository. `{agentId}` must be in it, `{tenantId}` may be. */
+  readonly pathTemplate: string;
+}
+
+export const PORTAL_ONBOARDING_BRANCH_DEFAULT = "main";
+export const PORTAL_ONBOARDING_PATH_TEMPLATE_DEFAULT = "onboarding/{tenantId}/{agentId}.json";
+/** The web application's own rules for the two (`web/src/config/runtimeConfig.ts`); keep them alike. */
+export const PORTAL_ONBOARDING_BRANCH_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._/-]{0,99}$/;
+export const PORTAL_ONBOARDING_PATH_TEMPLATE_PATTERN = /^[A-Za-z0-9._{}-]+(\/[A-Za-z0-9._{}-]+)*$/;
+/** The address of a repository page and nothing more: a host, an owner and a repository. */
+const ONBOARDING_WEB_URL = /^https:\/\/[A-Za-z0-9.-]+(:[0-9]{1,5})?\/[A-Za-z0-9._-]+\/[A-Za-z0-9._-]+$/;
+const ONBOARDING_REPOSITORY_KEYS = ["provider", "webUrl", "branch", "pathTemplate"];
+
+/**
+ * The onboarding repository of a deployment, checked and with its defaults
+ * filled in. Throws, naming every problem, on a block the web application
+ * would not use.
+ *
+ * The web application does not stop for a block it cannot use: it starts
+ * without the link and says why on the onboarding page. So a wrong block
+ * would deploy cleanly and the link would quietly not be there. Synthesis
+ * applies the web application's rules, and is stricter in two places: a key
+ * it does not know is refused (a misspelt `branch` would otherwise fall back
+ * to the default), and the address holds nothing but the host, the owner and
+ * the repository.
+ */
+export function resolvePortalOnboardingRepository(raw: unknown): PortalOnboardingRepository {
+  const fail = (problems: string[]): never => {
+    throw new Error(`Portal onboarding repository: ${problems.join(" ")}`);
+  };
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) {
+    return fail(["it must be an object with provider and webUrl, and optionally branch and pathTemplate."]);
+  }
+  const block = raw as Record<string, unknown>;
+  const problems: string[] = [];
+  for (const key of Object.keys(block)) {
+    if (!ONBOARDING_REPOSITORY_KEYS.includes(key)) {
+      problems.push(`'${key}' is not one of its keys (${ONBOARDING_REPOSITORY_KEYS.join(", ")}).`);
+    }
+  }
+  if (block.provider !== "github") problems.push('provider must be "github".');
+
+  let webUrl = "";
+  const address = typeof block.webUrl === "string" ? block.webUrl.trim() : "";
+  if (address === "" || address.includes("<") || address.includes(">")) {
+    problems.push("webUrl is missing or still a placeholder.");
+  } else {
+    webUrl = address.replace(/\/+$/, "");
+    let url: URL | undefined;
+    try {
+      url = new URL(webUrl);
+    } catch {
+      url = undefined;
+    }
+    if (!url || url.protocol !== "https:" || url.username || url.password || url.search || url.hash) {
+      problems.push("webUrl must be an https URL without credentials, query or fragment.");
+    } else if (
+      url.pathname.split("/").filter(Boolean).length !== 2 ||
+      url.pathname.endsWith(".git") ||
+      !ONBOARDING_WEB_URL.test(webUrl)
+    ) {
+      problems.push("webUrl must be the address of the repository page, as https://<host>/<owner>/<repository>.");
+    }
+  }
+
+  let branch = PORTAL_ONBOARDING_BRANCH_DEFAULT;
+  if (block.branch !== undefined && block.branch !== null) {
+    const value = typeof block.branch === "string" ? block.branch.trim() : "";
+    if (
+      PORTAL_ONBOARDING_BRANCH_PATTERN.test(value) &&
+      !value.includes("..") &&
+      !value.includes("//") &&
+      !value.endsWith("/")
+    ) {
+      branch = value;
+    } else {
+      problems.push('branch must be a branch name of letters, digits, ".", "_", "-" and "/".');
+    }
+  }
+
+  let pathTemplate = PORTAL_ONBOARDING_PATH_TEMPLATE_DEFAULT;
+  if (block.pathTemplate !== undefined && block.pathTemplate !== null) {
+    const value = typeof block.pathTemplate === "string" ? block.pathTemplate.trim() : "";
+    const names = [...value.matchAll(/\{([^}]*)\}/g)].map((match) => match[1]);
+    const usable =
+      PORTAL_ONBOARDING_PATH_TEMPLATE_PATTERN.test(value) &&
+      !value.split("/").some((part) => part === "." || part === "..") &&
+      !/[{}]/.test(value.replace(/\{[^}]*\}/g, "")) &&
+      names.every((name) => name === "tenantId" || name === "agentId") &&
+      names.includes("agentId");
+    if (usable) {
+      pathTemplate = value;
+    } else {
+      problems.push(
+        'pathTemplate must be a relative path that contains {agentId}, and may contain {tenantId}, for example "onboarding/{tenantId}/{agentId}.json".',
+      );
+    }
+  }
+
+  if (problems.length > 0) return fail(problems);
+  return { provider: "github", webUrl, branch, pathTemplate };
+}
+
+export interface PortalWebApiOrigin {
+  /** Host name of the HTTP API's own endpoint (`PortalApi.originDomainName`). */
+  readonly apiDomainName: string;
+  /** The origin secret generation CloudFront sends (`PortalOriginSecrets.current`). */
+  readonly originSecret: ISecret;
+}
 
 export interface PortalWebHostingProps {
   readonly environment: PortalEnvironment;
@@ -43,8 +200,9 @@ export interface PortalWebHostingProps {
  * Private Amazon S3 origin behind an Amazon CloudFront distribution with
  * origin access control, a strict response-headers policy and the edge web
  * ACL. The distribution is created first so that sign-in and the API can name
- * its origin; content and `config.json` are published afterwards with
- * {@link PortalWebHosting.publish}.
+ * its origin; the API is attached as a second origin with
+ * {@link PortalWebHosting.attachApi}, and content and `config.json` are
+ * published afterwards with {@link PortalWebHosting.publish}.
  */
 export class PortalWebHosting extends Construct {
   readonly bucket: Bucket;
@@ -52,6 +210,8 @@ export class PortalWebHosting extends Construct {
   readonly distribution: Distribution;
   /** `https://<distribution domain>` */
   readonly origin: string;
+  private readonly securityHeaders: ResponseHeadersPolicy;
+  private apiAttached = false;
 
   constructor(scope: Construct, id: string, props: PortalWebHostingProps) {
     super(scope, id);
@@ -100,14 +260,16 @@ export class PortalWebHosting extends Construct {
           override: true,
         },
         contentSecurityPolicy: {
-          // connect-src is https: because the API and the identity provider
-          // are separate origins whose host names are deployment values.
+          // connect-src is https: because the identity provider is another
+          // origin whose host name is a deployment value.
           contentSecurityPolicy:
             "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; connect-src 'self' https:; frame-ancestors 'none'; base-uri 'self'; form-action 'self' https:; object-src 'none'",
           override: true,
         },
       },
     });
+
+    this.securityHeaders = headers;
 
     // Client-side routes (paths with no file extension) resolve to the
     // application shell. This is done at the viewer request, not with custom
@@ -128,7 +290,12 @@ export class PortalWebHosting extends Construct {
       ),
     });
 
+    const errorResponses: ErrorResponse[] = PORTAL_UNCACHED_ERROR_CODES.map((httpStatus) => ({
+      httpStatus,
+      ttl: Duration.seconds(0),
+    }));
     this.distribution = new Distribution(this, "Distribution", {
+      errorResponses,
       comment: `Agent Factory Portal (${props.environment})`,
       defaultRootObject: "index.html",
       httpVersion: HttpVersion.HTTP2_AND_3,
@@ -201,6 +368,49 @@ export class PortalWebHosting extends Construct {
         },
       ],
       true,
+    );
+  }
+
+  /**
+   * Put the portal API behind the distribution as a second origin, under
+   * `/api/*`, so the edge web ACL stands in front of every API call and the
+   * web application calls the API on its own origin.
+   *
+   * CloudFront adds the origin secret to every request it sends to the API
+   * and replaces a header of that name a viewer sent. The value reaches the
+   * distribution as a CloudFormation dynamic reference: it stands neither in
+   * the template nor in any function's configuration.
+   *
+   * Nothing is cached, every viewer header except Host is forwarded (so
+   * Authorization and the caller header arrive), and no function runs on the
+   * behaviour: the rewrite to the application shell must not touch an API
+   * path. CloudFront does not compress an answer it does not cache, so the
+   * behaviour's compression setting has no effect while caching is off.
+   */
+  attachApi(api: PortalWebApiOrigin): void {
+    if (this.apiAttached) {
+      throw new Error("Portal web hosting: the API is already attached.");
+    }
+    this.apiAttached = true;
+    this.distribution.addBehavior(
+      PORTAL_API_PATH_PATTERN,
+      new HttpOrigin(api.apiDomainName, {
+        protocolPolicy: OriginProtocolPolicy.HTTPS_ONLY,
+        originSslProtocols: [OriginSslPolicy.TLS_V1_2],
+        // The longest a route may take: the read function stops at 29 seconds.
+        readTimeout: Duration.seconds(30),
+        customHeaders: { [PORTAL_ORIGIN_VERIFY_HEADER]: api.originSecret.secretValue.unsafeUnwrap() },
+      }),
+      {
+        allowedMethods: AllowedMethods.ALLOW_ALL,
+        cachePolicy: CachePolicy.CACHING_DISABLED,
+        originRequestPolicy: OriginRequestPolicy.ALL_VIEWER_EXCEPT_HOST_HEADER,
+        // A request in clear text is refused, not redirected: it would
+        // already have carried the token.
+        viewerProtocolPolicy: ViewerProtocolPolicy.HTTPS_ONLY,
+        responseHeadersPolicy: this.securityHeaders,
+        compress: true,
+      },
     );
   }
 

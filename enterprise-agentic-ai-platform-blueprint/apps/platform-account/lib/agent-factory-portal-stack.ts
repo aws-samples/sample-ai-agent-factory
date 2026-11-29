@@ -12,6 +12,9 @@
  *      `agenticai/portalWebAclArn`.
  *   2. `agent-factory-portal` stage -> AgentFactoryPortalStack in the Platform
  *      account and Region: sign-in, the read-only API, and static hosting.
+ *      The API is a second origin of the distribution (`/api/*`), so the edge
+ *      web ACL stands in front of it; its own endpoint refuses a request that
+ *      does not carry the origin secret CloudFront adds.
  *
  * Operating-model rules this stack keeps:
  *   - "Central visibility must not become central write access": the API role
@@ -40,11 +43,15 @@ import {
   PortalEntraIdentityProps,
   PortalEnvironment,
   PortalIdentityProvider,
+  PortalOnboardingRepository,
+  PortalOriginSecrets,
   PortalReadScope,
   PortalRole,
   PortalWebHosting,
+  PORTAL_API_BASE_PATH,
   registrySsmParameter,
   resolvePortalEntraIdentity,
+  resolvePortalOnboardingRepository,
 } from "@agenticai/agent-factory-portal";
 
 export interface AgentFactoryPortalEdgeStackProps extends StackProps {
@@ -53,11 +60,23 @@ export interface AgentFactoryPortalEdgeStackProps extends StackProps {
   readonly allowedIpv6Cidrs?: readonly string[];
   /** Operator-provisioned key ARN (us-east-1) for the web ACL log group. */
   readonly logsKeyArn?: string;
+  /** API requests per 60 seconds from one signed-in person before the web ACL answers 429. */
+  readonly apiCallerRateLimit?: number;
+  /** API requests per 60 seconds from one source address before the web ACL answers 429. */
+  readonly apiSourceRateLimit?: number;
 }
 
 export class AgentFactoryPortalEdgeStack extends Stack {
   constructor(scope: Construct, id: string, props: AgentFactoryPortalEdgeStackProps) {
-    const { environment, allowedIpv4Cidrs, allowedIpv6Cidrs, logsKeyArn, ...stackProps } = props;
+    const {
+      environment,
+      allowedIpv4Cidrs,
+      allowedIpv6Cidrs,
+      logsKeyArn,
+      apiCallerRateLimit,
+      apiSourceRateLimit,
+      ...stackProps
+    } = props;
     super(scope, id, stackProps);
     if (this.region !== "us-east-1") {
       throw new Error("AgentFactoryPortalEdgeStack must be deployed to us-east-1.");
@@ -66,6 +85,8 @@ export class AgentFactoryPortalEdgeStack extends Stack {
       environment,
       allowedIpv4Cidrs,
       allowedIpv6Cidrs,
+      apiCallerRateLimit,
+      apiSourceRateLimit,
       logsKey: logsKeyArn ? Key.fromKeyArn(this, "LogsKey", logsKeyArn) : undefined,
     });
     new CfnOutput(this, "PortalWebAclArn", {
@@ -152,6 +173,27 @@ export interface AgentFactoryPortalStackProps extends StackProps {
    * (`/agenticai/registry/v1/<env>/{id,arn}`).
    */
   readonly registry?: { readonly id: string; readonly arn: string };
+  /**
+   * Generation of the origin secret CloudFront sends to the API (default 1).
+   * Raise it by exactly one and deploy to rotate the secret; never lower it.
+   * The `PortalOriginSecretGeneration` output names the deployed value.
+   */
+  readonly originSecretGeneration?: number;
+  /**
+   * Key of the tag that carries the classification of a data store (a
+   * bucket, a knowledge base, a Memory), which the data-access view compares
+   * with what a registration declares. Defaults to `data-classification` in
+   * the read function. It matters only for a cell with `dataAccess`.
+   */
+  readonly dataClassificationTag?: string;
+  /**
+   * The repository that receives onboarding descriptors. With it the
+   * onboarding page also offers a link to the repository host's new-file
+   * page with the descriptor filled in, which a person opens under their own
+   * identity. The portal holds no credential for the repository and never
+   * calls it. Without it the page offers the descriptor as a download only.
+   */
+  readonly onboardingRepository?: PortalOnboardingRepository;
 }
 
 /** Why synthesis stops when reads are scoped by tenant and nothing says which group holds which tenant. */
@@ -236,6 +278,9 @@ export class AgentFactoryPortalStack extends Stack {
       discoveryRegistry,
       ownerGroups,
       inactiveDays,
+      originSecretGeneration = 1,
+      dataClassificationTag,
+      onboardingRepository,
       ...stackProps
     } = props;
     super(scope, id, stackProps);
@@ -337,6 +382,11 @@ export class AgentFactoryPortalStack extends Stack {
       ? new PortalAuditTrail(this, "Audit", { environment, retain: retainData })
       : undefined;
 
+    const originSecrets = new PortalOriginSecrets(this, "OriginSecrets", {
+      environment,
+      generation: originSecretGeneration,
+    });
+
     const api = new PortalApi(this, "Api", {
       environment,
       codePath: apiCodePath,
@@ -359,7 +409,12 @@ export class AgentFactoryPortalStack extends Stack {
       discoveryRegistry,
       ownerGroups,
       inactiveDays,
+      originSecrets: originSecrets.accepted,
+      dataClassificationTag,
     });
+    // The API is reached through the distribution only: the edge web ACL
+    // stands in front of it, and the web application calls it on its own origin.
+    web.attachApi({ apiDomainName: api.originDomainName, originSecret: originSecrets.current });
 
     if (governedActions && audit) {
       const actions = new PortalActions(this, "Actions", {
@@ -402,10 +457,16 @@ export class AgentFactoryPortalStack extends Stack {
     }
 
     this.webConfig = {
-      apiBaseUrl: api.apiBaseUrl,
+      // Same origin as the web application: the distribution forwards /api/* to the API.
+      apiBaseUrl: PORTAL_API_BASE_PATH,
       environment,
       features: { readOnly: !governedActions, governedActions: !!governedActions },
       ...webAuthConfig,
+      // Only with a repository: an absent block is how the web application knows there is none.
+      // Checked here for every caller, with the web application's own rules.
+      ...(onboardingRepository !== undefined
+        ? { onboardingRepository: resolvePortalOnboardingRepository(onboardingRepository) }
+        : {}),
     };
     web.publish(webDistPath, this.webConfig);
 
@@ -413,7 +474,20 @@ export class AgentFactoryPortalStack extends Stack {
       value: web.origin,
       description: "Agent Factory Portal URL.",
     });
-    new CfnOutput(this, "PortalApiBaseUrl", { value: api.apiBaseUrl });
+    new CfnOutput(this, "PortalApiBaseUrl", {
+      value: `${web.origin}${PORTAL_API_BASE_PATH}`,
+      description: "Base URL of the portal API, through the distribution. Every client calls this one.",
+    });
+    new CfnOutput(this, "PortalApiOriginUrl", {
+      value: api.originBaseUrl,
+      description:
+        "The API's own endpoint. It is an origin of the distribution and answers 401 or 403 to a request without the origin secret; used by tests that prove that.",
+    });
+    new CfnOutput(this, "PortalOriginSecretGeneration", {
+      value: String(originSecrets.generation),
+      description:
+        "Generation of the origin secret in use. To rotate, deploy with agenticai/portalOriginSecretGeneration exactly one higher.",
+    });
     new CfnOutput(this, "PortalApiRoleArn", {
       value: api.role.roleArn,
       description: "The only principal each cell's fleet reader role trusts.",

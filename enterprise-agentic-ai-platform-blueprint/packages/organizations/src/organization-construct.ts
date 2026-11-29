@@ -24,6 +24,14 @@
  * SCP SIZE ENFORCEMENT: every rendered body is checked against the 5000-char
  * soft limit (R-SCP-017). Violations fail synth.
  *
+ * TENANT-TAG GUARD (SCP-14, opt-in): attached directly to the account ids the
+ * operator names in `tenantTagGuardAccountIds`, and to no OU. It is for an
+ * account that several tenants share; in an account with one tenant it would
+ * refuse every change of a Runtime's tenant tag. It is not one of the OU
+ * policies, so it does not count against the nine an OU can hold. What is
+ * attached directly to one account (protected-authority policies and this
+ * one) is counted per account instead, and synth fails above nine.
+ *
  * Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
  * SPDX-License-Identifier: MIT-0
  */
@@ -42,6 +50,7 @@ import {
 
 import {
   buildScpSet,
+  scp14TenantTagGuard,
   type ScpDefinition,
   SCP_BODY_SOFT_LIMIT,
   SCP_BODY_HARD_LIMIT,
@@ -49,6 +58,25 @@ import {
 } from "./scps";
 import { validateProtectedAuthorityManifest } from "./protected-authority";
 import { buildProtectedAuthorityPolicies } from "./protected-authority-policies";
+
+/**
+ * The account ids the tenant-tag guard is attached to: each exactly 12
+ * digits, returned once each and in order, so the same accounts always give
+ * the same template.
+ */
+function resolveTenantTagGuardAccountIds(accountIds: unknown): string[] {
+  if (
+    !Array.isArray(accountIds) ||
+    accountIds.some(
+      (account) => typeof account !== "string" || !/^[0-9]{12}$/.test(account),
+    )
+  ) {
+    throw new Error(
+      "tenantTagGuardAccountIds must be a list of exact 12-digit AWS account IDs.",
+    );
+  }
+  return [...new Set(accountIds as string[])].sort();
+}
 
 /** The five OUs the construct creates directly under the root, by key. */
 export type OrganizationalUnitKey =
@@ -192,6 +220,33 @@ export interface OrganizationConstructProps {
   readonly omniPipelineRoleNamePatterns?: readonly string[];
   /** Removed SCP-13 name option; enroll exact telemetry identities instead. */
   readonly omniBreakGlassRoleNames?: readonly string[];
+
+  /**
+   * Exact 12-digit ids of the member accounts that several tenants share.
+   * SCP-14 (the tenant-tag guard) is attached directly to each of them and to
+   * nothing else. Omitted or empty: no SCP-14. Same as calling
+   * `attachTenantTagGuard` after construction. Read the preconditions in
+   * `scps/scp-14-tenant-tag-guard.ts` before naming an account.
+   */
+  readonly tenantTagGuardAccountIds?: readonly string[];
+  /**
+   * Whether SCP-14 carries its three principal tag statements (a tenant
+   * principal cannot name itself, or what it creates, as another tenant).
+   * Default true. Switch them off only while a tenant's deployment creates
+   * roles that do not carry its tenant tag; see `TenantTagGuardOptions`.
+   */
+  readonly tenantTagGuardProtectPrincipalTag?: boolean;
+}
+
+/** How SCP-14 is attached. The tag key is not an option here: the portal reads `tenant-id`. */
+export interface TenantTagGuardOptions {
+  /**
+   * Emit the three principal tag statements. Default true. Without them a
+   * tenant principal that may tag or create a role can name itself another
+   * tenant and then pass the Runtime statements, and the Agent Factory Portal
+   * reports the account's guard as not found, because it looks for all six.
+   */
+  readonly protectPrincipalTenantTag?: boolean;
 }
 
 export class OrganizationConstruct extends Construct {
@@ -199,6 +254,14 @@ export class OrganizationConstruct extends Construct {
   readonly ous: Record<string, CfnOrganizationalUnit>;
   readonly scps: ReadonlyMap<string, CfnPolicy>;
   readonly authorityPolicies: ReadonlyMap<string, CfnPolicy>;
+  /** How many SCPs this construct attaches directly to each account. */
+  private readonly directAccountPolicies = new Map<string, number>();
+  private guardPolicy?: CfnPolicy;
+
+  /** SCP-14, when the tenant-tag guard is attached. It is not in `scps`: those are the OU policies. */
+  get tenantTagGuard(): CfnPolicy | undefined {
+    return this.guardPolicy;
+  }
 
   constructor(scope: Construct, id: string, props: OrganizationConstructProps) {
     super(scope, id);
@@ -328,6 +391,7 @@ export class OrganizationConstruct extends Construct {
             targetIds: [protection.accountId],
           }),
         );
+        this.countDirectAccountPolicy(protection.accountId);
       }
     }
     this.authorityPolicies = authorityPolicies;
@@ -378,6 +442,98 @@ export class OrganizationConstruct extends Construct {
         "SCPs attached to Sandbox OU only. Promote to AgenticAI-Workloads after the canonical soak tests pass (bash scripts/scp-sandbox-soak.sh).",
       );
     }
+
+    // ------ SCP-14, the tenant-tag guard (opt-in, named accounts only) ------
+    if (props.tenantTagGuardAccountIds !== undefined) {
+      const accounts = resolveTenantTagGuardAccountIds(
+        props.tenantTagGuardAccountIds,
+      );
+      if (accounts.length > 0) {
+        this.attachTenantTagGuard(accounts, {
+          protectPrincipalTenantTag: props.tenantTagGuardProtectPrincipalTag,
+        });
+      }
+    }
+  }
+
+  /**
+   * Attach SCP-14 (the tenant-tag guard) directly to the named member
+   * accounts, and to nothing else. Call it once, with every account.
+   *
+   * It is never attached to an OU: in an account with one tenant no principal
+   * carries a tenant tag, and the guard would refuse every change of a
+   * Runtime's tenant tag there.
+   *
+   * Refused at synth: an id that is not 12 digits, an empty list, the
+   * management account (an SCP does not bind its principals, so the account
+   * would look guarded and not be), a second call, and an account that would
+   * then hold more SCPs from this construct than AWS Organizations allows
+   * beside FullAWSAccess. SCPs that something else attaches to the account
+   * are not known here and count against the same quota.
+   */
+  attachTenantTagGuard(
+    accountIds: readonly string[],
+    options: TenantTagGuardOptions = {},
+  ): CfnPolicy {
+    if (this.guardPolicy) {
+      throw new Error(
+        "The tenant-tag guard (SCP-14) is already attached. Name every account in one call.",
+      );
+    }
+    const accounts = resolveTenantTagGuardAccountIds(accountIds);
+    if (accounts.length === 0) {
+      throw new Error(
+        "attachTenantTagGuard needs at least one account id. Leave it out to deploy without the tenant-tag guard.",
+      );
+    }
+    const managementAccount = Stack.of(this).account;
+    if (
+      !Token.isUnresolved(managementAccount) &&
+      accounts.includes(managementAccount)
+    ) {
+      throw new Error(
+        `tenantTagGuardAccountIds names the management account ${managementAccount}. A service control policy does not bind the management account's principals, so the tenant-tag guard would have no effect there. Name member accounts only.`,
+      );
+    }
+    const guard = scp14TenantTagGuard({
+      protectPrincipalTenantTag: options.protectPrincipalTenantTag,
+    });
+    this.validateScpBodySize(guard);
+    for (const account of accounts) this.countDirectAccountPolicy(account);
+    this.guardPolicy = new CfnPolicy(
+      this,
+      `Scp${guard.id.replace(/^scp-/, "")}`,
+      {
+        content: guard.body,
+        description: guard.description,
+        name: guard.name,
+        type: "SERVICE_CONTROL_POLICY",
+        targetIds: accounts,
+      },
+    );
+    Annotations.of(this).addInfo(
+      `${guard.name} is attached directly to ${accounts.length} account(s) and to no OU. In those accounts a principal without the tenant-id tag can no longer set or remove a Runtime's tenant-id tag, and each tenant's deployment role must carry its own tenant-id (docs/AGENT_FACTORY_PORTAL.md, "Accounts shared by several tenants").` +
+        ((options.protectPrincipalTenantTag ?? true)
+          ? ""
+          : " Its principal tag statements are switched off: a tenant principal that may tag or create a role can name itself another tenant, and the Agent Factory Portal reports the guard as not found."),
+    );
+    return this.guardPolicy;
+  }
+
+  /**
+   * One more SCP attached directly to `accountId`. AWS Organizations allows
+   * at most 10 per account including FullAWSAccess; fail synth instead of
+   * failing the deployment.
+   */
+  private countDirectAccountPolicy(accountId: string): void {
+    const attached = (this.directAccountPolicies.get(accountId) ?? 0) + 1;
+    if (attached > SCP_MAX_ATTACHED_PER_TARGET - 1) {
+      throw new Error(
+        `OrganizationConstruct would attach ${attached} SCPs directly to account ${accountId}; AWS Organizations allows ` +
+          `${SCP_MAX_ATTACHED_PER_TARGET - 1} plus FullAWSAccess.`,
+      );
+    }
+    this.directAccountPolicies.set(accountId, attached);
   }
 
   /** Enforce spec §2.2.11 L995 / R-SCP-017 at synth time. */

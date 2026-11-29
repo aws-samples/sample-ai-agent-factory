@@ -4,7 +4,10 @@
  *
  *   agent-factory-portal-edge          us-east-1 web ACL (Platform account)
  *   agent-factory-portal               sign-in, API and hosting (Platform account)
- *   agent-factory-portal-fleet-reader  read-only role (each Workstream cell account)
+ *   agent-factory-portal-fleet-reader  read-only role (each Workstream cell account),
+ *                                      with the cell's two opt-in sets of reads
+ *                                      (agenticai/portalPostureReads,
+ *                                      agenticai/portalDataAccessReads)
  *
  * Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
  * SPDX-License-Identifier: MIT-0
@@ -18,13 +21,16 @@ import {
   PortalCell,
   PortalEntraIdentityProps,
   PortalEnvironment,
+  PortalOnboardingRepository,
   PortalReadScope,
   PortalRole,
+  assertPortalDataClassificationTag,
   isPortalEnvironment,
   isPortalReadScope,
   portalEdgeStackName,
   portalFleetReaderStackName,
   portalStackName,
+  resolvePortalOnboardingRepository,
 } from "@agenticai/agent-factory-portal";
 import {
   AgentFactoryPortalAgentRegistryStack,
@@ -184,6 +190,75 @@ function positiveInteger(app: App, key: string): number | undefined {
   return value;
 }
 
+/** A request limit of the edge web ACL: a whole number. The construct checks the range and the two against each other. */
+function rateLimitContext(app: App, key: string): number | undefined {
+  const raw = context(app, key);
+  if (raw === undefined) return undefined;
+  const value = typeof raw === "number" ? raw : /^\d{1,9}$/.test(String(raw)) ? Number(raw) : NaN;
+  if (!Number.isInteger(value)) {
+    throw new Error(`Context ${key} must be a whole number of requests per 60 seconds.`);
+  }
+  return value;
+}
+
+/**
+ * The origin secret generation: a whole number, 1 or more. Checked here as
+ * well as in the construct, so a value such as `2.0` or `two` is named with
+ * the context key it came from.
+ */
+function originSecretGenerationContext(app: App): number | undefined {
+  const key = "agenticai/portalOriginSecretGeneration";
+  const raw = context(app, key);
+  if (raw === undefined) return undefined;
+  const value = typeof raw === "number" ? raw : /^\d{1,6}$/.test(String(raw)) ? Number(raw) : NaN;
+  if (!Number.isInteger(value) || value < 1) {
+    throw new Error(`Context ${key} must be a whole number, 1 or more. Raise it by one to rotate the origin secret.`);
+  }
+  return value;
+}
+
+/**
+ * A switch of a stage: true or false. Anything else stops synthesis, so a
+ * value that only looks like "on" (`yes`, `1`, `TRUE`) is never a silent "off".
+ */
+function switchContext(app: App, key: string): boolean {
+  const raw = context(app, key);
+  if (raw === undefined || raw === false || raw === "false") return false;
+  if (raw === true || raw === "true") return true;
+  throw new Error(`Context ${key} must be true or false.`);
+}
+
+/**
+ * The key of the tag that carries a data store's classification, checked with
+ * the read function's own rule so that a key it would refuse stops synthesis.
+ */
+function dataClassificationTagContext(app: App): string | undefined {
+  const key = "agenticai/portalDataClassificationTag";
+  const raw = context(app, key);
+  if (raw === undefined) return undefined;
+  try {
+    assertPortalDataClassificationTag(raw as string);
+  } catch (error) {
+    throw new Error(`Context ${key}: ${(error as Error).message}`);
+  }
+  return raw as string;
+}
+
+/**
+ * The repository that receives onboarding descriptors, when the deployment
+ * names one. Checked here so that the error names the context key.
+ */
+function onboardingRepositoryContext(app: App): PortalOnboardingRepository | undefined {
+  const key = "agenticai/portalOnboardingRepository";
+  const raw = jsonContext<unknown>(app, key);
+  if (raw === undefined) return undefined;
+  try {
+    return resolvePortalOnboardingRepository(raw);
+  } catch (error) {
+    throw new Error(`Context ${key}: ${(error as Error).message}`);
+  }
+}
+
 function portalTags(environment: PortalEnvironment): Record<string, string> {
   return {
     "application-id": "agent-factory-portal",
@@ -235,6 +310,14 @@ function cellsContext(app: App, environment: PortalEnvironment): PortalCell[] {
     if (flag(cell.containmentSpans) && !flag(cell.containment)) {
       throw new Error(`agenticai/portalCells[${index}].containmentSpans needs containment: true.`);
     }
+    // What a cell granted on its fleet reader. True or false and nothing else: the portal would
+    // show "not granted" for a value that only looks like true, and nobody would see why.
+    const grant = (field: "posture" | "dataAccess"): boolean => {
+      const value = cell[field];
+      if (value === undefined || value === null || value === false || value === "false") return false;
+      if (value === true || value === "true") return true;
+      throw new Error(`agenticai/portalCells[${index}].${field} must be true or false.`);
+    };
     return {
       tenantId: text("tenantId", true)!,
       agentId: text("agentId", true)!,
@@ -250,6 +333,8 @@ function cellsContext(app: App, environment: PortalEnvironment): PortalCell[] {
       containmentSpans: flag(cell.containmentSpans),
       omniDomainUrl: httpsUrl(text("omniDomainUrl", false), `agenticai/portalCells[${index}].omniDomainUrl`),
       omniRegion: text("omniRegion", false),
+      posture: grant("posture"),
+      dataAccess: grant("dataAccess"),
     };
   });
 }
@@ -262,16 +347,30 @@ function httpsUrl(value: string | undefined, key: string): string | undefined {
   return value;
 }
 
-function builtAsset(app: App, key: string, fallback: string, what: string, marker: string): string {
+/**
+ * The directory of a built bundle. The first marker says the bundle is there;
+ * each further one is a file this stack names, so a bundle built before that
+ * file existed is refused here instead of being deployed.
+ */
+function builtAsset(app: App, key: string, fallback: string, what: string, markers: readonly string[]): string {
   const configured = context(app, key);
   const directory = path.resolve(
     typeof configured === "string" && configured.length > 0 ? configured : fallback,
   );
-  if (!fs.existsSync(path.join(directory, marker))) {
+  const [first, ...others] = markers;
+  if (!fs.existsSync(path.join(directory, first))) {
     throw new Error(
-      `agent-factory-portal stage: ${what} not found at ${directory} (expected ${marker}). ` +
+      `agent-factory-portal stage: ${what} not found at ${directory} (expected ${first}). ` +
         `Build it first (see apps/agent-factory-portal/README.md) or pass -c ${key}=<directory>.`,
     );
+  }
+  for (const marker of others) {
+    if (!fs.existsSync(path.join(directory, marker))) {
+      throw new Error(
+        `agent-factory-portal stage: ${what} at ${directory} has no ${marker}, which this stack deploys. ` +
+          `It was built from an older source. Build it again (see apps/agent-factory-portal/README.md).`,
+      );
+    }
   }
   return directory;
 }
@@ -339,6 +438,8 @@ export function addAgentFactoryPortalStage(
         allowedIpv4Cidrs: exposure === "public" ? [] : v4,
         allowedIpv6Cidrs: exposure === "public" ? [] : v6,
         logsKeyArn: keyArnContext(app, "agenticai/portalEdgeLogsKeyArn", "us-east-1"),
+        apiCallerRateLimit: rateLimitContext(app, "agenticai/portalApiCallerRateLimit"),
+        apiSourceRateLimit: rateLimitContext(app, "agenticai/portalApiSourceRateLimit"),
         description: `Agent Factory Portal (${environment}) edge web ACL.`,
       });
       applyTags(stack, environment);
@@ -396,14 +497,17 @@ export function addAgentFactoryPortalStage(
           "agenticai/portalApiCodePath",
           path.join(BLUEPRINT_ROOT, "apps", "agent-factory-portal", "api", "dist"),
           "the built portal API",
-          "handler.py",
+          // The authorizer's entry point is asked for by name: every route waits on that
+          // function, so a bundle built before it existed would deploy cleanly and leave
+          // a portal that answers every request with an error.
+          ["handler.py", "authorizer_handler.py"],
         ),
         webDistPath: builtAsset(
           app,
           "agenticai/portalWebDistPath",
           path.join(BLUEPRINT_ROOT, "apps", "agent-factory-portal", "web", "dist"),
           "the built portal web application",
-          "index.html",
+          ["index.html"],
         ),
         modelAllowlist: jsonContext(app, "agenticai/portalModelAllowlist"),
         guardrailTag: jsonContext(app, "agenticai/portalGuardrailTag"),
@@ -428,6 +532,9 @@ export function addAgentFactoryPortalStage(
         ),
         ownerGroups: optionalList(app, "agenticai/portalOwnerGroups"),
         inactiveDays: positiveInteger(app, "agenticai/portalInactiveDays"),
+        originSecretGeneration: originSecretGenerationContext(app),
+        dataClassificationTag: dataClassificationTagContext(app),
+        onboardingRepository: onboardingRepositoryContext(app),
         description: `Agent Factory Portal (${environment}): sign-in, read-only API and web hosting.`,
       });
       applyTags(stack, environment);
@@ -444,6 +551,16 @@ export function addAgentFactoryPortalStage(
         );
       }
       const logGroups = listContext(app, "agenticai/portalSpansLogGroupNames");
+      // Two opt-ins of the cell, each a managed policy of its own on the reader role. Off unless
+      // the cell says true: the portal then asks this account for neither.
+      const postureReads = switchContext(app, "agenticai/portalPostureReads");
+      const dataAccessReads = switchContext(app, "agenticai/portalDataAccessReads");
+      const roleNamePatterns = optionalList(app, "agenticai/portalRuntimeRoleNamePatterns");
+      if (roleNamePatterns !== undefined && !dataAccessReads) {
+        throw new Error(
+          "Context 'agenticai/portalRuntimeRoleNamePatterns' narrows the data-access reads and needs 'agenticai/portalDataAccessReads=true'.",
+        );
+      }
       const stack = new AgentFactoryPortalFleetReaderStack(
         app,
         portalFleetReaderStackName(environment),
@@ -453,6 +570,9 @@ export function addAgentFactoryPortalStage(
           platformAccountId: platformAccount,
           externalId,
           spansLogGroupNames: logGroups.length > 0 ? logGroups : undefined,
+          postureReads,
+          dataAccessReads,
+          runtimeRoleNamePatterns: roleNamePatterns,
           description: `Agent Factory Portal (${environment}) read-only fleet reader role.`,
         },
       );

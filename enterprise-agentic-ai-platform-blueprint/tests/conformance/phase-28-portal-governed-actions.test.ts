@@ -10,8 +10,9 @@
  *   - the audit trail is append-only for both (PutItem and Query, nothing
  *     that rewrites or deletes), and the read API can only query it;
  *   - the read API role gains no mutating action;
- *   - every write route requires the JWT authorizer and goes to the function
- *     whose role holds that authority;
+ *   - every write route requires the portal's caller authorizer (origin
+ *     secret, token, caller header) and goes to the function whose role holds
+ *     that authority;
  *   - without the opt-in, none of this exists.
  *
  * Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
@@ -20,7 +21,7 @@
 import * as fs from "fs";
 import * as os from "os";
 import * as path from "path";
-import { App, Aspects, Stack } from "aws-cdk-lib";
+import { App as CdkApp, Aspects, Stack } from "aws-cdk-lib";
 import { Annotations, Match, Template } from "aws-cdk-lib/assertions";
 import { AwsSolutionsChecks, NIST80053R5Checks } from "cdk-nag";
 
@@ -32,6 +33,8 @@ import {
 } from "@agenticai/agent-factory-portal";
 import { AgentFactoryPortalStack } from "../../apps/platform-account/lib/agent-factory-portal-stack";
 import { addAgentFactoryPortalStage } from "../../apps/platform-account/lib/agent-factory-portal-stages";
+import { appWritingUnder } from "./fixtures/scratch-app";
+import { dependencyCycle } from "./fixtures/template-graph";
 
 const PLATFORM = "222222222222";
 const REGION = "eu-west-1";
@@ -42,11 +45,15 @@ const AGENT_REGISTRY_ID = "mnopQRST5678uvwx";
 const AGENT_REGISTRY_ARN = `arn:aws:agent-registry:${REGION}:${PLATFORM}:registry/${AGENT_REGISTRY_ID}`;
 
 const assets = fs.mkdtempSync(path.join(os.tmpdir(), "portal-actions-conformance-"));
+// Every App of this suite writes its cloud assembly under `assets`, which is removed when the
+// suite ends (see fixtures/scratch-app.ts for why).
+const App = appWritingUnder(assets);
+type App = CdkApp;
 const apiCode = path.join(assets, "api");
 const webDist = path.join(assets, "web");
 fs.mkdirSync(apiCode);
 fs.mkdirSync(webDist);
-for (const name of ["handler.py", "registrar_handler.py", "approver_handler.py"]) {
+for (const name of ["handler.py", "authorizer_handler.py", "registrar_handler.py", "approver_handler.py"]) {
   fs.writeFileSync(path.join(apiCode, name), "def handler(event, context):\n    return {}\n");
 }
 fs.writeFileSync(path.join(webDist, "index.html"), "<!doctype html><title>portal</title>\n");
@@ -216,12 +223,62 @@ describe("Phase 28 — write routes", () => {
   const template = Template.fromStack(portal(true));
   const json = template.toJSON() as { Resources: Record<string, { Type: string; Properties: Record<string, unknown> }> };
 
+  // The authorizer of the read API's data routes: origin secret, token and caller header.
+  const [callerAuthorizerId] = Object.entries(json.Resources)
+    .filter(([, r]) => r.Type === "AWS::ApiGatewayV2::Authorizer" && r.Properties.Name === "PortalCaller")
+    .map(([id]) => id);
+
+  it("adds no authorizer of its own: the write routes use the one of the data routes", () => {
+    expect(callerAuthorizerId).toBeDefined();
+    const authorizers = Object.values(json.Resources).filter((r) => r.Type === "AWS::ApiGatewayV2::Authorizer");
+    expect(authorizers.map((a) => a.Properties.Name).sort()).toEqual(["PortalCaller", "PortalOrigin"]);
+    expect(json.Resources[callerAuthorizerId].Properties.IdentitySource).toEqual([
+      "$request.header.x-origin-verify",
+      "$request.header.Authorization",
+      "$request.header.x-portal-caller",
+    ]);
+    // Only the liveness route may do without a token.
+    const origin = Object.entries(json.Resources).find(
+      ([, r]) => r.Type === "AWS::ApiGatewayV2::Authorizer" && r.Properties.Name === "PortalOrigin",
+    )![0];
+    const withoutToken = Object.values(json.Resources).filter(
+      (r) => r.Type === "AWS::ApiGatewayV2::Route" && JSON.stringify(r.Properties.AuthorizerId) === JSON.stringify({ Ref: origin }),
+    );
+    expect(withoutToken.map((r) => r.Properties.RouteKey)).toEqual(["GET /api/v1/health"]);
+    // Every other route, read or write, names the caller authorizer: none is open and none
+    // is left on an authorizer that verifies less.
+    const routes = Object.values(json.Resources).filter((r) => r.Type === "AWS::ApiGatewayV2::Route");
+    expect(routes.length).toBeGreaterThan(2);
+    for (const route of routes) {
+      expect(route.Properties.AuthorizationType).toBe("CUSTOM");
+      if (route.Properties.RouteKey !== "GET /api/v1/health") {
+        expect(route.Properties.AuthorizerId).toEqual({ Ref: callerAuthorizerId });
+      }
+    }
+    // The authorizer function serves no route: no integration names it.
+    const [authorizerFunctionId] = Object.entries(json.Resources)
+      .filter(([, r]) => r.Type === "AWS::Lambda::Function" && r.Properties.Handler === "authorizer_handler.handler")
+      .map(([id]) => id);
+    expect(authorizerFunctionId).toBeDefined();
+    const integrations = Object.values(json.Resources).filter((r) => r.Type === "AWS::ApiGatewayV2::Integration");
+    expect(integrations.length).toBeGreaterThan(0);
+    for (const integration of integrations) {
+      expect(JSON.stringify(integration.Properties.IntegrationUri)).not.toContain(authorizerFunctionId);
+    }
+  });
+
+  it("has no circle of dependencies with the write routes, their functions and the audit table", () => {
+    // CloudFormation refuses one at deployment and synthesis does not look.
+    expect(dependencyCycle(json)).toBeUndefined();
+  });
+
   function functionOfRoute(routeKey: string): string {
     const route = Object.values(json.Resources).find(
       (r) => r.Type === "AWS::ApiGatewayV2::Route" && r.Properties.RouteKey === routeKey,
     );
     expect(route).toBeDefined();
-    expect(route!.Properties.AuthorizationType).toBe("JWT");
+    expect(route!.Properties.AuthorizationType).toBe("CUSTOM");
+    expect(route!.Properties.AuthorizerId).toEqual({ Ref: callerAuthorizerId });
     const integrationId = JSON.stringify(route!.Properties.Target).match(/"Ref":"([^"]+)"/)![1];
     const functionId = JSON.stringify(json.Resources[integrationId].Properties.IntegrationUri).match(
       /"Fn::GetAtt":\["([^"]+)"/,
@@ -250,7 +307,7 @@ describe("Phase 28 — write routes", () => {
     // The read function too: no function takes a person's role from the invocation event.
     for (const handler of ["registrar_handler.handler", "approver_handler.handler", "handler.handler"]) {
       const variables = functions.find((f) => f.Handler === handler)!.Environment!.Variables;
-      // The same issuer and audience the API's JWT authorizer checks: the function verifies the
+      // The same issuer and audience the API's authorizer function checks: the function verifies the
       // bearer token itself, so claims handed to it directly carry no weight.
       expect(JSON.stringify(variables.PORTAL_JWT_ISSUER)).toContain("cognito-idp.");
       expect(JSON.stringify(variables.PORTAL_JWT_AUDIENCE)).toMatch(/Ref|Fn::/);
@@ -323,9 +380,12 @@ describe("Phase 28 — opt-in", () => {
       (r) => (r as { Properties: { RouteKey: string } }).Properties.RouteKey,
     );
     expect(routes.every((key) => key.startsWith("GET "))).toBe(true);
-    template.hasResourceProperties("AWS::ApiGatewayV2::Api", {
-      CorsConfiguration: Match.objectLike({ AllowMethods: ["GET", "OPTIONS"] }),
-    });
+    // With or without the opt-in the API has no CORS configuration: it is called on the web
+    // application's own origin, through the distribution, whose API behaviour allows every method.
+    for (const each of [template, Template.fromStack(portal(true))]) {
+      const [api] = Object.values(each.findResources("AWS::ApiGatewayV2::Api")) as { Properties: Record<string, unknown> }[];
+      expect(api.Properties.CorsConfiguration).toBeUndefined();
+    }
   });
 
   it("validates the tenant map and the Registry override from context", () => {

@@ -104,7 +104,7 @@ export class PortalCognitoIdentity extends Construct {
   readonly userPool: UserPool;
   readonly client: UserPoolClient;
   readonly domain: UserPoolDomain;
-  /** OIDC issuer the API's JWT authorizer validates against. */
+  /** OIDC issuer the API's authorizer function and each API function verify a token against. */
   readonly issuer: string;
   /** Hosted sign-in base URL. */
   readonly hostedUiBaseUrl: string;

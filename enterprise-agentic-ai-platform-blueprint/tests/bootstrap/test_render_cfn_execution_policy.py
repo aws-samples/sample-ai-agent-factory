@@ -936,6 +936,162 @@ def test_management_without_organization_id_renders_domain_and_log_archive_only(
     assert "apply only to the management policy" in rejected.stderr
 
 
+# --- SCPs the OrgStack attaches directly to accounts (the tenant-tag guard) ----
+
+SHARED = "222222222222"
+OTHER_SHARED = "555555555555"
+ATTACH_TO_ACCOUNTS = "AttachStackScpsToAccounts"
+
+
+def _management(*args: str) -> subprocess.CompletedProcess[str]:
+    """The management document with the organization id, as a finished process (it may be refused)."""
+    return subprocess.run(
+        [
+            sys.executable, str(SCRIPT), "management", "--account-id", MANAGEMENT, "--region", REGION,
+            "--organization-id", ORGANIZATION, *args,
+        ],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+    )
+
+
+def _account_arn(account: str) -> str:
+    return f"arn:aws:organizations::{MANAGEMENT}:account/{ORGANIZATION}/{account}"
+
+
+def test_management_policy_attaches_stack_scps_to_exactly_the_named_accounts() -> None:
+    plain = render("management")
+    # Given twice and out of order: each account once, in order.
+    named = render(
+        "management", "--scp-account-id", OTHER_SHARED, "--scp-account-id", SHARED, "--scp-account-id", OTHER_SHARED
+    )
+    statement = by_sid(named, ATTACH_TO_ACCOUNTS)
+    assert statement == {
+        "Sid": ATTACH_TO_ACCOUNTS,
+        "Effect": "Allow",
+        "Action": ["organizations:AttachPolicy", "organizations:DetachPolicy"],
+        "Resource": [_account_arn(SHARED), _account_arn(OTHER_SHARED)],
+    }
+    # Exact accounts of this organization: no pattern, and no account that was not named.
+    assert not any("*" in resource for resource in statement["Resource"])
+    assert _account_arn(PLATFORM) not in statement["Resource"]
+    # The policy side is untouched: the role still attaches and detaches only an SCP that
+    # carries the OrgStack's tag, so the account statement opens no other policy to it.
+    mutate = by_sid(named, "ChangeStackOwnedOuAndScp")
+    assert mutate == by_sid(plain, "ChangeStackOwnedOuAndScp")
+    assert mutate["Condition"] == {"StringEquals": {f"aws:ResourceTag/{STACK_TAG}": ORG_STACK}}
+    assert not any(":account/" in resource for resource in resources(mutate))
+    # Nothing else in the document changed.
+    assert [s for s in named["Statement"] if s["Sid"] != ATTACH_TO_ACCOUNTS] == plain["Statement"]
+    # The account statement holds the two actions and none that changes, deletes or tags.
+    destructive = ORGANIZATIONS_MUTATIONS - {"organizations:TagResource"}
+    for document_statement in named["Statement"]:
+        if destructive & actions(document_statement):
+            assert document_statement["Sid"] in {"ChangeStackOwnedOuAndScp", ATTACH_TO_ACCOUNTS}
+    assert actions(statement) == {"organizations:AttachPolicy", "organizations:DetachPolicy"}
+    # An account ARN appears in that statement and nowhere else.
+    for document_statement in named["Statement"]:
+        if document_statement["Sid"] != ATTACH_TO_ACCOUNTS:
+            assert not any(":account/" in resource for resource in resources(document_statement))
+
+
+def test_management_policy_names_no_account_unless_the_operator_names_one() -> None:
+    plain = render("management")
+    assert ATTACH_TO_ACCOUNTS not in {statement["Sid"] for statement in plain["Statement"]}
+    assert not any(":account/" in r for s in plain["Statement"] for r in resources(s))
+    # The option follows the stack name like the rest of the Organizations statements.
+    custom = render("management", "--stack-name", "Custom-OrgStack", "--scp-account-id", SHARED)
+    assert by_sid(custom, ATTACH_TO_ACCOUNTS)["Resource"] == [_account_arn(SHARED)]
+    assert by_sid(custom, "ChangeStackOwnedOuAndScp")["Condition"] == {
+        "StringEquals": {f"aws:ResourceTag/{STACK_TAG}": "Custom-OrgStack"}
+    }
+    # The context value and the option are named together where an operator reads them.
+    bin_source = (ROOT / "bin" / "agentic-ai-platform.ts").read_text()
+    assert '"agenticai/tenantTagGuardAccountIds"' in bin_source
+    assert "--scp-account-id" in bin_source
+    assert "agenticai/tenantTagGuardAccountIds" in SCRIPT.read_text()
+
+
+def test_scp_account_option_is_refused_where_it_cannot_apply() -> None:
+    assert _management("--scp-account-id", SHARED).returncode == 0
+    for malformed in ("22222222222", "2222222222222", "o-exampleorg0a", "ou-ab12-cdefghij", "2222-2222-2222", ""):
+        refused = _management("--scp-account-id", malformed)
+        assert refused.returncode != 0, malformed
+        assert "every --scp-account-id must be a 12-digit AWS account id" in refused.stderr
+        assert refused.stdout == ""
+    # An SCP does not bind the management account, so naming it would only look like protection.
+    own = _management("--scp-account-id", MANAGEMENT)
+    assert own.returncode != 0
+    assert "does not bind the management account" in own.stderr
+    assert _management("--scp-account-id", SHARED, "--scp-account-id", MANAGEMENT).returncode != 0
+    # Without the organization there is no account ARN to write.
+    without_org = subprocess.run(
+        [sys.executable, str(SCRIPT), "management", "--account-id", MANAGEMENT, "--region", REGION, "--scp-account-id", SHARED],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+    )
+    assert without_org.returncode != 0
+    assert "--scp-account-id needs --organization-id" in without_org.stderr
+    # No other document attaches a policy to an account.
+    for role, account in (("audit", AUDIT), ("workstream", WORKSTREAM), ("portal", PLATFORM), ("portal-cell", WORKSTREAM)):
+        rejected = subprocess.run(
+            [sys.executable, str(SCRIPT), role, "--account-id", account, "--region", REGION, "--scp-account-id", SHARED],
+            cwd=ROOT,
+            capture_output=True,
+            text=True,
+        )
+        assert rejected.returncode != 0, role
+        assert "--scp-account-id applies only to the management policy" in rejected.stderr
+        accepted = subprocess.run(
+            [sys.executable, str(SCRIPT), role, "--account-id", account, "--region", REGION],
+            cwd=ROOT,
+            capture_output=True,
+            text=True,
+        )
+        assert accepted.returncode == 0, role
+
+
+def test_every_account_of_the_organization_is_an_explicit_choice() -> None:
+    every = _management("--scp-account-id", "*")
+    assert every.returncode == 0
+    statement = by_sid(json.loads(every.stdout), ATTACH_TO_ACCOUNTS)
+    # One pattern, pinned to the management account and the organization.
+    assert statement["Resource"] == [f"arn:aws:organizations::{MANAGEMENT}:account/{ORGANIZATION}/*"]
+    assert actions(statement) == {"organizations:AttachPolicy", "organizations:DetachPolicy"}
+    assert "every account of the organization" in every.stderr
+    # It is not a way to add accounts to a list, and it is never what a named account gives.
+    mixed = _management("--scp-account-id", "*", "--scp-account-id", SHARED)
+    assert mixed.returncode != 0
+    assert "do not combine it with account ids" in mixed.stderr
+    named = _management("--scp-account-id", SHARED)
+    assert named.returncode == 0 and named.stderr == ""
+    assert "*" not in "".join(by_sid(json.loads(named.stdout), ATTACH_TO_ACCOUNTS)["Resource"])
+
+
+def test_named_accounts_fit_the_management_policy_up_to_three() -> None:
+    members = ["111111111111", SHARED, "444444444444", OTHER_SHARED]
+
+    def options(count: int) -> list[str]:
+        return [item for member in members[:count] for item in ("--scp-account-id", member)]
+
+    for count in (1, 2, 3):
+        rendered = _management(*options(count))
+        assert rendered.returncode == 0, count
+        size = len(json.dumps(json.loads(rendered.stdout), separators=(",", ":"), sort_keys=True))
+        assert size <= IAM_MANAGED_POLICY_MAX_CHARS, f"{count} accounts: {size} characters"
+    # A fourth no longer fits one managed policy: refused, with the way out named.
+    refused = _management(*options(4))
+    assert refused.returncode != 0
+    assert refused.stdout == ""
+    assert re.search(r"rendered policy is [0-9]{4,} characters", refused.stderr)
+    assert "--scp-account-id '*'" in refused.stderr
+    every = _management("--scp-account-id", "*")
+    assert every.returncode == 0
+    assert len(json.dumps(json.loads(every.stdout), separators=(",", ":"), sort_keys=True)) <= IAM_MANAGED_POLICY_MAX_CHARS
+
+
 def load_renderer():
     spec = importlib.util.spec_from_file_location("render_cfn_execution_policy", SCRIPT)
     assert spec is not None and spec.loader is not None
@@ -1132,8 +1288,161 @@ def test_portal_cell_policy_manages_only_the_fleet_reader_role() -> None:
     assert "iam:PassRole" not in actions
 
 
+def test_portal_cell_policy_covers_the_reads_a_cell_adds_to_its_reader_as_it_is() -> None:
+    # A cell can add two sets of reads to its fleet reader (posture, data access). Each is one
+    # more managed policy on the reader role, so the document needs no statement for them.
+    policy = _render_plain("portal-cell", WORKSTREAM)
+    statements = _by_sid(policy)
+    assert {
+        "iam:CreatePolicy",
+        "iam:CreatePolicyVersion",
+        "iam:DeletePolicy",
+        "iam:DeletePolicyVersion",
+        "iam:GetPolicy",
+        "iam:ListPolicyVersions",
+    } <= set(statements["ManagePortalPolicies"]["Action"])
+    assert {"iam:AttachRolePolicy", "iam:DetachRolePolicy"} <= set(statements["ManagePortalRoles"]["Action"])
+    reader_roles = statements["ManagePortalRoles"]["Resource"][0]
+    assert reader_roles == f"arn:aws:iam::{WORKSTREAM}:role/AgenticAI-PortalFleetReader-*"
+
+    # CloudFormation names a managed policy that has no name of its own after the stack, then
+    # the logical id, then a suffix. The pattern is the beginning of the stack's name.
+    pattern = statements["ManagePortalPolicies"]["Resource"]
+    assert pattern == f"arn:aws:iam::{WORKSTREAM}:policy/AgenticAI-AgentFactoryPor*"
+    prefix = pattern.removesuffix("*")
+    naming = (ROOT / "packages" / "agent-factory-portal" / "src" / "naming.ts").read_text()
+    assert "return `AgenticAI-AgentFactoryPortal-FleetReader-${environment}`;" in naming
+    reader = (ROOT / "packages" / "agent-factory-portal" / "src" / "portal-fleet-reader-role-construct.ts").read_text()
+    for construct in ("ReadOnly", "PostureReadOnly", "DataAccessReadOnly"):
+        assert f'new ManagedPolicy(this, "{construct}", {{' in reader
+        for environment in ("nonprod", "prod"):
+            generated = f"AgenticAI-AgentFactoryPortal-FleetReader-{environment}-FleetReader{construct}0A1B2C3D-1A2B3C4D5E6F7"
+            assert f"arn:aws:iam::{WORKSTREAM}:policy/{generated}".startswith(prefix)
+    # None of the three is given a name, which is what keeps them under the pattern.
+    assert "managedPolicyName" not in reader
+    # Twins: a policy with a name of its own, and the same generated name in another account.
+    for other in (
+        f"arn:aws:iam::{WORKSTREAM}:policy/PostureReadOnly",
+        f"arn:aws:iam::{WORKSTREAM}:policy/AgenticAI-PortalPostureReadOnly-nonprod",
+        f"arn:aws:iam::{PLATFORM}:policy/AgenticAI-AgentFactoryPortal-FleetReader-nonprod-FleetReaderPostureReadOnly0A1B2C3D-1A2B3C4D5E6F7",
+    ):
+        assert not other.startswith(prefix)
+    # The role manages IAM for the reader. It holds nothing of the services the reader reads.
+    assert all(action.startswith(("iam:", "ssm:Get")) for action in all_actions(policy))
+    assert "iam:PassRole" not in all_actions(policy)
+
+
+def test_portal_extension_policy_holds_the_origin_secret_and_nothing_else() -> None:
+    policy = _render_plain("portal-extension")
+    statements = _by_sid(policy)
+    assert set(statements) == {"PortalOriginSecrets", "GenerateOriginSecret"}
+
+    secrets = statements["PortalOriginSecrets"]
+    assert secrets["Effect"] == "Allow" and "Condition" not in secrets
+    # One name prefix in the portal's Region and account: the secrets the portal stack names.
+    assert secrets["Resource"] == f"arn:aws:secretsmanager:{REGION}:{PLATFORM}:secret:agenticai-portal-*"
+    assert sorted(secrets["Action"]) == [
+        "secretsmanager:CreateSecret",
+        "secretsmanager:DeleteSecret",
+        "secretsmanager:DescribeSecret",
+        "secretsmanager:GetSecretValue",
+        "secretsmanager:TagResource",
+        "secretsmanager:UntagResource",
+    ]
+    # The role creates and deletes a generation. It cannot change the value of one that exists,
+    # open one to another principal, or start a rotation.
+    for forbidden in (
+        "secretsmanager:PutSecretValue",
+        "secretsmanager:UpdateSecret",
+        "secretsmanager:PutResourcePolicy",
+        "secretsmanager:DeleteResourcePolicy",
+        "secretsmanager:RotateSecret",
+        "secretsmanager:RestoreSecret",
+        "secretsmanager:ReplicateSecretToRegions",
+    ):
+        assert forbidden not in secrets["Action"]
+
+    # The one action without a resource type, and only in the portal's Region.
+    generate = statements["GenerateOriginSecret"]
+    assert generate["Action"] == "secretsmanager:GetRandomPassword"
+    assert generate["Resource"] == "*"
+    assert generate["Condition"] == {"StringEquals": {"aws:RequestedRegion": REGION}}
+
+    every = all_actions(policy)
+    assert all(action.startswith("secretsmanager:") for action in every)
+    assert not any("*" in action for action in every)
+    # Every resource that can be named is named: the only "*" is the action with no resource type.
+    assert [sid for sid, st in statements.items() if st["Resource"] == "*"] == ["GenerateOriginSecret"]
+
+
+def test_portal_extension_names_the_secrets_the_portal_stack_creates() -> None:
+    renderer = load_renderer()
+    policy = renderer.portal_extension_policy(PLATFORM, REGION)
+    pattern = _by_sid(policy)["PortalOriginSecrets"]["Resource"]
+    prefix = pattern.removesuffix("*")
+    # The names the stack gives the generations (packages/agent-factory-portal,
+    # portalOriginSecretName), with the six characters Secrets Manager appends to an ARN.
+    for environment in ("nonprod", "prod"):
+        for generation in (1, 2, 41):
+            secret = (
+                f"arn:aws:secretsmanager:{REGION}:{PLATFORM}:secret:"
+                f"agenticai-portal-{environment}/origin-verify/g{generation}-AbCdEf"
+            )
+            assert secret.startswith(prefix)
+    source = (ROOT / "packages" / "agent-factory-portal" / "src" / "portal-origin-secret-construct.ts").read_text()
+    assert "`agenticai-portal-${environment}/origin-verify/g${generation}`" in source
+    # Twins: another project's secret, the same name in another Region, and in another account.
+    for other in (
+        f"arn:aws:secretsmanager:{REGION}:{PLATFORM}:secret:agenticai-inference-prod/m2m-AbCdEf",
+        f"arn:aws:secretsmanager:us-east-1:{PLATFORM}:secret:agenticai-portal-nonprod/origin-verify/g1-AbCdEf",
+        f"arn:aws:secretsmanager:{REGION}:{WORKSTREAM}:secret:agenticai-portal-nonprod/origin-verify/g1-AbCdEf",
+    ):
+        assert not other.startswith(prefix)
+
+
+def test_portal_document_is_unchanged_by_the_extension() -> None:
+    # The `portal` document is 36 characters under the managed-policy limit, which is why the
+    # extension exists. Adding the extension must not change a byte of it: an operator who
+    # attached it before does not have to replace it. When the `portal` document is changed on
+    # purpose, update the size and the digest together.
+    import hashlib
+
+    result = subprocess.run(
+        [sys.executable, str(SCRIPT), "portal", "--account-id", PLATFORM, "--region", REGION],
+        capture_output=True,
+        check=True,
+    )
+    policy = json.loads(result.stdout)
+    assert len(json.dumps(policy, separators=(",", ":"), sort_keys=True)) == 6108
+    assert hashlib.sha256(result.stdout).hexdigest() == (
+        "7f39e21af1f69ae701350a471f7c7c2028e098273d06f2ea6d570df38560b285"
+    )
+    assert "secretsmanager:" not in result.stdout.decode()
+
+
+def test_portal_extension_is_refused_for_arguments_of_other_documents() -> None:
+    rejected = subprocess.run(
+        [
+            sys.executable, str(SCRIPT), "portal-extension", "--account-id", PLATFORM, "--region", REGION,
+            "--target-account-id", WORKSTREAM,
+        ],
+        capture_output=True,
+        text=True,
+    )
+    assert rejected.returncode != 0
+    assert "apply only to the platform policy" in rejected.stderr
+    bad_region = subprocess.run(
+        [sys.executable, str(SCRIPT), "portal-extension", "--account-id", PLATFORM, "--region", "*"],
+        capture_output=True,
+        text=True,
+    )
+    assert bad_region.returncode != 0
+    # Twin: the plain invocation renders.
+    assert _render_plain("portal-extension")["Version"] == "2012-10-17"
+
+
 def test_portal_policies_fit_one_iam_managed_policy() -> None:
-    for role in ("portal", "portal-cell"):
+    for role in ("portal", "portal-extension", "portal-cell"):
         policy = _render_plain(role)
         size = len(json.dumps(policy, separators=(",", ":"), sort_keys=True))
         assert size <= IAM_MANAGED_POLICY_MAX_CHARS, f"{role} is {size} characters"

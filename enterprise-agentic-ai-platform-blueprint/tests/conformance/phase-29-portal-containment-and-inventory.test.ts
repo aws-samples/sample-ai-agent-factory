@@ -21,7 +21,7 @@
  *     keeps it from containing or releasing a Runtime. The containment
  *     function sends the sweep messages and only the sweeper takes them; the
  *     sweeper writes only into its own partition of the audit table;
- *   - the write routes go to that function, behind the JWT authorizer;
+ *   - the write routes go to that function, behind the portal's caller authorizer;
  *   - without a containable cell the function, role and routes do not exist.
  *
  * The external inventory reader is read-only by construction: no invoke, no
@@ -34,7 +34,7 @@ import { spawnSync } from "node:child_process";
 import * as fs from "fs";
 import * as os from "os";
 import * as path from "path";
-import { App, Aspects, DefaultStackSynthesizer, Stack } from "aws-cdk-lib";
+import { App as CdkApp, Aspects, DefaultStackSynthesizer, Stack } from "aws-cdk-lib";
 import { Annotations, Match, Template } from "aws-cdk-lib/assertions";
 import { CfnInclude } from "aws-cdk-lib/cloudformation-include";
 import { AwsSolutionsChecks, NIST80053R5Checks } from "cdk-nag";
@@ -73,6 +73,8 @@ import {
   AgentFactoryPortalContainmentStack,
   AgentFactoryPortalExternalReaderStack,
 } from "../../apps/workload-account/lib/agent-factory-portal-fleet-reader-stack";
+import { appWritingUnder } from "./fixtures/scratch-app";
+import { dependencyCycle } from "./fixtures/template-graph";
 
 const PLATFORM = "222222222222";
 const CELL = "444444444444";
@@ -84,11 +86,22 @@ const AGENT_REGISTRY = { id: "mnopQRST5678uvwx", arn: `arn:aws:agent-registry:${
 const DISCOVERY_REGISTRY = { id: "abcdEFGH1234ijkl", arn: `arn:aws:agent-registry:${REGION}:${PLATFORM}:registry/abcdEFGH1234ijkl` };
 
 const assets = fs.mkdtempSync(path.join(os.tmpdir(), "portal-containment-conformance-"));
+// Every App of this suite writes its cloud assembly under `assets`, which is removed when the
+// suite ends (see fixtures/scratch-app.ts for why).
+const App = appWritingUnder(assets);
+type App = CdkApp;
 const apiCode = path.join(assets, "api");
 const webDist = path.join(assets, "web");
 fs.mkdirSync(apiCode);
 fs.mkdirSync(webDist);
-for (const name of ["handler.py", "registrar_handler.py", "approver_handler.py", "containment_handler.py", "sweep_handler.py"]) {
+for (const name of [
+  "handler.py",
+  "authorizer_handler.py",
+  "registrar_handler.py",
+  "approver_handler.py",
+  "containment_handler.py",
+  "sweep_handler.py",
+]) {
   fs.writeFileSync(path.join(apiCode, name), "def handler(event, context):\n    return {}\n");
 }
 fs.writeFileSync(path.join(webDist, "index.html"), "<!doctype html><title>portal</title>\n");
@@ -501,8 +514,14 @@ describe("Phase 29 — containment function (Platform account)", () => {
     expect(functions.find((f) => f.Handler === "approver_handler.handler")!.ReservedConcurrentExecutions).toBe(5);
   });
 
-  it("serves the two containment routes behind the JWT authorizer", () => {
+  it("serves the two containment routes behind the caller authorizer, each with its own budget", () => {
     const json = template.toJSON() as { Resources: Record<string, { Type: string; Properties: Record<string, unknown> }> };
+    const [callerAuthorizerId] = Object.entries(json.Resources)
+      .filter(([, r]) => r.Type === "AWS::ApiGatewayV2::Authorizer" && r.Properties.Name === "PortalCaller")
+      .map(([id]) => id);
+    expect(callerAuthorizerId).toBeDefined();
+    const stage = Object.values(json.Resources).find((r) => r.Type === "AWS::ApiGatewayV2::Stage")!;
+    const budgets = stage.Properties.RouteSettings as Record<string, Record<string, unknown>>;
     for (const action of ["contain", "release"]) {
       const route = Object.values(json.Resources).find(
         (r) =>
@@ -510,13 +529,39 @@ describe("Phase 29 — containment function (Platform account)", () => {
           r.Properties.RouteKey === `POST /api/v1/agents/{agent_id}/containment/${action}`,
       )!;
       expect(route).toBeDefined();
-      expect(route.Properties.AuthorizationType).toBe("JWT");
+      expect(route.Properties.AuthorizationType).toBe("CUSTOM");
+      expect(route.Properties.AuthorizerId).toEqual({ Ref: callerAuthorizerId });
+      // Unchanged by the authorizer: an emergency action keeps a budget of its own.
+      expect(budgets[String(route.Properties.RouteKey)]).toMatchObject({
+        ThrottlingRateLimit: 100,
+        ThrottlingBurstLimit: 200,
+      });
       const integrationId = JSON.stringify(route.Properties.Target).match(/"Ref":"([^"]+)"/)![1];
       const functionId = JSON.stringify(json.Resources[integrationId].Properties.IntegrationUri).match(
         /"Fn::GetAtt":\["([^"]+)"/,
       )![1];
       expect(json.Resources[functionId].Properties.Handler).toBe("containment_handler.handler");
     }
+    // The other budgets are what they were: the liveness route's own, and the shared one of the reads.
+    expect(budgets["GET /api/v1/health"]).toMatchObject({
+      ThrottlingRateLimit: PORTAL_HEALTH_ROUTE_THROTTLE.rateLimit,
+      ThrottlingBurstLimit: PORTAL_HEALTH_ROUTE_THROTTLE.burstLimit,
+    });
+    expect(stage.Properties.DefaultRouteSettings).toMatchObject({ ThrottlingRateLimit: 25, ThrottlingBurstLimit: 50 });
+    // No route of the stack is left without an authorizer, and only the liveness route does without a token.
+    const routes = Object.values(json.Resources).filter((r) => r.Type === "AWS::ApiGatewayV2::Route");
+    for (const route of routes) {
+      expect(route.Properties.AuthorizationType).toBe("CUSTOM");
+      if (route.Properties.RouteKey !== "GET /api/v1/health") {
+        expect(route.Properties.AuthorizerId).toEqual({ Ref: callerAuthorizerId });
+      }
+    }
+  });
+
+  it("has no circle of dependencies with containment, the sweep queue and the alarm", () => {
+    // CloudFormation refuses one at deployment and synthesis does not look. The distribution
+    // names the API and a secret, and every function names the distribution.
+    expect(dependencyCycle(template.toJSON())).toBeUndefined();
   });
 
   it("gives the read API the discovery Registry, the owner roster and the inactivity window, read-only", () => {
