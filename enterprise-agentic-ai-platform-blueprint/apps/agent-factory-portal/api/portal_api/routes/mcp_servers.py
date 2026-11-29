@@ -9,6 +9,8 @@ from typing import Annotated
 from fastapi import APIRouter, Query
 
 from portal_api.deps import CurrentPrincipal, EntityId, Service
+from portal_api.mappers.promotion import DEFAULT_DAYS, MAX_DAYS, MIN_DAYS
+from portal_api.models.portal import PromotionCheck
 from portal_api.models.wire import CedarPolicySet, Grant, McpServer, PolicyEnforcement
 
 router = APIRouter(prefix="/mcp-servers", tags=["mcp-servers"])
@@ -54,3 +56,17 @@ def policy_enforcement(server_id: EntityId, _: CurrentPrincipal, service: Servic
 @router.get("/{server_id}/grants", response_model=list[Grant])
 def grants(server_id: EntityId, _: CurrentPrincipal, service: Service) -> list[Grant]:
     return service.mcp_grants(server_id)
+
+
+@router.get("/{server_id}/promotion-check", response_model=PromotionCheck)
+def promotion_check(
+    server_id: EntityId,
+    _: CurrentPrincipal,
+    service: Service,
+    days: Annotated[int, Query(ge=MIN_DAYS, le=MAX_DAYS)] = DEFAULT_DAYS,
+) -> PromotionCheck:
+    """What the gateway's policy engine decided while it only logged, for the last ``days`` days.
+
+    Counts from the engine's decision metrics, which name no caller. The check changes nothing.
+    """
+    return service.promotion_check(server_id, days)

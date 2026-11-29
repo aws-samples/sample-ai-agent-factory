@@ -46,6 +46,9 @@ _QUEUE_URL = re.compile(r"https://sqs\.[a-z0-9-]{1,30}\.amazonaws\.com(\.cn)?/[0
 _TENANT = re.compile(r"[a-z0-9][a-z0-9-]{0,62}", re.ASCII)
 _EXTERNAL_ID = re.compile(r"[A-Za-z0-9_+=,.@:/-]{2,1224}", re.ASCII)
 _MODEL_ID = re.compile(r"[A-Za-z0-9._:/-]{1,256}", re.ASCII)
+# A tag key, as AWS accepts one. Narrower on purpose: it begins with a letter or a digit.
+_TAG_KEY = re.compile(r"[A-Za-z0-9][A-Za-z0-9 _.:/=+@-]{0,127}", re.ASCII)
+DEFAULT_DATA_CLASSIFICATION_TAG = "data-classification"
 
 
 class ConfigError(Exception):
@@ -75,6 +78,13 @@ class Cell:
     # Opt-in per cell: also look for session ids in the cell's spans. Off by default, because it
     # needs a Logs Insights query permission on the containment role, which can read span content.
     containment_spans: bool = False
+    # Opt-in per cell: the cell granted its reader role the posture reads (the security services
+    # of the account), and the data-access reads (the policies of a Runtime's role, and the
+    # settings and tags of the stores they name). Off by default: the portal then asks the cell
+    # for neither, and says "not granted". The grant is on the reader role, which the cells of
+    # one account and Region share, so it counts for all of them once one of them declares it.
+    posture: bool = False
+    data_access: bool = False
     # The cell account's CloudWatch Omni domain, for linking out, and the Region it lives in.
     omni_domain_url: str | None = None
     omni_region: str | None = None
@@ -142,6 +152,10 @@ class Settings:
     # "tenant": the developer, approver and readonly roles read only the tenants their groups
     # hold. "fleet": every mapped role reads everything. Scoped unless the deployment says otherwise.
     read_scope: str = "tenant"
+    # The tag that names the data classification of a data store (an S3 bucket, a knowledge base,
+    # an AgentCore Memory). Its value is compared, in any case, with the four classifications of
+    # the registration schema; any other value counts as no classification.
+    data_classification_tag: str = DEFAULT_DATA_CLASSIFICATION_TAG
     # How the read API verifies the caller's bearer token. None only in local development with
     # the header-based identity; inside AWS Lambda it is always set, or the configuration is refused.
     token: TokenSettings | None = None
@@ -230,6 +244,8 @@ def _parse_cells(raw: Any) -> tuple[Cell, ...]:
             containment_role_arn=_optional(_ROLE_ARN, item.get("containmentRoleArn"), f"{label}.containmentRoleArn"),
             sweep_role_arn=_optional(_ROLE_ARN, item.get("sweepRoleArn"), f"{label}.sweepRoleArn"),
             containment_spans=_flag(item.get("containmentSpans"), f"{label}.containmentSpans"),
+            posture=_flag(item.get("posture"), f"{label}.posture"),
+            data_access=_flag(item.get("dataAccess"), f"{label}.dataAccess"),
             omni_domain_url=_optional(_HTTPS_URL, item.get("omniDomainUrl"), f"{label}.omniDomainUrl"),
             omni_region=_optional(_REGION, item.get("omniRegion"), f"{label}.omniRegion"),
         )
@@ -336,6 +352,16 @@ def _parse_read_scope(env: Mapping[str, str]) -> str:
     return value
 
 
+def _parse_classification_tag(env: Mapping[str, str]) -> str:
+    """``PORTAL_DATA_CLASSIFICATION_TAG``. Unset means ``data-classification``."""
+    value = (env.get("PORTAL_DATA_CLASSIFICATION_TAG") or "").strip()
+    if not value:
+        return DEFAULT_DATA_CLASSIFICATION_TAG
+    if not _TAG_KEY.fullmatch(value) or value.lower().startswith("aws:"):
+        raise ConfigError("PORTAL_DATA_CLASSIFICATION_TAG must be a tag key that does not begin with aws:")
+    return value
+
+
 def load_settings(env: Mapping[str, str] | None = None) -> Settings:
     """Parse and validate the environment. Raises ``ConfigError`` on any problem."""
     env = os.environ if env is None else env
@@ -405,6 +431,7 @@ def load_settings(env: Mapping[str, str] | None = None) -> Settings:
             else None
         ),
         read_scope=_parse_read_scope(env),
+        data_classification_tag=_parse_classification_tag(env),
         # The read API verifies the caller's token itself, like the action functions: a role read
         # from the invocation event would be whatever a direct invoker wrote there.
         token=_parse_token_settings(env, provider),
@@ -430,6 +457,7 @@ _CONFIG_KEYS = (
     "PORTAL_INACTIVE_DAYS",
     "PORTAL_GROUP_TENANT_MAP",
     "PORTAL_READ_SCOPE",
+    "PORTAL_DATA_CLASSIFICATION_TAG",
     "PORTAL_ACTION_ROLE",
     "PORTAL_SWEEP_QUEUE_URL",
     "PORTAL_JWT_ISSUER",
@@ -710,6 +738,67 @@ def get_action_settings() -> ActionSettings:
         raise
     _cached_action = (snapshot, settings)
     return settings
+
+
+# An AWS Secrets Manager secret ARN (the complete one, with the service's six-character suffix or without).
+_SECRET_ARN = re.compile(
+    r"arn:aws[a-z-]{0,10}:secretsmanager:(?P<region>[a-z]{2}(-[a-z]+)+-[0-9]):[0-9]{12}:secret:[A-Za-z0-9/_+=.@-]{1,512}",
+    re.ASCII,
+)
+# An HTTP API route key: a method and a path.
+_ROUTE_KEY = re.compile(r"(GET|HEAD) /[A-Za-z0-9/_.-]{0,200}", re.ASCII)
+DEFAULT_HEALTH_ROUTE_KEY = "GET /api/v1/health"
+MAX_ORIGIN_SECRETS = 4
+
+
+@dataclass(frozen=True)
+class AuthorizerSettings:
+    """What the gateway authorizer needs (``portal_api/identity/gateway_authorizer.py``).
+
+    It decides nothing about roles, so it has no group map, and it reads no
+    registry and no cell.
+    """
+
+    identity_provider: str  # cognito | entra
+    token: TokenSettings  # the same token settings as the functions behind it
+    origin_secret_arns: tuple[str, ...]  # every generation of the origin secret that is accepted
+    origin_secret_region: str  # the Region of those secrets, from their ARNs
+    health_route_key: str  # the one route that needs the origin secret and no token
+
+
+def load_authorizer_settings(env: Mapping[str, str] | None = None) -> AuthorizerSettings:
+    """Settings of the gateway authorizer. A missing or malformed value raises ``ConfigError``."""
+    env = os.environ if env is None else env
+    provider = _required(env, "PORTAL_IDENTITY_PROVIDER")
+    if provider not in ("cognito", "entra"):
+        raise ConfigError("PORTAL_IDENTITY_PROVIDER must be cognito or entra")
+    token = _parse_token_settings(env, provider)
+    if token is None:
+        raise ConfigError("PORTAL_JWT_ISSUER is not set: the gateway authorizer verifies the caller's token")
+    arns = _json(env, "PORTAL_ORIGIN_SECRET_ARNS")
+    if (
+        not isinstance(arns, list)
+        or not 1 <= len(arns) <= MAX_ORIGIN_SECRETS
+        or not all(isinstance(arn, str) and _SECRET_ARN.fullmatch(arn) for arn in arns)
+        or len(set(arns)) != len(arns)
+    ):
+        raise ConfigError(
+            f"PORTAL_ORIGIN_SECRET_ARNS must be a JSON list of one to {MAX_ORIGIN_SECRETS} different "
+            "AWS Secrets Manager secret ARNs"
+        )
+    regions = {_SECRET_ARN.fullmatch(arn).group("region") for arn in arns}  # type: ignore[union-attr]
+    if len(regions) != 1:
+        raise ConfigError("PORTAL_ORIGIN_SECRET_ARNS must name secrets of one Region")
+    health = (env.get("PORTAL_HEALTH_ROUTE_KEY") or DEFAULT_HEALTH_ROUTE_KEY).strip()
+    if not _ROUTE_KEY.fullmatch(health):
+        raise ConfigError("PORTAL_HEALTH_ROUTE_KEY must be a route key such as 'GET /api/v1/health'")
+    return AuthorizerSettings(
+        identity_provider=provider,
+        token=token,
+        origin_secret_arns=tuple(arns),
+        origin_secret_region=regions.pop(),
+        health_route_key=health,
+    )
 
 
 def dev_auth_enabled(env: Mapping[str, str] | None = None) -> bool:

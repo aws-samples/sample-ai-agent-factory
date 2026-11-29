@@ -1,0 +1,60 @@
+{
+  "schema": "agenticai.golden-paths/1.0",
+  "paths": [
+    {
+      "name": "agenticai-task-agent",
+      "title": "Task agent",
+      "framework": "strands",
+      "kind": "task",
+      "bestFit": "Deterministic business task",
+      "directory": "blueprints/agenticai-task-agent",
+      "versions": [
+        { "version": "1.0.0", "released": "2026-01-15", "supportedUntil": null, "deprecated": false, "notes": "" }
+      ]
+    },
+    {
+      "name": "agenticai-chatbot-agent",
+      "title": "Chatbot agent",
+      "framework": "strands",
+      "kind": "chatbot",
+      "bestFit": "Customer or employee conversation",
+      "directory": "blueprints/agenticai-chatbot-agent",
+      "versions": [
+        { "version": "1.0.0", "released": "2026-01-15", "supportedUntil": null, "deprecated": false, "notes": "" }
+      ]
+    },
+    {
+      "name": "agenticai-multi-agent",
+      "title": "Multi-agent",
+      "framework": "strands",
+      "kind": "multi-agent",
+      "bestFit": "Supervisor and bounded workers",
+      "directory": "blueprints/agenticai-multi-agent",
+      "versions": [
+        { "version": "1.0.0", "released": "2026-01-15", "supportedUntil": null, "deprecated": false, "notes": "" }
+      ]
+    },
+    {
+      "name": "agenticai-langgraph-agent",
+      "title": "LangGraph agent",
+      "framework": "langgraph",
+      "kind": "langgraph",
+      "bestFit": "State-machine or graph orchestration",
+      "directory": "blueprints/agenticai-langgraph-agent",
+      "versions": [
+        { "version": "1.0.0", "released": "2026-01-15", "supportedUntil": null, "deprecated": false, "notes": "" }
+      ]
+    },
+    {
+      "name": "agenticai-crewai-agent",
+      "title": "CrewAI agent",
+      "framework": "crewai",
+      "kind": "crewai",
+      "bestFit": "Role-oriented crew orchestration",
+      "directory": "blueprints/agenticai-crewai-agent",
+      "versions": [
+        { "version": "1.0.0", "released": "2026-01-15", "supportedUntil": null, "deprecated": false, "notes": "" }
+      ]
+    }
+  ]
+}

@@ -12,7 +12,8 @@ from fastapi import APIRouter, Query, Response
 from portal_api import evidence as evidence_builder
 from portal_api import export
 from portal_api.deps import CurrentPrincipal, EntityId, Service
-from portal_api.models.portal import ContainmentView
+from portal_api.models.portal import AgentToolAccess, ContainmentView
+from portal_api.models.posture import AgentDataAccess, AgentPosture
 from portal_api.models.wire import (
     Agent,
     AgentMcpGrant,
@@ -153,3 +154,34 @@ def evidence(agent_id: EntityId, principal: CurrentPrincipal, service: Service) 
 @router.get("/{agent_id}/mcp-grants", response_model=list[AgentMcpGrant])
 def mcp_grants(agent_id: EntityId, _: CurrentPrincipal, service: Service) -> list[AgentMcpGrant]:
     return service.agent_mcp_grants(agent_id)
+
+
+@router.get("/{agent_id}/tool-access", response_model=AgentToolAccess)
+def tool_access(agent_id: EntityId, _: CurrentPrincipal, service: Service) -> AgentToolAccess:
+    """What the policy engine of each linked Tool Gateway decides for this agent, tool by tool.
+
+    One layer of what decides a call, not a full evaluation: ``not_evaluated`` in the answer
+    names the layers that are not looked at.
+    """
+    return service.agent_tool_access(agent_id)
+
+
+@router.get("/{agent_id}/posture", response_model=AgentPosture)
+def posture(agent_id: EntityId, principal: CurrentPrincipal, service: Service) -> AgentPosture:
+    """What the security services of the agent's account hold about it, and whether each could be read.
+
+    Read-only: nothing here enables a service or changes a finding. The findings themselves, the
+    role and the container image are sent only to the roles that are shown them (``details_shown``).
+    """
+    return service.agent_posture(agent_id, principal.role)
+
+
+@router.get("/{agent_id}/data-access", response_model=AgentDataAccess)
+def data_access(agent_id: EntityId, principal: CurrentPrincipal, service: Service) -> AgentDataAccess:
+    """What the registration declares about data, beside what the role the agent's Runtime runs as can reach.
+
+    The observed side is an upper bound read from the role's identity policies; ``limits`` in the
+    answer says what was not evaluated. The names of the role and of the stores are sent only to
+    the roles that are shown them (``details_shown``).
+    """
+    return service.agent_data_access(agent_id, principal.role)

@@ -14,6 +14,14 @@ from pydantic import BaseModel, Field
 
 from portal_api.containment_timing import CONTAIN_DELAY_SECONDS, RELEASE_DELAY_SECONDS, delay_words
 from portal_api.models.portal import AuditEvent, ReadScopeInfo
+from portal_api.models.posture import (
+    DataFindingModel,
+    DataStore,
+    DeclaredData,
+    ObservedGuardrail,
+    ObservedMemory,
+    PostureSource,
+)
 from portal_api.models.wire import AgentFlags, RiskReason
 
 SCHEMA_VERSION = "agenticai.agent-evidence/1.0"
@@ -121,6 +129,12 @@ class EvidenceContainment(BaseModel):
     # The newest events of the Runtime's containment history, at most 200, oldest first.
     events: list[AuditEvent] = Field(default_factory=list)
     events_truncated: bool = False  # the history holds older events that are not listed
+    # As on the containment view, for every caller: whether cells of several tenants the caller
+    # reads run in the Runtime's account and Region, so that its own tenant-id tag says who may
+    # contain it, and whether the guard of that tag was found there when the document was made
+    # ("verified", "not_found" or "unknown"; null when the account is not shared). Reported only.
+    shared_account: bool = False
+    tenant_tag_guard: str | None = None
 
 
 class EvidenceRisk(BaseModel):
@@ -165,6 +179,70 @@ class EvidenceRelease(BaseModel):
     finished_at: str | None = None
 
 
+class EvidencePostureRuntime(BaseModel):
+    """What the posture read knows of the Runtime itself. Neither its role nor its image is named here."""
+
+    role_shared_with: int | None = None  # how many other Runtimes run as the same role; null when not said
+    artifact: str | None = None  # code | container
+    network_mode: str | None = None  # PUBLIC | VPC
+    # A statement of the Runtime's resource policy allows every principal without a condition.
+    resource_policy_public: bool | None = None
+
+
+class EvidencePosture(BaseModel):
+    """What the security services of the agent's account hold about it, as the posture read answers.
+
+    The states and counts of every source are here for every caller. The
+    findings themselves are here only for a caller whose role is shown them
+    (``details_shown``); of a finding the document holds its id, type,
+    title, severity and status, never its body. The role the Runtime runs
+    as and its container image are not in the document at all: they are on
+    the agent's security posture view. ``reasons`` are the risk reasons
+    that come from these reads.
+    """
+
+    readable: bool = False  # false: nothing could be read for this agent, and detail says why
+    detail: str | None = None
+    details_shown: bool = False
+    assessed_at: str | None = None  # when the sources were read
+    runtime: EvidencePostureRuntime | None = None
+    sources: list[PostureSource] = Field(default_factory=list)
+    reasons: list[RiskReason] = Field(default_factory=list)
+
+
+class EvidenceObservedData(BaseModel):
+    """What the Runtime's role can reach, read from its identity policies. The role itself is not named here."""
+
+    basis: str
+    policies_read: int | None = None
+    policies_truncated: bool = False
+    unbounded: list[str] = Field(default_factory=list)  # the kinds of which every store is allowed
+    stores: list[DataStore] = Field(default_factory=list)  # only for a caller whose role is shown them
+    counts: dict[str, int] = Field(default_factory=dict)  # stores per kind, for every caller
+    memory: list[ObservedMemory] = Field(default_factory=list)
+    guardrail: ObservedGuardrail | None = None
+
+
+class EvidenceDataAccess(BaseModel):
+    """What the registration declares about data, beside what the Runtime's role can reach.
+
+    The observed side is an upper bound read from the Allow statements of the
+    role's identity policies, and ``limits`` says what was not evaluated. The
+    stores are named here only for a caller whose role is shown them
+    (``details_shown``). The findings are worked out for this document and
+    are not part of the agent's risk level.
+    """
+
+    readable: bool = False  # false: what the role can reach could not be read, and detail says why
+    detail: str | None = None
+    details_shown: bool = False
+    assessed_at: str | None = None
+    declared: DeclaredData = Field(default_factory=DeclaredData)
+    observed: EvidenceObservedData | None = None
+    findings: list[DataFindingModel] = Field(default_factory=list)
+    limits: list[str] = Field(default_factory=list)
+
+
 class AgentEvidence(BaseModel):
     schema_version: str = SCHEMA_VERSION
     generated_at: str
@@ -180,4 +258,7 @@ class AgentEvidence(BaseModel):
     risk: EvidenceRisk
     policy: list[EvidenceGatewayPolicy] = Field(default_factory=list)
     release: EvidenceRelease | None = None  # null when the agent's cell names no pipeline
+    # The security posture and the data access of the agent, read when the document is made.
+    posture: EvidencePosture = Field(default_factory=EvidencePosture)
+    data_access: EvidenceDataAccess = Field(default_factory=EvidenceDataAccess)
     limitations: list[str] = Field(default_factory=list)

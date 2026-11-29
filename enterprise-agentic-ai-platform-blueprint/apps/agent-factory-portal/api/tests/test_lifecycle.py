@@ -1439,7 +1439,9 @@ def test_attestations_stored_before_there_was_one_item_for_a_record_still_count(
 def test_the_export_carries_the_effective_review_date_and_the_last_review(fleet):
     from portal_api import export
 
-    assert export.COLUMNS[-2:] == ("review_by", "last_reviewed_at")  # added at the end: positions stay
+    # Added at the end when they came, so the positions of the columns before them stayed. The
+    # golden-path columns were added after them in the same way: these two are still 25th and 26th.
+    assert export.COLUMNS[24:26] == ("review_by", "last_reviewed_at")
     fleet.records = [benign(reviewBy="2020-01-31"), benign(record_id="recAgent0002", agentId="second", runtimeArn=None)]
     attest(fleet, day(120), "2026-06-01T09:00:00.000000Z")
     fleet.service.cache.clear()
@@ -1450,11 +1452,14 @@ def test_the_export_carries_the_effective_review_date_and_the_last_review(fleet)
     )
     # Never attested: the registration's own date, and no last review.
     assert (rows["recAgent0002"]["review_by"], rows["recAgent0002"]["last_reviewed_at"]) == ("2099-12-31", None)
-    header, *lines = export.to_csv(list(rows.values())).splitlines()
-    assert header.endswith(",review_by,last_reviewed_at")
-    by_id = {line.split(",", 1)[0]: line for line in lines}
-    assert by_id["recAgent0001"].endswith(f",{day(120)},2026-06-01T09:00:00.000000Z")
-    assert by_id["recAgent0002"].endswith(",2099-12-31,")  # an unknown last review is an empty cell
+    import csv
+    import io
+
+    header, *lines = csv.reader(io.StringIO(export.to_csv(list(rows.values()))))
+    assert header[24:26] == ["review_by", "last_reviewed_at"]
+    by_id = {line[0]: line for line in lines}
+    assert by_id["recAgent0001"][24:26] == [day(120), "2026-06-01T09:00:00.000000Z"]
+    assert by_id["recAgent0002"][24:26] == ["2099-12-31", ""]  # an unknown last review is an empty cell
     assert rows["recAgent0002"]["review_overdue"] is False and rows["recAgent0001"]["review_overdue"] is False
 
 

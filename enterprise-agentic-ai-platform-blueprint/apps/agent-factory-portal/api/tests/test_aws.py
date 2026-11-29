@@ -249,6 +249,37 @@ def test_ttl_cache_expires_and_never_caches_failures():
     assert cache.get_or_load("bad", 30, lambda: "ok") == "ok"
 
 
+def test_ttl_cache_keeps_a_value_for_the_time_the_value_itself_asks_for():
+    now = [0.0]
+    cache = TTLCache(clock=lambda: now[0])
+    answers = iter(["could not read", "read", "read again", "nothing", "after nothing"])
+
+    def loader():
+        return next(answers)
+
+    def lifetime(value: str) -> float:
+        return {"could not read": 60, "nothing": 0}.get(value, 10_000)
+
+    # An answer that says it could not read is kept for its own, shorter time.
+    assert cache.get_or_load("k", 900, loader, ttl_for=lifetime) == "could not read"
+    now[0] = 59
+    assert cache.get_or_load("k", 900, loader, ttl_for=lifetime) == "could not read"
+    now[0] = 61
+    assert cache.get_or_load("k", 900, loader, ttl_for=lifetime) == "read"
+    # Twin: a good answer is kept for the whole time, and never longer than it, whatever it asks for.
+    now[0] = 61 + 899
+    assert cache.get_or_load("k", 900, loader, ttl_for=lifetime) == "read"
+    now[0] = 61 + 901
+    assert cache.get_or_load("k", 900, loader, ttl_for=lifetime) == "read again"
+    # A value that asks for no time is not kept, and what it replaced is not served after it.
+    assert cache.get_or_load("k", 900, loader, refresh=True, ttl_for=lifetime) == "nothing"
+    assert cache.get_or_load("k", 900, loader, ttl_for=lifetime) == "after nothing"
+    # With the cache off nothing is kept, whatever the value asks for.
+    off = iter([1, 2])
+    assert cache.get_or_load("off", 0, lambda: next(off), ttl_for=lambda _: 900) == 1
+    assert cache.get_or_load("off", 0, lambda: next(off), ttl_for=lambda _: 900) == 2
+
+
 def test_error_code_never_returns_the_message():
     from botocore.exceptions import ClientError
 

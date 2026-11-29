@@ -164,6 +164,17 @@ class Agent(BaseModel):
     account_id: str | None = None
     runtime_status: str | None = None
     governance: AgentGovernance | None = None
+    # The support class of the golden path the registration declares: "supported", "deprecated",
+    # "unsupported", "not_in_catalog" or "not_declared" (``portal_api/golden_paths.py``). Declared,
+    # not verified against the deployed image. Null when it does not apply (obligations_closed) or
+    # the catalog of this deployment could not be read.
+    golden_path_support: str | None = None
+    # The state of each security service the risk level could draw on for this agent, as source ->
+    # state (``portal_api/posture.py``): guardduty, security_hub, inspector, access_analyzer and
+    # config, each enabled, not_enabled, not_granted, not_readable or not_applicable. A source that
+    # is not enabled contributed nothing to the level. Null when there is nothing to read: the
+    # agent has no Runtime that a cell reader read.
+    posture_sources: dict[str, str] | None = None
 
 
 class RuntimeStatus(BaseModel):
@@ -434,6 +445,10 @@ class CedarPolicyRow(BaseModel):
     name: str | None = None
     status: str | None = None
     editable: bool = False
+    # The policy's own enforcement mode, as the service returns it: "ACTIVE", or "LOG_ONLY" for a
+    # policy whose decision is logged and never enforced, whatever the gateway's mode. Null when
+    # the service did not say; a policy is ACTIVE unless it was created otherwise.
+    policy_mode: str | None = None
 
 
 class CedarPolicySet(BaseModel):

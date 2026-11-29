@@ -64,7 +64,7 @@ def _dependency_calls(dependant: Any) -> set[Any]:
 
 def test_every_get_route_is_classified():
     routes = _get_routes()
-    assert len(routes) >= 33  # the walk found the application's routes
+    assert len(routes) >= 41  # the walk found the application's routes
     unclassified = sorted(set(routes) - set(ROUTE_SCOPE))
     assert not unclassified, f"classify these routes in tests/read_scope_world.py::ROUTE_SCOPE: {unclassified}"
     assert not sorted(set(ROUTE_SCOPE) - set(routes)), "ROUTE_SCOPE lists a route that no longer exists"
@@ -121,7 +121,7 @@ def test_the_unbound_service_serves_no_route(world, monkeypatch):
 
 # --- helpers for the properties ----------------------------------------------------------------------
 
-_VOLATILE = {"read_scope", "generated_at", "checked_at", "assessed_at"}
+_VOLATILE = {"read_scope", "generated_at", "checked_at", "assessed_at", "evaluated_at"}
 
 
 def _stable(value: Any) -> Any:
@@ -242,6 +242,7 @@ NOBODYS_WORDS = (
     "Hub gateway description",
     "common_engine",
     "HubOnlyPolicy",
+    "p-hub",  # the id and name of that gateway's policy, which an analysis of its policies would name
     "untagged",
     "rogue",
     w.NO_CELL,
@@ -334,7 +335,7 @@ BY_ID = [
 
 def test_every_tenant_route_with_an_id_is_tried():
     with_id = {template for template, kind in ROUTE_SCOPE.items() if kind == "tenant" and "{" in template}
-    assert {template for template, *_ in BY_ID} == with_id and len(with_id) == 17
+    assert {template for template, *_ in BY_ID} == with_id and len(with_id) == 21
 
 
 @pytest.mark.parametrize(("template", "name", "hidden", "unknown"), BY_ID)
@@ -434,6 +435,9 @@ AGGREGATES = (
     "/governance-graph",
     "/observability/metrics",
     "/omni/observed-services",
+    "/catalog/golden-paths",
+    "/me/agents",
+    "/fleet/posture",
 )
 
 

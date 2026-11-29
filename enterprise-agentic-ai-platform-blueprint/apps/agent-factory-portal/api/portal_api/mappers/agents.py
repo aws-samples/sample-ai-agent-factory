@@ -71,6 +71,24 @@ class Runtime:
     # Whether the invocation metric could be read, and the last day with an invocation in the window.
     activity_known: bool = False
     last_invoked_on: str | None = None
+    # The IAM role the Runtime runs as. None when its configuration was not read. It is matched
+    # against the principals a Tool Gateway's policies name, and against what the security
+    # services of the account hold. It is returned only by the posture and data-access reads,
+    # to the roles that are shown their detail.
+    role_arn: str | None = None
+    # What the Runtime is deployed from: "container" or "code". None when its configuration was not read.
+    artifact_kind: str | None = None
+    # The image of a container Runtime. Returned only by the posture read, to the roles shown its detail.
+    container_uri: str | None = None
+    # The bucket that holds the code of a code Runtime: the Runtime's own artifact, not a data store.
+    code_bucket: str | None = None
+    network_mode: str | None = None  # "PUBLIC" | "VPC", as the service says it
+    # Whether a statement of the Runtime's resource policy allows every principal without a
+    # condition (``containment_policy.allows_any_principal``). None when the policy was not read.
+    resource_policy_public: bool | None = None
+    # Whether the Runtime's configuration names the platform inference gateway, where the
+    # blueprint applies the guardrail. None when its configuration was not read.
+    inference_gateway: bool | None = None
 
 
 @dataclass(frozen=True)
@@ -120,6 +138,13 @@ def runtime_from_bundle(bundle: dict[str, Any], cell: Cell) -> Runtime:
         authorizer_type=text(detail.get("authorizerType")),
         guardrail_configured=detail.get("guardrailConfigured"),
         contained=detail.get("contained"),
+        role_arn=text(detail.get("roleArn")),
+        artifact_kind=text(detail.get("artifactKind")),
+        container_uri=text(detail.get("containerUri")),
+        code_bucket=text(detail.get("codeBucket")),
+        network_mode=text(detail.get("networkMode")),
+        resource_policy_public=detail.get("resourcePolicyPublic"),
+        inference_gateway=detail.get("inferenceGateway"),
     )
 
 

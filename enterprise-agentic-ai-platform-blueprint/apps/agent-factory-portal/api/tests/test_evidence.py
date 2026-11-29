@@ -16,6 +16,8 @@ from mangum import Mangum
 
 from portal_api import deps, registrations
 from portal_api import evidence as evidence_builder
+from portal_api import posture as posture_rules
+from portal_api import service as service_module
 from portal_api.actions import audit_writer
 from portal_api.app import create_app
 from portal_api.aws import agentcore, registry
@@ -78,8 +80,20 @@ SECTIONS = {
     "risk",
     "policy",
     "release",
+    "posture",
+    "data_access",
     "limitations",
 }
+# What a document says when the agent's cell granted neither the posture nor the data-access reads,
+# which is the case of every cell here unless a test opts one in.
+NOT_GRANTED = [
+    evidence_builder.POSTURE_NOT_READ.format(detail=posture_rules.NOT_GRANTED_DETAIL),
+    evidence_builder.DATA_ACCESS_NOT_READ.format(detail=service_module.DATA_ACCESS_NOT_GRANTED),
+]
+NO_READER = [
+    evidence_builder.POSTURE_NOT_READ.format(detail=agent_mapper.NO_READER.format(what="its security posture")),
+    evidence_builder.DATA_ACCESS_NOT_READ.format(detail=agent_mapper.NO_READER.format(what="what its role can reach")),
+]
 
 
 def sha(text: str) -> str:
@@ -469,6 +483,8 @@ def test_every_section_is_present_for_an_agent_with_no_registration():
         "timing": body["containment"]["timing"],
         "events": [],
         "events_truncated": False,
+        "shared_account": False,
+        "tenant_tag_guard": None,
     }
     assert body["decisions_truncated"] is False
     assert delay_words(CONTAIN_DELAY_SECONDS) in body["containment"]["timing"]
@@ -702,7 +718,8 @@ def test_the_evidence_is_a_json_download(backend):
     assert body["release"]["execution_id"] == "exec-1" and body["release"]["status"] == "Succeeded"
     assert body["release"]["evaluation_gate_result"] == "passed"
     assert body["release"]["pipeline_name"] == "agenticai-workload-ws1-travel-agent"
-    assert body["limitations"] == []
+    # Everything the document asks for could be read. The two reads the cell did not grant say so.
+    assert body["limitations"] == NOT_GRANTED
 
 
 def test_the_evidence_is_open_to_every_mapped_role_and_to_no_one_else(backend):
@@ -783,7 +800,10 @@ def test_evidence_for_an_agent_with_no_registration(backend):
     assert body["agent"]["inventory_state"] == "detected_only"
     # It is linked to the gateway through the address in its configuration; only the gateway's id is shown.
     assert [(p["gateway_id"], p["link_source"]) for p in body["policy"]] == [(GATEWAY_ID, "runtime_env")]
-    assert body["limitations"] == ["This agent does not belong to a configured cell, so it has no pipeline."]
+    assert body["limitations"] == [
+        "This agent does not belong to a configured cell, so it has no pipeline.",
+        *NOT_GRANTED,
+    ]
 
 
 def test_decisions_reviews_and_containment_events_come_from_the_audit_trail(backend):
@@ -860,6 +880,7 @@ def test_whatever_cannot_be_read_is_left_empty_and_named(backend, monkeypatch):
         "The containment events could not be read (InternalServerError).",
         f"The policies of Tool Gateway {GATEWAY_ID} could not be read (AccessDeniedException).",
         "The pipeline executions could not be read (AccessDeniedException).",
+        *NOT_GRANTED,
     ]
     # What the inventory already held is still there.
     assert body["registration"]["document"] == agent_document() and body["risk"]["assessed_at"]
@@ -890,6 +911,7 @@ def test_without_an_audit_table_the_document_says_so(backend, monkeypatch):
     assert document.limitations == [
         "No audit table is configured for the read API, so decisions, review attestations "
         "and containment events are not available.",
+        *NOT_GRANTED,
         evidence_builder.WITHHELD,  # the caller here is a reader
     ]
     assert document.containment.details_shown is False
@@ -919,7 +941,8 @@ def test_a_gateway_outside_the_readable_cells_is_named(backend, monkeypatch):
     ]
     assert body["limitations"] == [
         "Tool Gateway far-tools-zyxwvutsrq was not found in a cell the portal can read, "
-        "so its policy mode and policies are not known."
+        "so its policy mode and policies are not known.",
+        *NOT_GRANTED,
     ]
 
 
@@ -940,6 +963,7 @@ def test_an_agent_with_no_reader_gets_a_document_that_says_what_is_missing(backe
     assert body["limitations"] == [
         "There is no reader in this agent's account, so its containment state cannot be read.",
         "This agent does not belong to a configured cell, so it has no pipeline.",
+        *NO_READER,
     ]
 
 

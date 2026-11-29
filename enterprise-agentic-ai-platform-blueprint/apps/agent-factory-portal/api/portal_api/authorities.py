@@ -19,6 +19,13 @@ RELEASE_ROLES = frozenset({"security", "platform"})
 # (``portal_api/read_scope.py``). Reading wide gives no authority: each action is still bound to
 # the tenants the caller holds.
 FLEET_READ_ROLES = frozenset({"platform", "security", "sre", "finops"})
+# The roles that are shown the detail of an agent's security posture: the findings themselves,
+# the role the Runtime runs as and its container image. Every other mapped role is shown the
+# state of each security service and its counts.
+POSTURE_DETAIL_ROLES = frozenset({"security", "platform", "sre"})
+# The roles that are shown the names of the role and of the data stores it can reach. An
+# approver decides on a registration's data classification, so the approver is among them.
+DATA_ACCESS_DETAIL_ROLES = frozenset({"security", "platform", "sre", "approver"})
 ALL_TENANTS = "*"
 
 

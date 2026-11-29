@@ -538,6 +538,9 @@ SCOPED = {
     "runtime_status": ("x",),
     "deployments": ("x", 5),
     "agent_mcp_grants": ("x",),
+    "agent_tool_access": ("x",),
+    "agent_posture": ("x", "security"),
+    "agent_data_access": ("x", "security"),
     "containment_view": ("x", "subject", "security"),
     "traces": ("x", 1, 10, 24),
     "agent_metrics": ("x", None, None),
@@ -547,10 +550,13 @@ SCOPED = {
     "gateway": ("x",),
     "policies": ("x",),
     "mcp_grants": ("x",),
+    "promotion_check": ("x", 7),
     "graph": (),
     "principal": ("x",),
     "fleet_health": (),
     "fleet_health_with_agents": (),
+    "fleet_posture": (),
+    "shared_accounts": (),
     "registrations": (),
     "registration": ("recNoSuch001", "subject"),
     "registration_history": ("recNoSuch001",),
@@ -558,6 +564,8 @@ SCOPED = {
     "observed_services": (None, None, 24),
     "export_rows": (),
     "evidence": ("x", Principal("s", None, None, (), "security")),
+    "catalog_golden_paths": (),
+    "my_agents": (Principal("s", None, None, ("devs1",), "developer"),),
 }
 GLOBAL = {"guardrails", "guardrail", "catalog_models", "catalog_tools", "window", "for_scope"}
 LOADERS = {"records", "agent_registry_records"}
@@ -616,7 +624,19 @@ def test_the_service_made_for_a_test_is_bound_to_the_fleet_unless_it_asks(settin
 
 def test_nothing_that_fills_the_cache_looks_at_the_scope():
     """The loaders run on whichever view asked first. One that read the scope would cache a narrowed fleet."""
-    loaders = ("_load_inventory", "_assess", "_cell_states", "_detections", "_load_attestations", "_load_fleet_health")
+    loaders = (
+        "_load_inventory",
+        "_assess",
+        "_cell_states",
+        "_detections",
+        "_load_attestations",
+        "_load_fleet_health",
+        # What the security services of an account hold, what was read for one role, and the state
+        # of the tenant-tag guard of an account: each is kept for whoever asks next.
+        "_posture",
+        "_observation",
+        "_tenant_guard",
+    )
     scoped_reads = re.compile(
         r"self\._scope\b|_require_scope|self\.scope\b|self\.inventory\(|self\.fleet_health\(|self\.agents\(|for_scope"
     )

@@ -1245,8 +1245,14 @@ def test_no_source_reads_who_the_caller_is_from_the_event():
         # The event itself is looked at in one place, for one thing that is not about the caller: the
         # account the function runs in, and only when the Lambda context, which no caller writes,
         # does not say it.
-        if path.name != "omni.py":
+        # The gateway authorizer is the second place. It runs before there is a caller, its input is
+        # the gateway's event, and of the request context it reads the request id, for its log line.
+        if path.name not in ("omni.py", "gateway_authorizer.py"):
             assert "requestContext" not in text and "aws.event" not in text, path.name
+    authorizer = source("identity/gateway_authorizer.py")
+    assert authorizer.count("requestContext") == 1 and "aws.event" not in authorizer
+    assert 'context = event.get("requestContext")' in authorizer
+    assert 'context.get("requestId") if isinstance(context, Mapping) else None' in authorizer
     omni = source("routes/omni.py")
     assert omni.count("requestContext") == 1 and omni.count("aws.event") == 1
     assert '(event.get("requestContext") or {}).get("accountId")' in omni

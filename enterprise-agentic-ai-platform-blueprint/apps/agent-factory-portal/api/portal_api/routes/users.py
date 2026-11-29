@@ -1,6 +1,6 @@
 # Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 # SPDX-License-Identifier: MIT-0
-"""Current user."""
+"""Current user: who the caller is (``/users/me``) and the caller's own agents (``/me/agents``)."""
 
 from __future__ import annotations
 
@@ -8,11 +8,12 @@ from fastapi import APIRouter, Depends
 
 from portal_api import authorities
 from portal_api.config import Settings, get_settings
-from portal_api.deps import CallerScope, CurrentPrincipal
+from portal_api.deps import CallerScope, CurrentPrincipal, Service
 from portal_api.identity.provider import console_role
+from portal_api.models.portal import MyAgents
 from portal_api.models.wire import UserInfo
 
-router = APIRouter(prefix="/users", tags=["users"])
+router = APIRouter(tags=["users"])
 
 
 def _registration_tenants(role: str, groups: tuple[str, ...], settings: Settings) -> list[str] | None:
@@ -23,7 +24,7 @@ def _registration_tenants(role: str, groups: tuple[str, ...], settings: Settings
     return list(authorities.tenants_of(groups, settings.group_tenant_map))
 
 
-@router.get("/me", response_model=UserInfo)
+@router.get("/users/me", response_model=UserInfo)
 def me(principal: CurrentPrincipal, scope: CallerScope, settings: Settings = Depends(get_settings)) -> UserInfo:
     role, level = console_role(principal.role)
     # The names of the tenants the caller reads: every tenant of the fleet for a fleet reader,
@@ -53,3 +54,13 @@ def me(principal: CurrentPrincipal, scope: CallerScope, settings: Settings = Dep
         registration_tenants=_registration_tenants(principal.role, principal.groups, settings),
         read_scope=scope.info(),
     )
+
+
+@router.get("/me/agents", response_model=MyAgents)
+def my_agents(principal: CurrentPrincipal, service: Service) -> MyAgents:
+    """The caller's own agents among those the caller reads, each with its pipeline's newest execution.
+
+    A filter over what the caller reads, never an access rule: the service is bound to the
+    caller's read scope like every other read.
+    """
+    return service.my_agents(principal)

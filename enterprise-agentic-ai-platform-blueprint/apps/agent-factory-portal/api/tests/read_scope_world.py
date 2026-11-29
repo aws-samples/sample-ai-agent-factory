@@ -12,6 +12,13 @@ The places:
   third that a registration of ``ws1`` claims, and the Tool Gateway of ``ws2``.
 - An account with no cell, where the organization registry detected a Runtime.
 
+Every cell grants the posture and the data-access reads, and both places
+have their security services on, so the properties run over real findings:
+each Runtime has a role of its own, a finding about that role, a failed
+control, and a policy that names a bucket. Each place also holds two
+findings about an operator, which name no agent's role. ``place-one`` is in
+the portal's organization, with the tenant-tag guard attached.
+
 ``World`` builds the whole fleet, or a part of it, over fakes. A test gets a
 caller's answer from it through the real application and the real dependency
 that binds the service to the caller's scope: the service the world hands to
@@ -22,6 +29,7 @@ from __future__ import annotations
 
 import datetime as dt
 import json
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -44,7 +52,14 @@ from tests.conftest import (
     runtime_bundle,
     tool_record,
 )
-from tests.fakes import FakeDynamo, client_error
+from tests.fakes import (
+    FakeCellServices,
+    FakeDynamo,
+    FakeOrganization,
+    client_error,
+    control_finding,
+    threat,
+)
 from tests.test_api import event
 from tests.test_inventory import full_record, summary
 from tests.test_omni import agent_node
@@ -56,6 +71,11 @@ NO_CELL = "999999999999"
 PLATFORM_ACCOUNT = "111111111111"  # where the registry and the guardrails live: no tenant's place
 TABLE = BASE_ENV["PORTAL_AUDIT_TABLE"]
 DISCOVERY = "DISCOVERYREG0001"
+SECURITY_SERVICES = ("guardduty", "securityhub", "inspector2", "accessanalyzer", "config")
+GUARD_POLICY = "AgenticAI-SCP-14-TenantTagGuard"
+GUARD_STATEMENTS = json.loads((Path(__file__).resolve().parent / "fixtures" / "tenant-tag-guard.json").read_text())[
+    "statements"
+]
 OMNI_URL = "https://d-a1b2c3d4e5.cloudwatch-omni.global.app.aws"
 
 
@@ -91,6 +111,8 @@ CELL_WS1 = {
     "region": REGION,
     "readerRoleArn": f"arn:aws:iam::{PLACE_ONE}:role/agenticai-portal-reader",
     "accountAlias": "place-one",
+    "posture": True,
+    "dataAccess": True,
 }
 CELL_HUB = {**CELL_WS1, "tenantId": "hub9", "agentId": "hub-tools"}
 CELL_WS2 = {
@@ -103,6 +125,8 @@ CELL_WS2 = {
     "accountAlias": "place-two",
     "omniDomainUrl": OMNI_URL,
     "omniRegion": REGION,
+    "posture": True,
+    "dataAccess": True,
 }
 CELLS = {"ws1": CELL_WS1, "hub9": CELL_HUB, "ws2": CELL_WS2}
 
@@ -233,6 +257,31 @@ def _tags(tenant: str, agent: str, environment: str) -> dict[str, str]:
     return {"tenant-id": tenant, "agent-id": agent, "environment": environment, "cost-centre": f"cc-{tenant}"}
 
 
+def role_of(runtime_arn: str) -> str:
+    """The role a Runtime of this fleet runs as: one for each Runtime, named after it."""
+    account, name = runtime_arn.split(":")[4], runtime_arn.rsplit("/", 1)[-1].split("_", 1)[0]
+    return f"arn:aws:iam::{account}:role/{name}-runtime-role"
+
+
+def bucket_of(runtime_arn: str) -> str:
+    return f"{runtime_arn.rsplit('/', 1)[-1].split('_', 1)[0]}-data-bucket"
+
+
+def _runtime(arn: str, tags: dict[str, str], role: bool = True) -> dict[str, Any]:
+    """A Runtime as the cell reader reads it, with what it is deployed from, and its role unless ``role`` is false."""
+    bundle = runtime_bundle(arn, tags=tags)
+    bundle["detail"].update(
+        artifactKind="code",
+        codeBucket="assets-of-the-pipeline",
+        networkMode="PUBLIC",
+        resourcePolicyPublic=False,
+        inferenceGateway=False,
+    )
+    if role:
+        bundle["detail"]["roleArn"] = role_of(arn)
+    return bundle
+
+
 def _log_client(runtime_arn: str, user: str) -> FakeClient:
     row = {
         "traceId": f"trace-of-{user}",
@@ -282,6 +331,9 @@ class World:
     ``cross``: whether a registration of ws1 claims a Runtime in the place of ws2.
     ``read_scope``: ``PORTAL_READ_SCOPE``; ``None`` leaves it unset.
     ``omni_in_place_one``: whether the cells of the shared account name an Omni domain.
+    ``granted``: the tenants whose cells declare the posture and the data-access reads.
+    ``roles``: whether the reader read the role each Runtime runs as. Without it a test gives a
+    Runtime its role itself, or leaves it not read.
     """
 
     def __init__(
@@ -296,9 +348,14 @@ class World:
         read_scope: str | None = None,
         tenant_map: dict[str, list[str]] | None = TENANT_MAP,
         omni_in_place_one: bool = False,
+        granted: tuple[str, ...] = ("ws1", "hub9", "ws2"),
+        roles: bool = True,
     ) -> None:
         patch_aws(monkeypatch)
         cells = [dict(CELLS[t]) for t in tenants]
+        for cell in cells:
+            if cell["tenantId"] not in granted:
+                del cell["posture"], cell["dataAccess"]
         if omni_in_place_one:
             for cell in cells:
                 if cell["accountId"] == PLACE_ONE:
@@ -319,6 +376,29 @@ class World:
         one, two = FakeClient(), FakeClient()
         one.runtimes, one.gateways, one.policies = [], [], {}
         two.runtimes, two.gateways, two.policies = [], [], {}
+        # The security services, IAM and the stores of the two places. ``one`` and ``two`` stay the
+        # AgentCore control clients; the reads of a Memory, which that service serves too, are
+        # answered and recorded by the place's services.
+        self.cell_one = FakeCellServices(PLACE_ONE)
+        self.cell_two = FakeCellServices(PLACE_TWO)
+        for control, services in ((one, self.cell_one), (two, self.cell_two)):
+            control.responses["get_memory"] = services.get_memory
+            control.responses["list_tags_for_resource"] = services.list_tags_for_resource
+        for services in (self.cell_one, self.cell_two):
+            services.recording = True
+            services.analyzers = [
+                {
+                    "arn": f"arn:aws:access-analyzer:{REGION}:{services.account_id}:analyzer/account",
+                    "name": "account",
+                    "type": "ACCOUNT",
+                    "status": "ACTIVE",
+                }
+            ]
+            # Two findings about an operator: they name no agent's role, in either fleet.
+            services.threats = [
+                threat(f"operator-finding-{n}", "ops-operator", 5.0, account=services.account_id, user_type="IAMUser")
+                for n in (1, 2)
+            ]
         records = [tool_record("tool-echo"), tool_record("tool-hidden")]
         self.dynamo = FakeDynamo()
         nodes: list[dict[str, Any]] = []
@@ -326,7 +406,8 @@ class World:
         full: dict[str, dict[str, Any]] = {}
 
         if "ws1" in parts:
-            one.runtimes.append(runtime_bundle(ALPHA_ARN, tags=_tags("ws1", "alpha-agent", "nonprod")))
+            one.runtimes.append(_runtime(ALPHA_ARN, _tags("ws1", "alpha-agent", "nonprod"), roles))
+            self._hold(self.cell_one, ALPHA_ARN, severity=8.0)
             one.gateways.append(gateway(G1_ARN, "ws1", E1_ARN, "Gateway of ws1", ("tool-echo",)))
             one.policies[E1_ARN.rsplit("/", 1)[-1]] = [policy("p-ws1", WS1_POLICY)]
             records.append(
@@ -390,8 +471,10 @@ class World:
                 policy("p-hub", "permit(principal, action, resource);" if altered else HUB_POLICY)
             ]
         if "ws2" in parts:
-            two.runtimes.append(runtime_bundle(BETA_ARN, tags=_tags("ws2", "beta-agent", "prod")))
-            two.runtimes.append(runtime_bundle(GAMMA_ARN, tags=_tags("ws2", "gamma-agent", "prod")))
+            two.runtimes.append(_runtime(BETA_ARN, _tags("ws2", "beta-agent", "prod"), roles))
+            two.runtimes.append(_runtime(GAMMA_ARN, _tags("ws2", "gamma-agent", "prod"), roles))
+            self._hold(self.cell_two, BETA_ARN, severity=9.5)
+            self._hold(self.cell_two, GAMMA_ARN, severity=5.0)
             two.gateways.append(gateway(G2_ARN, "ws2", E2_ARN, "Gateway of ws2", ("tool-echo",)))
             two.policies[E2_ARN.rsplit("/", 1)[-1]] = [policy("p-ws2", WS2_POLICY)]
             records.append(
@@ -413,10 +496,12 @@ class World:
             nodes.append(agent_node("beta_agent", BETA_ARN))
             nodes.append(agent_node("lone_agent", LONE_ARN))
         if "other" in parts:
-            one.runtimes.append(runtime_bundle(UNTAGGED_ARN, tags={}))
+            one.runtimes.append(_runtime(UNTAGGED_ARN, {}, roles))
+            self._hold(self.cell_one, UNTAGGED_ARN, severity=8.0)
             if cross:
                 # The Runtime that the registration of ws1 claims. It runs in the place of ws2.
-                two.runtimes.append(runtime_bundle(DELTA_ARN, tags=_tags("ws2", "delta-agent", "prod")))
+                two.runtimes.append(_runtime(DELTA_ARN, _tags("ws2", "delta-agent", "prod"), roles))
+                self._hold(self.cell_two, DELTA_ARN, severity=8.0)
                 nodes.append(agent_node("delta_agent", DELTA_ARN))
             summaries.append(summary(ROGUE_ARN, "recDetect0001"))
             full["recDetect0001"] = full_record(ROGUE_ARN, "recDetect0001")
@@ -464,12 +549,22 @@ class World:
             }
         )
         self.one, self.two = one, two
+        # The portal's organization holds the shared account, with the tenant-tag guard attached.
+        self.organization = FakeOrganization(PLACE_ONE)
+        self.organization.attach(PLACE_ONE, "p-guard0001", GUARD_POLICY, json.dumps({"Statement": GUARD_STATEMENTS}))
+        cell_services = {
+            (services.account_id, name): services
+            for services in (self.cell_one, self.cell_two)
+            for name in (*SECURITY_SERVICES, "iam", "s3", "bedrock")
+        }
         self.clients = FakeClients(
             {
+                **cell_services,
                 ("platform", "agent-registry-control"): registry_client,
                 ("platform", "dynamodb"): self.dynamo,
                 ("platform", "bedrock"): bedrock,
                 ("platform", "cloudwatchomni"): graph,
+                ("platform", "organizations"): self.organization,
                 (PLACE_ONE, "bedrock-agentcore-control"): one,
                 (PLACE_ONE, "logs"): _log_client(ALPHA_ARN, "al-ws1-user"),
                 (PLACE_ONE, "cloudwatch"): FakeClient(
@@ -488,6 +583,28 @@ class World:
         self.app.dependency_overrides[deps.get_service] = lambda: self.service
         self.app.dependency_overrides[config.get_settings] = lambda: self.settings
         self.handler = Mangum(self.app, lifespan="off")
+
+    @staticmethod
+    def _hold(services: FakeCellServices, runtime_arn: str, severity: float) -> None:
+        """What the place's security services and stores hold about one Runtime, named after it."""
+        role, bucket = role_of(runtime_arn).rsplit("/", 1)[-1], bucket_of(runtime_arn)
+        name = role.removesuffix("-runtime-role")
+        services.threats.append(threat(f"finding-about-{name}", role, severity, account=services.account_id))
+        services.controls.append(control_finding("BedrockAgentCore.1", runtime_arn, "FAILED"))
+        services.access_findings.append(
+            {"id": f"access-{name}", "resource": role_of(runtime_arn), "resourceType": "AWS::IAM::Role"}
+            | {"status": "ACTIVE", "findingType": "ExternalAccess"}
+        )
+        services.inline[role] = {
+            "runtime": {
+                "Version": "2012-10-17",
+                "Statement": [
+                    {"Effect": "Allow", "Action": "s3:GetObject", "Resource": f"arn:aws:s3:::{bucket}/*"},
+                    {"Effect": "Allow", "Action": "bedrock:InvokeModel", "Resource": "*"},
+                ],
+            }
+        }
+        services.buckets[bucket] = {"data-classification": "restricted", "owner": f"{name}-team"}
 
     def _history(self, record_id: str, tenant: str, action: str = "create") -> None:
         audit_writer.put_event(
@@ -516,6 +633,8 @@ class World:
 ROUTE_SCOPE = {
     "/health": "public",
     "/users/me": "self",
+    # The caller's own agents among those the caller reads: a filter over the scoped inventory.
+    "/me/agents": "tenant",
     "/agents": "tenant",
     "/agents/export": "tenant",
     "/agents/{agent_id}": "tenant",
@@ -527,11 +646,22 @@ ROUTE_SCOPE = {
     "/agents/{agent_id}/containment": "tenant",
     "/agents/{agent_id}/evidence": "tenant",
     "/agents/{agent_id}/mcp-grants": "tenant",
+    # What the policy engine of each gateway the agent is linked to decides for it. The policies
+    # of a gateway of another tenant (a reference) are never read for the caller.
+    "/agents/{agent_id}/tool-access": "tenant",
+    # What the security services of the agent's account hold about it. A count that reaches beyond
+    # the agent is counted as the caller reads: nothing of an agent the caller does not read.
+    "/agents/{agent_id}/posture": "tenant",
+    # What the role the agent's Runtime runs as can reach, beside what its registration declares.
+    "/agents/{agent_id}/data-access": "tenant",
     "/mcp-servers": "tenant",
     "/mcp-servers/{server_id}": "tenant",
     "/mcp-servers/{server_id}/policies": "tenant",
     "/mcp-servers/{server_id}/policy-enforcement": "tenant",
     "/mcp-servers/{server_id}/grants": "tenant",
+    # The decision counts of a gateway's policy engine. They cover every caller of the gateway,
+    # so they are read only for a gateway the caller holds.
+    "/mcp-servers/{server_id}/promotion-check": "tenant",
     "/governance-graph": "tenant",
     "/principals/{principal_id}": "tenant",
     "/governance-graph/principals/{principal_id}": "tenant",
@@ -541,8 +671,14 @@ ROUTE_SCOPE = {
     "/guardrails/{guardrail_id}": "global",
     "/fleet/health": "tenant",
     "/fleet/summary": "tenant",
+    # A row for each account and Region that hosts a tenant the caller holds.
+    "/fleet/posture": "tenant",
+    # An account is shared, for a caller, when more than one tenant the caller reads runs there.
+    "/fleet/shared-accounts": "tenant",
     "/catalog/models": "global",
     "/catalog/tools": "global",
+    # The paths and versions are the same for everyone. The adoption counts are the caller's.
+    "/catalog/golden-paths": "tenant",
     "/registrations": "tenant",
     "/registrations/{record_id}": "tenant",
     "/registrations/{record_id}/history": "tenant",
@@ -574,6 +710,7 @@ QUERIES = {
     "/registrations": ("", "tenant_id=ws1", "tenant_id=ws2", "status=APPROVED"),
     "/agents": ("", "tenant_id=ws2"),
     "/mcp-servers": ("", "tenant_id=ws2"),
+    "/mcp-servers/{server_id}/promotion-check": ("", "days=14"),
 }
 
 

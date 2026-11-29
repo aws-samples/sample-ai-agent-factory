@@ -15,12 +15,14 @@ that is bound to no scope refuses to serve any of them (``ScopeRequired``).
 
 What is cached is always the fleet, whoever asked first: nothing that fills
 the cache (``_load_inventory``, ``_assess``, ``_cell_states``, ``_detections``,
-``_load_attestations``, ``_load_fleet_health``) may look at the scope.
+``_load_attestations``, ``_load_fleet_health``, ``_posture``, ``_tenant_guard``,
+``_observation``) may look at the scope.
 """
 
 from __future__ import annotations
 
 import copy
+import dataclasses
 import datetime as dt
 import logging
 import time
@@ -31,11 +33,25 @@ from typing import Any
 
 from botocore.exceptions import ClientError
 
-from portal_api import arns, authorities, containment_policy, containment_timing, read_scope, reviews, risk, sweeps
+from portal_api import (
+    arns,
+    authorities,
+    containment_policy,
+    containment_timing,
+    data_reach,
+    golden_paths,
+    posture,
+    read_scope,
+    reviews,
+    risk,
+    sweeps,
+    tenant_guard,
+)
 from portal_api import evidence as evidence_builder
 from portal_api import registrations as registration_helpers
-from portal_api.aws import agentcore, cloudwatch, guardrails, logs, omni, pipelines, registry
+from portal_api.aws import agentcore, cloudwatch, datastores, guardrails, logs, omni, organizations, pipelines, registry
 from portal_api.aws import audit as audit_reader
+from portal_api.aws import posture as posture_reader
 from portal_api.aws.cache import TTLCache
 from portal_api.aws.parallel import pmap
 from portal_api.aws.session import SESSION_READER, AwsClients, error_code
@@ -49,14 +65,17 @@ from portal_api.mappers import health as health_mapper
 from portal_api.mappers import mcp as mcp_mapper
 from portal_api.mappers import observability as observability_mapper
 from portal_api.mappers import omni as omni_mapper
+from portal_api.mappers import promotion as promotion_mapper
 from portal_api.mappers import registry as registry_mapper
 from portal_api.mappers import release as release_mapper
+from portal_api.mappers import tool_access as tool_access_mapper
 from portal_api.mappers.agents import AgentEntry, Runtime
 from portal_api.mappers.common import arn_parts, arn_resource_id, now_iso, now_precise, parse_instant
 from portal_api.mappers.mcp import GatewayEntry
 from portal_api.models.evidence import AgentEvidence
 from portal_api.models.portal import (
     AgentAttention,
+    AgentToolAccess,
     AuditEvent,
     CatalogModel,
     CatalogTool,
@@ -64,12 +83,37 @@ from portal_api.models.portal import (
     ContainmentView,
     FleetHealth,
     FleetSummary,
+    GoldenPathCatalog,
+    GoldenPathDeclared,
+    MyAgent,
+    MyAgentPipeline,
+    MyAgents,
+    MyAgentsMatch,
     ObservedService,
     ObservedServices,
     OmniDomain,
+    PromotionCheck,
     Registration,
     RegistrationDetail,
     RegistrationHistory,
+)
+from portal_api.models.posture import (
+    AgentDataAccess,
+    AgentPosture,
+    DataFindingModel,
+    DataStore,
+    DeclaredData,
+    FleetPosture,
+    FleetPostureAccount,
+    ObservedData,
+    ObservedGuardrail,
+    ObservedMemory,
+    PostureItem,
+    PostureRuntime,
+    PostureSource,
+    SensitiveInformation,
+    SharedAccount,
+    TenantTagGuard,
 )
 from portal_api.models.wire import (
     AgentMcpGrant,
@@ -116,6 +160,33 @@ DECISION_RELOAD_SECONDS = 15.0
 # was decided since the inventory was assessed, in one request. The newest event alone would not
 # say: a refusal, an intent or a background sweep can have followed the decision.
 DECISION_CHECK_EVENTS = 20
+# "My agents" lists at most this many agents, and reads the pipelines of their cells on this many
+# threads. A pipeline is two requests: its newest executions, and the actions of the newest one.
+MAX_MY_AGENTS = 50
+MY_AGENTS_PIPELINE_WORKERS = 4
+MY_AGENTS_NOTE = (
+    "This list is a filter over the agents you are shown, not an access rule. It holds the agents whose "
+    "owner group is one of your groups, and the agents of the tenants your groups hold by name."
+)
+# How long what the security services of an account hold is kept, once it was read whole. A
+# finding that was archived in its service can therefore stay listed, and keep its risk reason,
+# for this long and the lifetime of the inventory after it.
+POSTURE_TTL_SECONDS = 300
+# How long what was read for the data-access view of one role is kept.
+DATA_ACCESS_TTL_SECONDS = 900
+# How long the state of the tenant-tag guard of an account is kept, and for how long an answer
+# that it could not be checked is.
+GUARD_TTL_SECONDS = 900
+GUARD_RETRY_SECONDS = 60
+READER_UNREACHABLE = "The reader of this agent's account could not be used{code}, so {what} was not read."
+RUNTIME_NOT_READ = "The agent's Runtime was not found by the reader of its account, so {what} was not read."
+POSTURE_UNREADABLE = "The security services of this agent's account could not be read ({code})."
+DATA_ACCESS_NOT_GRANTED = "The agent's cell has not granted the data-access reads."
+ROLE_NOT_KNOWN = "The role this agent's Runtime runs as is not known, so its policies were not read."
+ROLE_ELSEWHERE = "The role this agent's Runtime runs as is in another account, where its policies were not read."
+POLICIES_UNREADABLE = "The policies of the role this agent's Runtime runs as could not be read ({code})."
+# Said with the adoption counts of the golden-path catalog when a source of the inventory was not read.
+ADOPTION_INCOMPLETE = "Agents known only from a source that was not read are missing from the adoption counts."
 
 
 def _day_bounds(start: dt.datetime, end: dt.datetime) -> tuple[dt.datetime, dt.datetime]:
@@ -192,6 +263,9 @@ class Inventory:
     # In an inventory filtered for a scope: the ids of the registered agents of a tenant the scope
     # holds that are not listed only because the account their Runtime runs in could not be read.
     withheld: tuple[str, ...] = ()
+    # What the security services of each cell account hold, by the cell's scope. A snapshot is of
+    # an account and Region: it is looked up for one agent at a time and never returned whole.
+    posture: dict[tuple[Any, ...], posture.Snapshot] = field(default_factory=dict)
 
     def gateway_index(self) -> dict[str, GatewayEntry]:
         """The gateways by id. A gateway that a reader read is never replaced by one that was only detected."""
@@ -352,7 +426,7 @@ class PortalService:
 
         def discover(
             cells: list[Cell],
-        ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], dict[str, str | None] | None]:
+        ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], dict[str, str | None] | None, posture.Snapshot]:
             client = self.clients.cell(cells[0], "bedrock-agentcore-control")
             runtime_bundles, gateway_bundles = agentcore.list_runtimes(client), agentcore.list_gateways(client)
             # One metric request per cell account for all of its Runtimes, never one per agent.
@@ -365,7 +439,10 @@ class PortalService:
                 )
             except Exception as exc:  # noqa: BLE001 - activity is then unknown, not an error
                 logger.warning("Runtime activity could not be read: %s", error_code(exc))
-            return runtime_bundles, gateway_bundles, activity
+            # What the account's security services hold about these Runtimes. Only in a cell that
+            # granted the reads, kept longer than the inventory, and never a reason to fail it.
+            snapshot = self._posture(cells, [agent_mapper.runtime_from_bundle(b, cells[0]) for b in runtime_bundles])
+            return runtime_bundles, gateway_bundles, activity, snapshot
 
         inventory = Inventory(assessed_at=assessed_at)
         runtimes: dict[str, Runtime] = {}
@@ -376,8 +453,11 @@ class PortalService:
                 code = error_code(result)
                 logger.warning("Cell account %s in %s could not be read: %s", scope[0], scope[1], code)
                 inventory.unreachable[scope] = code
+                inventory.posture[scope] = (
+                    posture.unreadable(code) if any(c.posture for c in cells) else posture.NOT_GRANTED_SNAPSHOT
+                )
                 continue
-            runtime_bundles, gateway_bundles, activity = result
+            runtime_bundles, gateway_bundles, activity, inventory.posture[scope] = result
             for bundle in runtime_bundles:
                 matched = _cell_for_tags(cells, bundle.get("tags") or {})
                 runtime = agent_mapper.runtime_from_bundle(bundle, matched or cells[0])
@@ -463,6 +543,43 @@ class PortalService:
         self._assess(inventory)
         return inventory
 
+    def _posture(self, cells: list[Cell], runtimes: list[Runtime]) -> posture.Snapshot:
+        """What the security services of one account and Region hold about the Runtimes there. Never raises.
+
+        ``cells`` are the cells of one scope: they share the account, the
+        Region and the reader role, and the grant is on that role. So the
+        reads are made when one of the cells declares them, and nothing at
+        all is asked of an account none of whose cells does.
+
+        The snapshot is kept for ``POSTURE_TTL_SECONDS``, under a key that
+        names the Runtimes it was read for: a Runtime that appears, or one
+        whose role or image changes, is read for at once and never judged by
+        a snapshot that did not ask about it. A snapshot in which a source
+        could not be read is kept only as long as the inventory. This is
+        not among the keys a decision makes a request load again
+        (``_inventory_afresh``): a decision in the portal changes nothing a
+        security service holds.
+        """
+        if not any(cell.posture for cell in cells):
+            return posture.NOT_GRANTED_SNAPSHOT
+        cell = cells[0]
+        asked = tuple(sorted((r.arn, r.role_arn or "", r.container_uri or "") for r in runtimes))
+
+        def load() -> posture.Snapshot:
+            return posture_reader.read(
+                lambda service: self.clients.cell(cell, service), cell.account_id, runtimes, _now()
+            )
+
+        def lifetime(snapshot: posture.Snapshot) -> float:
+            return POSTURE_TTL_SECONDS if posture.fully_read(snapshot) else self.settings.cache_ttl_seconds
+
+        ttl = POSTURE_TTL_SECONDS if self.settings.cache_ttl_seconds > 0 else 0
+        try:
+            return self.cache.get_or_load(("posture", cell.scope, asked), ttl, load, ttl_for=lifetime)
+        except Exception as exc:  # noqa: BLE001 - every source is then not readable, and no rule applies
+            logger.warning("The posture sources of a cell account could not be read: %s", error_code(exc))
+            return posture.unreadable(error_code(exc))
+
     def _load_attestations(self, inventory: Inventory) -> None:
         """The latest review attestation of every record, without a query per agent.
 
@@ -499,6 +616,7 @@ class PortalService:
         today = dt.datetime.now(dt.UTC).date()
         aliases = {c.account_id: c.account_alias for c in self.settings.cells if c.account_alias}
         roster = self.settings.owner_groups
+        catalog = self._golden_path_catalog()
         for entry in (*inventory.agents, *inventory.as_claimed.values()):
             agent, runtime, governance = entry.agent, entry.runtime, entry.agent.governance
             registered = agent.registration == "registered"
@@ -536,6 +654,16 @@ class PortalService:
                     flags.inactive = runtime.last_invoked_on is None
                     agent.last_invoked_on = runtime.last_invoked_on
 
+            # What the security services of the Runtime's account hold about this agent. Only for
+            # a Runtime a cell reader read: for any other there is nothing to read, and no fact.
+            agent.posture_sources = None
+            posture_facts = posture.PostureFacts()
+            if runtime is not None and runtime.cell is not None:
+                snapshot = inventory.posture.get(runtime.cell.scope, posture.NOT_GRANTED_SNAPSHOT)
+                agent_views = posture.views(snapshot, runtime)
+                agent.posture_sources = posture.states(agent_views)
+                posture_facts = posture.facts(agent_views)
+
             modes = [gateways[link.gateway_id].enforcement_mode for link in entry.links if link.gateway_id in gateways]
             verdict = (governance.evaluation or {}).get("verdict") if governance else None
             facts = risk.RiskFacts(
@@ -556,6 +684,12 @@ class PortalService:
                 # A registered agent with no recorded verdict has not been evaluated.
                 evaluation_verdict=verdict or ("not_run" if registered else None),
                 cell_health_state=cell_states.get(entry.cell.key) if entry.cell else None,
+                threat_finding_severity=posture_facts.threat_finding_severity,
+                control_failure_severity=posture_facts.control_failure_severity,
+                image_vulnerability_severity=posture_facts.image_vulnerability_severity,
+                role_external_access=posture_facts.role_external_access,
+                # Read by the portal itself with the reader's own permissions, in every cell.
+                resource_policy_public=runtime.resource_policy_public if runtime else None,
             )
             assessed = risk.assess(facts)
             agent.risk = AgentRisk(
@@ -568,6 +702,27 @@ class PortalService:
             agent.obligations_closed = risk.closed(facts)
             if agent.obligations_closed:
                 flags.unmanaged = flags.ownerless = flags.review_overdue = flags.inactive = None
+            # What the registration declares, against the catalog of this deployment. It does not
+            # apply to an agent whose obligations are closed, and it is not known without a catalog.
+            agent.golden_path_support = (
+                None
+                if catalog is None or agent.obligations_closed
+                else golden_paths.classify(governance.golden_path if governance else None, catalog, today)
+            )
+
+    @staticmethod
+    def _golden_path_catalog() -> golden_paths.Catalog | None:
+        """The golden-path catalog of this package, or ``None`` when there is none to read.
+
+        A catalog that is missing or breaks its contract never fails the
+        inventory: the agents then carry no support class, and
+        ``/catalog/golden-paths`` answers 500 with the reason.
+        """
+        try:
+            return golden_paths.load_catalog()
+        except ConfigError as exc:
+            logger.warning("The golden-path catalog could not be read: %s", exc)
+            return None
 
     def _gateway_reader_status(self, arn: str, inventory: Inventory) -> str:
         """Why no reader read a detected gateway: no reader there, a reader that failed, or one that did not list it."""
@@ -731,6 +886,333 @@ class PortalService:
     def agent_mcp_grants(self, agent_id: str) -> list[AgentMcpGrant]:
         return graph_mapper.agent_mcp_grants(self.agent(agent_id), self.inventory().gateway_index())
 
+    def agent_tool_access(self, agent_id: str) -> AgentToolAccess:
+        """What the policy engine of each Tool Gateway the agent is linked to decides for it, tool by tool.
+
+        One layer of what decides a call, and the answer names the others
+        (``tool_access.NOT_EVALUATED``). It is worked out from what the cell
+        reader reads anyway: the gateway's tools and policy mode, the
+        policies of its policy engine, and the role the agent's Runtime runs
+        as. A policy that is not one of the permits the blueprint compiles
+        makes the tools of its gateway ``unknown``: nothing is guessed
+        (``portal_api/mappers/tool_access.py``).
+
+        The gateways are those of the caller's own inventory. The policies
+        of a gateway of a tenant the caller does not hold (a reference) are
+        never read: its tools carry what its policy mode alone says. A
+        gateway whose policies cannot be read never fails the answer.
+        """
+        inventory = self.inventory()
+        entry = self._entry_of(inventory, agent_id)
+        if entry is None:
+            raise self._agent_not_found(inventory, agent_id)
+        index = inventory.gateway_index()
+        role_arn = entry.runtime.role_arn if entry.runtime is not None else None
+        gateways = []
+        for link in entry.links:
+            gateway = index.get(link.gateway_id)
+            engine = None
+            if gateway is not None and gateway.read and not gateway.reference and gateway.has_policy:
+                try:
+                    engine = tool_access_mapper.read_engine(self._policies(gateway))
+                except Exception as exc:  # noqa: BLE001 - said on the gateway's tools instead
+                    logger.warning("Tool access: a gateway's policies could not be read: %s", error_code(exc))
+                    engine = tool_access_mapper.unread_engine(
+                        f"The policies of this gateway could not be read ({error_code(exc)})."
+                    )
+            gateways.append(
+                tool_access_mapper.gateway_access(link, gateway, engine, role_arn, entry.record is not None)
+            )
+        return AgentToolAccess(
+            agent_id=entry.agent.id,
+            evaluated_at=now_iso(),
+            runtime_role_known=tool_access_mapper.assumed_role_principal(role_arn) is not None,
+            gateways=gateways,
+            not_evaluated=list(tool_access_mapper.NOT_EVALUATED),
+        )
+
+    # --- security posture and data access -------------------------------------
+
+    def _not_read(self, inventory: Inventory, entry: AgentEntry, what: str) -> str | None:
+        """Why nothing can be read in the cell about this agent, as a sentence, or ``None`` when a reader read it."""
+        if not entry.runtime_arn:
+            return NO_RUNTIME
+        if entry.access_cell is None:
+            return agent_mapper.NO_READER.format(what=what)
+        if entry.runtime is not None and entry.runtime.cell is not None:
+            return None
+        if entry.agent.reader_status == "unreachable":
+            code = inventory.unreachable.get(entry.access_cell.scope)
+            return READER_UNREACHABLE.format(code=f" ({code})" if code else "", what=what)
+        return RUNTIME_NOT_READ.format(what=what)
+
+    def agent_posture(self, agent_id: str, caller_role: str = "") -> AgentPosture:
+        """What the security services of the agent's account hold about it, and whether each could be read.
+
+        The portal only reads: it enables no service and changes no finding.
+        A source that is off, that the agent's cell did not grant, or that
+        could not be read says so, and says nothing about the agent.
+
+        Every mapped role is sent the state of each source and its counts.
+        The findings themselves, the role the Runtime runs as and its
+        container image are sent only to the roles of
+        ``authorities.POSTURE_DETAIL_ROLES``. Two numbers count beyond the
+        agent itself: the other Runtimes on its role, and the account's
+        other findings. Both are counted as the caller reads: a Runtime
+        the caller does not read is not counted on the role, and a finding
+        about the role of such a Runtime is not among the account's others.
+
+        An agent with no Runtime, in an account with no reader, or in a cell
+        that did not grant the reads answers ``readable: false`` with the
+        reason, never an error.
+        """
+        self._require_scope()
+        inventory = self.inventory()
+        entry = self._entry_of(inventory, agent_id)
+        if entry is None:
+            raise self._agent_not_found(inventory, agent_id)
+        return self._agent_posture(inventory, entry, caller_role)
+
+    def _agent_posture(self, inventory: Inventory, entry: AgentEntry, caller_role: str) -> AgentPosture:
+        details = caller_role in authorities.POSTURE_DETAIL_ROLES
+        answer = AgentPosture(agent_id=entry.agent.id, assessed_at=inventory.assessed_at, details_shown=details)
+        why = self._not_read(inventory, entry, "its security posture")
+        runtime = entry.runtime
+        if why is not None or runtime is None or runtime.cell is None:
+            answer.detail = why
+            return answer
+        snapshot = inventory.posture.get(runtime.cell.scope, posture.NOT_GRANTED_SNAPSHOT)
+        results = self._rule_results(runtime) if snapshot.config.state == posture.ENABLED else None
+        agent_views = posture.views(snapshot, runtime, results)
+        shared = None
+        if runtime.role_arn:
+            # Counted over the agents the caller reads: this is the caller's inventory.
+            shared = sum(
+                1
+                for other in inventory.agents
+                if other.runtime is not None
+                and other.runtime.arn != runtime.arn
+                and other.runtime.role_arn == runtime.role_arn
+            )
+        here = self._runtimes_in(inventory, runtime.account_id, runtime.region)
+        counted = self._unattributed(snapshot.guardduty, here, runtime.account_id)
+        answer.runtime = PostureRuntime(
+            role_arn=runtime.role_arn if details else None,
+            role_shared_with=shared,
+            artifact=runtime.artifact_kind,
+            container_image=runtime.container_uri if details and runtime.artifact_kind == "container" else None,
+            network_mode=runtime.network_mode,
+            resource_policy_public=runtime.resource_policy_public,
+            inbound_authorizer=runtime.authorizer_type,
+        )
+        answer.sources = [self._posture_source(agent_views[name], details, counted) for name in posture.SOURCES]
+        answer.assessed_at = snapshot.read_at or inventory.assessed_at
+        if not snapshot.granted:
+            answer.detail = posture.NOT_GRANTED_DETAIL
+        elif snapshot.uniform is not None:
+            answer.detail = POSTURE_UNREADABLE.format(code=snapshot.guardduty.detail or "not read")
+        else:
+            answer.readable = True
+        return answer
+
+    @staticmethod
+    def _runtimes_in(inventory: Inventory, account_id: str, region: str) -> list[Runtime]:
+        """The Runtimes a cell reader read in one account and Region, among the agents of this inventory."""
+        return [
+            entry.runtime
+            for entry in inventory.agents
+            if entry.runtime is not None
+            and entry.runtime.cell is not None
+            and (entry.runtime.account_id, entry.runtime.region) == (account_id, region)
+        ]
+
+    @staticmethod
+    def _unattributed(read: posture.SourceRead, runtimes: list[Runtime], account_id: str) -> tuple[int, int] | None:
+        """Of the account's GuardDuty findings: how many name a role of these Runtimes, and how many no agent's role.
+
+        ``runtimes`` are those the caller reads. A finding that names the
+        role of a Runtime the caller does not read is in neither number: it
+        is not the caller's, and it is not left to be counted among "the
+        account's other findings" either. So neither number changes with
+        what the caller may not read. ``None`` when the source was not read,
+        when the account's total is not known, or when more findings exist
+        than were read.
+        """
+        if read.state != posture.ENABLED or read.account_findings is None or read.incomplete != frozenset():
+            return None
+        names = {posture.role_name(runtime.role_arn, account_id) for runtime in runtimes}
+        mine = sum(len(read.of(name)) for name in names)
+        of_any_agent = sum(len(findings) for findings in read.findings.values())
+        return mine, max(read.account_findings - of_any_agent, 0)
+
+    @staticmethod
+    def _posture_source(view: posture.SourceView, details: bool, counted: tuple[int, int] | None) -> PostureSource:
+        """One source of one agent as the answer carries it, cut to what the caller is sent."""
+        others = None
+        if counted is not None and view.source == posture.GUARDDUTY and view.state == posture.ENABLED:
+            # The account's findings of the window that do not name this agent's role: those that
+            # name another agent the caller reads, and those that name no agent's role at all.
+            others = max(counted[0] - len(view.items), 0) + counted[1]
+        return PostureSource(
+            source=view.source,
+            state=view.state,
+            detail=view.detail,
+            features=view.features,
+            counts=view.counts,
+            truncated=view.truncated,
+            evaluated=view.evaluated,
+            account_findings_not_attributed=others,
+            items=[PostureItem(**dataclasses.asdict(finding), matched_on=view.matched_on) for finding in view.items]
+            if details
+            else [],
+        )
+
+    def _rule_results(self, runtime: Runtime) -> posture.RuleResults:
+        """The results of the AWS Config rules for one Runtime, read when its posture is asked for. Never raises."""
+        cell = runtime.cell
+        if cell is None:
+            return posture.RuleResults(error="NoReader")
+
+        def load() -> posture.RuleResults:
+            return posture_reader.rule_results(self.clients.cell(cell, "config"), runtime.runtime_id)
+
+        try:
+            return self._cached(("posture-rules", cell.scope, runtime.runtime_id), load)
+        except Exception as exc:  # noqa: BLE001 - said on the source, never an error answer
+            logger.warning("AWS Config rule results could not be read: %s", error_code(exc))
+            return posture.RuleResults(error=error_code(exc))
+
+    def agent_data_access(self, agent_id: str, caller_role: str = "") -> AgentDataAccess:
+        """What the agent's registration declares about data, beside what its Runtime's role can reach.
+
+        "Observed" is read from the identity policies of the role the
+        Runtime runs as: an upper bound taken from their Allow statements
+        (``portal_api/data_reach.py``). ``limits`` says what was not
+        evaluated, on every answer. The findings are worked out when this
+        is asked for, and are not part of the agent's risk level.
+
+        Every mapped role is sent what is declared, the findings, the
+        limits and how many stores of each kind the role can reach. The
+        names of the role and of the stores are sent only to the roles of
+        ``authorities.DATA_ACCESS_DETAIL_ROLES``.
+
+        An agent with no Runtime, in an account with no reader, in a cell
+        that did not grant the reads, or whose role's policies cannot be
+        read answers ``readable: false`` with the reason, never an error.
+        """
+        self._require_scope()
+        inventory = self.inventory()
+        entry = self._entry_of(inventory, agent_id)
+        if entry is None:
+            raise self._agent_not_found(inventory, agent_id)
+        return self._agent_data_access(inventory, entry, caller_role)
+
+    def _agent_data_access(self, inventory: Inventory, entry: AgentEntry, caller_role: str) -> AgentDataAccess:
+        details = caller_role in authorities.DATA_ACCESS_DETAIL_ROLES
+        governance = entry.agent.governance if entry.record is not None else None
+        declared = data_reach.Declared(
+            registered=entry.record is not None,
+            data_classification=governance.data_classification if governance else None,
+            memory_id=data_reach.memory_id_of(governance.memory_id) if governance else None,
+        )
+        answer = AgentDataAccess(
+            agent_id=entry.agent.id,
+            assessed_at=now_iso(),
+            details_shown=details,
+            declared=DeclaredData(**dataclasses.asdict(declared)),
+            limits=list(data_reach.ALWAYS_LIMITS),
+        )
+        answer.detail = self._not_read(inventory, entry, "what its role can reach")
+        runtime = entry.runtime
+        if answer.detail is not None or runtime is None or runtime.cell is None:
+            return answer
+        cell = runtime.cell
+        if not any(other.data_access for other in self.settings.cells if other.scope == cell.scope):
+            answer.detail = DATA_ACCESS_NOT_GRANTED
+            return answer
+        if not runtime.role_arn:
+            answer.detail = ROLE_NOT_KNOWN
+            return answer
+        name = posture.role_name(runtime.role_arn, cell.account_id)
+        if name is None:
+            answer.detail = ROLE_ELSEWHERE
+            return answer
+        try:
+            observation = self._observation(cell, runtime.role_arn, name, declared.memory_id)
+        except Exception as exc:  # noqa: BLE001 - said in the answer, never an error answer
+            logger.warning("The policies of a Runtime's role could not be read: %s", error_code(exc))
+            answer.detail = POLICIES_UNREADABLE.format(code=error_code(exc))
+            return answer
+        assessment = data_reach.assess(
+            declared,
+            observation,
+            code_bucket=runtime.code_bucket,
+            inference_gateway=runtime.inference_gateway,
+            max_policies=datastores.MAX_POLICIES,
+        )
+        guardrail = assessment.guardrail
+        answer.readable = True
+        answer.observed = ObservedData(
+            basis=data_reach.BASIS,
+            role_arn=runtime.role_arn if details else None,
+            policies_read=observation.policies_read,
+            policies_truncated=observation.policies_truncated or bool(observation.policies_unread),
+            unbounded=list(assessment.unbounded),
+            stores=[DataStore(**dataclasses.asdict(store)) for store in assessment.stores] if details else [],
+            counts=dict(assessment.counts),
+            memory=[
+                ObservedMemory(
+                    # The Memory the registration names can be read in the registration by whoever
+                    # reads the agent. Any other is a name the role's policies hold.
+                    **{
+                        **dataclasses.asdict(memory),
+                        "memory_id": memory.memory_id if details or memory.declared else None,
+                        "resource": memory.resource if details else None,
+                    }
+                )
+                for memory in assessment.memory
+            ],
+            guardrail=ObservedGuardrail(
+                state=guardrail.state,
+                count=guardrail.count,
+                detail=guardrail.detail,
+                sensitive_information=SensitiveInformation(**guardrail.sensitive_information)
+                if guardrail.sensitive_information is not None
+                else None,
+            ),
+        )
+        answer.findings = [DataFindingModel(**dataclasses.asdict(finding)) for finding in assessment.findings]
+        answer.limits = list(assessment.limits)
+        return answer
+
+    def _observation(
+        self, cell: Cell, role_arn: str, role_name: str, declared_memory_id: str | None
+    ) -> data_reach.Observation:
+        """What was read for one role, kept for ``DATA_ACCESS_TTL_SECONDS``. Raises when its policies cannot be listed.
+
+        Kept by role, whoever asked: the answer is then cut to what the
+        caller's role is sent. An observation in which something could not
+        be read is kept only as long as the inventory.
+        """
+
+        def load() -> data_reach.Observation:
+            return datastores.observe(
+                lambda service: self.clients.cell(cell, service),
+                account_id=cell.account_id,
+                region=cell.region,
+                partition=cell.partition,
+                role_name=role_name,
+                declared_memory_id=declared_memory_id,
+                tag_key=self.settings.data_classification_tag,
+            )
+
+        def lifetime(observation: data_reach.Observation) -> float:
+            return DATA_ACCESS_TTL_SECONDS if observation.complete else self.settings.cache_ttl_seconds
+
+        ttl = DATA_ACCESS_TTL_SECONDS if self.settings.cache_ttl_seconds > 0 else 0
+        key = ("data-access", cell.scope, role_arn, declared_memory_id)
+        return self.cache.get_or_load(key, ttl, load, ttl_for=lifetime)
+
     def containment_view(self, agent_id: str, caller_subject: str, caller_role: str = "") -> ContainmentView:
         """Whether the agent's Runtime is contained (read fresh through the cell reader), by whom, and the events.
 
@@ -778,6 +1260,12 @@ class PortalService:
                 )
             ),
         )
+        place = self._shared_place(entry.runtime_arn)
+        if place is not None:
+            # Several tenants share the Runtime's account: its own tag names its tenant. Whether
+            # the guard of that tag is attached is reported, and changes nothing about who may act.
+            view.shared_account = True
+            view.tenant_tag_guard = self._tenant_guard(place).state
         if not entry.runtime_arn:
             view.detail = NO_RUNTIME
         elif cell is None:
@@ -1088,6 +1576,48 @@ class PortalService:
             return []  # who can call a gateway that no reader read is not known
         return graph_mapper.mcp_grants(gateway_id, self.agents())
 
+    def promotion_check(self, gateway_id: str, days: int = promotion_mapper.DEFAULT_DAYS) -> PromotionCheck:
+        """What a Tool Gateway's policy engine decided while it only logged: the check before it enforces.
+
+        Read from the engine's decision metrics in the gateway's cell,
+        through the cell reader (``cloudwatch:ListMetrics`` and
+        ``GetMetricData``), for the ``days`` days that end with the running
+        hour. The metrics name no caller: the check states counts, and a
+        person decides (``portal_api/mappers/promotion.py``).
+
+        Nothing is read unless the engine only logs. Nothing is read either
+        for a gateway of a tenant the caller does not hold (a reference):
+        its decisions are those of every caller of the gateway. A read that
+        fails gives ``not_readable`` with the error code, never an error
+        answer, and is not kept.
+        """
+        if not promotion_mapper.MIN_DAYS <= days <= promotion_mapper.MAX_DAYS:
+            raise BadRequest(f"days must be {promotion_mapper.MIN_DAYS} to {promotion_mapper.MAX_DAYS}")
+        entry = self.gateway(gateway_id)
+        cell, engine = entry.cell, arn_parts(entry.policy_engine_arn)
+        if entry.enforcement_mode != promotion_mapper.LOG_ONLY or cell is None or not engine:
+            # A gateway whose engine only logs was read by a reader and names its engine.
+            return promotion_mapper.not_applicable(entry)
+        if entry.reference:
+            return promotion_mapper.not_shown(entry)  # before any read of its cell
+        start, end = promotion_mapper.window(_now(), days)
+        if (engine["account"], engine["region"]) != (cell.account_id, cell.region):
+            return promotion_mapper.not_readable(entry, start, end, days, [promotion_mapper.ENGINE_OUTSIDE_CELL])
+        engine_id = engine["resource_id"]
+
+        def load() -> cloudwatch.PolicyDecisions:
+            client = self.clients.cell(cell, "cloudwatch")
+            # The gateway as the metrics can name it: by its id, or by its ARN.
+            return cloudwatch.policy_decision_metrics(client, engine_id, (entry.server.id, entry.arn), start, end)
+
+        try:
+            decisions = self._cached(("policy-decisions", cell.scope, engine_id, entry.server.id, start, end), load)
+        except Exception as exc:  # noqa: BLE001 - the check then says that it has no result, and why
+            code = error_code(exc)
+            logger.warning("The decision metrics of a gateway could not be read: %s", code)
+            return promotion_mapper.not_readable(entry, start, end, days, promotion_mapper.refused(code))
+        return promotion_mapper.check(entry, start, end, days, decisions)
+
     # --- governance graph ----------------------------------------------------
 
     def graph(self) -> GovernanceGraph:
@@ -1190,6 +1720,127 @@ class PortalService:
             else:
                 results.append(result)
         return health_mapper.fleet(now_iso(), results)
+
+    # --- posture sources and shared accounts of the fleet ----------------------
+
+    def fleet_posture(self) -> FleetPosture:
+        """For each account and Region of the cells the caller reads: which security services could be read there.
+
+        A row is of an account and Region, and is listed for a caller who
+        holds a tenant whose cell runs there. Four states are of the
+        account. Amazon Inspector is read image by image, so its state is
+        what it is for the agents the caller reads there
+        (``posture.account_states``). Two counts of findings: those that
+        name the role of an agent the caller reads there, and those that
+        name no agent's role at all. A finding about the role of an agent
+        the caller does not read is in neither, so no number of a row
+        changes with what the caller may not read.
+        """
+        scope = self._require_scope()
+        inventory = self.inventory()
+        places: dict[tuple[str, str], list[Cell]] = {}
+        for cell in self.settings.cells:
+            places.setdefault((cell.account_id, cell.region), []).append(cell)
+        rows = []
+        for (account_id, region), cells in sorted(places.items()):
+            cells = [cell for cell in cells if scope.holds(cell.tenant_id)]
+            if not cells:
+                continue
+            snapshots = [inventory.posture[cell.scope] for cell in cells if cell.scope in inventory.posture]
+            snapshot = next((s for s in snapshots if s.granted), snapshots[0] if snapshots else None)
+            if snapshot is None:
+                snapshot = posture.NOT_GRANTED_SNAPSHOT
+            runtimes = self._runtimes_in(inventory, account_id, region)
+            read = snapshot.guardduty
+            counted = self._unattributed(read, runtimes, account_id)
+            attributed = others = None
+            if counted is not None:
+                attributed, others = counted
+            elif read.state == posture.ENABLED:
+                # What was read is still what was read; what the account holds besides is not known.
+                names = {posture.role_name(runtime.role_arn, account_id) for runtime in runtimes}
+                attributed = sum(len(read.of(name)) for name in names)
+            rows.append(
+                FleetPostureAccount(
+                    account_alias=next((cell.account_alias for cell in cells if cell.account_alias), None),
+                    account_id=account_id,
+                    region=region,
+                    granted=snapshot.granted,
+                    sources=posture.account_states(snapshot, runtimes),
+                    ai_protection=read.features.get(posture.AI_PROTECTION) if read.state == posture.ENABLED else None,
+                    findings_attributed=attributed,
+                    findings_not_attributed=others,
+                )
+            )
+        return FleetPosture(generated_at=now_iso(), accounts=rows, read_scope=scope.info())
+
+    def shared_accounts(self) -> list[SharedAccount]:
+        """The accounts that cells of several tenants share, and whether the tenant-tag guard was found on each.
+
+        An account is shared, for a caller, when cells of more than one
+        tenant the caller reads run there, and those are the tenants that
+        are listed. That another tenant runs in the same account is a fact
+        about that tenant: a caller who holds one tenant of an account is
+        not told that others are there, here or anywhere else. The state of
+        the guard is reported and changes no authority
+        (``portal_api/tenant_guard.py``). Nothing is asked of AWS
+        Organizations for a caller who is shown no account.
+        """
+        return [
+            SharedAccount(
+                account_id=place.account_id,
+                account_alias=place.account_alias,
+                region=place.region,
+                tenants=list(place.tenants),
+                tenant_tag_guard=TenantTagGuard(**dataclasses.asdict(self._tenant_guard(place))),
+            )
+            for place in self._shared_places()
+        ]
+
+    def _shared_places(self) -> list[tenant_guard.SharedPlace]:
+        """The accounts and Regions that several tenants share, as this view's scope reads them.
+
+        The cells of the tenants the scope holds, and of no other, say what
+        is shared: for a caller who reads the fleet that is every cell.
+        """
+        scope = self._require_scope()
+        return tenant_guard.shared_accounts(cell for cell in self.settings.cells if scope.holds(cell.tenant_id))
+
+    def _shared_place(self, arn: str | None) -> tenant_guard.SharedPlace | None:
+        """The shared account and Region a resource runs in, as this view's scope reads it. Else ``None``.
+
+        ``None`` when the cells of one tenant alone run there, among the
+        tenants the scope holds: see ``shared_accounts``.
+        """
+        parts = arn_parts(arn)
+        if not parts:
+            return None
+        where = (parts["account"], parts["region"])
+        return next((place for place in self._shared_places() if (place.account_id, place.region) == where), None)
+
+    def _tenant_guard(self, place: tenant_guard.SharedPlace) -> tenant_guard.Status:
+        """Whether the tenant-tag guard is on a shared account, kept for ``GUARD_TTL_SECONDS``. Never raises.
+
+        Read from AWS Organizations with the function's own role. The guard
+        is of the account, whatever the Region. An answer that it could not
+        be checked is kept for ``GUARD_RETRY_SECONDS`` only.
+        """
+
+        def load() -> tenant_guard.Status:
+            checked_at = now_iso()
+            try:
+                region = organizations.endpoint_region(place.partition, self.settings.registry_region)
+                client = self.clients.platform("organizations", region)
+            except Exception as exc:  # noqa: BLE001 - said as not checked
+                logger.warning("No AWS Organizations client could be made: %s", error_code(exc))
+                return tenant_guard.unknown(checked_at, organizations.NOT_READ.format(code=error_code(exc)))
+            return organizations.guard_status(client, place.account_id, checked_at)
+
+        def lifetime(status: tenant_guard.Status) -> float:
+            return GUARD_RETRY_SECONDS if status.state == tenant_guard.UNKNOWN else GUARD_TTL_SECONDS
+
+        ttl = GUARD_TTL_SECONDS if self.settings.cache_ttl_seconds > 0 else 0
+        return self.cache.get_or_load(("tenant-guard", place.account_id), ttl, load, ttl_for=lifetime)
 
     # --- registrations -------------------------------------------------------
 
@@ -1392,14 +2043,21 @@ class PortalService:
             )
             for agent in urgent[:20]
         ]
-        if inventory.unreachable:
-            summary.warnings.append(f"{len(inventory.unreachable)} cell account(s) could not be read.")
-        if inventory.withheld:
-            summary.warnings.append(AGENTS_WITHHELD.format(count=len(inventory.withheld)))
-        if inventory.discovery not in ("ok", "disabled"):
-            summary.warnings.append(f"The organization registry could not be read ({inventory.discovery}).")
+        summary.warnings.extend(self._coverage_warnings(inventory))
         summary.warnings.extend(self._review_warnings(inventory))
         return summary
+
+    @staticmethod
+    def _coverage_warnings(inventory: Inventory) -> list[str]:
+        """What to say when a source of the inventory was not read, so agents can be missing from it."""
+        warnings = []
+        if inventory.unreachable:
+            warnings.append(f"{len(inventory.unreachable)} cell account(s) could not be read.")
+        if inventory.withheld:
+            warnings.append(AGENTS_WITHHELD.format(count=len(inventory.withheld)))
+        if inventory.discovery not in ("ok", "disabled"):
+            warnings.append(f"The organization registry could not be read ({inventory.discovery}).")
+        return warnings
 
     @staticmethod
     def _review_warnings(inventory: Inventory) -> list[str]:
@@ -1507,6 +2165,7 @@ class PortalService:
         rows = []
         for entry in self.agents():
             agent, governance = entry.agent, entry.agent.governance
+            declared = golden_paths.declared(governance.golden_path if governance else None)
             cell = entry.cell or entry.access_cell
             if cell is not None and cell.account_alias:
                 alias = cell.account_alias
@@ -1536,6 +2195,9 @@ class PortalService:
                     "updated_at": agent.updated_at,
                     "review_by": agent.review_by,
                     "last_reviewed_at": agent.last_reviewed_at,
+                    "golden_path_name": declared[0] if declared else None,
+                    "golden_path_version": declared[1] if declared else None,
+                    "golden_path_support": agent.golden_path_support,
                 }
             )
         return rows
@@ -1547,7 +2209,8 @@ class PortalService:
 
         The agent, registration, reviews and risk come from the inventory as it
         was assessed. The audit events, the containment state, the gateways'
-        policies and the latest pipeline execution are read for the document.
+        policies, the latest pipeline execution, the security posture and
+        the data access are read for the document.
         Whatever cannot be read is left empty and named in ``limitations``.
         A Tool Gateway of a tenant the caller does not hold contributes its
         policy mode and a limitation, never its policies or their hashes.
@@ -1658,6 +2321,37 @@ class PortalService:
             if release is None and not runs.warnings:
                 limitations.append("The pipeline of this agent's cell has no execution to show.")
 
+        # The security posture and the data access of the agent, as their own reads answer them
+        # for this caller's role. A section that holds nothing says why, here and under limitations.
+        scope = self._require_scope()
+        try:
+            posture_answer = self._agent_posture(inventory, entry, principal.role)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Evidence: the security posture could not be read: %s", error_code(exc))
+            posture_answer = AgentPosture(
+                agent_id=entry.agent.id, detail=f"The security posture could not be read ({error_code(exc)})."
+            )
+        if not posture_answer.readable:
+            limitations.append(evidence_builder.POSTURE_NOT_READ.format(detail=posture_answer.detail))
+        limitations.extend(
+            evidence_builder.POSTURE_SOURCE_NOT_READ.format(
+                source=posture.SOURCE_NAMES.get(source.source, source.source), detail=source.detail
+            )
+            for source in posture_answer.sources
+            if posture_answer.readable and source.state == posture.NOT_READABLE
+        )
+        try:
+            data_answer = self._agent_data_access(inventory, entry, principal.role)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Evidence: the data access could not be read: %s", error_code(exc))
+            data_answer = AgentDataAccess(
+                agent_id=entry.agent.id,
+                detail=f"What this agent's role can reach could not be read ({error_code(exc)}).",
+                limits=list(data_reach.ALWAYS_LIMITS),
+            )
+        if not data_answer.readable:
+            limitations.append(evidence_builder.DATA_ACCESS_NOT_READ.format(detail=data_answer.detail))
+
         # The review date comes from the inventory, like the sections beside it. What is listed is
         # every attestation that was read for this record: the ones among its events above, where
         # the history of attestations is kept, and what the inventory holds (the latest).
@@ -1677,8 +2371,10 @@ class PortalService:
             containment_details=principal.role in (authorities.CONTAIN_ROLES | authorities.RELEASE_ROLES),
             gateways=gateways,
             release=release,
+            posture=posture_answer,
+            data_access=data_answer,
             limitations=limitations,
-            read_scope=self._require_scope().info(),
+            read_scope=scope.info(),
         )
 
     @staticmethod
@@ -1753,6 +2449,147 @@ class PortalService:
     def catalog_tools(self) -> list[CatalogTool]:
         tools = [registry_mapper.catalog_tool(r) for r in registry_mapper.tool_records(self.records())]
         return sorted(tools, key=lambda t: t.tool_id)
+
+    def catalog_golden_paths(self) -> GoldenPathCatalog:
+        """The golden-path catalog of this deployment, and how the agents the caller reads spread over it.
+
+        The catalog is the same for every caller: the file the package was
+        built with, each version with its support status today. The
+        adoption counts are those of the caller's scope, and leave out the
+        agents whose obligations are closed, as the flags of the fleet
+        summary do. They count what registrations declare: nothing here
+        is verified against an image that is deployed.
+
+        A catalog that is missing or breaks its contract raises
+        ``ConfigError`` (500 with the reason), before any cell is read.
+        """
+        scope = self._require_scope()
+        catalog = golden_paths.load_catalog()
+        inventory = self.inventory()
+        view = golden_paths.catalog_view(
+            catalog,
+            (
+                golden_paths.Declaration(
+                    agent_id=entry.agent.id,
+                    name=entry.agent.name,
+                    golden_path=entry.agent.governance.golden_path if entry.agent.governance else None,
+                )
+                for entry in inventory.agents
+                if not entry.agent.obligations_closed
+            ),
+            dt.datetime.now(dt.UTC).date(),
+        )
+        warnings = self._coverage_warnings(inventory)
+        if warnings:
+            warnings.append(ADOPTION_INCOMPLETE)
+        return GoldenPathCatalog(
+            generated_at=now_iso(),
+            paths=view["paths"],
+            adoption=view["adoption"],
+            basis=golden_paths.BASIS,
+            warnings=[*warnings, *view["warnings"]],
+            read_scope=scope.info(),
+        )
+
+    # --- my agents -----------------------------------------------------------
+
+    def my_agents(self, principal: Principal) -> MyAgents:
+        """The caller's own agents among those the caller reads, each with its pipeline's newest execution.
+
+        An agent is the caller's own when its owner group is one of the
+        caller's groups, or when it belongs to the tenants those groups
+        hold by name. Whose an agent is, is decided by the rule that
+        decides what a tenant reads (``read_scope.agent_tenants``): so a
+        caller who reads by tenant gets every agent it reads, and a caller
+        who reads the fleet gets the agents it would read by tenant. The
+        ``"*"`` of a platform group or an auditors' group names no tenant
+        and matches nothing, or the list would be the fleet.
+
+        It is a filter over ``inventory()`` and never an access rule:
+        nothing is listed that the caller does not read anyway. At most
+        ``MAX_MY_AGENTS`` agents are listed, by name.
+
+        The pipeline of a row is the Workload pipeline of the agent's cell,
+        which ``/agents/{id}/evals/runs`` reads too: here only its newest
+        execution, in two requests. A pipeline that cannot be read never
+        fails the list: the row says ``unreadable`` with the error code.
+        """
+        scope = self._require_scope()
+        inventory = self.inventory()
+        groups = tuple(dict.fromkeys(principal.groups))
+        held = authorities.tenants_of(groups, self.settings.group_tenant_map or {})
+        named = ReadScope(all_tenants=False, tenants=frozenset(held))
+        cells = self.settings.cells
+
+        def mine(entry: AgentEntry) -> bool:
+            if entry.owner_group and entry.owner_group in groups:
+                return True
+            # A fleet reader's inventory holds a Runtime that was detected in an account with no
+            # cell as one agent with its registration. Whose it is, is judged as for the tenant
+            # that registration claims: by the registration alone.
+            claimed = inventory.as_claimed.get(entry.agent.id, entry)
+            return named.holds_all(read_scope.agent_tenants(claimed, cells))
+
+        matched = [entry for entry in inventory.agents if mine(entry)]
+        shown = matched[:MAX_MY_AGENTS]
+        # One read for each pipeline among the rows, whatever the number of rows that share it.
+        names = list(dict.fromkeys(e.cell.pipeline_name for e in shown if e.cell is not None and e.cell.pipeline_name))
+        latest: dict[str, MyAgentPipeline] = {}
+        for name, found in zip(
+            names, pmap(self._latest_execution, names, max_workers=MY_AGENTS_PIPELINE_WORKERS), strict=True
+        ):
+            if isinstance(found, BaseException):
+                # Said on the rows of this pipeline, with the error code and nothing else.
+                logger.warning("The executions of a pipeline could not be read: %s", error_code(found))
+                found = MyAgentPipeline(state="unreadable", error_code=error_code(found), pipeline_name=name)
+            latest[name] = found
+
+        def pipeline(entry: AgentEntry) -> MyAgentPipeline:
+            if entry.cell is None:
+                return MyAgentPipeline(state="no_cell")
+            if not entry.cell.pipeline_name:
+                return MyAgentPipeline(state="no_pipeline_configured")
+            return latest[entry.cell.pipeline_name]
+
+        rows = []
+        for entry in shown:
+            agent, governance = entry.agent, entry.agent.governance
+            declared = golden_paths.declared(governance.golden_path if governance else None)
+            rows.append(
+                MyAgent(
+                    agent_id=agent.id,
+                    name=agent.name,
+                    tenant_id=agent.tenant_id,
+                    environment=agent.environment,
+                    lifecycle_state=agent.lifecycle_state,
+                    inventory_state=agent.inventory_state,
+                    risk_level=agent.risk.level,
+                    contained=agent.flags.contained,
+                    golden_path=GoldenPathDeclared(name=declared[0], version=declared[1]) if declared else None,
+                    golden_path_support=agent.golden_path_support,
+                    pipeline=pipeline(entry),
+                )
+            )
+        return MyAgents(
+            matched_by=MyAgentsMatch(groups=list(groups), tenants=sorted(held)),
+            agents=rows,
+            truncated=len(matched) > len(shown),
+            note=MY_AGENTS_NOTE,
+            read_scope=scope.info(),
+        )
+
+    def _latest_execution(self, pipeline_name: str) -> MyAgentPipeline:
+        """The newest execution of a Workload pipeline, as a row of "my agents" shows it. Cached by pipeline name.
+
+        The caller passes the pipeline of the cell of an agent it reads, and
+        no other name. A failure raises and is not kept.
+        """
+
+        def load() -> dict[str, Any] | None:
+            client = self.clients.platform("codepipeline", self.settings.registry_region)
+            return pipelines.latest_execution(client, pipeline_name)
+
+        return release_mapper.latest_execution(pipeline_name, self._cached(("pipeline-latest", pipeline_name), load))
 
 
 def _now() -> dt.datetime:

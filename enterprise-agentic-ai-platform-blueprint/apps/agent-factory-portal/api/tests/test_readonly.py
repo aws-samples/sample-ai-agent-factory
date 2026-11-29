@@ -16,7 +16,10 @@ ROOT = Path(__file__).resolve().parent.parent
 PACKAGE = ROOT / "portal_api"
 ACTIONS = PACKAGE / "actions"
 
-READ_FILES = sorted(p for p in PACKAGE.rglob("*.py") if ACTIONS not in p.parents)
+# The gateway authorizer is a function of its own, with a role of its own (IAM_ACTIONS.md, section 11).
+AUTHORIZER_FILE = PACKAGE / "identity" / "gateway_authorizer.py"
+AUTHORIZER_OPERATIONS = {"get_secret_value": {"secretsmanager:GetSecretValue"}}
+READ_FILES = sorted(p for p in PACKAGE.rglob("*.py") if ACTIONS not in p.parents and p != AUTHORIZER_FILE)
 SHARED_ACTION_FILES = [
     ACTIONS / "engine.py",
     ACTIONS / "audit_writer.py",
@@ -59,11 +62,51 @@ READ_OPERATIONS = {
     "describe_alarms": {"cloudwatch:DescribeAlarms"},
     "describe_alarm_history": {"cloudwatch:DescribeAlarmHistory"},
     "get_metric_data": {"cloudwatch:GetMetricData"},
+    # Which decision metrics a gateway's policy engine has published (the promotion check).
+    "list_metrics": {"cloudwatch:ListMetrics"},
     "start_query": {"logs:StartQuery"},
     "get_query_results": {"logs:GetQueryResults"},
     "query": {"dynamodb:Query"},
     "get_context_graph": {"cloudwatch:GetContextGraph"},
 }
+# The reads a cell grants on top of its reader role, and the reads of AWS Organizations. Each is a
+# module of its own and a section of its own in IAM_ACTIONS.md, and is made only where it applies.
+POSTURE_FILE = PACKAGE / "aws" / "posture.py"
+POSTURE_OPERATIONS = {
+    "list_detectors": {"guardduty:ListDetectors"},
+    "get_detector": {"guardduty:GetDetector"},
+    "list_findings": {"guardduty:ListFindings", "inspector2:ListFindings"},
+    "get_findings": {"guardduty:GetFindings", "securityhub:GetFindings"},
+    "get_findings_statistics": {"guardduty:GetFindingsStatistics"},
+    "list_coverage": {"inspector2:ListCoverage"},
+    "list_analyzers": {"access-analyzer:ListAnalyzers"},
+    # The SDK operation ListFindingsV2 is authorized as access-analyzer:ListFindings (API reference).
+    "list_findings_v2": {"access-analyzer:ListFindings"},
+    "describe_configuration_recorder_status": {"config:DescribeConfigurationRecorderStatus"},
+    "get_compliance_details_by_resource": {"config:GetComplianceDetailsByResource"},
+}
+DATA_ACCESS_FILE = PACKAGE / "aws" / "datastores.py"
+DATA_ACCESS_OPERATIONS = {
+    "list_role_policies": {"iam:ListRolePolicies"},
+    "get_role_policy": {"iam:GetRolePolicy"},
+    "list_attached_role_policies": {"iam:ListAttachedRolePolicies"},
+    "get_policy": {"iam:GetPolicy"},
+    "get_policy_version": {"iam:GetPolicyVersion"},
+    "get_memory": {"bedrock-agentcore:GetMemory"},
+    "list_tags_for_resource": {"bedrock-agentcore:ListTagsForResource", "bedrock:ListTagsForResource"},
+    "get_guardrail": {"bedrock:GetGuardrail"},
+    "get_bucket_tagging": {"s3:GetBucketTagging"},
+}
+ORGANIZATIONS_FILE = PACKAGE / "aws" / "organizations.py"
+ORGANIZATIONS_OPERATIONS = {
+    "list_parents": {"organizations:ListParents"},
+    "list_policies_for_target": {"organizations:ListPoliciesForTarget"},
+    "describe_policy": {"organizations:DescribePolicy"},
+}
+OPT_IN_FILES = (POSTURE_FILE, DATA_ACCESS_FILE, ORGANIZATIONS_FILE)
+OPT_IN_OPERATIONS = (POSTURE_OPERATIONS, DATA_ACCESS_OPERATIONS, ORGANIZATIONS_OPERATIONS)
+# What the read API calls without any opt-in: every file of it but those three.
+BASE_READ_FILES = [path for path in READ_FILES if path not in OPT_IN_FILES]
 REGISTRAR_OPERATIONS = {
     "list_registry_records": {"agent-registry:ListRegistryRecords"},
     "get_registry_record": {"agent-registry:GetRegistryRecord"},
@@ -121,8 +164,8 @@ MUTATING = re.compile(
 )
 # start_query starts a read-only Logs Insights query.
 READ_ONLY_EXCEPTIONS = {"start_query"}
-CALL = re.compile(r"\bclient\.([a-z_]+)\(")
-PAGINATED = re.compile(r"""(?:paginate\(\s*[a-z_.()"\s]*?,|get_paginator\()\s*"([a-z_]+)\"""")
+CALL = re.compile(r"\bclient\.([a-z0-9_]+)\(")
+PAGINATED = re.compile(r"""(?:paginate\(\s*[a-z_.()"\s]*?,|get_paginator\()\s*"([a-z0-9_]+)\"""")
 OTHER_CALL = re.compile(r"\.(assume_role)\(")
 
 
@@ -139,10 +182,10 @@ def operations(files: list[Path]) -> set[str]:
 def documented(section: str) -> set[str]:
     """IAM actions in the table rows of one numbered section of IAM_ACTIONS.md."""
     text = (ROOT / "IAM_ACTIONS.md").read_text()
-    body = re.split(r"^## \d+\. ", text, flags=re.M)
+    body = re.split(r"^## \d+[a-z]?\. ", text, flags=re.M)
     match = next(part for part in body if part.startswith(section))
     rows = [line for line in match.splitlines() if line.startswith("| `")]
-    return {action for row in rows for action in re.findall(r"`([a-z-]+:[A-Za-z]+)`", row.split("|")[1])}
+    return {action for row in rows for action in re.findall(r"`([a-z0-9-]+:[A-Za-z0-9]+)`", row.split("|")[1])}
 
 
 def actions_of(mapping: dict[str, set[str]]) -> set[str]:
@@ -150,12 +193,81 @@ def actions_of(mapping: dict[str, set[str]]) -> set[str]:
 
 
 def test_read_api_calls_only_its_allow_listed_operations():
-    assert operations(READ_FILES) == set(READ_OPERATIONS)
+    assert operations(BASE_READ_FILES) == set(READ_OPERATIONS)
+    # Twin: with the three modules a cell or a shared account opts in to, it calls theirs too, and no other.
+    everything = set(READ_OPERATIONS).union(*OPT_IN_OPERATIONS)
+    assert operations(READ_FILES) == everything and everything > set(READ_OPERATIONS)
 
 
 def test_read_api_calls_no_mutating_operation():
     mutating = {op for op in operations(READ_FILES) if MUTATING.match(op)} - READ_ONLY_EXCEPTIONS
     assert mutating == set()
+    # Twin: the pattern is not blind to an operation whose name ends with a digit or names a batch.
+    assert CALL.findall("client.list_findings_v2(") == ["list_findings_v2"]
+    assert MUTATING.match("batch_update_findings") and MUTATING.match("archive_findings") is None
+    assert not {op for op in operations(READ_FILES) if op.startswith(("archive_", "unarchive_", "accept_", "apply_"))}
+
+
+def test_each_opt_in_calls_exactly_the_operations_its_section_lists():
+    """The posture reads, the data-access reads and the Organizations reads: one module and one section each."""
+    for path, mapping, section in (
+        (POSTURE_FILE, POSTURE_OPERATIONS, "Posture reads"),
+        (DATA_ACCESS_FILE, DATA_ACCESS_OPERATIONS, "Data-access reads"),
+        (ORGANIZATIONS_FILE, ORGANIZATIONS_OPERATIONS, "Organizations reads"),
+    ):
+        assert operations([path]) == set(mapping), path.name
+        assert documented(section) == actions_of(mapping), section
+        for action in documented(section):
+            assert action.split(":")[1].startswith(("List", "Get", "Describe")), action
+    # The sizes of the two policies a cell attaches, and of the statement of the read role.
+    assert [len(actions_of(mapping)) for mapping in OPT_IN_OPERATIONS] == [12, 10, 3]
+    # No other module of the read API calls a security service, IAM, Amazon S3 or AWS Organizations:
+    # what is not opted in to is not called.
+    for mapping in OPT_IN_OPERATIONS:
+        elsewhere = set(mapping) - set(READ_OPERATIONS)
+        assert not operations(BASE_READ_FILES) & elsewhere
+    # And the pure rules beside them call nothing at all.
+    pure = [PACKAGE / name for name in ("posture.py", "data_reach.py", "tenant_guard.py", "risk.py")]
+    assert operations(pure) == set()
+    for path in pure:
+        text = path.read_text()
+        assert "boto" not in text and "client" not in text.replace("ClientError", ""), path.name
+
+
+def test_the_posture_and_data_access_reads_change_nothing_and_read_nothing_inside_a_store():
+    found = operations(list(OPT_IN_FILES))
+    assert not {op for op in found if MUTATING.match(op)}
+    # No finding is archived or suppressed, no service is enabled, nothing is tagged.
+    assert not found & {
+        "archive_findings",
+        "unarchive_findings",
+        "update_findings_feedback",
+        "batch_update_findings",
+        "create_detector",
+        "update_detector",
+        "enable_security_hub",
+        "enable",
+        "create_analyzer",
+        "start_configuration_recorder",
+        "put_bucket_tagging",
+        "tag_resource",
+    }
+    # Nothing inside a store is read: no object, no document, no memory event, no secret value.
+    assert not found & {
+        "get_object",
+        "list_objects_v2",
+        "retrieve",
+        "retrieve_and_generate",
+        "list_events",
+        "get_event",
+        "retrieve_memory_records",
+        "get_secret_value",
+        "get_item",
+        "query",
+        "scan",
+    }
+    # And no policy simulator is asked: what is reported is read from the documents.
+    assert not {op for op in found if op.startswith("simulate_")}
 
 
 def test_registrar_calls_only_its_allow_listed_operations():
@@ -299,6 +411,11 @@ def test_iam_actions_document_matches_the_code_per_role():
     read_platform = documented("Read role")
     cell_reader = documented("Cell reader role")
     assert read_platform | cell_reader == actions_of(READ_OPERATIONS)
+    # Without an opt-in neither role holds an action of a security service, of IAM, of Amazon S3
+    # or of AWS Organizations.
+    services = {action.split(":")[0] for action in read_platform | cell_reader}
+    assert not services & {"guardduty", "securityhub", "inspector2", "access-analyzer", "config", "iam", "s3"}
+    assert "organizations" not in services
     in_cells_only = {a for a in read_platform if a.startswith(("bedrock-agentcore:", "cloudwatch:", "logs:"))}
     assert in_cells_only == {"cloudwatch:GetContextGraph"}  # the only CloudWatch read made in the platform account
     assert {a.split(":")[0] for a in cell_reader} == {"bedrock-agentcore", "cloudwatch", "logs"}
@@ -308,8 +425,29 @@ def test_iam_actions_document_matches_the_code_per_role():
     assert documented("Cell containment role") == actions_of(CONTAINMENT_CELL_OPERATIONS)
 
 
+def test_the_gateway_authorizer_reads_the_origin_secret_and_calls_nothing_else():
+    assert operations([AUTHORIZER_FILE]) == set(AUTHORIZER_OPERATIONS)
+    assert documented("Gateway authorizer role") == actions_of(AUTHORIZER_OPERATIONS)
+    # No other role's code reads a secret, and no other role is documented with a Secrets Manager action.
+    others = sorted(p for p in PACKAGE.rglob("*.py") if p != AUTHORIZER_FILE)
+    assert "get_secret_value" not in operations(others)
+    for section in (
+        "Read role",
+        "Cell reader role",
+        "Registrar role",
+        "Approver role",
+        "Containment function role",
+        "Cell containment role",
+    ):
+        assert not {a for a in documented(section) if a.startswith("secretsmanager:")}, section
+    # It assumes no role and reads nothing of a cell, a registry or the audit table.
+    source = AUTHORIZER_FILE.read_text()
+    assert "assume_role" not in source and "portal_api.aws" not in source and "portal_api.actions" not in source
+
+
 def test_read_role_document_has_no_mutating_action():
-    for action in documented("Read role") | documented("Cell reader role"):
+    sections = ("Read role", "Cell reader role", "Organizations reads", "Posture reads", "Data-access reads")
+    for action in set().union(*(documented(section) for section in sections)):
         name = action.split(":")[1]
         assert name.startswith(("List", "Get", "Describe", "Query", "AssumeRole")) or action == "logs:StartQuery", (
             action

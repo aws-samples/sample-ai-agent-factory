@@ -5,6 +5,13 @@ running sessions. Releasing it lifts the block. Both are governed actions with
 an audit trail, served by a function of their own.
 
 All paths are under `/api/v1`. Requests carry `Authorization: Bearer <token>`.
+Through the portal's distribution every request except `GET /health` also
+carries `X-Portal-Caller`, equal to the subject of that token (`sub` for
+Cognito, `oid` for Entra). It is checked by the gateway authorizer before a
+function runs, not by the function: missing, the gateway answers `401`
+`{"message":"Unauthorized"}`; different from the token's subject, `403`
+`{"message":"Forbidden"}`. Neither body has a `detail`
+(README, "The gateway authorizer").
 `{id}` is the agent's `id` as returned by `GET /agents`.
 
 ## Who may do what
@@ -38,6 +45,18 @@ All paths are under `/api/v1`. Requests carry `Authorization: Bearer <token>`.
   there. A Runtime whose tenant changed since it was contained, or was not
   known then, can be released by `platform` only. The contain event records
   the tenant.
+- **The guard of the tag is reported.** In a shared account the `tenant-id`
+  tag is an authority, and the blueprint guards it with a service control
+  policy (the tenant-tag guard, SCP-14 of the management stage). The view
+  says whether the agent's account is shared (`shared_account`) and whether
+  the guard was found on it (`tenant_tag_guard`: `verified`, `not_found` or
+  `unknown`), read from AWS Organizations with the read function's own role.
+  It is a report and nothing else: who may contain and who may release are
+  decided exactly as above whatever it says, and the containment function
+  does not read it. `unknown` means that the policies could not be read (the
+  portal's account is neither the management account nor a delegated
+  administrator, or the read failed); it is never shown as `not_found`.
+  See "Read endpoint" for what a caller is told.
 - **One history per Runtime.** The two-person rule and the history follow
   the Runtime, whatever id a request used (a registration's id, or the
   Runtime's own id). A person who contained an agent under one id cannot
@@ -639,6 +658,8 @@ interface ContainmentView {
   repeat_detail: string | null;          // that reason as a sentence to show as it is, or null
   events: AuditEvent[];               // the newest 200 events of the Runtime's history, newest first; the AuditEvent of ACTIONS_CONTRACT.md
   events_truncated: boolean;          // true: the history holds older events that are not listed
+  shared_account: boolean;            // cells of several tenants the caller reads run in the Runtime's account and Region, so its own tenant-id tag says whose it is. Always present, for every role
+  tenant_tag_guard: "verified" | "not_found" | "unknown" | null;   // with shared_account true: whether the tenant-tag guard was found on the account. Null when shared_account is false. Reported only
 }
 ```
 
@@ -749,6 +770,39 @@ since <time>" to those roles and no history table.
 The role that decides this is the one the caller's token gives. The read
 API verifies the token itself, as the containment function does, and takes
 nothing about the caller from the invocation event.
+
+**An agent in an account several tenants share.** `shared_account` is true
+when cells of more than one tenant run in the Runtime's account and Region,
+and `tenant_tag_guard` then says how the guard of the `tenant-id` tag stands
+there:
+
+| `tenant_tag_guard` | Meaning | What to show |
+| --- | --- | --- |
+| `verified` | Every statement of the guard was found in a service control policy on the account or on one of its parents | "The tenant tag of this account is guarded." |
+| `not_found` | The policies were read and at least one statement of the guard is not among them | "Several tenants share this account and the guard of the tenant tag was not found. Whoever can tag a Runtime here can change which tenant it belongs to." |
+| `unknown` | The policies could not be read | "Whether the tenant tag of this account is guarded could not be checked." Never the sentence for `not_found` |
+| `null` | `shared_account` is false | Nothing |
+
+- **Both fields are sent to every mapped role**, with the same values: they
+  name no person and no policy. The policy's name, where it is attached and
+  the reason for `not_found` or `unknown` are in `GET /fleet/shared-accounts`
+  (API README, "Accounts that several tenants share").
+- **Shared is said as the caller reads.** An account is shared, for a
+  caller, when cells of more than one tenant that the caller reads run
+  there. That another tenant runs in the same account is a fact about that
+  tenant, so a caller who holds one tenant of the account gets
+  `shared_account: false` and `tenant_tag_guard: null`, exactly as for an
+  account with one tenant. `platform`, `security`, `sre` and `finops` read
+  every tenant and so are always told.
+- **It changes no action.** `enabled`, `state` and what the action endpoints
+  decide do not depend on either field. Do not disable Contain or Release
+  on `not_found` or `unknown`: show the sentence beside them.
+- The state of the guard is kept in the read function for 15 minutes for
+  each account, and an `unknown` for one minute, so a guard that was just
+  attached can take that long to show.
+- The evidence document carries the same two fields in its `containment`
+  section, with the same values for the caller who made it
+  (ACTIONS_CONTRACT.md).
 
 Status codes: 200; 401; 403 (no mapped group); 404 (no such agent, or an
 agent of a tenant the caller does not read: the same `"Agent not found"`);
@@ -914,4 +968,5 @@ As the blueprint deploys the portal:
   sessions does not hold up the sweeps of every other.
 
 CORS: with `PORTAL_ALLOWED_ORIGINS` set, the containment function allows
-`POST` with the request headers `authorization` and `content-type`.
+`POST` with the request headers `authorization`, `content-type` and
+`x-portal-caller`.

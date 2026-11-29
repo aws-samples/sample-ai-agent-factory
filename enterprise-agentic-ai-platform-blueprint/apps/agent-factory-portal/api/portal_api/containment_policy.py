@@ -144,6 +144,52 @@ def other_statements(policy: str | None) -> int:
     return sum(1 for s in statements(parse(policy)) if not _marked(s))
 
 
+def _names_every_principal(principal: Any) -> bool:
+    """Whether a ``Principal`` element is ``"*"``, or names ``"*"`` as its AWS principal."""
+    if principal == "*":
+        return True
+    if not isinstance(principal, dict):
+        return False
+    aws = principal.get("AWS")
+    return aws == "*" or (isinstance(aws, list) and "*" in aws)
+
+
+def allows_any_principal(policy: str | None) -> bool | None:
+    """Whether a statement of the policy allows every principal without a condition. ``None``: it cannot be parsed.
+
+    Deliberately narrow, so that ``True`` is never a guess. It is true only
+    for a statement whose ``Effect`` is ``Allow``, whose ``Principal`` is
+    ``"*"`` or names ``"*"`` as its AWS principal (as a string, or in a
+    list), and which carries no ``Condition``. Every other statement counts
+    for nothing: an ``Allow`` to a named account, an ``Allow`` to every
+    principal under a condition (the condition is not evaluated, so nothing
+    is concluded from it), and every ``Deny``, the portal's own containment
+    statement among them. A Runtime with no resource policy has no such
+    statement: ``False``.
+
+    ``False`` therefore says no more than that no statement of this one shape
+    is in the policy. IAM Access Analyzer does not analyse the resource
+    policy of a Runtime, which is why the portal looks at it itself.
+
+    What ``True`` means depends on who authorizes the Runtime's callers, and
+    this function does not know: for a Runtime that authorizes with AWS IAM
+    the statement lets a principal of any account in. For one whose callers
+    sign in with a JWT, ``"*"`` is the principal the service requires, and
+    the token is checked before the policy. The risk rule looks at both
+    facts (``portal_api/risk.py``).
+    """
+    try:
+        document = parse(policy)
+    except PolicyError:
+        return None
+    for statement in statements(document):
+        if not isinstance(statement, dict) or statement.get("Effect") != "Allow" or statement.get("Condition"):
+            continue
+        if _names_every_principal(statement.get("Principal")):
+            return True
+    return False
+
+
 def containment_statement(runtime_arn: str, actions: tuple[str, ...] = ALL_INVOKE_ACTIONS) -> dict[str, Any]:
     """The deny statement.
 

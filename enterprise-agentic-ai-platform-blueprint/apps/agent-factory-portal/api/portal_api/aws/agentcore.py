@@ -64,6 +64,37 @@ def contained(client: Any, runtime_arn: str) -> bool | None:
     return None if state is None else state == containment_policy.CONTAINED
 
 
+def policy_facts(client: Any, runtime_arn: str) -> tuple[bool | None, bool | None]:
+    """What one read of the Runtime's resource policy says: whether it is contained, and whether it is open to all.
+
+    The first is ``contained`` as above. The second is
+    ``containment_policy.allows_any_principal``: a statement allows every
+    principal without a condition. Each is ``None`` when it cannot be said:
+    both when the policy cannot be read, and each on its own when the text
+    that was read cannot be parsed.
+    """
+    try:
+        policy = resource_policy(client, runtime_arn)
+    except Exception as exc:  # noqa: BLE001 - unknown is reported as unknown
+        logger.warning("Runtime resource policy could not be read: %s", error_code(exc))
+        return None, None
+    is_contained: bool | None = None
+    try:
+        is_contained = containment_policy.state(policy, runtime_arn) == containment_policy.CONTAINED
+    except containment_policy.PolicyError as exc:
+        logger.warning("Runtime resource policy could not be read: %s", error_code(exc))
+    return is_contained, containment_policy.allows_any_principal(policy)
+
+
+def _has_value(value: Any) -> bool:
+    return bool(str(value if value is not None else "").strip())
+
+
+def names_inference_gateway(env: dict[str, Any]) -> bool:
+    """Whether the Runtime's configuration names the platform inference gateway. No value leaves this function."""
+    return any(_has_value(env.get(name)) for name in INFERENCE_GATEWAY_ENV)
+
+
 def guardrail_covered(env: dict[str, Any]) -> bool:
     """Whether the Runtime's configuration names a guardrail or the platform inference gateway.
 
@@ -73,13 +104,28 @@ def guardrail_covered(env: dict[str, Any]) -> bool:
     names and whether they are empty are looked at; no value leaves this
     function or is logged.
     """
+    names_guardrail = any(GUARDRAIL_ENV_MARKER in key.upper() and _has_value(value) for key, value in env.items())
+    return names_guardrail or names_inference_gateway(env)
 
-    def has_value(value: Any) -> bool:
-        return bool(str(value if value is not None else "").strip())
 
-    names_guardrail = any(GUARDRAIL_ENV_MARKER in key.upper() and has_value(value) for key, value in env.items())
-    names_gateway = any(has_value(env.get(name)) for name in INFERENCE_GATEWAY_ENV)
-    return names_guardrail or names_gateway
+def artifact_facts(response: dict[str, Any]) -> dict[str, Any]:
+    """What a Runtime is deployed from and how it is connected, from its configuration. No environment value.
+
+    ``artifactKind`` is ``container`` or ``code``, and ``None`` when the
+    configuration names neither. ``containerUri`` is the image a container
+    Runtime runs, ``codeBucket`` the bucket that holds the code of a code
+    Runtime, ``networkMode`` the service's own word (``PUBLIC`` or ``VPC``).
+    """
+    artifact = response.get("agentRuntimeArtifact") or {}
+    container = (artifact.get("containerConfiguration") or {}).get("containerUri")
+    code = artifact.get("codeConfiguration")
+    bucket = (((code or {}).get("code") or {}).get("s3") or {}).get("bucket")
+    return {
+        "artifactKind": "container" if container else "code" if code else None,
+        "containerUri": container or None,
+        "codeBucket": bucket or None,
+        "networkMode": (response.get("networkConfiguration") or {}).get("networkMode"),
+    }
 
 
 def list_runtimes(client: Any) -> list[dict[str, Any]]:
@@ -98,10 +144,20 @@ def list_runtimes(client: Any) -> list[dict[str, Any]]:
                 "gatewayUrl": env.get(GATEWAY_URL_ENV),
                 "guardrailConfigured": guardrail_covered(env),
                 "authorizerType": "CUSTOM_JWT" if authorizer.get("customJWTAuthorizer") else "AWS_IAM",
+                # The IAM role the Runtime runs as: a field of its configuration, not an environment
+                # value. A policy of a Tool Gateway that authorizes with AWS IAM names its callers
+                # by role, so this is what such a policy is matched against. The security services
+                # of the account name a Runtime by this role too.
+                "roleArn": response.get("roleArn"),
+                # What it is deployed from and its network mode: fields of its configuration.
+                **artifact_facts(response),
+                # Whether it names the platform inference gateway, where the guardrail is applied.
+                "inferenceGateway": names_inference_gateway(env),
             }
         except Exception as exc:  # noqa: BLE001 - the summary alone is still useful
             logger.warning("Runtime detail could not be read: %s", error_code(exc))
-        detail["contained"] = contained(client, summary["agentRuntimeArn"])
+        # One read of the resource policy answers both questions.
+        detail["contained"], detail["resourcePolicyPublic"] = policy_facts(client, summary["agentRuntimeArn"])
         return {"summary": summary, "detail": detail, "tags": _tags(client, summary["agentRuntimeArn"])}
 
     return [r for r in pmap(fetch, summaries) if not isinstance(r, BaseException)]

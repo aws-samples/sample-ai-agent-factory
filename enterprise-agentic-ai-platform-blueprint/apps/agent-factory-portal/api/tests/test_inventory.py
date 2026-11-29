@@ -35,6 +35,7 @@ from tests.fakes import FakeDynamo
 
 OUTSIDE_ARN = f"arn:aws:bedrock-agentcore:{REGION}:888888888888:runtime/shadow_agent-QwErTy5678"
 DISCOVERY = "DISCOVERYREG0001"
+RUNTIME_ROLE_ARN = f"arn:aws:iam::{CELL_ACCOUNT}:role/AgenticAI-Runtime-ws1-travel"
 
 
 def summary(arn: str, record_id: str, record_type: str = "AGENT") -> dict[str, Any]:
@@ -143,6 +144,7 @@ def _runtime_client(
             "get_agent_runtime": {
                 "createdAt": T0,
                 "environmentVariables": env or {},
+                "roleArn": RUNTIME_ROLE_ARN,
                 **({"authorizerConfiguration": authorizer} if authorizer else {}),
             },
             "get_resource_policy": get_resource_policy,
@@ -164,9 +166,39 @@ def test_runtime_detail_reports_derived_facts_and_never_environment_values():
         "gatewayUrl": "https://gw",
         "guardrailConfigured": True,
         "authorizerType": "AWS_IAM",
+        # The role the Runtime runs as is a field of its configuration, not an environment value.
+        "roleArn": RUNTIME_ROLE_ARN,
+        # So is what it is deployed from and how it is connected. This fake names neither.
+        "artifactKind": None,
+        "containerUri": None,
+        "codeBucket": None,
+        "networkMode": None,
+        # Derived from a variable's name and whether it is empty, like guardrailConfigured.
+        "inferenceGateway": False,
         "contained": False,
+        # The same read of the resource policy: no statement allows every principal.
+        "resourcePolicyPublic": False,
     }
     assert "do-not-return" not in json.dumps(bundle, default=str) and "abc123" not in json.dumps(bundle, default=str)
+
+
+def test_the_role_a_runtime_runs_as_is_kept_and_is_unknown_when_its_configuration_was_not_read():
+    from portal_api.mappers import agents as agent_mapper
+
+    cell = load_settings(BASE_ENV).cells[0]
+    (bundle,) = agentcore.list_runtimes(_runtime_client())
+    assert agent_mapper.runtime_from_bundle(bundle, cell).role_arn == RUNTIME_ROLE_ARN
+    # Twin: GetAgentRuntime is refused. The Runtime is still listed, and its role is not known.
+    client = _runtime_client()
+    client.responses["get_agent_runtime"] = ClientError(
+        {"Error": {"Code": "AccessDeniedException", "Message": "x"}}, "GetAgentRuntime"
+    )
+    (unread,) = agentcore.list_runtimes(client)
+    assert "roleArn" not in unread["detail"]
+    assert agent_mapper.runtime_from_bundle(unread, cell).role_arn is None
+    # A Runtime that only the organization registry detected has no role either.
+    detection = discovery_mapper.Detection(RUNTIME_ARN, "runtime", "recDetect0001", None, None)
+    assert agent_mapper.runtime_from_detection(detection).role_arn is None
 
 
 def test_runtime_detail_guardrail_and_authorizer_variants():

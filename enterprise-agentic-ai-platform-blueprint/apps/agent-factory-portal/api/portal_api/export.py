@@ -40,6 +40,9 @@ COLUMNS: tuple[str, ...] = (
     # Added later, at the end, so that the positions of the columns above never move.
     "review_by",  # the effective review date
     "last_reviewed_at",
+    "golden_path_name",  # what the registration declares
+    "golden_path_version",
+    "golden_path_support",  # supported, deprecated, unsupported, not_in_catalog or not_declared
 )
 
 

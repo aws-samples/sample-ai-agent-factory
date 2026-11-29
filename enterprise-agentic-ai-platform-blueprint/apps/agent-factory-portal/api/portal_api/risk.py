@@ -15,6 +15,16 @@ Two principles hold for every rule:
 - A fact that is not known (``None``) never triggers a rule, so an unknown
   never raises or lowers the level.
 
+Nine rules look at what the security services of the Runtime's account hold
+about the agent, and at the Runtime's own resource policy
+(``portal_api/posture.py``). They follow the second principle strictly: a
+service that is off, that the cell did not grant, or that could not be read
+leaves its fact unknown and triggers nothing. There is deliberately no rule
+for a service that is off: that is true of the account, not of the agent.
+Each of these reasons is cleared in the service that raised it (archive the
+finding, resolve or suppress the control finding, rebuild the image, fix the
+trust policy or the resource policy), never in the portal.
+
 One guard stands before the table (``closed``): a retired registration with no
 Runtime known has nothing left that anyone could act on, so no rule applies
 to it. The guard is not granted while the portal is blind for a passing
@@ -58,6 +68,19 @@ class RiskFacts:
     authorizer_type: str | None = None  # AWS_IAM | CUSTOM_JWT | NONE
     evaluation_verdict: str | None = None  # passed | failed | not_run
     cell_health_state: str | None = None  # healthy | needs_attention | critical | no_data
+    # What the security services of the Runtime's account hold about this agent
+    # (``portal_api/posture.py``). Each severity is the highest among the agent's findings, or
+    # "none" when the service is on, was read and holds nothing about the agent. Each is None
+    # when the service is off, was not granted by the cell or could not be read: a service that
+    # says nothing about an agent is never a finding about it.
+    threat_finding_severity: str | None = None  # Amazon GuardDuty, unarchived, names the Runtime's role
+    control_failure_severity: str | None = None  # AWS Security Hub, a failed control on the Runtime
+    image_vulnerability_severity: str | None = None  # Amazon Inspector, active, the Runtime's container image
+    role_external_access: bool | None = None  # IAM Access Analyzer, an active external-access finding on the role
+    # A statement of the Runtime's resource policy allows every principal without a condition.
+    # Read by the portal itself; None when the policy could not be read. It is a reason only for
+    # a Runtime that authorizes its callers with AWS IAM (see the rule).
+    resource_policy_public: bool | None = None
 
 
 @dataclass(frozen=True)
@@ -94,6 +117,12 @@ RULES: tuple[Rule, ...] = (
         "critical",
         lambda f: f.authorizer_type == "NONE",
         "The Runtime accepts calls without authentication.",
+    ),
+    Rule(
+        "THREAT_FINDING_CRITICAL",
+        "critical",
+        lambda f: f.threat_finding_severity == "critical",
+        "Amazon GuardDuty has an unarchived critical finding about the Runtime's execution role.",
     ),
     Rule("UNREGISTERED", "high", lambda f: f.registered is False, "The agent has no registration."),
     Rule(
@@ -135,6 +164,42 @@ RULES: tuple[Rule, ...] = (
         "An alarm of the agent's cell is in ALARM.",
     ),
     Rule(
+        "THREAT_FINDING_HIGH",
+        "high",
+        lambda f: f.threat_finding_severity == "high",
+        "Amazon GuardDuty has an unarchived high finding about the Runtime's execution role.",
+    ),
+    Rule(
+        "RESOURCE_POLICY_PUBLIC",
+        "high",
+        # Only where the resource policy is what stands between a caller and the Runtime. A Runtime
+        # whose callers sign in with a JWT must name "*" as the principal of every statement, and
+        # the service checks the token before it evaluates the policy: such a statement opens
+        # nothing there. An authorizer that is not known triggers nothing, as any unknown.
+        lambda f: f.resource_policy_public is True and f.authorizer_type == "AWS_IAM",
+        "The Runtime authorizes its callers with AWS IAM, and its resource policy allows every principal "
+        "without a condition.",
+    ),
+    Rule(
+        "ROLE_EXTERNAL_ACCESS",
+        "high",
+        lambda f: f.role_external_access is True,
+        "IAM Access Analyzer reports that the Runtime's execution role can be assumed from outside its "
+        "account or organization.",
+    ),
+    Rule(
+        "CONTROL_FAILED_HIGH",
+        "high",
+        lambda f: f.control_failure_severity in ("critical", "high"),
+        "An AWS Security Hub control of high or critical severity fails for the Runtime.",
+    ),
+    Rule(
+        "IMAGE_VULNERABILITY_CRITICAL",
+        "high",
+        lambda f: f.image_vulnerability_severity == "critical",
+        "Amazon Inspector reports a critical vulnerability in the Runtime's container image.",
+    ),
+    Rule(
         "REGISTRATION_NOT_APPROVED",
         "medium",
         lambda f: f.registry_status in NOT_APPROVED_YET,
@@ -172,6 +237,24 @@ RULES: tuple[Rule, ...] = (
         "The agent's cell needs attention.",
     ),
     Rule(
+        "THREAT_FINDING_MEDIUM",
+        "medium",
+        lambda f: f.threat_finding_severity == "medium",
+        "Amazon GuardDuty has an unarchived medium finding about the Runtime's execution role.",
+    ),
+    Rule(
+        "CONTROL_FAILED_MEDIUM",
+        "medium",
+        lambda f: f.control_failure_severity == "medium",
+        "An AWS Security Hub control of medium severity fails for the Runtime.",
+    ),
+    Rule(
+        "IMAGE_VULNERABILITY_HIGH",
+        "medium",
+        lambda f: f.image_vulnerability_severity == "high",
+        "Amazon Inspector reports a high vulnerability in the Runtime's container image.",
+    ),
+    Rule(
         "SPONSOR_MISSING",
         "low",
         lambda f: f.sponsor_missing is True,
@@ -184,6 +267,23 @@ RULES: tuple[Rule, ...] = (
         "The Tool Gateway's policy engine only logs decisions.",
     ),
     Rule("INACTIVE", "low", lambda f: f.inactive is True, "The Runtime has not been invoked in the inactivity window."),
+)
+
+
+# The rules that rest on the posture reads and on the Runtime's own resource policy. Their detail
+# is on the agent's security posture view, and the evidence document lists them with it.
+POSTURE_RULES = frozenset(
+    {
+        "THREAT_FINDING_CRITICAL",
+        "THREAT_FINDING_HIGH",
+        "THREAT_FINDING_MEDIUM",
+        "RESOURCE_POLICY_PUBLIC",
+        "ROLE_EXTERNAL_ACCESS",
+        "CONTROL_FAILED_HIGH",
+        "CONTROL_FAILED_MEDIUM",
+        "IMAGE_VULNERABILITY_CRITICAL",
+        "IMAGE_VULNERABILITY_HIGH",
+    }
 )
 
 

@@ -226,7 +226,7 @@ def create_action_app(role: str) -> FastAPI:
             CORSMiddleware,
             allow_origins=origins,
             allow_methods=["POST", "PUT", "DELETE"] if role == "registrar" else ["POST"],  # approver, containment
-            allow_headers=["authorization", "content-type"],
+            allow_headers=["authorization", "content-type", tokens.CALLER_HEADER],
             max_age=600,
         )
 

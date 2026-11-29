@@ -461,3 +461,256 @@ class ContainmentView(BaseModel):
     # The newest events of the Runtime's containment history, newest first: at most 200.
     events: list[AuditEvent] = Field(default_factory=list)
     events_truncated: bool = False  # the history holds older events that are not listed
+    # True when the Runtime runs in an account and Region that cells of several tenants share. The
+    # Runtime's own tenant-id tag then says which tenant it belongs to, and with that who may
+    # contain and release it. An account is shared, for a caller, when cells of more than one
+    # tenant the caller reads run there: a caller who holds one of its tenants is not told that
+    # other tenants are there, and gets false.
+    shared_account: bool = False
+    # In a shared account: whether the tenant-tag guard was found on the account ("verified",
+    # "not_found" or "unknown", as /fleet/shared-accounts reports it). Null when the account is
+    # not shared. Reported only: it changes nothing about who may act.
+    tenant_tag_guard: str | None = None
+
+
+# --- Golden paths and "my agents" -------------------------------------------------
+
+
+class GoldenPathVersionInfo(BaseModel):
+    version: str
+    released: str  # YYYY-MM-DD
+    supported_until: str | None = None  # YYYY-MM-DD, the last day of support; null: no end of support is published
+    # "unsupported" once supported_until has passed; else "deprecated" when the catalog flags it; else "supported".
+    status: Literal["supported", "deprecated", "unsupported"]
+    latest: bool = False  # the version of this path that was released last
+    # Days until the end of support, 0 on its last day. Null when no end is published, or it has passed.
+    days_left: int | None = None
+    notes: str = ""
+    agents: int = 0  # agents the caller reads that declare this version
+
+
+class GoldenPathInfo(BaseModel):
+    name: str  # the value a registration puts in golden_path.name
+    title: str
+    framework: str
+    kind: str  # the --kind of "agenticai init"
+    best_fit: str
+    directory: str
+    versions: list[GoldenPathVersionInfo] = Field(default_factory=list)
+
+
+class GoldenPathDeclared(BaseModel):
+    """What a registration declares, as written. Either part can be empty in a record that names only one."""
+
+    name: str = ""
+    version: str = ""
+
+
+class GoldenPathUnlisted(BaseModel):
+    agent_id: str
+    name: str
+    declared: GoldenPathDeclared
+
+
+class GoldenPathAdoption(BaseModel):
+    """How the agents the caller reads spread over the support classes.
+
+    Agents whose obligations are closed (a retired registration with nothing
+    deployed) are not counted anywhere here.
+    """
+
+    agents_total: int = 0
+    # supported, deprecated, unsupported, not_in_catalog, not_declared: every class is present.
+    by_class: dict[str, int] = Field(default_factory=dict)
+    on_supported_version: int = 0  # supported + deprecated
+    share_of_all_pct: float | None = None  # of agents_total, one decimal; null when there is no agent
+    # Of the agents that declare a golden path (every class but not_declared); null when none does.
+    share_of_declared_pct: float | None = None
+    # The agents that declare a golden path or a version the catalog does not list: at most 50.
+    not_in_catalog: list[GoldenPathUnlisted] = Field(default_factory=list)
+
+
+class GoldenPathCatalog(BaseModel):
+    generated_at: str
+    paths: list[GoldenPathInfo] = Field(default_factory=list)
+    adoption: GoldenPathAdoption = Field(default_factory=GoldenPathAdoption)
+    # What a registration, or the pipeline that publishes the record, states. It is not verified
+    # against the image that is deployed.
+    basis: Literal["declared"] = "declared"
+    warnings: list[str] = Field(default_factory=list)
+    # The catalog is the same for everyone. The adoption counts are those of this scope.
+    read_scope: ReadScopeInfo = Field(default_factory=ReadScopeInfo)
+
+
+class MyAgentPipeline(BaseModel):
+    """The newest execution of the Workload pipeline of an agent's cell, or why there is none to show.
+
+    ``no_cell``: no configured cell has this agent's tenant, agent id and
+    environment. ``no_pipeline_configured``: its cell names no pipeline.
+    ``no_executions``: the pipeline has none. ``unreadable``: the list of
+    executions, or the actions of the newest one, could not be read, and
+    ``error_code`` holds the error code and nothing else.
+    """
+
+    state: Literal["ok", "no_cell", "no_pipeline_configured", "no_executions", "unreadable"]
+    error_code: str | None = None
+    pipeline_name: str | None = None  # absent for no_cell and no_pipeline_configured
+    execution_id: str | None = None
+    status: str | None = None  # the pipeline service's own word, for example Succeeded or InProgress
+    # The status of the EvaluationGate action in that execution. Null when the action did not run
+    # in it. An execution whose actions could not be read is "unreadable", never this.
+    evaluation_gate_status: str | None = None
+    started_at: str | None = None
+    source_revision: str | None = None
+    source_summary: str | None = None  # the beginning of the revision's summary: at most 200 characters
+
+
+class MyAgent(BaseModel):
+    agent_id: str
+    name: str
+    tenant_id: str | None = None
+    environment: str | None = None
+    lifecycle_state: str
+    inventory_state: str
+    risk_level: str
+    contained: bool | None = None  # null: not known
+    golden_path: GoldenPathDeclared | None = None  # null: no registration, or one that declares none
+    # As Agent.golden_path_support: null when it does not apply (obligations closed) or the
+    # catalog of this deployment could not be read.
+    golden_path_support: str | None = None
+    pipeline: MyAgentPipeline
+
+
+class MyAgentsMatch(BaseModel):
+    groups: list[str] = Field(default_factory=list)  # the caller's groups, as the token carries them
+    tenants: list[str] = Field(default_factory=list)  # the tenants those groups hold by name, sorted
+
+
+class MyAgents(BaseModel):
+    """The agents among those the caller reads that are the caller's own. A filter, not an access rule."""
+
+    matched_by: MyAgentsMatch
+    agents: list[MyAgent] = Field(default_factory=list)  # at most 50, by name
+    truncated: bool = False  # more agents match than are listed
+    note: str
+    read_scope: ReadScopeInfo = Field(default_factory=ReadScopeInfo)
+
+
+# --- Effective access per tool, and the pre-promotion check -----------------------
+
+
+class ToolAccessReason(BaseModel):
+    code: str  # stable, for tests and support
+    text: str  # a sentence to show; it names no account
+
+
+class ToolAccess(BaseModel):
+    """One tool of one Tool Gateway, as the gateway's policy engine decides a call from one agent."""
+
+    tool_name: str
+    # The action a policy names for the tool: <target>___<tool>. Null when the target does not
+    # list its tools, and on a gateway of a tenant the caller does not hold.
+    qualified_name: str | None = None
+    tool_id: str | None = None  # the tool's id in the tools catalog, when it has a record there
+    target_name: str | None = None
+    target_status: str | None = None
+    # "approved", "deprecated", another record status in lower case, or "not_registered".
+    catalogue: str | None = None
+    # Whether the agent's registration lists the tool among its subscribed tools. Null: no registration.
+    declared: bool | None = None
+    # "permit" (a policy permits the action), "conditional" (only for users in the groups named),
+    # "no_permit", "not_analysed" (the engine holds a policy this analysis does not read, so nothing
+    # is concluded) or "not_evaluated" (no policy was looked at).
+    policy: str
+    policy_ids: list[str] = Field(default_factory=list)
+    # Whom the permits name: "runtime_role" (the role the agent's Runtime runs as), "any_oauth_user",
+    # "oauth_groups", "none" (nobody this agent is) or "unknown".
+    principal_match: str = "unknown"
+    groups: list[str] = Field(default_factory=list)  # with "oauth_groups"
+    # What the policy engine does with a call today: "allowed", "conditional", "denied",
+    # "allowed_unenforced" (no policy engine, or one that only logs: nothing is blocked) or "unknown".
+    effective: str
+    # While the engine only logs: what it would decide if it enforced. "allowed", "conditional",
+    # "denied" or "unknown". Null in every other mode.
+    would_be: str | None = None
+    reasons: list[ToolAccessReason] = Field(default_factory=list)
+
+
+class GatewayToolAccess(BaseModel):
+    mcp_id: str
+    mcp_name: str
+    link_source: str | None = None  # how the agent is linked to the gateway: registry | runtime_env | tags
+    # "none" | "log_only" | "enforce", or "unknown" for a gateway that no reader read.
+    enforcement_mode: str
+    engine_id: str | None = None  # null without a policy engine, and on a gateway the caller does not hold
+    tools: list[ToolAccess] = Field(default_factory=list)
+    # Tool ids the registration lists that no tool of the gateway carries. Empty when what the
+    # gateway serves is not known to the caller.
+    declared_not_deployed: list[str] = Field(default_factory=list)
+    warnings: list[str] = Field(default_factory=list)
+
+
+class AgentToolAccess(BaseModel):
+    """What the policy engine of each linked Tool Gateway decides for one agent. One layer, not a full evaluation."""
+
+    agent_id: str
+    evaluated_at: str
+    # False when the role the agent's Runtime runs as is not known: no permit that names a role
+    # can then be matched to the agent.
+    runtime_role_known: bool = False
+    gateways: list[GatewayToolAccess] = Field(default_factory=list)
+    # The layers that also decide a call and that this analysis does not look at. Always present.
+    not_evaluated: list[str] = Field(default_factory=list)
+
+
+class PromotionTotals(BaseModel):
+    """Decision counts of the window, summed over the tools and both operations."""
+
+    allow: int = 0
+    deny: int = 0
+    no_determining_policy: int = 0  # requests denied because no policy applied
+    # Requests that at least one policy could not be evaluated for. Null when the metric is
+    # published in a way this check does not read; a warning then says so.
+    mismatch_errors: int | None = 0
+
+
+class PromotionToolRow(BaseModel):
+    tool_name: str  # as the decision metrics name it: <target>___<tool>
+    operation: str  # the policy engine's own word: AuthorizeAction | PartiallyAuthorizeActions
+    allow: int = 0
+    deny: int = 0
+    no_determining_policy: int = 0
+    listed: bool = True  # false for a tool name the gateway's targets do not list
+
+
+class PromotionSources(BaseModel):
+    metrics: str  # "ok" | "not_readable"
+    # Per-decision detail from traces is not read: always "none".
+    spans: str = "none"
+
+
+class PromotionCheck(BaseModel):
+    """What a policy engine that only logs decided in a window, read from its decision metrics.
+
+    The metrics name no caller, so the check states counts and a person
+    decides. ``clean`` says that no decision of the window was a denial: it
+    covers the requests that were made, and no others.
+    """
+
+    gateway_id: str
+    engine_id: str | None = None  # null without a policy engine, and on a gateway the caller does not hold
+    mode: str  # the gateway's policy mode when the check was made: none | log_only | enforce | unknown
+    # {"from": ..., "to": ..., "days": n}: whole hours, in UTC. Null when no window was read.
+    window: dict[str, str | int] | None = None
+    # "not_applicable": the engine does not only log. "not_readable": the decisions could not be
+    # read, and a warning says why. "no_traffic": the window holds no decision on a single action
+    # (operation AuthorizeAction). "would_deny": at least one decision was a denial. "clean": none was.
+    verdict: str
+    totals: PromotionTotals | None = None  # null when nothing was read
+    tools: list[PromotionToolRow] = Field(default_factory=list)  # one row for each tool and operation
+    tools_not_exercised: list[str] = Field(default_factory=list)  # listed tools with no decision in the window
+    sources: PromotionSources | None = None  # null when nothing was asked of any source
+    # SHA-256 of the check as canonical JSON, without this field. Set when the decisions were
+    # read, so that two people can tell whether they looked at the same check.
+    check_sha256: str | None = None
+    warnings: list[str] = Field(default_factory=list)

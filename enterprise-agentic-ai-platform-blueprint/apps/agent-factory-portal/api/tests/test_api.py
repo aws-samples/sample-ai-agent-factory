@@ -58,13 +58,17 @@ ALL_DATA_PATHS = [
     "/agents/recAgent0001/metrics",
     "/agents/recAgent0001/evals/runs",
     "/agents/recAgent0001/mcp-grants",
+    "/agents/recAgent0001/tool-access",
     "/agents/recAgent0001/containment",
     "/agents/recAgent0001/evidence",
+    "/agents/recAgent0001/posture",
+    "/agents/recAgent0001/data-access",
     "/mcp-servers",
     "/mcp-servers/ws1-tools-abcdefghij",
     "/mcp-servers/ws1-tools-abcdefghij/policies",
     "/mcp-servers/ws1-tools-abcdefghij/policy-enforcement",
     "/mcp-servers/ws1-tools-abcdefghij/grants",
+    "/mcp-servers/ws1-tools-abcdefghij/promotion-check",
     "/governance-graph",
     "/principals/travel-owners",
     "/governance-graph/principals/travel-owners",
@@ -73,8 +77,12 @@ ALL_DATA_PATHS = [
     "/guardrails",
     "/guardrails/aaa111",
     "/fleet/health",
+    "/fleet/posture",
+    "/fleet/shared-accounts",
     "/catalog/models",
     "/catalog/tools",
+    "/catalog/golden-paths",
+    "/me/agents",
 ]
 
 
@@ -426,6 +434,32 @@ def test_path_identifiers_are_allow_listed(call, path):
     assert call(path)[0] == 422
 
 
+def test_the_caller_is_the_tokens_and_never_the_gateway_authorizers_context(call):
+    """What the gateway authorizer puts into the event names nobody: the function verifies the token itself."""
+    request = event("/users/me", claims=PLATFORM_CLAIMS)
+    request["requestContext"]["authorizer"] = {"lambda": {"subject": "someone-else"}}
+    request["headers"]["x-portal-caller"] = "someone-else"  # a rate key for the firewall, not an identity
+    from mangum import Mangum
+
+    response = Mangum(create_app(), lifespan="off")(request, None)
+    assert response["statusCode"] == 200 and json.loads(response["body"])["oid"] == "user-1"
+    # The twin: the same context with no token is nobody at all.
+    del request["headers"]["authorization"]
+    assert Mangum(create_app(), lifespan="off")(request, None)["statusCode"] == 401
+
+
+def test_a_browser_on_another_origin_may_send_the_caller_header(call):
+    preflight = {
+        "origin": "https://portal.example.com",
+        "access-control-request-method": "GET",
+        "access-control-request-headers": "authorization,x-portal-caller",
+    }
+    status, _, headers = call("/agents", method="OPTIONS", claims=None, headers=preflight)
+    assert status == 200 and "x-portal-caller" in headers["access-control-allow-headers"].lower()
+    refused = {**preflight, "access-control-request-headers": "authorization,x-origin-verify"}
+    assert call("/agents", method="OPTIONS", claims=None, headers=refused)[0] == 400
+
+
 # --- data ---------------------------------------------------------------------------
 
 
@@ -611,6 +645,44 @@ def test_release_evidence(call):
     assert body["runs"][0]["pipeline"]["pipeline_name"] == "agenticai-workload-ws1-travel-agent"
     orphan = call("/agents/orphan_agent-ZyXwVu9876/evals/runs")[1]
     assert orphan["runs"] == [] and orphan["warnings"]
+
+
+def test_my_agents_and_the_golden_path_catalog(call):
+    """The two reads for product teams, on the fleet of this module. Their own files hold the rules."""
+    status, body, headers = call("/me/agents")  # in platform-admins and devs: holds ws1 by name
+    assert status == 200 and headers["x-portal-read-scope"] == "fleet"
+    assert body["matched_by"] == {"groups": ["platform-admins", "devs"], "tenants": ["ws1"]}
+    rows = {row["agent_id"]: row for row in body["agents"]}
+    assert sorted(rows) == ["orphan_agent-ZyXwVu9876", "recAgent0001"] and body["truncated"] is False
+    assert rows["recAgent0001"]["pipeline"] == {
+        "state": "ok",
+        "error_code": None,
+        "pipeline_name": "agenticai-workload-ws1-travel-agent",
+        "execution_id": "exec-1",
+        "status": "Succeeded",
+        "evaluation_gate_status": "Succeeded",
+        "started_at": "2026-01-15T12:00:00Z",
+        "source_revision": "rev-1",
+        "source_summary": None,
+    }
+    # The Runtime with no registration runs in the account of ws1, and matches no configured cell.
+    assert rows["orphan_agent-ZyXwVu9876"]["pipeline"]["state"] == "no_cell"
+    assert (rows["recAgent0001"]["golden_path_support"], rows["orphan_agent-ZyXwVu9876"]["golden_path_support"]) == (
+        "not_in_catalog",
+        "not_declared",
+    )
+    # Twin: the auditors' group holds every tenant by "*" and none by name, so nothing is its own.
+    assert call("/me/agents", claims=VIEWER_CLAIMS)[1]["agents"] == []
+    catalog = call("/catalog/golden-paths")[1]
+    assert len(catalog["paths"]) == 5 and catalog["basis"] == "declared"
+    assert catalog["adoption"]["by_class"] == {
+        "supported": 0,
+        "deprecated": 0,
+        "unsupported": 0,
+        "not_in_catalog": 1,
+        "not_declared": 1,
+    }
+    assert [row["agent_id"] for row in catalog["adoption"]["not_in_catalog"]] == ["recAgent0001"]
 
 
 def test_mcp_servers_policies_and_grants(call):
@@ -822,9 +894,29 @@ def test_export_json_and_parameters(backend):
     assert {row["agent_id"] for row in rows} == {"recAgent0001", "orphan_agent-ZyXwVu9876"}
     first = next(row for row in rows if row["agent_id"] == "recAgent0001")
     assert first["unmanaged"] is False and isinstance(first["risk_reasons"], list)
-    # The effective review date and the last review are the last two columns.
-    assert list(first)[-2:] == ["review_by", "last_reviewed_at"]
+    # Columns are only ever added at the end. The effective review date and the last review came
+    # first, then what the registration declares as its golden path and the support class of that.
+    assert list(first)[-5:] == [
+        "review_by",
+        "last_reviewed_at",
+        "golden_path_name",
+        "golden_path_version",
+        "golden_path_support",
+    ]
     assert (first["review_by"], first["last_reviewed_at"]) == ("2099-12-31", None)
+    # The registration declares a golden path the catalog of this deployment does not list.
+    assert (first["golden_path_name"], first["golden_path_version"], first["golden_path_support"]) == (
+        "strands-runtime",
+        "1.2.0",
+        "not_in_catalog",
+    )
+    # Twin: a Runtime with no registration declares none.
+    orphan = next(row for row in rows if row["agent_id"] == "orphan_agent-ZyXwVu9876")
+    assert (orphan["golden_path_name"], orphan["golden_path_version"], orphan["golden_path_support"]) == (
+        None,
+        None,
+        "not_declared",
+    )
     assert first["detection_sources"] == ["cell_reader"]
     assert raw(backend, "/agents/export", "format=xlsx")[0] == 422
     assert raw(backend, "/agents/export", claims=None)[0] == 401

@@ -324,6 +324,11 @@ def test_one_function_reads_a_policy_for_containment_and_every_user_goes_through
             continue
         # Nobody else looks at a statement's Sid, or names the portal's.
         assert "CONTAINMENT_SID" not in text, path.name
+        if path.name == "tenant_guard.py":
+            # It reads the names of the statements of a service control policy, to say which of the
+            # tenant-tag guard's were found. It never sees a Runtime's resource policy.
+            assert "containment" not in text.lower() and "resource_policy" not in text
+            continue
         assert '.get("Sid")' not in text and '["Sid"]' not in text, path.name
     signature = inspect.signature(containment_policy.is_contained)
     assert list(signature.parameters) == ["policy", "runtime_arn"]  # never the Sid alone

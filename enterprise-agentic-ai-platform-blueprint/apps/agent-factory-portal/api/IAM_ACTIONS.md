@@ -4,7 +4,7 @@ This file lists every IAM action the code calls, per role, and nothing else.
 `tests/test_readonly.py` fails if a role's code calls an operation that is not
 in its table, or if a table lists an action that role's code does not call.
 
-There are five Lambda functions, each with a role of its own. Each cell
+There are six Lambda functions, each with a role of its own. Each cell
 account has a reader role and, where the cell opts in, a containment role and
 a sweep role:
 
@@ -15,6 +15,7 @@ a sweep role:
 | Approver | `approver_handler.handler` | approver role | A registry record's status (approve, reject, retire); appends audit events, and keeps the latest review attestation of a record |
 | Containment | `containment_handler.handler` | containment function role, and each opted-in cell's containment role | One deny statement in a Runtime's resource policy; stops Runtime sessions; appends audit events; sends sweep messages |
 | Sweeper | `sweep_handler.handler` | sweeper function role, and each opted-in cell's sweep role | Stops the sessions of a Runtime that is contained; appends its own audit events, in a partition of its own. It serves no route and cannot write a resource policy |
+| Gateway authorizer | `authorizer_handler.handler` | gateway authorizer role (section 11) | Nothing. It reads the origin secret and answers Amazon API Gateway; it serves no route and assumes no role |
 
 The read API has no code path that creates, updates, deletes, tags or invokes
 anything, and it does not import the action code at all.
@@ -47,12 +48,12 @@ Region for every platform-account call is `PORTAL_REGISTRY_REGION`.
 
 | Action | Resource it can be narrowed to | Needed by |
 | --- | --- | --- |
-| `sts:AssumeRole` | The `readerRoleArn` of each entry in `PORTAL_CELLS` (exact role ARNs, no wildcard) | Every endpoint that reads a cell: `/agents*`, `/mcp-servers*`, `/governance-graph`, `/principals/{id}`, `/observability/metrics`, `/fleet/health` |
-| `agent-registry:ListRegistryRecords` | `arn:aws:agent-registry:REGION:PLATFORM:registry/<PORTAL_REGISTRY_ID>` and, when set, the registries named in `PORTAL_AGENT_REGISTRY_ID` and `PORTAL_DISCOVERY_REGISTRY_ID` | `/agents*`, `/mcp-servers*`, `/governance-graph`, `/principals/{id}`, `/observability/metrics`, `/catalog/tools`, `/registrations`, `/registrations/{record_id}` |
+| `sts:AssumeRole` | The `readerRoleArn` of each entry in `PORTAL_CELLS` (exact role ARNs, no wildcard) | Every endpoint that reads a cell: `/agents*`, `/mcp-servers*`, `/governance-graph`, `/principals/{id}`, `/observability/metrics`, `/fleet/health`, `/catalog/golden-paths`, `/me/agents` |
+| `agent-registry:ListRegistryRecords` | `arn:aws:agent-registry:REGION:PLATFORM:registry/<PORTAL_REGISTRY_ID>` and, when set, the registries named in `PORTAL_AGENT_REGISTRY_ID` and `PORTAL_DISCOVERY_REGISTRY_ID` | `/agents*`, `/mcp-servers*`, `/governance-graph`, `/principals/{id}`, `/observability/metrics`, `/catalog/tools`, `/catalog/golden-paths`, `/me/agents`, `/registrations`, `/registrations/{record_id}` |
 | `agent-registry:GetRegistryRecord` | `arn:aws:agent-registry:REGION:PLATFORM:registry/<PORTAL_REGISTRY_ID>/record/*` and, when set, the records of the registries named in `PORTAL_AGENT_REGISTRY_ID` and `PORTAL_DISCOVERY_REGISTRY_ID` | Same as `ListRegistryRecords` (the list operation does not return descriptors) |
-| `codepipeline:ListPipelineExecutions` | `arn:aws:codepipeline:REGION:PLATFORM:<pipelineName>` for each `pipelineName` in `PORTAL_CELLS` | `/agents/{id}/evals/runs` |
-| `codepipeline:ListActionExecutions` | Same pipeline ARNs | `/agents/{id}/evals/runs` (EvaluationGate action result) |
-| `dynamodb:Query` | `arn:aws:dynamodb:REGION:PLATFORM:table/AUDIT_TABLE` | `/registrations/{record_id}`, `/registrations/{record_id}/history`, `/agents/{id}/containment`, `/agents/{id}/evidence`; also every endpoint that returns agents (`/agents*`, `/agents/export`, `/fleet/summary`, `/governance-graph`): two queries per inventory load read the latest review attestation of every record |
+| `codepipeline:ListPipelineExecutions` | `arn:aws:codepipeline:REGION:PLATFORM:<pipelineName>` for each `pipelineName` in `PORTAL_CELLS` | `/agents/{id}/evals/runs`, `/me/agents` |
+| `codepipeline:ListActionExecutions` | Same pipeline ARNs | `/agents/{id}/evals/runs`, `/me/agents` (EvaluationGate action result) |
+| `dynamodb:Query` | `arn:aws:dynamodb:REGION:PLATFORM:table/AUDIT_TABLE` | `/registrations/{record_id}`, `/registrations/{record_id}/history`, `/agents/{id}/containment`, `/agents/{id}/evidence`; also every endpoint that returns agents (`/agents*`, `/agents/export`, `/fleet/summary`, `/governance-graph`, `/catalog/golden-paths`, `/me/agents`): two queries per inventory load read the latest review attestation of every record |
 | `cloudwatch:GetContextGraph` | `*`; can be limited to the Omni Region (the cells' `omniRegion`) with an `aws:RequestedRegion` condition | `/omni/observed-services` |
 | `bedrock:ListGuardrails` | `*` (list operation) | `/guardrails`, `/guardrails/{id}` |
 | `bedrock:ListTagsForResource` | `arn:aws:bedrock:REGION:PLATFORM:guardrail/*` | `/guardrails`, `/guardrails/{id}`. Called only when `PORTAL_GUARDRAIL_TAG_KEY` is set (tag filter); not needed when it is empty |
@@ -84,7 +85,49 @@ The function also needs its own log delivery permissions (the AWS managed
 basic execution policy or an equivalent scoped to its log group). That is
 infrastructure, not something the code calls.
 
+`/catalog/golden-paths` and `/me/agents` need no action of their own. The
+golden-path catalog is a file in the package, and no AWS call reads it. Both
+endpoints read the inventory, so they need what `/agents` needs here and in
+each cell (section 2). `/me/agents` also reads the Workload pipelines of the
+listed agents' cells with the two CodePipeline actions above, which
+`/agents/{id}/evals/runs` already uses, on the same pipeline ARNs: the
+pipelines named by `pipelineName` in `PORTAL_CELLS`, and no other. A
+pipeline the role may not read does not fail the list; its row carries the
+error code.
+
 Endpoints that call no AWS API: `/health`, `/users/me`, `/observability/settings`, `/catalog/models`.
+
+## 1a. Organizations reads of the read role (only with an account several tenants share)
+
+Three AWS Organizations reads, made with the read function's own role, and
+only when `PORTAL_CELLS` names more than one tenant for one account and
+Region. They say whether the tenant-tag guard (a service control policy of
+the management stage) is attached to that account
+(`portal_api/tenant_guard.py`, `portal_api/aws/organizations.py`). The answer
+is reported and changes no authority.
+
+| Action | Resource it can be narrowed to | Needed by |
+| --- | --- | --- |
+| `organizations:ListParents` | The shared accounts by id (`arn:aws:organizations::*:account/o-*/<account id>`) and organizational units (`arn:aws:organizations::*:ou/o-*/ou-*`). The management account id and the organization id in these ARNs are not known to the portal's stack | `/fleet/shared-accounts`, and `/agents/{id}/containment` and `/agents/{id}/evidence` for an agent in a shared account: the account's parents, up to the root |
+| `organizations:ListPoliciesForTarget` | The shared accounts by id, organizational units and roots (`arn:aws:organizations::*:root/o-*/r-*`) | Same: the service control policies attached to the account and to each parent. The list holds only what is attached directly, which is why each parent is asked |
+| `organizations:DescribePolicy` | Service control policies of the organization (`arn:aws:organizations::*:policy/o-*/service_control_policy/p-*`) | Same: the content of each of those policies |
+
+- AWS Organizations serves these three reads to the management account of
+  the organization and to a member account that is a delegated administrator
+  for an AWS service, and to no other account whatever the role holds
+  (documented for each operation). A portal whose account is neither reports
+  every shared account as `unknown`, with that reason.
+- An AWS managed policy (`FullAWSAccess`) has no organization in its ARN and
+  is not covered by the pattern above. The reader skips every policy the
+  list marks as AWS managed, so it never asks for one.
+- The client is made for the Region the organization's one endpoint is
+  signed for (`us-east-1` in the `aws` partition).
+- The reads are kept in the process for 15 minutes for each account, and an
+  answer that the policies could not be read for one minute. At most seven
+  levels are walked: the account, five levels of organizational units, the
+  root.
+- No other role of the portal holds an Organizations action, and without a
+  shared account the read role holds none.
 
 ## 2. Cell reader role (each cell account)
 
@@ -94,7 +137,7 @@ cell sets `externalId`. Session duration used by the code is 900 seconds.
 | Action | Resource it can be narrowed to | Needed by |
 | --- | --- | --- |
 | `bedrock-agentcore:ListAgentRuntimes` | `*` (list operation) | `/agents*`, `/governance-graph`, `/principals/{id}`, `/observability/metrics`, `/mcp-servers/{id}/grants` |
-| `bedrock-agentcore:GetAgentRuntime` | `arn:aws:bedrock-agentcore:REGION:CELL:runtime/*` | Same as `ListAgentRuntimes` (creation time and the configured Tool Gateway URL) |
+| `bedrock-agentcore:GetAgentRuntime` | `arn:aws:bedrock-agentcore:REGION:CELL:runtime/*` | Same as `ListAgentRuntimes` (creation time, the configured Tool Gateway URL, and the IAM role the Runtime runs as, which `/agents/{id}/tool-access` matches against the roles a gateway's policies name). Without it that endpoint cannot match a permit to the agent and says so |
 | `bedrock-agentcore:GetResourcePolicy` | `arn:aws:bedrock-agentcore:REGION:CELL:runtime/*` | Same as `ListAgentRuntimes` (whether the Runtime's resource policy holds the containment statement). Optional: without it `contained` reads as unknown |
 | `bedrock-agentcore:ListAgentRuntimeVersions` | `arn:aws:bedrock-agentcore:REGION:CELL:runtime/*` | `/agents/{id}/deployments` |
 | `bedrock-agentcore:ListGateways` | `*` (list operation) | `/mcp-servers*`, `/agents*`, `/governance-graph`, `/principals/{id}`, `/observability/metrics` |
@@ -102,11 +145,12 @@ cell sets `externalId`. Session duration used by the code is 900 seconds.
 | `bedrock-agentcore:ListGatewayTargets` | `arn:aws:bedrock-agentcore:REGION:CELL:gateway/*` | Same as `ListGateways` (tools) |
 | `bedrock-agentcore:GetGatewayTarget` | `arn:aws:bedrock-agentcore:REGION:CELL:gateway/*` | Same as `ListGateways` (tool schemas) |
 | `bedrock-agentcore:ListTagsForResource` | `arn:aws:bedrock-agentcore:REGION:CELL:runtime/*` and `arn:aws:bedrock-agentcore:REGION:CELL:gateway/*` | Same as `ListAgentRuntimes` and `ListGateways` (tenant, agent and environment tags). Optional: without it, tags read as empty. In an account several tenants share, the `tenant-id` tag also decides who reads a Runtime or a Tool Gateway while reads are scoped by tenant: without this action every one of them there is read only by a caller who holds every tenant of the account, and by the fleet readers |
-| `bedrock-agentcore:ListPolicies` | `arn:aws:bedrock-agentcore:REGION:CELL:policy-engine/*` | `/mcp-servers/{id}/policies` |
-| `bedrock-agentcore:GetPolicy` | `arn:aws:bedrock-agentcore:REGION:CELL:policy-engine/*/policy/*` | `/mcp-servers/{id}/policies` (only when the list response omits the Cedar statement) |
+| `bedrock-agentcore:ListPolicies` | `arn:aws:bedrock-agentcore:REGION:CELL:policy-engine/*` | `/mcp-servers/{id}/policies`, `/agents/{id}/tool-access`, `/agents/{id}/evidence` |
+| `bedrock-agentcore:GetPolicy` | `arn:aws:bedrock-agentcore:REGION:CELL:policy-engine/*/policy/*` | Same as `ListPolicies` (only when the list response omits the Cedar statement) |
 | `cloudwatch:DescribeAlarms` | `arn:aws:cloudwatch:REGION:CELL:alarm:*` | `/fleet/health`; also every endpoint that returns agents with their risk (`/agents*`, `/agents/export`, `/fleet/summary`, `/governance-graph`), because the cell's health state is a risk fact |
 | `cloudwatch:DescribeAlarmHistory` | `arn:aws:cloudwatch:REGION:CELL:alarm:<alarm name prefix>*` | Same as `DescribeAlarms` (only for alarms whose state changed in the last 24 hours) |
-| `cloudwatch:GetMetricData` | `*` (no resource-level permissions) | `/agents/{id}/metrics`, `/observability/metrics`; also every endpoint that returns agents (the `inactive` flag: one request per cell account covers all of its Runtimes) |
+| `cloudwatch:GetMetricData` | `*` (no resource-level permissions) | `/agents/{id}/metrics`, `/observability/metrics`, `/mcp-servers/{id}/promotion-check` (the decision counts of the window); also every endpoint that returns agents (the `inactive` flag: one request per cell account covers all of its Runtimes) |
+| `cloudwatch:ListMetrics` | `*` (no resource-level permissions) | `/mcp-servers/{id}/promotion-check`: which decision metrics the gateway's policy engine has published, and for which tools. Called only for a gateway whose policy engine is in `LOG_ONLY`. Without it the check answers `not_readable` and nothing else is affected |
 | `logs:StartQuery` | `arn:aws:logs:REGION:CELL:log-group:aws/spans:*` | `/agents/{id}/traces`, `/agents/{id}/metrics`, `/observability/metrics` |
 | `logs:GetQueryResults` | `*` (no resource-level permissions) | `/agents/{id}/traces`, `/agents/{id}/metrics`, `/observability/metrics` |
 
@@ -125,6 +169,142 @@ Notes for the policy author:
 - If the `aws/spans` log group is encrypted with a customer managed AWS KMS
   key, the reader role also needs decrypt permission on that key. The code does not
   call AWS KMS itself.
+- `cloudwatch:ListMetrics` and `cloudwatch:GetMetricData` take `*` as their
+  resource: the Amazon CloudWatch permissions reference gives no resource
+  type for either. Both can be held to the cell's Region with an
+  `aws:RequestedRegion` condition, as the reader stack does for
+  `GetMetricData`. `ListMetrics` is the one action the promotion check adds:
+  a reader role that was deployed before the check existed lacks it, and
+  the check then answers `not_readable` with the error code until the cell
+  redeploys its reader. The call names the namespace
+  `AWS/Bedrock-AgentCore`, one of four metric names (`AllowDecisions`,
+  `DenyDecisions`, `NoDeterminingPolicies`, `MismatchErrors`) and the
+  dimension `PolicyEngine` with the id of the gateway's engine. It returns
+  the names and dimension values of that engine's metrics, and no data
+  point.
+- `/agents/{id}/tool-access` needs no action of its own. It works from what
+  `/agents*` and `/mcp-servers/{id}/policies` read: the gateway's targets
+  and policy mode, the policies of its engine, and `roleArn` in the answer
+  of `GetAgentRuntime`.
+- The risk reason `RESOURCE_POLICY_PUBLIC` needs no action of its own
+  either. It is worked out from the resource policy that
+  `GetResourcePolicy` already reads for `contained`, in the same request,
+  in every cell, and from the inbound authorizer in the answer of
+  `GetAgentRuntime`. What a Runtime is deployed from, its network mode and
+  its role come from `GetAgentRuntime` too. The other eight posture reasons
+  need section 2a.
+
+## 2a. Posture reads of the cell reader role (only in a cell that grants them)
+
+A cell opts in on its fleet-reader stage, which attaches one more managed
+policy to the reader role above, and says so in its entry of `PORTAL_CELLS`
+(`"posture": true`). Without the entry the read function asks the cell for
+none of this. With the entry and without the policy, each source answers
+`not_readable` with the error code, and nothing else is affected. Every
+action is a read: the portal enables no service and changes no finding.
+
+| Action | Resource it can be narrowed to | Needed by |
+| --- | --- | --- |
+| `guardduty:ListDetectors` | `*` (no resource type); the cell's Region with `aws:RequestedRegion` | Every endpoint that returns agents with their risk, `/agents/{id}/posture`, `/fleet/posture`: whether the account has a detector |
+| `guardduty:GetDetector` | `arn:aws:guardduty:REGION:CELL:detector/*` | Same: whether the detector is enabled, and whether its feature `AI_PROTECTION` is |
+| `guardduty:ListFindings` | `*` (no resource type); the cell's Region with `aws:RequestedRegion` | Same: the ids of the unarchived findings of the last 30 days whose identity is an assumed role with the name of a Runtime's role, most severe first. One request for each 50 role names |
+| `guardduty:GetFindings` | `*` (no resource type); the cell's Region with `aws:RequestedRegion` | Same: those findings, 50 to a request, at most 200 |
+| `guardduty:GetFindingsStatistics` | `*` (no resource type); the cell's Region with `aws:RequestedRegion` | Same: how many unarchived findings the account holds in the same window, whoever they name. Without it that one count is not known and the source stays readable |
+| `securityhub:GetFindings` | `arn:aws:securityhub:REGION:CELL:hub/default` | Same: the active findings whose resource is a Runtime's ARN, 20 ARNs to a request. With no Runtime, one request for one finding, which says whether the service is on |
+| `inspector2:ListCoverage` | `*` (no resource type); the cell's Region with `aws:RequestedRegion` | Same, for a Runtime that is deployed from a container image in the cell's own registry: whether Amazon Inspector scans that image. One request for each distinct image, at most 20 images |
+| `inspector2:ListFindings` | `*` (no resource type); the cell's Region with `aws:RequestedRegion` | Same: the active critical and high findings of that image, at most 100, and one more request when there are more |
+| `access-analyzer:ListAnalyzers` | `*` (no resource type); the cell's Region with `aws:RequestedRegion` | Same: whether an external access analyzer of the account or of the organization is active in this account and Region |
+| `access-analyzer:ListFindings` | `arn:aws:access-analyzer:REGION:CELL:analyzer/*` | Same: that analyzer's active findings on IAM roles, at most ten pages of 100. The code calls `ListFindingsV2`, which this action authorizes |
+| `config:DescribeConfigurationRecorderStatus` | `*`; the cell's Region with `aws:RequestedRegion`. See the note on the recorder below | Same: whether AWS Config is recording |
+| `config:GetComplianceDetailsByResource` | `*` (no resource type); the cell's Region with `aws:RequestedRegion` | `/agents/{id}/posture` and `/agents/{id}/evidence` only, and only where AWS Config is recording: the results of its rules for that one Runtime |
+
+Notes for the policy author:
+
+- **`ListFindingsV2` has no IAM action of its own.** The IAM Access Analyzer
+  API reference says that `ListFindings` and `ListFindingsV2` both use
+  `access-analyzer:ListFindings`. A policy that names
+  `access-analyzer:ListFindingsV2` grants nothing.
+- **What the grant exposes.** IAM cannot limit a GuardDuty or an Amazon
+  Inspector read to the findings about one resource, so with this policy the
+  reader role can read every finding of the account. The code asks only for
+  findings that name a Runtime's role or image, and returns of a finding its
+  id, type, title, severity, status and time. The read function's role is
+  the one that may assume the reader, and is a protected authority of the
+  Platform account.
+- **`GetFindingsStatistics` is called with `groupBy`.** The request
+  parameter `findingStatisticTypes` is documented as deprecated.
+- **One snapshot for an account and Region**, kept in the process for 300
+  seconds: about eight requests for an account whose Runtimes are deployed
+  from code, with every service on. It is read when the inventory is loaded,
+  beside the Runtimes, and is not read again when a decision in the portal
+  makes a request load the inventory afresh.
+- **Where an action can be narrowed, and where it cannot.** The resources in
+  the table follow the Service Authorization Reference (read on 2026-11-29).
+  It names a resource type for three of the twelve actions:
+  `guardduty:GetDetector` (`detector`, required), `securityhub:GetFindings`
+  (`hub`) and `access-analyzer:ListFindings` (`Analyzer`, required). For the
+  four other GuardDuty actions, the two Amazon Inspector actions,
+  `access-analyzer:ListAnalyzers` and
+  `config:GetComplianceDetailsByResource` it names none, so they take `*`
+  and are held to the cell's Region. A statement that gives one of them a
+  detector's ARN grants nothing. That the deployed role's calls are
+  accepted with these resources is proven by the first call under it.
+- **The recorder.** For `config:DescribeConfigurationRecorderStatus` the
+  reference names the resource type `ConfigurationRecorder`. The portal asks
+  without naming a recorder, and what AWS Config authorizes that request
+  against in an account that has no recorder is not documented. That is the
+  state the portal reports as "not enabled", so the read must not be
+  refused there: the action takes `*` in the cell's Region, which reaches
+  the same recorders as a pattern for the recorders of that account and
+  Region would.
+- `securityhub:GetFindings` is also the action of the newer `GetFindingsV2`
+  operation, on the resource type `hubv2`. The portal does not call it and
+  the statement names `hub/default` only.
+- If Security Hub aggregates findings across Regions, a request in the
+  aggregation Region also returns the matching findings of the linked
+  Regions. The filter names each Runtime by its ARN, so nothing of another
+  Runtime is returned.
+
+## 2b. Data-access reads of the cell reader role (only in a cell that grants them)
+
+A second opt-in of the same kind (`"dataAccess": true` in the cell's entry
+of `PORTAL_CELLS`, one more managed policy on the reader role). The reads
+are made when `/agents/{id}/data-access` or the evidence document is asked
+for, for the one role the agent's Runtime names, and are kept in the process
+for 900 seconds for each role. Nothing inside a store is read: no object, no
+document, no memory event and no secret.
+
+| Action | Resource it can be narrowed to | Needed by |
+| --- | --- | --- |
+| `iam:ListRolePolicies` | `arn:aws:iam::CELL:role/*`, or the roles a naming convention for Runtime roles covers | `/agents/{id}/data-access`, `/agents/{id}/evidence`: the names of the inline policies of the role the Runtime runs as |
+| `iam:GetRolePolicy` | Same roles | Same: each of those documents |
+| `iam:ListAttachedRolePolicies` | Same roles | Same: the managed policies attached to that role |
+| `iam:GetPolicy` | `arn:aws:iam::CELL:policy/*` and `arn:aws:iam::aws:policy/*` | Same: the default version of each attached policy |
+| `iam:GetPolicyVersion` | Same policies | Same: that version's document. At most 20 documents are read for a role |
+| `bedrock-agentcore:GetMemory` | `arn:aws:bedrock-agentcore:REGION:CELL:memory/*` | Same: the settings of each AgentCore Memory the role's policies name, and of the one the registration names: whether it is encrypted with a customer managed key, its event expiry and the number of its strategies. At most 10 |
+| `bedrock-agentcore:ListTagsForResource` | `arn:aws:bedrock-agentcore:REGION:CELL:memory/*` | Same: the classification tag of each of those Memory resources |
+| `bedrock:GetGuardrail` | `arn:aws:bedrock:REGION:CELL:guardrail/*` | Same: the sensitive-information policy of each guardrail that a `bedrock:ApplyGuardrail` statement names by ARN (which types of personal data, and how many patterns). At most 5 |
+| `bedrock:ListTagsForResource` | `arn:aws:bedrock:REGION:CELL:knowledge-base/*` | Same: the classification tag of each knowledge base the role's policies name. At most 25 |
+| `s3:GetBucketTagging` | `arn:aws:s3:::*`, with `s3:ResourceAccount` equal to the cell account | Same: the classification tag of each bucket the role's policies name. At most 25. The request names the cell account as the expected bucket owner, so a bucket of another account is refused |
+
+Notes for the policy author:
+
+- **What the grant exposes.** IAM has no condition that limits a read to the
+  roles that Amazon Bedrock AgentCore may assume. With `role/*` the reader
+  can read the policies of every role of the cell account. The code reads
+  only the role a Runtime names. A cell whose Runtime roles follow a naming
+  convention can narrow the first three actions to it.
+- **A Memory that is encrypted with a customer managed key** can refuse a
+  reader that may not use the key. The read is then made once more with
+  `view=without_decryption`. If that is refused too, the Memory reads as
+  "its encryption was not read", and no finding is raised from it. Whether
+  the reader needs `kms:Decrypt` for the first form was not measured.
+- **The guardrail that is read is the working draft.** A statement names a
+  guardrail by its ARN, which carries no version.
+- A store in another account or Region than the Runtime is listed and not
+  read. The answer says so.
+- The classification tag is `PORTAL_DATA_CLASSIFICATION_TAG`
+  (`data-classification` unless set).
 
 ## 3. Registrar role (platform account)
 
@@ -541,7 +721,9 @@ the read role's query and the approver role's write.
 
 **Tag reads in the cell reader role:** `bedrock-agentcore:ListTagsForResource`
 on `arn:aws:bedrock-agentcore:REGION:CELL:runtime/*` and
-`arn:aws:bedrock-agentcore:REGION:CELL:gateway/*`.
+`arn:aws:bedrock-agentcore:REGION:CELL:gateway/*`. A cell that grants the
+data-access reads adds `arn:aws:bedrock-agentcore:REGION:CELL:memory/*`
+(section 2b).
 
 The code tolerates its absence (the call fails, a warning is logged, tags read
 as empty), but then nothing can be matched to a cell by its tenant, agent and
@@ -556,8 +738,9 @@ for milestone 1):
 - Portal role: agent-registry GetRegistry; codepipeline GetPipelineState and
   GetPipelineExecution.
 - Cell reader role: bedrock-agentcore ListAgentRuntimeEndpoints,
-  GetPolicyEngine, ListPolicyEngines, GetMemory, ListMemories; cloudwatch
-  ListMetrics; logs StopQuery and DescribeLogGroups.
+  GetPolicyEngine, ListPolicyEngines, ListMemories; logs StopQuery and
+  DescribeLogGroups. `GetMemory` is called only in a cell that grants the
+  data-access reads (section 2b).
 
 Evidence for the action names:
 
@@ -579,3 +762,42 @@ Evidence for the action names:
 - The platform account's own runtimes and gateways are read only through a
   reader role, when the platform account is listed in `PORTAL_CELLS`. The
   portal role makes no `bedrock-agentcore` call.
+
+## 11. Gateway authorizer role (platform account)
+
+The gateway authorizer (`authorizer_handler.handler`,
+`portal_api/identity/gateway_authorizer.py`) is invoked by Amazon API Gateway
+before a route's budget is counted and before a function runs. Its role
+holds one action besides writing its own log:
+
+| Action | Resource | Used for |
+| --- | --- | --- |
+| `secretsmanager:GetSecretValue` | The exact ARNs listed in `PORTAL_ORIGIN_SECRET_ARNS` and no other (`arn:aws:secretsmanager:REGION:PLATFORM:secret:agenticai-portal-ENV/origin-verify/g<generation>-<suffix>`), one per accepted generation | Reading each accepted generation of the origin secret, once per execution environment |
+
+What it does not hold, on purpose:
+
+- No `secretsmanager:BatchGetSecretValue`, `ListSecrets` or
+  `DescribeSecret`: the function is told the ARNs and reads each one. A
+  batch read would need a permission that cannot be limited to these
+  secrets.
+- No `kms:Decrypt` statement when the secrets use the AWS managed key
+  `aws/secretsmanager`, which lets the account's principals decrypt through
+  Secrets Manager. With a customer managed key the role needs `kms:Decrypt`
+  on that key, with the condition `kms:ViaService` set to
+  `secretsmanager.REGION.amazonaws.com`.
+- No `sts:AssumeRole`, no registry, audit table, queue or cell action. The
+  function decides nothing about roles and reads no portal data.
+- Verifying the token needs no IAM action, as for the other functions
+  (section 9). It needs outbound HTTPS to the issuer's key set.
+
+Who can read the secret can go around the distribution's firewall and is
+then where every caller was before it: still in need of a valid token, and
+still held to the route budgets. Treat `secretsmanager:GetSecretValue` on
+these secrets, and `cloudfront:GetDistributionConfig` on the portal's
+distribution (the value is an origin custom header there), as protected
+authorities of the Platform account.
+
+API Gateway invokes the function through a resource-based permission on the
+function (`lambda:InvokeFunction` for `apigateway.amazonaws.com`, limited to
+this API's authorizers). That is a statement on the function, not an action
+of this role.

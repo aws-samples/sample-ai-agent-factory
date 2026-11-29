@@ -6,8 +6,9 @@
 the events and reads the service fetched for it, and returns the document.
 
 What the document never holds: a value of a Runtime environment variable, a
-role's external id, a token, the text of a Cedar policy, or an account id
-outside an ARN. Nothing here reads any of them: the entry carries only facts
+role's external id, a token, the text of a Cedar policy, the body of a
+security finding, anything from inside a data store, or an account id outside
+an ARN. Nothing here reads any of them: the entry carries only facts
 derived from them (for example whether a guardrail is named).
 """
 
@@ -18,7 +19,7 @@ import re
 from collections.abc import Iterable
 from dataclasses import dataclass
 
-from portal_api import registrations, reviews
+from portal_api import registrations, reviews, risk
 from portal_api.authorities import CONTAIN_ROLES, RELEASE_ROLES
 from portal_api.mappers.agents import AgentEntry, GatewayLink
 from portal_api.mappers.common import iso, parse_instant, text
@@ -28,8 +29,12 @@ from portal_api.models.evidence import (
     EvidenceAgent,
     EvidenceAuthor,
     EvidenceContainment,
+    EvidenceDataAccess,
     EvidenceGatewayPolicy,
+    EvidenceObservedData,
     EvidencePolicy,
+    EvidencePosture,
+    EvidencePostureRuntime,
     EvidenceRegistration,
     EvidenceRelease,
     EvidenceReview,
@@ -38,7 +43,8 @@ from portal_api.models.evidence import (
     timing_sentence,
 )
 from portal_api.models.portal import AuditEvent, ContainmentView, ReadScopeInfo
-from portal_api.models.wire import CedarPolicySet, EvalRun
+from portal_api.models.posture import AgentDataAccess, AgentPosture
+from portal_api.models.wire import CedarPolicySet, EvalRun, RiskReason
 from portal_api.reviews import Attestation
 
 # Said only when the inventory could not be brought up to date: the service loads it again when an
@@ -54,6 +60,12 @@ WITHHELD = (
     "The incident record of the containment (who contained the agent, why, and the events) is "
     f"limited to the {', '.join(sorted(CONTAIN_ROLES | RELEASE_ROLES))} roles."
 )
+
+# Said under ``limitations`` when one of the two sections that are read for the document holds
+# nothing. The service adds them: it is the one that reads.
+POSTURE_NOT_READ = "The security posture of this agent was not read: {detail}"
+POSTURE_SOURCE_NOT_READ = "Security posture: {source} says nothing about this agent ({detail})."
+DATA_ACCESS_NOT_READ = "What this agent's role can reach was not read: {detail}"
 
 _UNSAFE_IN_FILE_NAME = re.compile(r"[^A-Za-z0-9._-]+")
 
@@ -182,6 +194,8 @@ def _containment(view: ContainmentView | None, details: bool) -> EvidenceContain
         enforcement_delay_seconds=view.enforcement_delay_seconds,
         release_delay_seconds=view.release_delay_seconds,
         timing=timing_sentence(view.enforcement_delay_seconds, view.release_delay_seconds),
+        shared_account=view.shared_account,
+        tenant_tag_guard=view.tenant_tag_guard,
     )
     if details:
         # The service already leaves these out of the view for other roles; this keeps the rule
@@ -237,6 +251,46 @@ def _release(run: EvalRun | None) -> EvidenceRelease | None:
     )
 
 
+def _posture(answer: AgentPosture | None, reasons: Iterable[RiskReason]) -> EvidencePosture:
+    """The posture section: what the posture read answered, and the risk reasons that rest on it.
+
+    The answer is already cut to what the reader of the document is shown.
+    The reasons are the agent's own, as every reader of the agent sees them.
+    """
+    held = [reason for reason in reasons if reason.code in risk.POSTURE_RULES]
+    if answer is None:
+        return EvidencePosture(reasons=held)
+    return EvidencePosture(
+        readable=answer.readable,
+        detail=answer.detail,
+        details_shown=answer.details_shown,
+        assessed_at=answer.assessed_at,
+        # The fields the document's model has: the role and the image are not among them.
+        runtime=EvidencePostureRuntime(**answer.runtime.model_dump(include=set(EvidencePostureRuntime.model_fields)))
+        if answer.runtime is not None
+        else None,
+        sources=list(answer.sources),
+        reasons=held,
+    )
+
+
+def _data_access(answer: AgentDataAccess | None) -> EvidenceDataAccess:
+    if answer is None:
+        return EvidenceDataAccess()
+    return EvidenceDataAccess(
+        readable=answer.readable,
+        detail=answer.detail,
+        details_shown=answer.details_shown,
+        assessed_at=answer.assessed_at,
+        declared=answer.declared,
+        observed=EvidenceObservedData(**answer.observed.model_dump(include=set(EvidenceObservedData.model_fields)))
+        if answer.observed is not None
+        else None,
+        findings=list(answer.findings),
+        limits=list(answer.limits),
+    )
+
+
 def build(
     *,
     entry: AgentEntry,
@@ -253,6 +307,8 @@ def build(
     containment_details: bool = True,
     gateways: Iterable[GatewayPolicies] = (),
     release: EvalRun | None = None,
+    posture: AgentPosture | None = None,
+    data_access: AgentDataAccess | None = None,
     limitations: Iterable[str] = (),
     read_scope: ReadScopeInfo | None = None,
 ) -> AgentEvidence:
@@ -295,5 +351,7 @@ def build(
         ),
         policy=[gateway_policy(item) for item in gateways],
         release=_release(release),
+        posture=_posture(posture, agent.risk.reasons),
+        data_access=_data_access(data_access),
         limitations=notes,
     )

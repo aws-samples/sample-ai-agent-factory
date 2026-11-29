@@ -6,12 +6,13 @@ from __future__ import annotations
 
 import datetime as dt
 import json
+from pathlib import Path
 from typing import Any
 
 import pytest
 
 from portal_api import config as config_module
-from portal_api import deps
+from portal_api import deps, golden_paths
 from portal_api.aws.cache import TTLCache
 from portal_api.config import load_settings
 from portal_api.read_scope import FLEET, ReadScope
@@ -28,6 +29,9 @@ GATEWAY_ARN = f"arn:aws:bedrock-agentcore:{REGION}:{CELL_ACCOUNT}:gateway/ws1-to
 GATEWAY_URL = f"https://ws1-tools-abcdefghij.gateway.bedrock-agentcore.{REGION}.amazonaws.com/mcp"
 ENGINE_ARN = f"arn:aws:bedrock-agentcore:{REGION}:{CELL_ACCOUNT}:policy-engine/ws1_engine-klmnopqrst"
 T0 = dt.datetime(2026, 1, 15, 12, 0, tzinfo=dt.UTC)
+# A golden-path catalog of the shape of ``blueprints/golden-paths.json``: the five golden paths of
+# the blueprint, each at version 1.0.0 with no end of support published.
+GOLDEN_PATHS_FIXTURE = Path(__file__).resolve().parent / "fixtures" / "golden-paths.json"
 
 CELLS = [
     {
@@ -273,6 +277,23 @@ def portal_env(monkeypatch: pytest.MonkeyPatch):
     yield
     config_module._cached = None
     deps._service = None
+
+
+@pytest.fixture(autouse=True)
+def golden_path_catalog(monkeypatch: pytest.MonkeyPatch):
+    """The golden-path catalog of every test: the fixture, never the blueprint's own file.
+
+    So what the suite asserts does not change with that file. A test that needs another
+    catalog, or none, calls the fixture's value with a path or with ``None``.
+    """
+
+    def use(path: Path | None) -> None:
+        golden_paths.clear_cache()
+        monkeypatch.setattr(golden_paths, "catalog_file", lambda: path)
+
+    use(GOLDEN_PATHS_FIXTURE)
+    yield use
+    golden_paths.clear_cache()
 
 
 @pytest.fixture(autouse=True)

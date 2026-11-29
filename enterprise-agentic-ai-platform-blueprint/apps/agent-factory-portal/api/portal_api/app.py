@@ -122,7 +122,7 @@ def create_app() -> FastAPI:
             CORSMiddleware,
             allow_origins=origins,
             allow_methods=["GET"],
-            allow_headers=["authorization", "content-type"],
+            allow_headers=["authorization", "content-type", tokens.CALLER_HEADER],
             # Lets a browser script read the export's file name, and how the answer was scoped.
             expose_headers=["content-disposition", READ_SCOPE_HEADER.lower()],
             max_age=600,

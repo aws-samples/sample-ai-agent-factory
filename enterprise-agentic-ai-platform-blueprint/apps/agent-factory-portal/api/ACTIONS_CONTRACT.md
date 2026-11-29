@@ -12,6 +12,13 @@ document is unchanged except where it says so.
 
 All paths are under `/api/v1`. Every request carries `Authorization: Bearer <token>`
 as for the read API. Write requests with a body send `Content-Type: application/json`.
+Through the portal's distribution every request except `GET /health` also
+carries `X-Portal-Caller`, equal to the subject of that token (`sub` for
+Cognito, `oid` for Entra). It is checked by the gateway authorizer before a
+function runs, not by the function: missing, the gateway answers `401`
+`{"message":"Unauthorized"}`; different from the token's subject, `403`
+`{"message":"Forbidden"}`. Neither body has a `detail`
+(README, "The gateway authorizer").
 
 ## Who may do what
 
@@ -794,6 +801,12 @@ interface AgentEvidence {
     // CONTAINMENT_CONTRACT.md. At most the newest 200.
     events: AuditEvent[];
     events_truncated: boolean;          // true: the Runtime's history holds older events that are not listed
+    // As on the containment view, for every caller (CONTAINMENT_CONTRACT.md): cells of several
+    // tenants the caller reads run in the Runtime's account and Region, so its own tenant-id tag
+    // says who may contain it; and whether the guard of that tag was found on the account when
+    // the document was made. Reported only: it decides nothing.
+    shared_account: boolean;
+    tenant_tag_guard: "verified" | "not_found" | "unknown" | null;   // null when shared_account is false
   };
   risk: {
     level: "low" | "medium" | "high" | "critical";
@@ -822,6 +835,36 @@ interface AgentEvidence {
     started_at: string;
     finished_at: string | null;
   } | null;
+  // What the security services of the agent's account hold about it, as GET /agents/{id}/posture
+  // answers for the caller's role (API README, "Security posture"). The role the Runtime runs
+  // as and its container image are not in the document, whoever asks.
+  posture: {
+    readable: boolean;                  // false: nothing could be read for this agent, and detail says why
+    detail: string | null;
+    details_shown: boolean;             // the caller's role is shown the findings (sources[].items)
+    assessed_at: string | null;         // when the sources were read
+    runtime: {
+      role_shared_with: number | null;  // other Runtimes on the same role, among the agents the caller reads
+      artifact: "code" | "container" | null;
+      network_mode: string | null;      // PUBLIC | VPC
+      resource_policy_public: boolean | null;   // a statement allows every principal without a condition; null: not read. A risk reason only where agent.inbound_authorizer is AWS_IAM
+    } | null;
+    sources: AgentPosture["sources"];   // the five sources, as that route answers them; items are empty unless details_shown
+    reasons: { code: string; severity: string; detail: string }[];   // the reasons of `risk` that rest on these reads
+  };
+  // What the registration declares about data, beside what the role the Runtime runs as can
+  // reach, as GET /agents/{id}/data-access answers for the caller's role (API README, "Data
+  // access, declared and observed"). The role itself is not in the document.
+  data_access: {
+    readable: boolean;                  // false: what the role can reach could not be read, and detail says why
+    detail: string | null;
+    details_shown: boolean;             // the caller's role is shown the stores (observed.stores)
+    assessed_at: string | null;
+    declared: AgentDataAccess["declared"];
+    observed: Omit<NonNullable<AgentDataAccess["observed"]>, "role_arn"> | null;
+    findings: { code: string; severity: string; detail: string }[];   // worked out for the document; not part of `risk`
+    limits: string[];                   // what the comparison does not cover; never empty
+  };
   limitations: string[];                // what could not be read and why; empty when everything was read
 }
 ```
@@ -830,6 +873,19 @@ Notes for whoever reads the document:
 
 - Every section is always present. An agent with no registration has
   `registration: null`, no decisions and no attestations.
+- `posture` and `data_access` are what the two routes answer for the caller
+  who made the document, so they follow that caller's role: the states, the
+  counts, `posture.reasons`, `data_access.findings` and `data_access.limits`
+  are there for everyone, the findings of the security services and the
+  names of the stores only where `details_shown` is true. `AgentPosture`
+  and `AgentDataAccess` are typed in the API README. A section that holds
+  nothing has `readable: false`, the reason in its `detail`, and the same
+  reason in `limitations`. A security service that is off, that the agent's
+  cell did not grant, or that could not be read says so in its `state` and
+  says nothing about the agent: it is never to be read as "no finding".
+- `data_access.observed` is an upper bound read from the `Allow` statements
+  of the role's identity policies. `data_access.limits` says what was not
+  evaluated, and belongs with the findings wherever they are quoted.
 - `policy[].policies[].sha256` is the SHA-256 of that policy's Cedar statement
   exactly as deployed. `cedar_sha256` is the SHA-256 of all of the gateway's
   statements in ascending `policy_id` order, each followed by one newline. The
@@ -949,4 +1005,4 @@ Each function serves only its own routes and answers 404 for anything else:
 
 CORS: with `PORTAL_ALLOWED_ORIGINS` set, the registrar function allows `POST`,
 `PUT`, `DELETE` and the approver function allows `POST`, with the request
-headers `authorization` and `content-type`.
+headers `authorization`, `content-type` and `x-portal-caller`.

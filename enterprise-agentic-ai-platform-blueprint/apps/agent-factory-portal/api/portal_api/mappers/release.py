@@ -7,6 +7,7 @@ from __future__ import annotations
 from typing import Any
 
 from portal_api.mappers.common import EPOCH_ISO, iso, text
+from portal_api.models.portal import MyAgentPipeline
 from portal_api.models.wire import EvalGate, EvalRun, EvalRuns, PipelineEvidence
 
 _GATE_STATUS = {"Succeeded": "passed", "Failed": "failed", "InProgress": "running", "Abandoned": "error"}
@@ -72,3 +73,31 @@ def eval_runs(agent_id: str, stage: str, pipeline_name: str, items: list[dict[st
     runs.sort(key=lambda r: r.started_at, reverse=True)
     current = runs[0] if runs else None
     return EvalRuns(runs=runs, current_build_tag=current.git_sha if current else None, current_run=current)
+
+
+# A revision summary is a commit message, or whatever the source provider put there: the service
+# allows 2,048 characters. A row of "my agents" carries its beginning.
+MAX_SOURCE_SUMMARY = 200
+
+
+def latest_execution(pipeline_name: str, item: dict[str, Any] | None) -> MyAgentPipeline:
+    """A pipeline's newest execution, as ``aws.pipelines.latest_execution`` returns it, for a row of "my agents".
+
+    ``None`` is a pipeline with no execution.
+    """
+    if item is None:
+        return MyAgentPipeline(state="no_executions", pipeline_name=pipeline_name)
+    execution, gate = item["execution"], item.get("gate")
+    revisions = execution.get("sourceRevisions") or []
+    revision = revisions[0] if revisions else {}
+    summary = text(revision.get("revisionSummary"))
+    return MyAgentPipeline(
+        state="ok",
+        pipeline_name=pipeline_name,
+        execution_id=str(execution["pipelineExecutionId"]),
+        status=text(execution.get("status")),
+        evaluation_gate_status=text(gate.get("status")) if gate else None,
+        started_at=iso(execution.get("startTime")),
+        source_revision=text(revision.get("revisionId")),
+        source_summary=summary[:MAX_SOURCE_SUMMARY] if summary else None,
+    )

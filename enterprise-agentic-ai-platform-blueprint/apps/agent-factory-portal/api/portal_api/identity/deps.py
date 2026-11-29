@@ -4,8 +4,9 @@
 
 The caller is taken from the bearer token, which the function verifies
 itself (``portal_api/identity/verify.py``). Nothing of the invocation event
-says who the caller is: not the claims Amazon API Gateway puts into the
-event after its own check, and nothing else. A principal that can invoke a
+says who the caller is: not what Amazon API Gateway puts into the event
+after the gateway authorizer accepted the request (the authorizer's
+``subject``), and nothing else. A principal that can invoke a
 function directly writes the whole event, so claims in it would let that
 principal name any role: on the read API the role decides who is shown an
 incident record.
@@ -51,9 +52,7 @@ def dev_claims(request: Request, settings: Any) -> Mapping[str, Any] | None:
 
 def bearer_token(request: Request) -> str | None:
     """The token of ``Authorization: Bearer <token>``, or ``None`` when the header is not of that form."""
-    scheme, _, value = (request.headers.get("authorization") or "").strip().partition(" ")
-    value = value.strip()
-    return value if scheme.lower() == "bearer" and value and " " not in value else None
+    return tokens.bearer_of(request.headers.get("authorization"))
 
 
 def current_principal(request: Request, settings: Settings = Depends(get_settings)) -> Principal:

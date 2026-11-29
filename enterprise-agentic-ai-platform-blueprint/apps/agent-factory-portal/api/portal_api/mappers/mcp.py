@@ -50,6 +50,10 @@ class GatewayEntry:
     # A gateway of a tenant the caller does not hold, kept because an agent the caller reads
     # links to it (``read_scope.as_reference``). Its policies are never read for the caller.
     reference: bool = False
+    # The (target name, tool name) of every tool a target lists in its own configuration. A row
+    # of ``server.available_tools`` that is not among them stands for a whole target whose tools
+    # the gateway's configuration does not name, so no action name is known for it.
+    inline_tools: frozenset[tuple[str, str]] = frozenset()
 
     @property
     def read(self) -> bool:
@@ -58,6 +62,23 @@ class GatewayEntry:
     @property
     def has_policy(self) -> bool:
         return self.policy_engine_arn is not None and self.enforcement_mode in ("log_only", "enforce")
+
+    def listed_tool_names(self) -> list[str]:
+        """The tools the gateway's targets list, as a policy and the decision metrics name them."""
+        return [
+            qualified_tool_name(tool.target_name, tool.name)
+            for tool in self.server.available_tools
+            if tool.target_name is not None and (tool.target_name, tool.name) in self.inline_tools
+        ]
+
+
+def qualified_tool_name(target_name: str, tool_name: str) -> str:
+    """How a Tool Gateway names a tool of one of its targets: ``<target>___<tool>``.
+
+    It is the action a policy of the gateway's policy engine names, and the
+    ``ToolName`` of the engine's decision metrics.
+    """
+    return f"{target_name}___{tool_name}"
 
 
 def enforcement_mode(gateway: dict[str, Any]) -> str:
@@ -85,6 +106,17 @@ def _target_type(target: dict[str, Any]) -> str | None:
     return None
 
 
+def _target_name(target: dict[str, Any]) -> str:
+    return text(target.get("name")) or str(target.get("targetId"))
+
+
+def inline_tools(targets: list[dict[str, Any]]) -> frozenset[tuple[str, str]]:
+    """The (target name, tool name) of every tool that a target lists in an inline tool schema."""
+    return frozenset(
+        (_target_name(target), str(definition["name"])) for target in targets for definition in _inline_tools(target)
+    )
+
+
 def tools(targets: list[dict[str, Any]], tool_index: dict[str, dict[str, Any]]) -> list[McpTool]:
     """Tools of a gateway: its targets joined with the registry's tool records.
 
@@ -93,7 +125,7 @@ def tools(targets: list[dict[str, Any]], tool_index: dict[str, dict[str, Any]]) 
     """
     result: list[McpTool] = []
     for target in targets:
-        target_name = text(target.get("name")) or str(target.get("targetId"))
+        target_name = _target_name(target)
         definitions = _inline_tools(target) or [{"name": target_name, "description": target.get("description")}]
         for definition in definitions:
             name = str(definition["name"])
@@ -164,6 +196,7 @@ def gateway_entry(bundle: dict[str, Any], cell: Cell, tool_index: dict[str, dict
         tags=tags,
         policy_engine_arn=engine_arn,
         enforcement_mode=mode,
+        inline_tools=inline_tools(bundle.get("targets") or []),
     )
 
 
@@ -230,6 +263,7 @@ def policy_set(
                 editable=False,
                 name=text(policy.get("name")),
                 status=text(policy.get("status")),
+                policy_mode=text(policy.get("enforcementMode")),
             )
         )
     return CedarPolicySet(

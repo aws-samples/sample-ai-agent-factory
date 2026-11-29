@@ -18,6 +18,7 @@ README = (Path(__file__).resolve().parent.parent / "README.md").read_text()
 CASES: dict[str, tuple[str, RiskFacts]] = {
     "RISK_CLASS_UNACCEPTABLE": ("critical", RiskFacts(risk_class="unacceptable")),
     "INBOUND_AUTH_NONE": ("critical", RiskFacts(authorizer_type="NONE")),
+    "THREAT_FINDING_CRITICAL": ("critical", RiskFacts(threat_finding_severity="critical")),
     "UNREGISTERED": ("high", RiskFacts(registered=False)),
     "REGISTRATION_REJECTED": ("high", RiskFacts(registered=True, registry_status="REJECTED", runtime_known=True)),
     "REGISTRATION_DEPRECATED": ("high", RiskFacts(registered=True, registry_status="DEPRECATED", runtime_known=True)),
@@ -27,6 +28,11 @@ CASES: dict[str, tuple[str, RiskFacts]] = {
     "OWNER_GROUP_NOT_IN_ROSTER": ("high", RiskFacts(owner_group_in_roster=False)),
     "EVALUATION_FAILED": ("high", RiskFacts(evaluation_verdict="failed")),
     "CELL_HEALTH_CRITICAL": ("high", RiskFacts(cell_health_state="critical")),
+    "THREAT_FINDING_HIGH": ("high", RiskFacts(threat_finding_severity="high")),
+    "RESOURCE_POLICY_PUBLIC": ("high", RiskFacts(resource_policy_public=True, authorizer_type="AWS_IAM")),
+    "ROLE_EXTERNAL_ACCESS": ("high", RiskFacts(role_external_access=True)),
+    "CONTROL_FAILED_HIGH": ("high", RiskFacts(control_failure_severity="high")),
+    "IMAGE_VULNERABILITY_CRITICAL": ("high", RiskFacts(image_vulnerability_severity="critical")),
     "REGISTRATION_NOT_APPROVED": ("medium", RiskFacts(registered=True, registry_status="PENDING_APPROVAL")),
     "GATEWAY_POLICY_NONE": ("medium", RiskFacts(gateway_policy_mode="none")),
     "GUARDRAIL_NOT_CONFIGURED": ("medium", RiskFacts(guardrail_configured=False)),
@@ -34,6 +40,9 @@ CASES: dict[str, tuple[str, RiskFacts]] = {
     "REVIEW_OVERDUE": ("medium", RiskFacts(review_overdue=True)),
     "EVALUATION_NOT_RUN": ("medium", RiskFacts(evaluation_verdict="not_run")),
     "CELL_HEALTH_NEEDS_ATTENTION": ("medium", RiskFacts(cell_health_state="needs_attention")),
+    "THREAT_FINDING_MEDIUM": ("medium", RiskFacts(threat_finding_severity="medium")),
+    "CONTROL_FAILED_MEDIUM": ("medium", RiskFacts(control_failure_severity="medium")),
+    "IMAGE_VULNERABILITY_HIGH": ("medium", RiskFacts(image_vulnerability_severity="high")),
     "SPONSOR_MISSING": ("low", RiskFacts(sponsor_missing=True)),
     "GATEWAY_POLICY_LOG_ONLY": ("low", RiskFacts(gateway_policy_mode="log_only")),
     "INACTIVE": ("low", RiskFacts(inactive=True)),
@@ -56,7 +65,22 @@ BENIGN = RiskFacts(
     authorizer_type="AWS_IAM",
     evaluation_verdict="passed",
     cell_health_state="healthy",
+    # Every security service is on, was read, and holds nothing about the agent.
+    threat_finding_severity="none",
+    control_failure_severity="none",
+    image_vulnerability_severity="none",
+    role_external_access=False,
+    resource_policy_public=False,
 )
+
+# The five facts the posture reads give, each with the values that trigger a rule.
+POSTURE_FACTS = {
+    "threat_finding_severity": ("critical", "high", "medium"),
+    "control_failure_severity": ("critical", "high", "medium"),
+    "image_vulnerability_severity": ("critical", "high"),
+    "role_external_access": (True,),
+    "resource_policy_public": (True,),
+}
 
 
 def codes(facts: RiskFacts) -> list[str]:
@@ -113,10 +137,108 @@ def test_no_rule_applies_to_a_benign_agent_or_to_unknown_facts():
         RiskFacts(registered=None, owner_group_in_roster=None, inactive=None, guardrail_configured=None),
         RiskFacts(registered=True, registry_status=None),
         RiskFacts(registered=True, registry_status="SOMETHING_NEW"),
+        # a security service that is on and holds nothing about the agent
+        RiskFacts(threat_finding_severity="none", control_failure_severity="none", image_vulnerability_severity="none"),
+        RiskFacts(role_external_access=False, resource_policy_public=False),
+        # a service that is off, was not granted or could not be read says nothing: not known
+        RiskFacts(threat_finding_severity=None, control_failure_severity=None, image_vulnerability_severity=None),
+        RiskFacts(role_external_access=None, resource_policy_public=None),
+        # a statement for every principal where the service requires that form and checks a token
+        # first, and where the authorizer is not known
+        RiskFacts(resource_policy_public=True, authorizer_type="CUSTOM_JWT"),
+        RiskFacts(resource_policy_public=True),
+        # findings below what a rule looks at
+        RiskFacts(threat_finding_severity="low", control_failure_severity="low"),
+        RiskFacts(control_failure_severity="informational", image_vulnerability_severity="medium"),
+        RiskFacts(image_vulnerability_severity="low", threat_finding_severity="informational"),
+        # a word no source uses
+        RiskFacts(
+            threat_finding_severity="severe", control_failure_severity="failed", image_vulnerability_severity="yes"
+        ),
     ],
 )
 def test_values_that_trigger_nothing(facts):
     assert risk.assess(facts).level == "low" and risk.assess(facts).reasons == ()
+
+
+# --- what the security services hold: a rule for a finding, never for a service that says nothing -----
+
+
+@pytest.mark.parametrize("name", sorted(POSTURE_FACTS))
+def test_each_posture_fact_triggers_its_rules_and_an_unknown_triggers_none(name):
+    for value in POSTURE_FACTS[name]:
+        result = risk.assess(dataclasses.replace(BENIGN, **{name: value}))
+        assert len(result.reasons) == 1 and result.reasons[0].code in risk.POSTURE_RULES, (name, value)
+        assert result.level == result.reasons[0].severity != "low"
+    # Twins: the service says nothing (not known), and the service holds nothing about the agent.
+    quiet = "none" if isinstance(POSTURE_FACTS[name][0], str) else False
+    for value in (None, quiet):
+        result = risk.assess(dataclasses.replace(BENIGN, **{name: value}))
+        assert (result.level, result.reasons) == ("low", ()), (name, value)
+
+
+def test_the_posture_rules_and_their_severities():
+    assert risk.POSTURE_RULES == {code for code in CASES if code.split("_")[0] in ("THREAT", "CONTROL", "IMAGE")} | {
+        "RESOURCE_POLICY_PUBLIC",
+        "ROLE_EXTERNAL_ACCESS",
+    }
+    assert len(risk.POSTURE_RULES) == 9 and risk.POSTURE_RULES <= {rule.code for rule in risk.RULES}
+    by_fact = {
+        ("threat_finding_severity", "critical"): ("THREAT_FINDING_CRITICAL", "critical"),
+        ("threat_finding_severity", "high"): ("THREAT_FINDING_HIGH", "high"),
+        ("threat_finding_severity", "medium"): ("THREAT_FINDING_MEDIUM", "medium"),
+        # A control of critical severity and one of high severity give the same reason.
+        ("control_failure_severity", "critical"): ("CONTROL_FAILED_HIGH", "high"),
+        ("control_failure_severity", "high"): ("CONTROL_FAILED_HIGH", "high"),
+        ("control_failure_severity", "medium"): ("CONTROL_FAILED_MEDIUM", "medium"),
+        # A vulnerability is rated one level below its own severity.
+        ("image_vulnerability_severity", "critical"): ("IMAGE_VULNERABILITY_CRITICAL", "high"),
+        ("image_vulnerability_severity", "high"): ("IMAGE_VULNERABILITY_HIGH", "medium"),
+        ("role_external_access", True): ("ROLE_EXTERNAL_ACCESS", "high"),
+        ("resource_policy_public", True): ("RESOURCE_POLICY_PUBLIC", "high"),
+    }
+    for (name, value), expected in by_fact.items():
+        # The Runtime authorizes with AWS IAM, which is a reason for nothing on its own.
+        (reason,) = risk.assess(RiskFacts(authorizer_type="AWS_IAM", **{name: value})).reasons
+        assert (reason.code, reason.severity) == expected
+    # No rule names a service that is off: every posture reason is about a finding, a policy or a role.
+    for rule in risk.RULES:
+        if rule.code in risk.POSTURE_RULES:
+            assert "not enabled" not in rule.detail and "not granted" not in rule.detail
+
+
+def test_a_resource_policy_for_every_principal_is_a_reason_where_iam_authorizes_the_caller():
+    public = RiskFacts(resource_policy_public=True, authorizer_type="AWS_IAM")
+    (reason,) = risk.assess(public).reasons
+    assert (reason.code, reason.severity) == ("RESOURCE_POLICY_PUBLIC", "high")
+    assert reason.detail == (
+        "The Runtime authorizes its callers with AWS IAM, and its resource policy allows every principal "
+        "without a condition."
+    )
+    # Twins, each one respect away. A Runtime whose callers sign in with a JWT must name every
+    # principal in its resource policy, and the service checks the token before the policy.
+    for facts in (
+        dataclasses.replace(public, authorizer_type="CUSTOM_JWT"),
+        dataclasses.replace(public, authorizer_type=None),  # the authorizer was not read
+        dataclasses.replace(public, resource_policy_public=False),
+        dataclasses.replace(public, resource_policy_public=None),  # the policy was not read
+    ):
+        assert risk.assess(facts) == risk.Risk(level="low", reasons=()), facts
+    # A Runtime that authenticates nobody has a reason of its own, whatever its policy says.
+    assert codes(dataclasses.replace(public, authorizer_type="NONE")) == ["INBOUND_AUTH_NONE"]
+
+
+def test_a_closed_agent_stays_closed_whatever_the_posture_facts_say():
+    """A retired registration with no Runtime known has no posture fact, and none would reopen it."""
+    retired = RiskFacts(registered=True, registry_status="DEPRECATED", runtime_known=False)
+    assert risk.closed(retired) and risk.assess(retired) == risk.Risk(level="low", reasons=())
+    loud = dataclasses.replace(
+        retired, threat_finding_severity="critical", resource_policy_public=True, authorizer_type="AWS_IAM"
+    )
+    assert risk.closed(loud) and risk.assess(loud).reasons == ()
+    # Twin: with its Runtime still deployed the same facts are reasons.
+    deployed = dataclasses.replace(loud, runtime_known=True)
+    assert {"THREAT_FINDING_CRITICAL", "RESOURCE_POLICY_PUBLIC"} <= set(codes(deployed))
 
 
 # --- why an agent is unmanaged: the cause, not one catch-all -----------------------------------------

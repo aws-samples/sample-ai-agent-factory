@@ -2,12 +2,14 @@
 # SPDX-License-Identifier: MIT-0
 """Verification of the caller's bearer token, inside every function that has a caller.
 
-The API Gateway JWT authorizer verifies the token before a function is
-invoked. The read API and the action functions verify it again themselves
-and build the caller from the token alone. None of them reads the claims API
-Gateway puts in the event, so an event made up by someone who can invoke a
-function directly carries no weight: not to change something, and not to be
-shown what a role is shown (an incident record, on the read API).
+The portal's gateway authorizer (``portal_api/identity/gateway_authorizer.py``)
+verifies the token with this module before a function is invoked. The read
+API and the action functions verify it again themselves, with this module
+too, and build the caller from the token alone. None of them reads what API
+Gateway puts in the event after the authorizer, so an event made up by
+someone who can invoke a function directly carries no weight: not to change
+something, and not to be shown what a role is shown (an incident record, on
+the read API).
 
 What is checked (``verify``):
 
@@ -55,6 +57,10 @@ ACCESS = "access"  # the kind of Cognito token whose audience is in client_id
 LEEWAY_SECONDS = 60
 # The claim that names the person, per identity provider.
 SUBJECT_CLAIM = {"cognito": "sub", "entra": "oid"}
+# The request header in which a client names the token's subject. The gateway authorizer refuses a
+# request whose header differs from the subject of the token it carries, so the firewall in front
+# of the API can count requests per person on it. No function reads it to decide who the caller is.
+CALLER_HEADER = "x-portal-caller"
 # How long fetched keys are used before they are fetched again.
 CACHE_SECONDS = 12 * 60 * 60
 # How long fetched keys are used at all. A refresh that fails keeps the keys it had, but not past
@@ -163,6 +169,19 @@ class KeySet:
                 raise TokenRejected("the token's key id is not one of the issuer's keys")
             return key
 
+    def warm(self) -> bool:
+        """Fetch the keys now if none are usable, and say whether some are. Never raises.
+
+        For a function that wants the keys before its first caller arrives
+        (the gateway authorizer, when its execution environment starts). The
+        same limit on how often a fetch is tried applies as in ``key``.
+        """
+        with self._lock:
+            now = self._clock()
+            if not self._keys or self._too_old(now):
+                self._refresh(now, RETRY_EMPTY_SECONDS)
+            return bool(self._keys) and not self._too_old(now)
+
     def _too_old(self, now: float) -> bool:
         """Whether the cached keys were fetched too long ago to be used at all."""
         return self._fetched_at is not None and now - self._fetched_at >= MAX_KEY_AGE_SECONDS
@@ -193,6 +212,15 @@ def keys_for(url: str) -> KeySet:
         if url not in _keysets:
             _keysets[url] = KeySet(url)
         return _keysets[url]
+
+
+def bearer_of(header: Any) -> str | None:
+    """The token of an ``Authorization: Bearer <token>`` header value, or ``None`` when it is not of that form."""
+    if not isinstance(header, str):
+        return None
+    scheme, _, value = header.strip().partition(" ")
+    value = value.strip()
+    return value if scheme.lower() == "bearer" and value and " " not in value else None
 
 
 def verify(token: Any, settings: TokenSettings, keys: KeySet) -> dict[str, Any]:

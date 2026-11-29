@@ -176,7 +176,8 @@ def as_reference(gateway: GatewayEntry, tool_ids: Iterable[str]) -> GatewayEntry
 
     The entry keeps the policy engine ARN and the mode, which nothing returns
     for a reference, so that the governance graph still says whether a policy
-    stands between the agent and the gateway.
+    stands between the agent and the gateway. It keeps nothing of the
+    targets: not their names either, which name the actions of its policies.
     """
     wanted = set(tool_ids)
     source = gateway.server
@@ -213,7 +214,7 @@ def as_reference(gateway: GatewayEntry, tool_ids: Iterable[str]) -> GatewayEntry
         detail=REFERENCE_NOTE,
         reference=True,
     )
-    return replace(gateway, server=server, url=None, tags={}, reference=True)
+    return replace(gateway, server=server, url=None, tags={}, reference=True, inline_tools=frozenset())
 
 
 def filter_inventory(inventory: Inventory, scope: ReadScope, cells: Iterable[Cell]) -> Inventory:
@@ -226,6 +227,12 @@ def filter_inventory(inventory: Inventory, scope: ReadScope, cells: Iterable[Cel
     holds. What describes a source and not a tenant (the organization
     registry, the review attestations, the moment of assessment) is carried
     over as it is.
+
+    The posture snapshots are those of the accounts that host a tenant the
+    scope holds. A snapshot is of an account, so in an account several
+    tenants share it also holds findings about Runtimes the scope does not
+    read: the service looks up in it only what belongs to an agent of this
+    inventory, and never returns it whole.
 
     An agent whose Runtime was detected in an account with no cell is
     replaced by its registration as it stands (``Inventory.as_claimed``),
@@ -259,6 +266,7 @@ def filter_inventory(inventory: Inventory, scope: ReadScope, cells: Iterable[Cel
         agents=agents,
         gateways=gateways,
         unreachable={key: code for key, code in inventory.unreachable.items() if key in held_scopes},
+        posture={key: snapshot for key, snapshot in inventory.posture.items() if key in held_scopes},
         as_claimed={},
         withheld=tuple(withheld),
     )
