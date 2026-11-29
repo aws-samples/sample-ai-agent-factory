@@ -5,8 +5,7 @@ blueprint's planes (developer experience, platform control, assurance and
 operations). It serves blueprint data in the response shapes the portal front
 end (`../web`) already uses.
 
-The bundle holds five Lambda functions. The first four have an IAM role
-each; the sweeper runs under the containment function's role:
+The bundle holds five Lambda functions, each with an IAM role of its own:
 
 | Handler | Purpose |
 | --- | --- |
@@ -14,7 +13,7 @@ each; the sweeper runs under the containment function's role:
 | `registrar_handler.handler` | Create, update, submit and delete agent records |
 | `approver_handler.handler` | Approve or reject a submitted agent record; retire a record; attest its periodic review |
 | `containment_handler.handler` | Contain or release an agent's Runtime |
-| `sweep_handler.handler` | The sweeper: stops the sessions a contained Runtime still has, in the background. The sweep queue invokes it; it serves no route |
+| `sweep_handler.handler` | The sweeper: stops the sessions a contained Runtime still has, in the background. The sweep queue invokes it; it serves no route. Its role, and the role it assumes in a cell, cannot write a resource policy |
 
 The read API is read-only by construction:
 
@@ -27,16 +26,22 @@ The read API is read-only by construction:
 - Workstream cells are changed only by their pipelines. The portal reads each
   cell through a reader role, so central visibility does not become central
   write access.
+- Every read is made for the caller's read scope: the whole fleet for the
+  central roles, the tenants the caller's groups hold for a product team. See
+  [Read scope](#read-scope).
 
 ## Endpoints
 
 All under `/api/v1`. Everything except `/health` requires an authenticated
-caller with a mapped role.
+caller with a mapped role. What the routes about agents, Tool Gateways,
+registrations, cells and telemetry return depends on the caller's
+[read scope](#read-scope); the catalog routes (`/guardrails*`, `/catalog/*`,
+`/observability/settings`) return the same to every caller.
 
 | Path | Source |
 | --- | --- |
 | `/health` | Liveness only. No authentication, no data, no configuration |
-| `/users/me` | The claims of the caller's token, which the function verified itself, and `PORTAL_GROUP_ROLE_MAP` |
+| `/users/me` | The claims of the caller's token, which the function verified itself, `PORTAL_GROUP_ROLE_MAP`, and what the caller reads (`read_scope`) |
 | `/agents`, `/agents/{id}` | AWS Agent Registry records with the `agenticai.agent-governance/1.0` document, merged with Amazon Bedrock AgentCore runtimes found in cell accounts. A runtime that no record references is returned with `lifecycle_state` and `registration` set to `discovered`. A registered agent's `name` is its agent id; the registry record name is in `record_name` |
 | `/agents/{id}/runtime` | Runtime status from the cell account |
 | `/agents/{id}/deployments` | Runtime versions of the agent's runtime |
@@ -54,7 +59,7 @@ caller with a mapped role.
 | `/guardrails`, `/guardrails/{id}` | Amazon Bedrock guardrails in the platform account. Filtered to those that carry the configured tag when one is set; otherwise all of them |
 | `/fleet/health` | Per cell: CloudWatch alarms by name prefix, reduced to `healthy`, `needs_attention`, `critical` or `no_data`. An unreachable cell is reported, not fatal |
 | `/fleet/summary` | Counts of agents by inventory state, lifecycle, risk level and flag, and of gateways by policy mode (`gateways_by_policy_mode`: `enforce`, `log_only`, `none`, and `unknown` for the gateways no reader read) |
-| `/agents/export` | The inventory as a CSV or JSON download |
+| `/agents/export` | The inventory the caller reads as a CSV or JSON download. The file is named `agents-<date>` for a fleet reader and `agents-scoped-<date>` for a caller who reads by tenant; the columns are the same |
 | `/agents/{id}/containment` | Whether the agent's Runtime is contained, by whom, and the containment events |
 | `/agents/{id}/evidence` | One JSON document about the agent for an auditor, as a download |
 | `/omni/observed-services` | Services the CloudWatch Omni Context Graph observes in the portal's own account, marked registered or not |
@@ -156,8 +161,9 @@ Things to know about the data:
   grants to show.
 - `/observability/metrics` with `scope=platform` (the default) requires the
   `platform` role and is `403` otherwise. `scope=tenant` is open to every
-  mapped role. Both return the configured fleet, because the default profile
-  has no per-tenant membership.
+  mapped role. Whatever `scope` is asked for, the answer holds the agents the
+  caller reads (see [Read scope](#read-scope)), and its `read_scope` says
+  which.
 - `stage` on `/agents/{id}/runtime` and `/agents/{id}/deployments` selects an
   environment. An agent has one environment, so any other value answers
   `not_deployed` or an empty list.
@@ -167,6 +173,183 @@ Things to know about the data:
 
 The agent governance document is defined in
 [schemas/agent-governance-1.0.json](schemas/agent-governance-1.0.json).
+
+## Read scope
+
+Every read is made for a scope that is derived from the caller. A product
+team reads its own tenants; the central roles read the fleet. Reading wide
+gives no authority: every action is still bound to the tenants the caller
+holds.
+
+| Portal role | Reads |
+| --- | --- |
+| `platform`, `security`, `sre`, `finops` | The fleet |
+| `developer`, `approver` | The tenants of the caller's groups in `PORTAL_GROUP_TENANT_MAP` |
+| `readonly` | The tenants of the caller's groups. The fleet when one of its groups is mapped to `"*"`, which is how an auditors' group reads everything and can do nothing |
+
+A caller in several groups reads the widest of what they give. The portal
+role is the single highest one (`PORTAL_ROLES` orders them), and the read
+scope is decided on every group: a member of a `finops` group who is also in
+an `approver` group has the role `approver` and still reads the fleet. The
+authority stays that of the role and of the tenants the groups hold.
+
+`PORTAL_READ_SCOPE` chooses the mode for the deployment: `tenant` (the
+default, also when the variable is not set) applies the table; `fleet` makes
+every mapped role read the fleet, which is right for an organization with
+one tenant or one that wants an open inventory. Any other value is a
+configuration error. With `tenant` and no tenant map, a role that reads by
+tenant holds no tenant and reads nothing, and so does a caller whose groups
+the map does not name: nothing is silently wide.
+
+**Whose an item is.** The rules are pure and live in
+`portal_api/read_scope.py`.
+
+| Item | Belongs to | Read by |
+| --- | --- | --- |
+| Agent with a Runtime in a place that has cells | The tenant of the place: the tenant of the cells configured for the Runtime's account and Region, and in an account several tenants share, the Runtime's own `tenant-id` tag when it names one of them. This is `authorities.tenant_for`, the rule that also decides who may contain the agent. When the tag does not say (no tag, a tenant the place does not host, a Runtime that was not read), every tenant hosted there. Together with the tenant its registration claims, when it is registered | A caller who holds every one of them |
+| Agent with no Runtime, or a Runtime ARN in an account with no cell where nothing detected a Runtime | The tenant its registration claims | A caller who holds it |
+| Runtime that was detected in an account with no cell (by the organization registry), registered or not | No tenant | Fleet readers alone. When a registration names it, the tenant that registration claims reads the registration as an agent with nothing of the Runtime: `inventory_state` `registered_only`, no detection source, no authorizer. That is the answer a registration gets whose Runtime nobody detected, so it does not say whether a Runtime exists at that ARN |
+| Tool Gateway | The tenant of its place, by the same rule and its own tag. None in an account with no cell | A caller who holds it; fleet readers alone when it has none |
+| Registration (`/registrations*`) | The `tenantId` of its document | A caller who holds it |
+| Registration history | The tenants its events name. It works for a deleted record | A caller who holds every tenant named, when at least one is named |
+| Cell (`/fleet/health`, the Omni domains of `/fleet/summary`) | The cell's tenant | A caller who holds it |
+| Node of the Omni Context Graph | The agent it matches | A caller who reads that agent. A node that matches no agent of the fleet is shown when its Runtime runs in a place that hosts exactly one tenant, which the caller holds. A node with no Runtime ARN is shown to fleet readers alone |
+
+So a registration that claims tenant A for a Runtime in the cell of tenant B
+is read as an agent only by someone who holds both, and an untagged Runtime
+in a shared account only by someone who holds every tenant there. The
+registration itself stays readable to tenant A under `/registrations`: it is
+A's record, and it holds only what A wrote.
+
+**An agent answers under its Runtime's id too.** An agent's id is its
+registration's record id, or its Runtime's id while it has no registration.
+A Runtime that was detected first and registered afterwards keeps answering
+under the Runtime id it was known by, on `/agents/{id}` and every route
+under it; the `id` in the answer is the record id. Only an agent the caller
+reads is found that way: for anyone else that id is 404 as before.
+
+**An agent that is left out because its account could not be read.** In an
+account several tenants share, a Runtime belongs to the tenant its
+`tenant-id` tag names. When the reader of that account fails, the tag is not
+known, so an agent registered there is read only by a caller who holds every
+tenant of the account: a caller who holds only the tenant the registration
+claims does not see it for as long as the cached inventory lasts. That is
+said, to that caller and to nobody else:
+
+- `/fleet/summary` adds to `warnings`: "N registered agent(s) of your
+  tenants are not listed: the account their Runtime runs in could not be
+  read, so it is not known which tenant each Runtime belongs to. Their
+  registrations are still listed."
+- `/agents/{id}` and every route under it answer 404 with `detail` "This
+  agent is not shown for now: the account its Runtime runs in could not be
+  read, so it is not known which tenant the Runtime belongs to. Its
+  registration can still be read."
+
+It tells the caller nothing new: the account hosts a tenant the caller
+holds, so its failure is already among the unreachable accounts of the
+caller's summary, and the registration is the caller's own. `/agents` is a
+bare list and carries no warning; the summary does. An agent that is left
+out because of what its tag says while the account is read (no tag, or
+another tenant's) is not announced, and answers "Agent not found". A reader
+role that cannot read tags at all leaves every Runtime of a shared account
+untagged for good; that is a permission to fix, and it is not announced
+either.
+
+**Reference gateways.** A Tool Gateway of a tenant the caller does not hold,
+which an agent the caller reads links to, is returned as a reference:
+`reference: true`, and `detail` is "This Tool Gateway is not in a tenant you
+hold. Its policy mode and the tools your agents subscribe to are shown; its
+targets, policies and callers are not."
+
+- **Kept:** id, name, Region, gateway id and ARN, policy mode, lifecycle
+  state, status, authorizer type, protocol, detection sources,
+  `reader_status`, and the two dates.
+- **Tools:** only the tools the caller's agents subscribe to
+  (`subscribed_tool_ids` of their registrations, matched on the catalog's
+  tool id), each without its target name, type and status.
+- **Not kept:** description, endpoint and gateway URL, tenant, agent and
+  environment, account id and alias, policy engine id and ARN.
+- **Its sub-resources:** `/policies` answers an empty set with the sentence
+  in `warnings` and no engine id, and the gateway's cell is not asked for
+  anything. `/policy-enforcement` gives the mode and the sentence. `/grants`
+  lists the caller's agents that link to it, as it does for every gateway.
+- **Elsewhere:** the governance graph keeps the node (no tenant in its
+  metadata; `metadata.reference: true` and `metadata.detail` with the
+  sentence, two keys no other node carries) and the edge, with `has_policy`
+  as it is. `/fleet/summary` does
+  not count it as a gateway. In the evidence document it contributes its
+  name and policy mode and a line in `limitations`, and no policy hashes.
+- A link comes from what a registration claims, so naming a gateway never
+  yields more than this. A gateway nobody the caller reads links to is
+  absent, and answers 404.
+- A link counts for the gateway whose ARN it names, never for one that only
+  shares its id. A registration can name a gateway ARN in an account with no
+  cell, and such an ARN can end in the id of a listed gateway of another
+  tenant. That link is kept on the agent under the ARN it wrote
+  (`mcp_server_ids`, the graph's edge and an unresolved node, the grants of
+  the agent) and resolves to nothing: no reference, no policy mode, no
+  tools, and no part in the agent's risk (`unmistakable` in
+  `portal_api/mappers/graph.py`, applied once when the inventory is loaded,
+  for fleet readers as well).
+
+**An item outside the scope answers as one that does not exist.** `404` with
+the body an unknown id gets ("Agent not found", "MCP server not found",
+"Principal not found", "Registration not found", "No history for this
+registration", "Cell not found"), on the item's route and on every route
+under it. A filter (`tenant_id=`) never widens the scope.
+
+**How an answer says it is scoped.**
+
+- Header `X-Portal-Read-Scope: fleet | tenants` on every answer to a caller
+  with a mapped role, including a 404, the export and the evidence download.
+  It is absent on `/health`, on 401, and on the 403 of an identity with no
+  mapped group. It is exposed to cross-origin scripts.
+- `read_scope: { mode: "fleet" | "tenants", tenants: string[] }` in
+  `/users/me` and in the aggregate documents: `/fleet/summary`,
+  `/fleet/health`, `/governance-graph`, `/observability/metrics`,
+  `/omni/observed-services`, and `generated_by.read_scope` of the evidence
+  document. `tenants` is sorted, and empty for `fleet` (not limited to any)
+  and for a caller who holds none. Lists stay bare arrays and rely on the
+  header.
+- `/users/me` also cuts `tenants` (the name list) to the tenants the caller
+  reads.
+- Totals are those of the scope. No answer counts, or hints at, what the
+  scope leaves out.
+
+**One choke point.** The routes get the service through one dependency
+(`portal_api.deps.Service`), which binds it to the caller's scope.
+`PortalService.inventory()` narrows the cached fleet inventory to that
+scope, and every agent, gateway, graph, summary, export, metrics and
+evidence read goes through it. The reads that do not (registrations, their
+history, fleet health, the Omni hand-off) apply the scope themselves. A
+service that is bound to no scope refuses every one of these reads
+(`ScopeRequired`, answered 500 "Portal configuration error"), so a route
+that reached the service another way would serve nothing, not the fleet.
+The cache always holds the fleet, whoever asked first, and risk is assessed
+on the fleet: the risk of an agent can depend on the policy mode of a
+gateway the caller sees only as a reference.
+
+`tests/test_read_scope_routes.py` walks every GET route of the application.
+A new route fails it until it is classified in
+`tests/read_scope_world.py::ROUTE_SCOPE` as `tenant`, `global`, `self` or
+`public`, and a new public method of `PortalService` fails
+`tests/test_read_scope.py` until it is classified as scoped, global or a
+loader.
+
+Things to know:
+
+- **A registration can hide a Runtime from its own tenant.** A record of
+  tenant A that names a Runtime in the cell of tenant B makes that agent
+  readable only to someone who holds both, so tenant B no longer sees it in
+  `/agents`. The registrar and the approver refuse such a record
+  (`REG-13-N`); one written into the registry by other means has this
+  effect. Fleet readers see it, with both tenants.
+- **In a shared account the `tenant-id` tag decides who reads** a Runtime's
+  traces, metrics and incident state, as it decides who may contain it.
+  Protect the tag as "Containment" says.
+- **A by-id read of an agent outside the scope still asks the audit trail**
+  when the id has the shape of a record id, as it does for an id that does
+  not exist ("How fresh a read is"). Nothing of it is returned.
 
 ## Flags and risk
 
@@ -349,15 +532,18 @@ Specified for the front end in [CONTAINMENT_CONTRACT.md](CONTAINMENT_CONTRACT.md
   untrusted input: it checks the shape, finds the cell and its containment
   role in its own configuration, accepts the Runtime's ARN only as the portal
   builds it for that cell, and never takes a role, an account or a Region
-  from the message. It assumes the cell's containment role with a session
-  policy that allows only what a sweep does (read the policy, list endpoints
-  and log streams, stop a session, and the two query actions in a cell with
-  the spans option), so the session it works with cannot write or delete a
-  resource policy (`session_policy` in `portal_api/actions/sweeper.py`). The
-  sweeper's own code asks for that session. The role it runs under is the
-  containment function's, which may assume a cell's role without a session
-  policy, so this limits the code as it is written, not what the role could
-  do. Each function assumes a cell's role
+  from the message. It runs under a role of its own and assumes a role of
+  its own in the cell, the cell's `sweepRoleArn`, never the cell's
+  containment role. That role allows only what a sweep does (read the
+  policy, list endpoints and log streams, stop a session, and the two query
+  actions in a cell with the spans option) and trusts the sweeper's role
+  alone. So IAM, not the sweeper's code, keeps it from writing or deleting a
+  resource policy. The session policy it also passes (`session_policy` in
+  `portal_api/actions/sweeper.py`) repeats that list as a second layer.
+  A cell that has not deployed the sweep role yet can still be contained and
+  released; each background sweep there stops nothing and leaves one
+  `failed` event that says to redeploy the cell's containment stage. Each
+  function assumes its role in a cell
   under a session name of its own (`portal-reader`, `portal-containment`,
   `portal-sweeper`), so the cell's CloudTrail tells their calls apart. A
   message it cannot validate is logged and dropped, and leaves no event.
@@ -372,9 +558,10 @@ Specified for the front end in [CONTAINMENT_CONTRACT.md](CONTAINMENT_CONTRACT.md
   so that a second delivery or a second invocation at the same moment cannot
   run it as well. That is one event for each sweep that the contain
   scheduled, whoever sends or replays messages or invokes the function: a
-  history is never shortened. A sweep's event is written into the range of
-  the history that a release does not read (`OTHER#`, see "Two ranges"
-  below). Which sweeps a contain scheduled is in its result event
+  history is never shortened. A sweep's event and its claim are written
+  into a partition of the sweeper's own, `SWEEP#<Runtime ARN>`, the only one
+  its role may write under (the event with a sort key that begins with
+  `OTHER#`); a release never reads it (see "Two ranges" below). Which sweeps a contain scheduled is in its result event
   (`sweeps_scheduled_numbers`), and no other number is admitted; a first
   sweep that is here before that result waits for it, for up to 40 seconds.
   The sweep's event carries the agent id of its contain, not of the message.
@@ -409,11 +596,35 @@ Specified for the front end in [CONTAINMENT_CONTRACT.md](CONTAINMENT_CONTRACT.md
   a slot of the containment function for up to about 20 seconds and puts up
   to three sweeps on the queue, so repeating one without a pause took the
   function and the sweeper from every other tenant. What the request left
-  undone, its sweeps do. A contain that scheduled no sweep (no queue, or the
+  undone, its sweeps do. That holds only while the sweeps work: when the
+  newest sweep of the containment failed, and it is a sweep of the last
+  contain that did its work or newer than it, the pause is 60 seconds from
+  that contain and no sweep that is still due holds a repeat back
+  (`newest_sweep_failed`). In a cell that has not deployed the sweep role
+  every sweep fails, and containing again is the only way to stop what a
+  contain left running. A contain that scheduled no sweep (no queue, or the
   queue could not be reached) is never too soon to repeat: containing again
   is then the only way to go on. The figures are in
   `portal_api/containment_timing.py`, the rule in `repeat_too_soon` in
-  `portal_api/sweeps.py` (pure).
+  `portal_api/sweeps.py` (pure). A wait of two minutes or more is said in
+  whole minutes, with a half minute rounded up (`delay_words`: 150 seconds
+  is "about 3 minutes"), which is how the page rounds the same figure.
+- **Whether containing again is worth it.** The containment view says it,
+  for every role, in three fields that are always present:
+  `repeat_reason` (one of seven words, or null), `repeat_detail` (the
+  sentence for it) and `repeat_after_seconds` (the wait the containment
+  function would answer with, from the same rule at the time of the read).
+  They come from one pure function, `repeat_signal` in
+  `portal_api/sweeps.py`, on the events the view already reads: no new AWS
+  call and no new permission. It covers what a page cannot work out for
+  itself: a role that is not sent the events, a sweep that failed or never
+  reported after the agent was quiet, and a contain whose sweeps could not
+  be scheduled. For the last, the result event of a contain that did its
+  work records `sweeps_wanted`, how many sweeps it meant to schedule (0
+  without a queue), and the contain's answer carries the same. The evidence
+  document carries `repeat_reason` and `repeat_detail`, not the seconds.
+  The words and the rule are in CONTAINMENT_CONTRACT.md, "Is containing
+  again worth it?".
 - **Who.** `portal_api/actions/containment_rules.py` (pure): contain needs
   `security`, `platform` or `sre`; release needs `security` or `platform` and a
   different person from the one who contained it; the caller must hold the
@@ -433,7 +644,8 @@ Specified for the front end in [CONTAINMENT_CONTRACT.md](CONTAINMENT_CONTRACT.md
   with no answer at all, the service may have applied it. The result is
   then recorded with `status_after` `unknown`, which names the caller as the
   holder: if the statement is in place, they are not the one to remove it.
-- **Which tenant.** `tenant_for` in the same module: the tenant is decided by
+- **Which tenant.** `tenant_for` in `portal_api/authorities.py` (the read
+  scope uses the same rule to decide who reads the agent): the tenant is decided by
   where the Runtime runs (the cells configured for its account and Region),
   never by a registration, approved or not. One tenant there: that tenant,
   and nothing is read. Several (a shared account): the value of the Runtime's
@@ -482,8 +694,10 @@ Specified for the front end in [CONTAINMENT_CONTRACT.md](CONTAINMENT_CONTRACT.md
   who holds the containment: the intent and the result of a contain that
   writes the statement, of a release that removes it, and of the first
   contain that finds the statement in place with nobody on record as holding
-  it. `sk = OTHER#<UTC timestamp>#<event id>` holds every other event: a
-  sweep, a refusal, a contain of a Runtime that is already contained and
+  it. `sk = OTHER#<UTC timestamp>#<event id>` holds every other event that
+  the containment function writes, and the sweeps written before the
+  sweeper had a partition of its own: a
+  refusal, a contain of a Runtime that is already contained and
   held, a contain that was answered at once, a release of a Runtime that is
   not contained, and an attempt that could not read the Runtime's policy
   (one `failed` result with no intent: nothing was about to change). An
@@ -498,6 +712,19 @@ Specified for the front end in [CONTAINMENT_CONTRACT.md](CONTAINMENT_CONTRACT.md
   contain that holds the Runtime out of a release's reach after five and a
   half days. A history written before there were two ranges holds
   everything in the first; nothing is moved, and it is read the same way.
+- **Which sweep events are read from where.** The sweeper writes its events
+  under `SWEEP#<Runtime ARN>`. Sweep events from before it had that
+  partition lie in the Runtime's own, where the containment function's role
+  can still write. So the sweeper reads none from there (nothing written
+  there can keep a scheduled sweep from running), and a view and the check
+  before a contain read one only when it is dated before the oldest sweep
+  event the same read took from the sweeper's partition (`_history` in
+  `portal_api/aws/audit.py`). An item in the sweeper's partition that is
+  not a complete event is skipped and counted in the log
+  (`_sweep_event`), so one malformed item breaks no view, no check and no
+  sweep. What the rule costs and leaves open is in
+  `CONTAINMENT_CONTRACT.md` ("Sweep events from before the sweeper's own
+  partition").
 - **Who writes into a Runtime's history.** Only a caller who has a part in
   the Runtime: the role for the action and the Runtime's tenant, for a
   Runtime of a cell that has a containment role. So the history holds every
@@ -543,6 +770,11 @@ agents of that cell, its row in `/fleet/health` and `/fleet/summary` carry
 
 `GET /omni/observed-services?cell=<tenant>/<agent>&hours=24` lists the agents
 the Omni Context Graph observes in telemetry in the portal's own account.
+A caller who reads by tenant is answered for the cells of the tenants held
+(`cell=` of another tenant is `404` "Cell not found") and is shown the nodes
+the [read scope](#read-scope) gives: the agents the caller reads, and a
+Runtime that only telemetry shows when its place hosts one tenant, which the
+caller holds.
 
 - **Agents only.** The Context Graph holds every service and resource of an
   account (functions, compute, networks). The request filters on the category
@@ -684,7 +916,7 @@ no-store`). Any mapped role may read it. Its sections:
 
 | Section | Holds | From |
 | --- | --- | --- |
-| `generated_at`, `generated_by`, `portal_environment` | When, the caller's label and role, `PORTAL_ENV` | The request |
+| `generated_at`, `generated_by`, `portal_environment` | When, the caller's label, role and read scope (`generated_by.read_scope`), `PORTAL_ENV` | The request |
 | `agent` | Id, name, tenant, environment, account alias or masked account, Region, Runtime ARN, inventory state, detection sources, reader status, inbound authorizer | The inventory |
 | `registration` | Record id and name, status, version, the governance document exactly as stored, and its SHA-256 (the value the audit events carry). Null for an agent with no registration | The inventory |
 | `decisions` | The registration's audit events, oldest first | The audit table, read for the document |
@@ -731,6 +963,10 @@ no-store`). Any mapped role may read it. Its sections:
 - **Hashes, not policy text.** `cedar_sha256` is the SHA-256 of a gateway's
   Cedar statements in ascending policy id order, each followed by a newline,
   and every policy has its own hash. The text is not included.
+- **A gateway of another tenant.** For a caller who reads by tenant, a linked
+  Tool Gateway of a tenant the caller does not hold contributes its name and
+  policy mode, with `policy_count` null and no hashes, and `limitations`
+  carries the reference sentence ([Read scope](#read-scope)).
 - **What it never holds.** No value of a Runtime environment variable (only
   facts derived from the names, such as the inbound authorizer), no external
   id, no token, no role ARN, and no account id outside an ARN.
@@ -779,9 +1015,21 @@ The two action functions and their endpoints are specified in
   `request_id`, which the 403 also carries:
   - a caller without the needed authority, refused before the record is read;
   - a caller who holds the authority but not the record's tenant
-    (`cross-tenant ... is denied`, `RET-02-N`, `REV-02-N`);
+    (`cross-tenant ... is denied`, `RET-02-N`, `REV-02-N`). This one is
+    answered 404 "Registration not found", the answer of an id that does
+    not exist, with no `request_id` (`ActionEngine.hidden`): the read API
+    hides such a record the same way, so neither says which record ids
+    exist in another tenant. The log line is as before, and says that the
+    answer was 404;
   - a create refused for authority, for the tenant or by `REG-13-N`, before
     any record exists.
+- **What is filed under a record's name.** A create is decided before the
+  record has an id, so its events are filed under the record's name and
+  merged into the record's history and its evidence document. Two tenants
+  can arrive at one name (`agent-<tenantId>-<agentId>-<environment>`, with
+  hyphens allowed in both ids), so an event under the name is merged only
+  when it carries a tenant the record's own events carry
+  (`_record_events` in `portal_api/service.py`).
 
   A refusal of a caller who does have a part is written once for each
   person, rule and state of the record (its status and the document it
@@ -846,13 +1094,83 @@ validates signature, issuer and audience before a function is invoked.
 
 - `cognito`: subject `sub`, groups from the union of `cognito:groups` and
   `custom:groups` (the claim a SAML workforce identity provider's groups are
-  mapped to; a comma-separated or JSON array string). The API receives the
-  Cognito ID token.
+  mapped to). The API receives the Cognito ID token.
 - `entra`: subject `oid`, app roles from `roles`, groups from `groups`.
 
 `PORTAL_GROUP_ROLE_MAP` maps a group or app role name to one of `platform`,
 `security`, `sre`, `approver`, `finops`, `developer`, `readonly`. The highest
 mapped role wins. No identity is `401`; no mapped group is `403`.
+
+**How `custom:groups` is read.** Exactly as Amazon Cognito writes a mapped
+SAML attribute, and in no other form (`parse_saml_groups` in
+`portal_api/identity/provider.py`). The Amazon Cognito Developer Guide
+("Mapping IdP attributes to profiles and tokens", "Things to know about
+mappings") says that when the identity provider's attribute holds several
+values, Cognito flattens them into one comma-delimited string in square
+brackets and URL form-encodes each value that contains a character other than
+a letter, a digit, `.`, `-`, `*` or `_`. Two groups named `Platform Admins`
+and `Dev Team` therefore arrive as `[Platform+Admins, Dev+Team]`.
+
+| `custom:groups` | Groups |
+| --- | --- |
+| `[Platform+Admins, Dev+Team]` | `Platform Admins`, `Dev Team` |
+| `[a1b2c3, d4e5f6]` | `a1b2c3`, `d4e5f6` |
+| `[Research%2C+EU]` | `Research, EU` (one group: a comma inside a name is encoded) |
+| `[Dev Admins]` | `Dev Admins` (one group: a space never separates) |
+| `Platform Admins` | `Platform Admins` (a single value is taken as it is, neither split nor decoded) |
+| `devs,sec` | `devs,sec` (one group: only a bracketed value is a list) |
+
+- A bracketed value is split on commas only, and each part is form-decoded.
+  It is never read as a JSON array and never split on spaces. Those are forms
+  of `cognito:groups`, and applied here a word of one group's name could
+  stand for another group: `[Dev Admins]` with `Admins` mapped to `platform`
+  must not give the `platform` role.
+- The identity provider must send several groups as several values of the
+  attribute. One value that holds a comma-separated list is one group name
+  and maps to nothing.
+- A group name must match its key in `PORTAL_GROUP_ROLE_MAP` and
+  `PORTAL_GROUP_TENANT_MAP` exactly, spaces and capitals included.
+- The form is taken from the documentation. It has not been recorded from a
+  live sign-in with two groups, which is the check to make before relying on
+  group names that contain spaces or punctuation. A single value that itself
+  begins with `[` and ends with `]` cannot be told from a list.
+- A mapped value longer than 2,048 characters, the most a custom attribute
+  holds, is not cut: Amazon Cognito refuses the sign-in, so the API never
+  sees part of a list and never answers such a user at all. With
+  36-character group identifiers that is about 54 groups. Have the SAML
+  application send only the groups the portal maps (a filter, or an
+  attribute of its own). A user who cannot sign in for this reason sees
+  Cognito's error on the sign-in page, not a message from the portal.
+
+### The tenant map
+
+`PORTAL_GROUP_TENANT_MAP` is parsed by one function for the read API and
+the action functions (`_parse_tenant_map` in `portal_api/config.py`), on
+every cold start. A map that breaks a rule is a configuration error: every
+request is answered 500 "Portal configuration error: ..." until it is
+corrected. The stack applies the same rules at synthesis
+(`assertPortalTenantMap`), so such a map does not deploy.
+
+1. The value is a JSON object.
+2. Every key is a non-empty string (a group or app role name, compared
+   exactly, spaces and capitals included). A key need not be in
+   `PORTAL_GROUP_ROLE_MAP`, except for rule 4.
+3. Every value is a JSON list. It may be empty.
+4. An entry `"*"` (every tenant) is accepted only when the key is in
+   `PORTAL_GROUP_ROLE_MAP` with the role `platform` or `readonly`
+   (`ALL_TENANTS_ROLES`). For `platform` it says what the role holds anyway.
+   For `readonly` it gives a fleet read and no authority.
+5. Every other entry is a string that matches
+   `[a-z0-9][a-z0-9-]{0,62}` in full, ASCII only: 1 to 63 characters,
+   lowercase letters, digits and hyphens, starting with a letter or a digit.
+   A trailing line feed, a capital, an underscore or a non-string is refused.
+6. An entry listed twice counts once. The order is kept.
+
+The messages are "PORTAL_GROUP_TENANT_MAP must be a JSON object", "... maps
+a group to something that is not a list", "... allows '*' only for a group
+mapped to platform or readonly" and "... holds a malformed tenant id". The
+read API accepts the variable unset or empty (a role that reads by tenant
+then reads nothing); the action functions require it.
 
 **No function takes the caller from the invocation event.** The read API
 verifies the caller's bearer token itself, and so do the three action
@@ -927,7 +1245,8 @@ owner a signer of portal tokens. The address follows from the issuer:
   protected authority of the Platform account.
 - **The sweeper** has no caller and no token: its input is a queue message,
   which is not signed. Only the containment function's role can put a
-  message on its queue, but whoever holds `lambda:InvokeFunction` on the
+  message on its queue (the sweeper's own role cannot), but whoever holds
+  `lambda:InvokeFunction` on the
   sweeper can hand it one directly. That can start a sweep that a contain on
   record scheduled, when that sweep is due and has not run: the sweep the
   queue would have started. Nothing more: no sweep under a request id of the
@@ -976,7 +1295,7 @@ callers their own name.
 | `PORTAL_INACTIVE_DAYS` | no | Days without an invocation after which an agent is flagged `inactive`. Default `30`, 1 to 365 |
 | `PORTAL_AGENT_REGISTRY_ID` | no | Id of a separate registry, in the same Region, that holds the agent governance records. Use it when the platform registry auto-approves, so that agent records wait for a person |
 | `PORTAL_REGISTRY_REGION` | yes | Region of the registry. Also used for the other platform-account reads (pipelines, guardrails) |
-| `PORTAL_CELLS` | yes | JSON list of `{ tenantId, agentId, applicationId?, environment, accountId, region, readerRoleArn, externalId?, alarmNamePrefix?, pipelineName?, accountAlias?, containmentRoleArn?, containmentSpans?, omniDomainUrl?, omniRegion? }`. `containmentSpans` (true or false, default false) lets containment also search the cell's spans for sessions; it needs a containment role and widens what that role can read (see "Containment") |
+| `PORTAL_CELLS` | yes | JSON list of `{ tenantId, agentId, applicationId?, environment, accountId, region, readerRoleArn, externalId?, alarmNamePrefix?, pipelineName?, accountAlias?, containmentRoleArn?, sweepRoleArn?, containmentSpans?, omniDomainUrl?, omniRegion? }`. `sweepRoleArn` is the role the sweeper assumes in the cell: it needs `containmentRoleArn`, must be in the cell account and in the partition of `readerRoleArn`, and must not be the containment role. `containmentSpans` (true or false, default false) lets containment also search the cell's spans for sessions; it needs a containment role and widens what that role and the sweep role can read (see "Containment") |
 | `PORTAL_IDENTITY_PROVIDER` | yes | `cognito` or `entra` |
 | `PORTAL_GROUP_ROLE_MAP` | yes | JSON object, group or app role name to portal role |
 | `PORTAL_JWT_ISSUER`, `PORTAL_JWT_AUDIENCE` | yes | The token issuer and the accepted audiences, as for the action functions below: the read API verifies the caller's token itself |
@@ -988,7 +1307,8 @@ callers their own name.
 | `PORTAL_CACHE_TTL_SECONDS` | no | In-process cache lifetime for list reads. Default `30`, `0` disables |
 | `PORTAL_LOG_LEVEL` | no | Default `INFO` |
 | `PORTAL_AUDIT_TABLE` | for history | Audit table name. Without it `/registrations/{record_id}/history` answers 500, `/registrations/{record_id}` omits the people fields, review attestations are not read (every review date is the registration's own), and the evidence document has no events |
-| `PORTAL_GROUP_TENANT_MAP` | no | Lets `/users/me` report `registration_tenants` |
+| `PORTAL_GROUP_TENANT_MAP` | while reads are scoped | JSON object, group or app role name to a list of tenant ids. It says what a `developer`, `approver` or `readonly` caller reads ([Read scope](#read-scope)), and lets `/users/me` report `registration_tenants`. `"*"` is allowed for a group mapped to `platform` or to `readonly`. Without it, those roles read nothing unless `PORTAL_READ_SCOPE` is `fleet`. The exact rules, which synthesis applies too, are under [The tenant map](#the-tenant-map) |
+| `PORTAL_READ_SCOPE` | no | `tenant` (the default, also when unset): reads are scoped by the caller's tenants. `fleet`: every mapped role reads the fleet. Any other value is a configuration error |
 | `PORTAL_DEV_AUTH` | no | Local development only, see below |
 
 The action functions read a smaller set, all required unless noted:
@@ -1004,7 +1324,7 @@ The action functions read a smaller set, all required unless noted:
 | `PORTAL_JWT_AUDIENCE` | JSON list of the accepted app client ids or audiences. The same values the API Gateway authorizer has |
 | `PORTAL_JWT_TOKEN_USE` | Optional, Cognito only: `id` (default) or `access` |
 | `PORTAL_JWKS_URL` | Entra only, and required there: the key set of the issuer's own tenant, `https://login.microsoftonline.com/<tenant id>/discovery/v2.0/keys`. Any other address is a configuration error. Not used for Cognito, where the address is always derived from the issuer; setting it to anything else is a configuration error too |
-| `PORTAL_GROUP_TENANT_MAP` | JSON object, group or app role name to a list of tenant ids. `"*"` is allowed only for a group mapped to `platform` |
+| `PORTAL_GROUP_TENANT_MAP` | JSON object, group or app role name to a list of tenant ids. `"*"` is allowed only for a group mapped to `platform` or to `readonly`. For `readonly` it gives a fleet read in the read API and no authority here: the functions drop it when they work out the tenants a caller holds |
 | `PORTAL_AUDIT_TABLE` | Audit table name |
 | `PORTAL_ALLOWED_ORIGINS`, `PORTAL_LOG_LEVEL` | Optional, as above |
 
@@ -1012,7 +1332,10 @@ The sweeper reads six, all required except the last: `PORTAL_ACTION_ROLE`
 (`sweeper`), `PORTAL_ENV`, `PORTAL_REGISTRY_REGION` (the Region of the audit
 table), `PORTAL_CELLS` (the same value as the containment function's),
 `PORTAL_AUDIT_TABLE` and `PORTAL_LOG_LEVEL`. It serves no caller, so it has
-no identity settings and reads no registry.
+no identity settings and reads no registry. Of a cell it uses `sweepRoleArn`
+and `externalId`, and never `containmentRoleArn` except to know that the
+cell opted in. A cell that opted in and names no `sweepRoleArn` is not a
+configuration error: a sweep there is recorded as `failed` with that reason.
 
 If a required value is missing or malformed, every data endpoint answers `500`
 with a reason that names the variable, and the reason is logged. There is no
@@ -1068,12 +1391,16 @@ dead-letter queue. A sweep keeps the last 30 seconds of its time to write its
 audit event. A message whose sweep was claimed and never left its event (the
 run was cut short) fails each time it is delivered, so it ends in the
 dead-letter queue as well. The construct also keeps a message for four
-hours, lets only the containment function's role send, receive, delete,
-change the visibility of or purge a message, and raises two alarms: one for
+hours, lets only the containment function's role send a message, lets only
+the sweeper's role receive, delete or change the visibility of one, lets
+nobody purge, and raises two alarms: one for
 a message in the dead-letter queue, one when the oldest message has waited
 for more than an hour. The sweeper reads the audit table as well as writing
-to it, so its role needs `dynamodb:Query` beside `dynamodb:PutItem`, both
-under the leading key `CONTAINMENT#*`. Contain and release each have a
+to it, so its role needs `dynamodb:Query` under the leading keys
+`CONTAINMENT#*` and `SWEEP#*`, and `dynamodb:PutItem` under `SWEEP#*` only.
+The containment function's role needs `dynamodb:Query` under both as well
+(a contain reads the sweeps recorded so far) and `dynamodb:PutItem` under
+`CONTAINMENT#*` only. Contain and release each have a
 request budget of their own at the API (100 requests per second, burst 200).
 A request is counted before the function decides who may act, so the budget
 is set far above what responders need.
@@ -1086,6 +1413,24 @@ is set far above what responders need.
 ```
 
 Tests use botocore `Stubber` and hand-written fakes. They never call AWS.
+
+The read scope has two files of its own. `tests/test_read_scope.py` holds
+the pure rules, the cache and the guard on the service's public methods.
+`tests/test_read_scope_routes.py` holds the properties that run over every
+GET route (coverage, non-interference, canary words, by-id answers) on the
+three-tenant fleet of `tests/read_scope_world.py`. `make_service` in
+`tests/conftest.py` binds a service to the fleet scope for tests that call
+it directly; a test that goes through a route gets the caller's own scope.
+
+`tests/test_review_wave3.py` and `tests/test_review_wave3_sweeps.py` hold
+one regression test, with its twin, for each finding of the third review
+that this package fixes: the record name shared by two tenants, the read
+scope of a caller in several groups, a gateway link by id alone, a detected
+Runtime in an account with no cell, an agent withheld for an unread account,
+an action on a record of another tenant, a contain repeated after a failed
+sweep, a malformed item in the sweeper's partition, and sweep events in the
+containment partition. `tests/test_identity.py` holds the cases for
+`custom:groups`.
 
 ## Licence
 

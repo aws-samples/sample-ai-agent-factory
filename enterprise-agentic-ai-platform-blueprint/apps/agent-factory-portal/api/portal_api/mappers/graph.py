@@ -9,6 +9,8 @@ to its agents, and an agent can call the gateways it is linked to.
 
 from __future__ import annotations
 
+from dataclasses import replace
+
 from portal_api.mappers.agents import TAG_AGENT, TAG_ENVIRONMENT, TAG_TENANT, AgentEntry, GatewayLink
 from portal_api.mappers.mcp import GatewayEntry
 from portal_api.models.wire import (
@@ -48,6 +50,28 @@ def derive_links(entry: AgentEntry, gateways: list[GatewayEntry]) -> list[Gatewa
         for g in same_scope
         if tuple(g.tags.get(tag) for tag in _IDENTITY_TAGS) == identity
     ]
+
+
+def unmistakable(link: GatewayLink, gateways: dict[str, GatewayEntry]) -> GatewayLink:
+    """A registration's link, so that it cannot be taken for a link to a gateway it does not name.
+
+    A registration names a Tool Gateway by ARN, and every reader of a link
+    looks the gateway up by its id, the last part of that ARN. An ARN in
+    another account, Region or partition can carry the id of a listed
+    gateway: that link names a different resource, and resolved by id it
+    would show the listed gateway's policy mode, tools and edge on an agent
+    that has nothing to do with it (and, for a caller who reads by tenant,
+    another tenant's gateway as a reference).
+
+    Such a link is returned under the ARN the registration wrote, which is
+    no listed gateway's id: it stays on the agent as what was registered
+    and resolves to nothing. A link whose ARN is the listed gateway's own,
+    and one whose id no listed gateway carries, are returned as they are.
+    """
+    listed = gateways.get(link.gateway_id)
+    if listed is None or not link.gateway_arn or listed.arn == link.gateway_arn:
+        return link
+    return replace(link, gateway_id=link.gateway_arn)
 
 
 def assignment_id(agent_id: str, gateway_id: str) -> str:
@@ -109,6 +133,10 @@ def build_graph(agents: list[AgentEntry], gateways: list[GatewayEntry]) -> Gover
                 "detection_sources": list(server.detection_sources),
             },
         )
+        if gateway.reference:
+            # A gateway of a tenant the caller does not hold: the node says so, with the sentence
+            # the gateway itself carries. The keys are absent on every other node.
+            nodes[f"mcp:{server.id}"].metadata.update(reference=True, detail=server.detail)
 
     for entry in agents:
         agent = entry.agent

@@ -29,6 +29,13 @@ NOT_READ = {
 }
 
 
+# The ``detail`` of a reference gateway, and the warning its (empty) policy set carries.
+REFERENCE_NOTE = (
+    "This Tool Gateway is not in a tenant you hold. Its policy mode and the tools your agents "
+    "subscribe to are shown; its targets, policies and callers are not."
+)
+
+
 @dataclass
 class GatewayEntry:
     server: McpServer
@@ -40,6 +47,9 @@ class GatewayEntry:
     tags: dict[str, str]
     policy_engine_arn: str | None
     enforcement_mode: str  # "none" | "log_only" | "enforce", or "unknown" when no reader read it
+    # A gateway of a tenant the caller does not hold, kept because an agent the caller reads
+    # links to it (``read_scope.as_reference``). Its policies are never read for the caller.
+    reference: bool = False
 
     @property
     def read(self) -> bool:

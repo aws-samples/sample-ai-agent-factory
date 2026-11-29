@@ -33,6 +33,15 @@ as for the read API. Write requests with a body send `Content-Type: application/
   the user name, and only as a last resort the subject id. `oid` is the
   subject id, the same value as `submitted_by` and `actor_subject`.
 
+- `read_scope: { mode: "fleet" | "tenants", tenants: string[] }`: what the
+  caller reads. `platform`, `security`, `sre` and `finops` read the fleet;
+  `developer`, `approver` and `readonly` read the tenants of their groups
+  (`mode: "tenants"`, `tenants` sorted, possibly empty). `tenants` is empty
+  for `fleet`. The existing `tenants` name list holds only those tenants for
+  a caller who reads by tenant. `registration_tenants` is unchanged: reading
+  the fleet does not widen what a caller may act on. The full rules are in
+  the API README, "Read scope".
+
 Use them to decide what to offer. The action functions enforce the rules themselves.
 
 Retire and review use the approver authority: offer them to a caller whose
@@ -48,6 +57,17 @@ Rules the functions enforce (the reason text is returned in `detail`):
   (`RET-01-N`, `RET-02-N`, `REV-01-N`, `REV-02-N`). Retire has no two-person
   rule: the person who registered, submitted or approved a record may retire
   it.
+- **A record of a tenant the caller does not hold answers as one that does
+  not exist.** A caller who holds the authority an action needs and not the
+  record's tenant gets 404 `"Registration not found"` from update, submit,
+  delete, approve, reject, retire and review: the status and the body an id
+  that does not exist gets, with no `request_id`, no `action` and no rule.
+  The read API answers the same for such a record, so neither says which
+  record ids exist in another tenant. The tenant rule still decides it, and
+  still leaves its line in the function's log (the rule, the caller's
+  subject and role, the record id and a request id). A caller without the
+  authority is refused with 403 before the record is read, the same for an
+  id that exists and one that does not.
 - The person who submitted a record cannot attest its review, even with the
   `platform` role (`REV-05-N`): a review is a second pair of eyes, as an
   approval is. A record the portal knows no submitter of can be attested by
@@ -282,11 +302,20 @@ endpoint, every one of them answers 503 when the identity provider's signing
 keys could not be fetched (`detail` is a sentence to show; nothing was read),
 and 500 when the function is not configured.
 
+They are scoped by tenant (API README, "Read scope"). A caller who reads by
+tenant is listed and shown only the registrations whose document names a
+tenant the caller holds. A record of another tenant, and its history, answer
+404 with the body an id that does not exist gets, so nothing new is needed
+on the page: the not-found state covers both. Every answer carries the
+header `X-Portal-Read-Scope: fleet | tenants`.
+
 ### `GET /registrations`
 
 Query: `status?` one of `DRAFT`, `PENDING_APPROVAL`, `APPROVED`, `REJECTED`,
 `DEPRECATED`; `tenant_id?`. Returns `Registration[]`, most recently updated
-first. Only agent governance records are listed (tool records are not).
+first. Only agent governance records are listed (tool records are not), and
+only those of the tenants the caller reads; `tenant_id` narrows that and
+never widens it.
 The list is read fresh on every request, so it reflects an action that just completed.
 
 Status codes: 200; 401; 403 (no mapped group); 422 (bad query value); 502 (registry unavailable).
@@ -309,8 +338,9 @@ approval's audit event. It is null when the record was never approved through
 the portal, including records approved before this was introduced or approved
 outside the portal. While the record is `APPROVED` and unchanged it equals `document`.
 
-Status codes: 200; 401; 403; 404 (no such record, or not an agent governance
-record); 422 (malformed id); 502.
+Status codes: 200; 401; 403; 404 (no such record, not an agent governance
+record, or a record of a tenant the caller does not read: `"Registration not
+found"` for all three); 422 (malformed id); 502.
 
 ### `GET /registrations/{record_id}/history`
 
@@ -352,25 +382,48 @@ person. So a history shows that a person was refused, not how many times they
 asked. When the record changes (it is updated, submitted, decided, retired),
 a refusal after that is written again.
 
-Every other refusal is answered with 403 and a `request_id`, and kept in the
-function's log under that id. It is **not** in a history:
+Every other refusal is kept in the function's log under a request id. It is
+**not** in a history:
 
 - An attempt by a caller without the needed authority. It is refused before
   the record is read, so its event would be keyed by whatever id the caller
-  sent.
+  sent. Answered with 403 and the `request_id`.
 - An attempt by a caller who holds the authority but not the record's tenant
   (`"cross-tenant update is denied"`, `RET-02-N`, `REV-02-N` and the like).
-  The record was read, but the caller has no part in it.
+  The record was read, but the caller has no part in it. Answered with 404
+  `"Registration not found"`, as an id that does not exist is, and with no
+  `request_id`: the log line carries the rule, the caller, the record id and
+  its own request id, and says that the answer was 404.
 - A create that is refused for authority, for the tenant or by `REG-13-N`. No
-  record exists yet, and the name is the caller's.
+  record exists yet, and the name is the caller's. Answered with 403 and the
+  `request_id`.
 
 The reason is the same for all three: a history is never shortened, so if
 such refusals were written, anyone signed in could fill the history of a
 record of another tenant with them. A history therefore shows fewer refusals
 than before this rule.
 
-Status codes: 200; 401; 403; 404 (no events for this id); 422 (malformed id);
-500 (the read API has no audit table configured).
+For a caller who reads by tenant the history is shown when at least one of
+its events names a tenant and the caller holds every tenant they name. That
+is how a deleted record's history stays readable to its tenant and to no
+other.
+
+A record's creation is decided before it has an id, so those events are
+filed under its name and merged into its history, here and in the evidence
+document. A name is `agent-<tenantId>-<agentId>-<environment>`, and two
+tenants can arrive at the same one (`ws1` with `alpha-agent`, `ws1-alpha`
+with `agent`). So an event filed under the name is merged only when it
+carries a tenant that the record's own events carry. A create of another
+tenant under that name, allowed or refused, is not part of this record: it
+is not listed, it names nobody in the evidence document, and it does not
+hide the history from the record's own tenant. The read of a name is bounded
+like every other, by the events it holds whoever wrote them: when more than
+200 lie under the name, `events_truncated` is true, because the older ones
+may be this record's own.
+
+Status codes: 200; 401; 403; 404 (no events for this id, or a history of a
+tenant the caller does not read: `"No history for this registration"` for
+both); 422 (malformed id); 500 (the read API has no audit table configured).
 
 ## Registrar endpoints (registrar function)
 
@@ -499,8 +552,7 @@ What to show:
 | --- | --- | --- |
 | 200 | Retired, or already retired (`outcome`) | (an `ActionResult`) |
 | 403 | The caller lacks the approver authority (answered before the record is read) | `"retire requires the approver authority; principal holds the '<role>' role (RET-01-N)"` |
-| 403 | The caller does not hold the record's tenant | `"the record belongs to a tenant the principal does not hold (RET-02-N)"` |
-| 404 | No such registration, or not an agent governance record | `"Registration not found"` |
+| 404 | No such registration, not an agent governance record, or a record of a tenant the caller does not hold (`RET-02-N`, which goes to the log and not into the answer) | `"Registration not found"` |
 | 409 | The record is still being created or updated after a bounded wait | `"the record is still being created or updated; try again shortly (RET-04-N)"` |
 | 409 | The registry refused the status change | `"The registry refused the action for the record's current state"` |
 | 422 | `reason` missing, empty or longer than 1000 characters; an unknown field | A list of field errors |
@@ -612,8 +664,7 @@ What to show:
 | --- | --- | --- |
 | 200 | Attested | (an `ActionResult`) |
 | 403 | The caller lacks the approver authority (answered before the record is read) | `"a review attestation requires the approver authority; principal holds the '<role>' role (REV-01-N)"` |
-| 403 | The caller does not hold the record's tenant | `"the record belongs to a tenant the principal does not hold (REV-02-N)"` |
-| 404 | No such registration, or not an agent governance record | `"Registration not found"` |
+| 404 | No such registration, not an agent governance record, or a record of a tenant the caller does not hold (`REV-02-N`, which goes to the log and not into the answer) | `"Registration not found"` |
 | 409 | The record is not `APPROVED` | `"only an approved registration can be attested; this one is <STATUS> (REV-03-N)"` |
 | 422 | `reason` or `next_review_by` missing or malformed; an unknown field | A list of field errors |
 | 422 | The date is not a calendar date, is not after today (UTC), or is more than 366 days ahead | One error with `loc: ["body", "next_review_by"]`, `type: "review_date"` and a `msg` that ends in `(REV-04-N)`, for example `"next_review_by must be after today, 2026-11-27 in UTC (REV-04-N)"` |
@@ -641,9 +692,16 @@ Fetch it with the bearer token like any other read, then save the body under
 the file name from the header. `agent_id` is `Agent.id`, for a registered or
 an unregistered agent alike.
 
-Status codes: 200; 401; 403 (no mapped group); 404 (`"Agent not found"`); 422
+Status codes: 200; 401; 403 (no mapped group); 404 (`"Agent not found"`, also
+for an agent of a tenant the caller does not read); 422
 (malformed id). A part that cannot be read never fails the request: the
 section is left empty or null and `limitations` says why.
+
+`generated_by` also carries `read_scope: { mode: "fleet" | "tenants",
+tenants: string[] }`, what the caller who made the document reads. For a
+caller who reads by tenant, a linked Tool Gateway of another tenant appears
+in `policy` with its name and `policy_mode`, `policy_count: null`, no hashes,
+and a line in `limitations`.
 
 ```ts
 interface AgentEvidence {
@@ -718,6 +776,13 @@ interface AgentEvidence {
     sweeps_scheduled: number;
     sweeps_done: number;
     quiet_at: string | null;
+    // Whether containing again was worth it when the document was made, as the containment
+    // view says it: one word and its sentence, or null (CONTAINMENT_CONTRACT.md, "Is
+    // containing again worth it?"). With "sweep_failed" or "sweep_not_reported", quiet_at is
+    // when the agent was last known to be quiet. The view's repeat_after_seconds is not
+    // copied: it would be stale in a document.
+    repeat_reason: string | null;
+    repeat_detail: string | null;
     // A change to the Runtime's policy is not enforced at once. These say how long a contain,
     // and a release, can take to apply everywhere, and `timing` says the same in a sentence.
     enforcement_delay_seconds: number;
@@ -803,8 +868,8 @@ Notes for whoever reads the document:
 | --- | --- | --- |
 | 200, 201 | Done | (an `ActionResult`) |
 | 401 | No bearer token, or one the function does not accept (signature, issuer, audience, kind of token, time). The functions verify the token themselves | `"Not authenticated"` |
-| 403 | No mapped group; or the authority, tenant, separation-of-duties or reference rule refused it | The rule's reason, for example `"create requires the registrar role; principal holds 'other' (REG-07-N)"`, `"cross-tenant update is denied"`, `"the submitter cannot approve its own record ... (REG-11-N)"`, `"the registration names a Runtime that runs in a cell of another tenant (REG-13-N)"` |
-| 404 | No such registration, or the record is not an agent governance record; also any path or method this function does not serve | `"Registration not found"` or `"Not found"` |
+| 403 | No mapped group; or the authority, separation-of-duties or reference rule refused it; or a create names a tenant the caller does not hold | The rule's reason, for example `"create requires the registrar role; principal holds 'other' (REG-07-N)"`, `"registrar may only create records in its own tenant"`, `"the submitter cannot approve its own record ... (REG-11-N)"`, `"the registration names a Runtime that runs in a cell of another tenant (REG-13-N)"` |
+| 404 | No such registration; the record is not an agent governance record; or the caller holds the authority and not the record's tenant (every action on an existing record). Also any path or method this function does not serve | `"Registration not found"` or `"Not found"` |
 | 409 | The record's status does not permit the action (including every change to a retired record, `RET-03-N`); a record of that name already exists; the update changes nothing; the document changed since it was reviewed; on approve and reject, who submitted the record could not be established (its history holds more than 2000 events since its latest submit) | A sentence to show the user |
 | 422 | The body or an id is invalid | A list of field errors, see below |
 | 500 | The function is not configured | `"Portal configuration error: ..."` |
@@ -820,11 +885,11 @@ Rule identifiers that can appear in `detail`:
 | `REG-12-N` | 403 | An approved record's governed references cannot be changed in place |
 | `REG-13-N` | 403 | The registration names a Runtime, a Tool Gateway or a policy engine that runs in a cell of another tenant, or in an account that several tenants share while the caller does not hold every one of them (create, update, approve) |
 | `RET-01-N` | 403 | Retire without the approver authority |
-| `RET-02-N` | 403 | Retire of a record in a tenant the caller does not hold |
+| `RET-02-N` | 404, in the log only | Retire of a record in a tenant the caller does not hold. The answer is `"Registration not found"`; the log line carries `"the record belongs to a tenant the principal does not hold (RET-02-N)"` |
 | `RET-03-N` | 409 | Approve, reject, update or submit of a retired record |
 | `RET-04-N` | 409 | Retire of a record that is still being created or updated |
 | `REV-01-N` | 403 | Review without the approver authority |
-| `REV-02-N` | 403 | Review of a record in a tenant the caller does not hold |
+| `REV-02-N` | 404, in the log only | Review of a record in a tenant the caller does not hold. The answer is `"Registration not found"`; the log line carries `"the record belongs to a tenant the principal does not hold (REV-02-N)"` |
 | `REV-03-N` | 409 | Review of a record that is not `APPROVED` |
 | `REV-04-N` | 422 | `next_review_by` is not a date after today and within 366 days |
 | `REV-05-N` | 403 | Review by the record's submitter |
@@ -843,6 +908,20 @@ Notes:
 - The 503 of a review whose attestation could not be written carries
   `request_id` too: it is recorded as `failed`.
 - 401, 404 and 422 are not decisions and are not written to the audit trail.
+  The 404 of a record in a tenant the caller does not hold is a refusal by
+  the tenant rule, answered as not found: it is in the function's log.
+- What the 404 for another tenant's record does not hide: the time the answer
+  takes. While such a record is being created or updated, the functions that
+  wait for it to settle (update, submit, delete, retire, review) answer
+  later than for an id that does not exist, by up to the bounded wait.
+- A create under a name that a record of another tenant already carries
+  still answers 409 `"A record named ... already exists"`. Record names are
+  `agent-<tenantId>-<agentId>-<environment>`, and two tenants can arrive at
+  one name (`ws1` with `alpha-agent`, `ws1-alpha` with `agent`), so that
+  answer tells a registrar that some record of that name exists. It needs
+  tenant ids of which one is the other plus a hyphenated suffix. Removing
+  it needs a name that cannot be ambiguous, which is a change to the record
+  shape the pipelines share and is not made here.
 - A 422 `detail` is always a list of `{ loc, msg, type }`. `loc` starts with
   `"body"` followed by the request's field names, for example
   `["body", "risk_class"]`, `["body", "golden_path", "name"]` or

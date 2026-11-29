@@ -184,6 +184,7 @@ class _Background:
 
     step: ContainmentStep
     delays: list[int]
+    wanted: int  # how many it meant to schedule
 
 
 class ContainmentService:
@@ -577,6 +578,9 @@ class ContainmentService:
             sweeps_scheduled_numbers=sweeps.encode_numbers(
                 SWEEP_DELAYS_SECONDS.index(delay) + 1 for delay in result.sweeps_scheduled_in_seconds
             ),
+            # How many it meant to schedule, on a contain only: 0 says that there is no queue, which
+            # a result written before this was recorded cannot say.
+            sweeps_wanted=result.sweeps_wanted if action == "contain" else None,
             detail=sessions.discovery if sessions else None,
         )
         # The result goes where its intent went: the two are read together.
@@ -651,7 +655,13 @@ class ContainmentService:
         policy_step.status, policy_step.detail = "unchanged", "The Runtime was already contained."
         verify_step.status = "done"
         wait = delay_words(repeat.wait_seconds)
-        if repeat.sweeps_pending:
+        if repeat.sweep_failed:
+            sessions_step.detail = (
+                "The latest background sweep of this containment did not complete, and a contain did its "
+                f"work less than {delay_words(REPEAT_RECHECK_SECONDS)} ago, so nothing more was done. "
+                f"A contain stops sessions again in {wait}."
+            )
+        elif repeat.sweeps_pending:
             sessions_step.detail = (
                 "The background sweeps of this containment are still running, so nothing more was done. "
                 f"A contain stops sessions again once they have run: ask again in {wait}."
@@ -813,6 +823,7 @@ class ContainmentService:
             denied_actions=denied,
             enforcement_delay_seconds=CONTAIN_DELAY_SECONDS,
             sweeps_scheduled_in_seconds=background.delays if background is not None else [],
+            sweeps_wanted=background.wanted if background is not None else 0,
         )
 
     def _put_statement(
@@ -874,17 +885,17 @@ class ContainmentService:
         contain: the step fails and says which setting is wrong.
         """
         step = ContainmentStep(id="background", label=_LABELS["background"], status="failed")
+        numbers = sweeps.sweeps_to_schedule(first_needed=not complete)
         if self.settings.sweep_queue_error:
             logger.error("Background sweeps cannot be scheduled: %s", self.settings.sweep_queue_error)
             step.detail = (
                 f"Background sweeps could not be scheduled: {self.settings.sweep_queue_error}. "
                 "Contain again once it is corrected."
             )
-            return _Background(step, [])
+            return _Background(step, [], len(numbers))
         queue_url = self.settings.sweep_queue_url
         if not queue_url or self.sqs is None:
             return None
-        numbers = sweeps.sweeps_to_schedule(first_needed=not complete)
         delays: list[int] = []
         try:
             for number in numbers:
@@ -901,14 +912,14 @@ class ContainmentService:
                 f"Background sweeps could not be scheduled ({error_code(exc)}): {len(delays)} of "
                 f"{len(numbers)} were. {again} to schedule them."
             )
-            return _Background(step, delays)
+            return _Background(step, delays, len(numbers))
         step.status = "scheduled"
         later = " and ".join(f"in {delay_words(delay)}" for delay in delays if delay)
         if complete:
             step.detail = f"No background sweep is needed now. Later sweeps are scheduled {later}."
         else:
             step.detail = f"Background sweeps are scheduled: now, {later}."
-        return _Background(step, delays)
+        return _Background(step, delays, len(numbers))
 
     def _stop_sessions(self, target: Target) -> SessionsStopped:
         """Stop the Runtime's recent sessions. Best effort: the deny statement is already in place."""

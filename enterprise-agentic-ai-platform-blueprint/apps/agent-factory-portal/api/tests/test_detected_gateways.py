@@ -138,6 +138,7 @@ def test_a_gateway_that_only_the_organization_registry_detected_is_listed(portal
         "detection_sources": ["organization_registry"],
         "reader_status": "none",
         "detail": NO_READER_SENTENCE,
+        "reference": False,
     }
     assert shadow["created_at"] == shadow["updated_at"] == "2026-01-15T12:00:00Z"  # when it was detected
     assert portal.get(f"/mcp-servers/{NO_READER_ID}") == (200, shadow)

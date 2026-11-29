@@ -8,7 +8,7 @@ from fastapi import APIRouter, Depends
 
 from portal_api import authorities
 from portal_api.config import Settings, get_settings
-from portal_api.deps import CurrentPrincipal
+from portal_api.deps import CallerScope, CurrentPrincipal
 from portal_api.identity.provider import console_role
 from portal_api.models.wire import UserInfo
 
@@ -24,9 +24,11 @@ def _registration_tenants(role: str, groups: tuple[str, ...], settings: Settings
 
 
 @router.get("/me", response_model=UserInfo)
-def me(principal: CurrentPrincipal, settings: Settings = Depends(get_settings)) -> UserInfo:
+def me(principal: CurrentPrincipal, scope: CallerScope, settings: Settings = Depends(get_settings)) -> UserInfo:
     role, level = console_role(principal.role)
-    tenants = sorted({cell.tenant_id for cell in settings.cells})
+    # The names of the tenants the caller reads: every tenant of the fleet for a fleet reader,
+    # and only the tenants held for a caller who reads by tenant.
+    tenants = sorted({cell.tenant_id for cell in settings.cells if scope.holds(cell.tenant_id)})
     return UserInfo(
         email=principal.email or "unknown",
         role=role,
@@ -49,4 +51,5 @@ def me(principal: CurrentPrincipal, settings: Settings = Depends(get_settings)) 
             if principal.role in roles
         ],
         registration_tenants=_registration_tenants(principal.role, principal.groups, settings),
+        read_scope=scope.info(),
     )

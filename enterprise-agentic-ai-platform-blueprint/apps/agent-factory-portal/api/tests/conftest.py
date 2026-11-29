@@ -14,6 +14,7 @@ from portal_api import config as config_module
 from portal_api import deps
 from portal_api.aws.cache import TTLCache
 from portal_api.config import load_settings
+from portal_api.read_scope import FLEET, ReadScope
 from portal_api.service import PortalService
 from tests import tokens
 
@@ -40,6 +41,7 @@ CELLS = [
         "externalId": "portal-ext-id",
         "pipelineName": "agenticai-workload-ws1-travel-agent",
         "containmentRoleArn": f"arn:aws:iam::{CELL_ACCOUNT}:role/agenticai-portal-containment",
+        "sweepRoleArn": f"arn:aws:iam::{CELL_ACCOUNT}:role/agenticai-portal-containment-sweep",
         "containmentSpans": True,
     },
     {
@@ -82,6 +84,10 @@ BASE_ENV = {
             "approvers2": ["ws2"],
             "sre-team": ["ws1"],
             "sre-team2": ["ws2"],
+            # Reads are scoped by tenant (the default). This readonly group is the auditors' one:
+            # it reads the fleet and holds no authority. ``tests/test_read_scope*.py`` cover the
+            # readonly groups that hold a tenant, or none.
+            "viewers": ["*"],
         }
     ),
     "PORTAL_AUDIT_TABLE": "agenticai-portal-audit-test",
@@ -350,5 +356,10 @@ class FakeClients:
         return client
 
 
-def make_service(settings: Any, clients: FakeClients) -> PortalService:
-    return PortalService(settings, clients=clients, cache=TTLCache())  # type: ignore[arg-type]
+def make_service(settings: Any, clients: FakeClients, scope: ReadScope | None = FLEET) -> PortalService:
+    """A service over fakes, bound to the fleet scope unless a test asks for another (``None``: bound to none).
+
+    A test that goes through a route still gets the caller's own scope: the route's dependency
+    binds the service again (``portal_api.deps.scoped_service``).
+    """
+    return PortalService(settings, clients=clients, cache=TTLCache(), scope=scope)  # type: ignore[arg-type]

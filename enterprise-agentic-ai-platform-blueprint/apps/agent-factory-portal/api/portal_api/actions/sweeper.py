@@ -16,7 +16,7 @@ in a message is trusted. For one message it:
      taken that contain's place. It then claims the sweep with a conditional
      write, so that a second delivery, a replay or a second invocation at
      the same moment cannot run it again;
-  3. reads the Runtime's resource policy with the cell's containment role. If
+  3. reads the Runtime's resource policy with the cell's sweep role. If
      the statement the portal writes is not there (the agent was released
      meanwhile, or a statement that only carries the portal's Sid stands in
      its place) it stops nothing. A release cancels nothing in the queue;
@@ -25,8 +25,10 @@ in a message is trusted. For one message it:
      their number, only on the time the function has;
   5. stops them, most recent first, at a capped rate, reading the policy again
      every half minute and ending early if the agent was released meanwhile;
-  6. writes one audit event (action ``sweep``) in the Runtime's containment
-     history: what it found, what it stopped, and how long it took.
+  6. writes one audit event (action ``sweep``): what it found, what it
+     stopped, and how long it took. The event goes into the sweeper's own
+     partition for the Runtime, and the readers of the Runtime's containment
+     history merge it in.
 
 A history is never shortened. So the sweeper writes into it only for a sweep
 that a contain on record scheduled, and once: at most three events for one
@@ -35,9 +37,11 @@ message that fails step 1 or step 2 goes to the function's log and nowhere
 else. The sweep's event takes nothing from the message but the request id
 and the sweep number that the history confirmed: the agent id it carries is
 the contain's. A sweep changes nothing about who holds a containment, so its
-event is written into the range of the history that a release does not read
-(``portal_api/aws/audit.py``): the read that finds who contained a Runtime
-does not grow with its sweeps.
+event and its claim are written into a partition of the sweeper's own
+(``audit.sweep_key``), which a release does not read: the read that finds
+who contained a Runtime does not grow with its sweeps. The sweeper's role
+may write under that partition and no other. So it cannot write a contain
+or a release where the release rule looks for one, whatever its code does.
 
 One invocation is one sweep. The queue hands over one message at a time; an
 invocation with any other number of records did not come from the queue as
@@ -50,16 +54,25 @@ message was authorised. It can only ever stop sessions of a Runtime that the
 portal's own statement contains at that moment, in a cell that opted in.
 
 It parses input that anyone who can reach the queue or the function chose, so
-it asks for less than the containment function uses. It assumes the cell's
-containment role with a session policy (``session_policy``) that allows only
-what a sweep does: read the policy, list sessions, stop them. A session made
-that way cannot write or delete a resource policy.
+it has less than the containment function has. The function runs under a
+role of its own, and in a cell it assumes a role of its own (the cell's
+``sweepRoleArn``), which trusts the sweeper's role alone. That role allows
+what a sweep does: read the policy, list sessions, stop them. It holds no
+statement that writes or deletes a resource policy and none that reads tags,
+and the sweeper's role may not assume the cell's containment role. So the
+role is the limit, whatever this code does or a later change makes it do.
 
-That is a restraint this code puts on itself, not a limit on the role. The
-function runs under the containment function's role, and that role may assume
-a cell's role without a session policy. So the limit holds for the code as
-it is written here (every assumption goes through ``_client``, which always
-passes the policy), and not for a later change that left the policy out.
+The session policy (``session_policy``) stays as a second layer. It repeats
+what the role allows, so a sweep role that was given more by mistake is
+still held to a sweep's actions.
+
+A cell that deployed containment before the sweeper had a role of its own
+has no sweep role until its containment stage is deployed again. The
+sweeper never falls back to the containment role, which it could not assume
+anyway. A sweep in such a cell stops nothing and leaves its one event,
+``failed``, with a reason that says what to deploy
+(``SWEEP_ROLE_NOT_DEPLOYED``); it does not raise, so the message is not
+tried again. Contain and release go on working there.
 """
 
 from __future__ import annotations
@@ -127,13 +140,46 @@ SWEEP_ACTIONS: tuple[str, ...] = (
 SWEEP_SPANS_ACTIONS: tuple[str, ...] = ("logs:StartQuery", "logs:GetQueryResults")
 
 
-def session_policy(cell: Cell) -> str:
-    """The session policy the sweeper assumes a cell's containment role with.
+# What the event of a sweep says when the cell's sweep role cannot be assumed because the cell
+# has none yet. Fixed text: the containment contract documents it.
+SWEEP_ROLE_NOT_DEPLOYED = (
+    "the cell has not deployed the sweep role; redeploy the agent-factory-portal-containment stage in the cell account"
+)
+# The same for a configuration that names no sweep role for a cell with a containment role.
+SWEEP_ROLE_NOT_CONFIGURED = (
+    "the portal's configuration names no sweep role for the cell (sweepRoleArn); deploy the portal stage again"
+)
+# How the security token service says that a role may not be assumed. A role that does not exist
+# and a role that does not trust the caller are answered the same way.
+ASSUME_REFUSED = frozenset({"AccessDenied", "AccessDeniedException"})
 
-    A session can do only what both the role and this document allow, so the
-    sweeper's session cannot write or delete a resource policy although the
-    role it assumes can. ``Resource`` is ``*`` because the role's own policy
-    already names the resources; this document only takes actions away.
+
+class SweepRoleNotAssumed(Exception):
+    """The cell's sweep role could not be assumed, so nothing was done in the cell.
+
+    ``response`` carries the error code of the refusal in the shape of an
+    AWS error, so that ``error_code`` names it.
+    """
+
+    def __init__(self, code: str) -> None:
+        super().__init__(code)
+        self.code = code
+        self.response = {"Error": {"Code": code}}
+
+    @property
+    def refused(self) -> bool:
+        """The role may not be assumed, as opposed to a request that failed for another reason."""
+        return self.code in ASSUME_REFUSED
+
+
+def session_policy(cell: Cell) -> str:
+    """The session policy the sweeper assumes a cell's sweep role with: a second layer.
+
+    A session can do only what both the role and this document allow. The
+    sweep role allows these actions and no others, so the document takes
+    nothing away from a role that is as it should be. It holds a role that
+    was given more to a sweep's actions. ``Resource`` is ``*`` because the
+    role's own policy already names the resources.
     """
     actions = [*SWEEP_ACTIONS, *(SWEEP_SPANS_ACTIONS if cell.containment_spans else ())]
     document = {"Version": "2012-10-17", "Statement": [{"Effect": "Allow", "Action": actions, "Resource": "*"}]}
@@ -242,7 +288,10 @@ class Sweeper:
         except sweeps.InvalidMessage as exc:
             return self._refuse(exc.reason)
         cells = self._cells(message.runtime_arn)
-        cell = next((c for c in cells if c.containment_role_arn), None)
+        # The cell that names the role the sweeper assumes. A cell that opted in to containment and
+        # names none is still the Runtime's cell: its sweep is admitted and recorded as failed.
+        opted_in = [c for c in cells if c.containment_role_arn]
+        cell = next((c for c in opted_in if c.sweep_role_arn), next(iter(opted_in), None))
         if cell is None:
             return self._refuse("its Runtime is not in a configured cell with a containment role")
         if arns.canonical_in(cell, message.runtime_arn) is None:
@@ -367,19 +416,23 @@ class Sweeper:
     # --- the sweep -----------------------------------------------------------------
 
     def _client(self, cell: Cell, service: str) -> Any:
-        """A client in the cell, through the cell's containment role, narrowed to what a sweep does.
+        """A client in the cell, through the cell's sweep role, with the session policy as a second layer.
 
-        Raises now when the role cannot be assumed. After that the client is
-        looked up again at every call (see ``_Current``).
+        Never through the cell's containment role: the sweeper's own role
+        may not assume that one, and this code does not ask for it. Raises
+        ``SweepRoleNotAssumed`` now when the role cannot be assumed. After
+        that the client is looked up again at every call (see ``_Current``).
         """
         narrowed = session_policy(cell)
+        role_arn = cell.sweep_role_arn or ""
 
         def lookup() -> Any:
-            return self.clients.assumed(
-                cell.containment_role_arn or "", cell.external_id, cell.region, service, session_policy=narrowed
-            )
+            return self.clients.assumed(role_arn, cell.external_id, cell.region, service, session_policy=narrowed)
 
-        lookup()
+        try:
+            lookup()
+        except Exception as exc:  # noqa: BLE001 - recorded as a failed sweep by the caller
+            raise SweepRoleNotAssumed(error_code(exc)) from exc
         return _Current(lookup)
 
     def _sweep(
@@ -417,10 +470,31 @@ class Sweeper:
             logger.info("Sweep %s of contain %s: %s. %s", number, message.request_id, outcome, reason)
             return outcome
 
+        # The role of its own that the sweeper uses in the cell. Without one nothing is done there.
+        if not cell.sweep_role_arn:
+            logger.error("Sweep %s: the configuration names no sweep role for the cell", number)
+            return record(
+                sweeps.FAILED, f"Background sweep {number} stopped nothing: {SWEEP_ROLE_NOT_CONFIGURED}.", UNKNOWN
+            )
         # 3. Check first: only a Runtime that the portal's statement contains right now is swept.
         try:
             control = self._client(cell, "bedrock-agentcore-control")
             found = containment_policy.state(containment.get_policy(control, arn), arn)
+        except SweepRoleNotAssumed as exc:
+            logger.error("Sweep %s: the cell's sweep role could not be assumed: %s", number, exc.code)
+            if exc.refused:
+                # The cell deployed containment before the sweeper had a role of its own, or the
+                # role does not trust the sweeper. Said once, in the history, with what to do.
+                reason = (
+                    f"Background sweep {number} stopped nothing: {SWEEP_ROLE_NOT_DEPLOYED} "
+                    f"(AssumeRole answered {exc.code})."
+                )
+            else:
+                reason = (
+                    f"Background sweep {number} stopped nothing: the cell's sweep role could not be "
+                    f"assumed ({exc.code}), so it is not known whether the Runtime is still contained."
+                )
+            return record(sweeps.FAILED, reason, UNKNOWN)
         except Exception as exc:  # noqa: BLE001 - recorded as a failed sweep
             logger.warning("Sweep %s: the resource policy could not be read: %s", number, error_code(exc))
             reason = (
@@ -485,7 +559,7 @@ class Sweeper:
             except Exception as exc:  # noqa: BLE001
                 reason = (
                     f"Background sweep {number} found {len(found.sessions)} session(s) and stopped none: "
-                    f"the cell's containment role could not be used ({error_code(exc)})."
+                    f"the cell's sweep role could not be used ({error_code(exc)})."
                 )
                 counts = {"sessions_found": len(found.sessions), "sessions_stopped": 0, "sessions_not_active": 0}
                 return record(
@@ -615,16 +689,18 @@ class Sweeper:
         )
 
     def _write(self, runtime_arn: str, event: AuditEvent) -> None:
-        """Append the sweep's one event to the Runtime's containment history, under the Runtime's own key.
+        """Append the sweep's one event, into the sweeper's own partition for the Runtime.
 
-        Into the range of the events that cannot change who holds the
-        containment: a sweep is nobody's contain or release.
+        Not into the Runtime's containment partition: the sweeper's role may
+        not write there. The readers of the containment history merge the
+        sweeps in (``audit.read_history``); a sweep is nobody's contain or
+        release, and the read that settles the holder never sees it.
         """
         try:
             audit_writer.put_event(
                 self.dynamodb,
                 self.settings.audit_table,
-                audit_reader.containment_key(runtime_arn),
+                audit_reader.sweep_key(runtime_arn),
                 event,
                 prefix=audit_reader.OTHER_PREFIX,
             )

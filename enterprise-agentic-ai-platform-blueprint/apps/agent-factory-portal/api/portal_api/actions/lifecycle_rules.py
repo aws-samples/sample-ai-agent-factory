@@ -79,6 +79,11 @@ class LifecycleDecision:
         return {DENY: 403, CONFLICT: 409}.get(self.outcome)
 
 
+def tenant_refusal(action: str) -> str:
+    """The reason a retire or a review is refused to a caller who does not hold the record's tenant."""
+    return _TENANT[action]
+
+
 def authority_refusal(action: str, role: str, principal_id: str) -> LifecycleDecision | None:
     """The refusal for a caller who may not take ``action`` on any record, or ``None``.
 

@@ -43,6 +43,9 @@ REQUEST_ID = "0a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d"
 RECORD_ID = "rec000000001"
 SWEEPER_ENV = {**BASE_ENV, "PORTAL_ACTION_ROLE": "sweeper"}
 KEY = audit_reader.containment_key(RUNTIME_ARN)
+# Where the sweeper writes for that Runtime: its events and its claims. Never under ``KEY``.
+SWEEP_KEY = audit_reader.sweep_key(RUNTIME_ARN)
+SWEEP_ROLE = CELLS[0]["sweepRoleArn"]  # the role of its own that the sweeper assumes in the cell
 
 
 # --- the delays and the rate (one place) -------------------------------------------------------
@@ -486,7 +489,14 @@ class Run:
         return self.sweeper.handle(raw, self.remaining)
 
     def sweep_events(self, key: str = KEY) -> list[dict[str, str]]:
-        return [e for e in self.world.dynamo.events() if e["pk"] == key and e["action"] == "sweep"]
+        """The sweeps of the Runtime whose history is ``key``, wherever they lie.
+
+        In the sweeper's own partition for that Runtime, and in the
+        Runtime's containment partition for one written before the sweeper
+        had its own.
+        """
+        keys = (key, key.replace("CONTAINMENT#", "SWEEP#", 1))
+        return [e for e in self.world.dynamo.events() if e["pk"] in keys and e["action"] == "sweep"]
 
 
 def on_record(
@@ -591,7 +601,7 @@ def test_a_sweep_stops_the_sessions_and_writes_one_event(world):
     assert sorted(world.cell.stopped) == sorted((sid(n), "DEFAULT") for n in "abc")
     (event,) = run.sweep_events()
     assert event == {
-        "pk": KEY,  # the Runtime's containment history
+        "pk": SWEEP_KEY,  # the sweeper's own partition for the Runtime, not its containment history
         "sk": event["sk"],
         "event_id": event["event_id"],
         "request_id": REQUEST_ID,  # the contain's request id
@@ -621,8 +631,9 @@ def test_a_sweep_stops_the_sessions_and_writes_one_event(world):
     assert int(event["duration_ms"]) >= 0
     # Beside the event, one item that is not an event: the claim that makes this sweep run once.
     (claim,) = world.dynamo.claims()
+    assert event["sk"] == f"OTHER#{event['at']}#{event['event_id']}"
     assert claim == {
-        "pk": KEY,
+        "pk": SWEEP_KEY,
         "sk": f"SWEEP#{REQUEST_ID}#2",
         "kind": "sweep_claim",
         "claim_id": claim["claim_id"],  # which attempt wrote it
@@ -632,10 +643,12 @@ def test_a_sweep_stops_the_sessions_and_writes_one_event(world):
         "runtime_arn": RUNTIME_ARN,
     }
     assert claim["at"] <= event["at"]  # claimed before anything was done in the cell
-    # It used the cell's containment role with the cell's external id, never a role from the message.
-    assert {(role, external) for role, external, _, _ in world.cell.assumed} == {
-        (test_containment.CONTAINMENT_ROLE, "portal-ext-id")
-    }
+    # It used its own role in the cell with the cell's external id: never a role from the message,
+    # and never the cell's containment role.
+    assert {(role, external) for role, external, _, _ in world.cell.assumed} == {(SWEEP_ROLE, "portal-ext-id")}
+    assert SWEEP_ROLE != test_containment.CONTAINMENT_ROLE
+    # Nothing was written into the Runtime's containment partition.
+    assert [key for key in world.dynamo.items if key[0] == KEY and key[1].startswith(("OTHER#", "SWEEP#"))] == []
     # It read the policy and stopped sessions; it never wrote or deleted a policy.
     assert not {"put_resource_policy", "delete_resource_policy"} & set(world.cell.calls)
 
@@ -1469,6 +1482,409 @@ def test_a_sweep_right_after_the_contain_is_not_yet_proof_of_quiet(world, read):
     assert (view["sweeps"], view["quiet_at"]) == ({"scheduled": 3, "done": 1}, None)
 
 
+# --- whether containing again is worth it -----------------------------------------------------------
+
+SECOND_REQUEST = "11111111-4e5f-4a6b-8c7d-9e0f1a2b3c4d"
+TIMING = {
+    "repeat_after_seconds": containment_timing.REPEAT_AFTER_SECONDS,
+    "sweeps_over_after_seconds": containment_timing.SWEEPS_OVER_AFTER_SECONDS,
+    "recheck_seconds": containment_timing.REPEAT_RECHECK_SECONDS,
+}
+Signal = sweeps.RepeatSignal
+
+
+def signal(*events: AuditEvent, now: float, contained_at: str | None = stamp(0)) -> sweeps.RepeatSignal:
+    return sweeps.repeat_signal(
+        events,
+        contained_at,
+        T0 + dt.timedelta(seconds=now),
+        contain_delay_seconds=containment_timing.CONTAIN_DELAY_SECONDS,
+        sweep_delays_seconds=containment_timing.SWEEP_DELAYS_SECONDS,
+        **TIMING,
+    )
+
+
+def did(seconds: float = 0, scheduled: int | None = 2, wanted: int | None = 2, **extra: Any) -> AuditEvent:
+    """The result of a contain that did its work: clean, with both later sweeps scheduled, unless said otherwise."""
+    numbers = {3: "1,2,3", 2: "2,3", 1: "2"}.get(scheduled or 0)
+    values = {"sessions_found": 0, "sessions_stopped": 0, "sessions_failed": 0, "detail": "ok"}
+    values.update(sweeps_scheduled=scheduled, sweeps_scheduled_numbers=numbers, sweeps_wanted=wanted)
+    return event_at(seconds, "contain", **{**values, **extra})
+
+
+def test_every_reason_has_a_sentence_that_names_no_person_no_resource_and_no_duration():
+    assert list(sweeps.REPEAT_REASONS) == [
+        "result_missing",
+        "no_background_sweeps",
+        "sweeps_missing",
+        "sweep_failed",
+        "sweep_not_reported",
+        "sessions_left",
+        "not_confirmed_quiet",
+    ]
+    for word, sentence in sweeps.REPEAT_REASONS.items():
+        assert sentence.endswith(".") and len(sentence) > 20, word
+        assert not any(c.isdigit() for c in sentence) and "@" not in sentence and "arn:" not in sentence, word
+        assert "\u2014" not in sentence, word
+        assert Signal(None, word).detail == sentence
+    # No reason, no sentence; a word this version does not know has none either.
+    assert Signal().detail is None and Signal(5, None).detail is None and Signal(None, "later_word").detail is None
+
+
+def test_a_clean_contain_whose_sweeps_are_due_calls_for_nothing_and_says_when_a_contain_works_again():
+    assert signal(did(), now=100) == Signal(800, None)
+    assert signal(did(), event_at(125, sweep=2), now=130) == Signal(770, None)
+    # Both have run and one proved the agent quiet: nothing to wait for and nothing to do.
+    assert signal(did(), event_at(125, sweep=2), event_at(905, sweep=3), now=910) == Signal(None, None)
+
+
+def test_a_sweep_that_failed_last_is_said_at_once_and_a_clean_one_is_not():
+    second = event_at(125, sweep=2)
+    assert signal(did(), second, event_at(905, outcome="failed", sweep=3), now=910) == Signal(None, "sweep_failed")
+    assert signal(did(), second, event_at(905, sweep=3), now=910) == Signal(None, None)
+    # At once: also while another sweep is still due. The action does not wait for that one (SWP-2):
+    # a sweep of this contain failed, so nothing says that the next will do what it did not.
+    assert signal(did(), event_at(125, outcome="failed", sweep=2), now=130) == Signal(None, "sweep_failed")
+    # Only the newest counts: a failure that a complete sweep followed is over.
+    assert signal(did(), event_at(125, outcome="failed", sweep=2), event_at(905, sweep=3), now=910).reason is None
+    # A sweep that was skipped did not fail.
+    assert signal(did(), second, event_at(905, outcome="skipped", sweep=3), now=910).reason is None
+
+
+def test_a_sweep_that_never_reports_is_given_up_after_thirty_minutes_unless_a_later_one_proved_quiet():
+    second = event_at(125, sweep=2)
+    assert containment_timing.SWEEPS_OVER_AFTER_SECONDS == 1800
+    # Sweep 3 is lost. Until it is given up it is still due, and a contain would wait for it.
+    assert signal(did(), second, now=1799) == Signal(1, None)
+    assert signal(did(), second, now=1800) == Signal(None, "sweep_not_reported")
+    assert signal(did(), second, now=90_000) == Signal(None, "sweep_not_reported")
+    # Sweep 2 is lost and sweep 3, which was due later, left nothing running: the agent is known quiet.
+    third = event_at(905, sweep=3)
+    assert signal(did(), third, now=1799).reason is None
+    assert signal(did(), third, now=1800) == Signal(None, None)
+    assert signal(did(), third, now=90_000) == Signal(None, None)
+    # A complete sweep that ended before the lost one was due says nothing about it.
+    assert signal(did(scheduled=3, wanted=3), event_at(95, sweep=1), second, now=1800).reason == "sweep_not_reported"
+    # Neither reported and nothing proved quiet.
+    assert signal(did(), now=1800) == Signal(None, "sweep_not_reported")
+
+
+def test_what_a_contain_meant_to_schedule_tells_no_queue_from_a_queue_that_refused():
+    assert signal(did(scheduled=None, wanted=0), now=100) == Signal(None, "no_background_sweeps")
+    assert signal(did(scheduled=None, wanted=0), now=90_000) == Signal(None, "no_background_sweeps")
+    assert signal(did(scheduled=None, wanted=2), now=100) == Signal(None, "sweeps_missing")
+    # One is on its way, so a contain repeated now is answered at once: the action waits.
+    assert signal(did(scheduled=1, wanted=2), now=100) == Signal(800, "sweeps_missing")
+    assert signal(did(scheduled=1, wanted=2), event_at(125, sweep=2), now=1000) == Signal(None, "sweeps_missing")
+    assert signal(did(scheduled=2, wanted=3), now=100) == Signal(800, "sweeps_missing")
+    # Everything it meant to schedule was scheduled.
+    assert signal(did(scheduled=2, wanted=2), now=100) == Signal(800, None)
+    assert signal(did(scheduled=3, wanted=3), now=100) == Signal(800, None)
+
+
+@pytest.mark.parametrize(
+    ("scheduled", "reason"),
+    [(None, "no_background_sweeps"), (1, "sweeps_missing"), (2, None), (3, None)],
+)
+def test_a_result_written_before_it_said_what_it_meant_to_schedule_is_read_by_its_count(scheduled, reason):
+    old = did(scheduled=scheduled, wanted=None)
+    assert old.sweeps_wanted is None
+    assert signal(old, now=100).reason == reason
+
+
+def test_a_contain_that_left_sessions_is_said_once_no_sweep_is_due_and_none_proved_quiet():
+    left = did(scheduled=3, wanted=3, sessions_found=2, sessions_stopped=1, sessions_failed=1)
+    first = event_at(5, sweep=1)  # complete, but too early to be proof
+    assert signal(left, first, now=100) == Signal(800, None)  # sweeps 2 and 3 are due: they do what is left
+    skipped = [event_at(125, outcome="skipped", sweep=2), event_at(905, outcome="skipped", sweep=3)]
+    assert signal(left, first, *skipped, now=910) == Signal(None, "sessions_left")
+    # A list that was not clean counts as sessions left.
+    unclean = did(scheduled=3, wanted=3, detail="ok; spans could not be queried")
+    assert signal(unclean, first, *skipped, now=910).reason == "sessions_left"
+    # A sweep that proved the agent quiet after the contain settles it.
+    proved = [event_at(125, sweep=2), event_at(905, outcome="skipped", sweep=3)]
+    assert signal(left, first, *proved, now=910) == Signal(None, None)
+    # A clean contain whose sweeps were all skipped left nothing, but nothing confirmed it either.
+    assert signal(did(), *skipped, now=910) == Signal(None, "not_confirmed_quiet")
+    assert signal(did(), *skipped[:1], now=910) == Signal(60, None)  # the third is still due
+    # A proof that is older than the contain that left sessions does not cover it.
+    quiet = [did(), event_at(125, sweep=2), event_at(905, sweep=3)]
+    later_left = did(2000, 3, 3, request_id=SECOND_REQUEST, outcome="unchanged", sessions_failed=1)
+    later_clean = did(2000, 3, 3, request_id=SECOND_REQUEST, outcome="unchanged")
+    reports = [
+        event_at(2000 + seconds, outcome="skipped", sweep=number, request_id=SECOND_REQUEST)
+        for number, seconds in ((1, 5), (2, 125), (3, 905))
+    ]
+    assert signal(*quiet, later_left, *reports, now=3000) == Signal(None, "sessions_left")
+    assert signal(*quiet, later_clean, *reports, now=3000) == Signal(None, None)
+
+
+def test_a_contain_whose_result_is_not_on_record_is_said_until_a_sweep_proves_quiet():
+    intent = event_at(0, "contain", phase="intent")
+    assert signal(intent, now=100) == Signal(None, "result_missing")
+    assert signal(intent, event_at(5, sweep=1), now=100).reason == "result_missing"  # too early to be proof
+    assert signal(intent, event_at(125, sweep=2), now=130) == Signal(None, None)
+    late = event_at(905, outcome="failed", sweep=3)
+    assert signal(intent, event_at(125, sweep=2), late, now=910) == Signal(None, "sweep_failed")
+    # A contain that failed after its statement may have been written did no work either.
+    failed = event_at(1, "contain", outcome="failed", status_after="unknown")
+    assert signal(intent, failed, now=100).reason == "result_missing"
+
+
+def test_containing_again_with_sweeps_that_report_clean_clears_what_the_earlier_contain_left():
+    lost = [did(), event_at(125, sweep=2)]  # sweep 3 never reported
+    short = [did(scheduled=1, wanted=2), event_at(125, sweep=2)]
+    again = did(4000, request_id=SECOND_REQUEST, outcome="unchanged")
+    clean = [
+        event_at(4000 + seconds, sweep=number, request_id=SECOND_REQUEST) for number, seconds in ((2, 125), (3, 905))
+    ]
+    for earlier, reason in ((lost, "sweep_not_reported"), (short, "sweeps_missing")):
+        assert signal(*earlier, now=3999).reason == reason
+        assert signal(*earlier, again, *clean, now=4910) == Signal(None, None)
+        # Not before those sweeps have proved it, for the sweep that was lost.
+        expected = "sweep_not_reported" if earlier is lost else None
+        assert signal(*earlier, again, now=4100) == Signal(800, expected)
+
+
+def test_nothing_is_said_without_a_containment_and_other_events_change_nothing():
+    assert signal(did(wanted=0), now=100, contained_at=None) == Signal()
+    assert signal(did(wanted=0), now=100, contained_at="not a time") == Signal()
+    assert signal(now=100) == Signal(None, "result_missing")
+    # What an earlier containment left is not this one's.
+    earlier = [
+        did(-5000, None, 0, request_id=OTHER_REQUEST),
+        event_at(-4000, outcome="failed", sweep=2, request_id=OTHER_REQUEST),
+    ]
+    assert signal(*earlier, did(), now=100) == signal(did(), now=100) == Signal(800, None)
+    # A contain that was answered at once (no session counts) is not the last one that did its work.
+    at_once = event_at(300, "contain", outcome="unchanged", request_id=SECOND_REQUEST)
+    assert at_once.sessions_found is None and at_once.sweeps_wanted is None
+    for now in (400, 910, 1800):
+        assert signal(did(), at_once, now=now) == signal(did(), now=now)
+    # A release, a refusal and an intent say nothing about sweeps.
+    others = [
+        event_at(50, "release", outcome="denied", request_id=OTHER_REQUEST),
+        event_at(60, "contain", phase="intent", request_id=SECOND_REQUEST),
+    ]
+    assert signal(did(), *others, now=100) == Signal(800, None)
+
+
+def test_the_wait_is_the_one_the_containment_function_applies():
+    import random
+
+    rng = random.Random(27)  # noqa: S311 - a repeatable choice of histories, nothing secret
+    seen: set[int | None] = set()
+    for _ in range(400):
+        events: list[AuditEvent] = []
+        for index in range(rng.randint(0, 3)):
+            request_id = f"{index:08x}-4e5f-4a6b-8c7d-9e0f1a2b3c4d"
+            when = rng.uniform(0, 4000)
+            scheduled = rng.choice([None, 1, 2, 3])
+            counts = rng.choice([{"sessions_found": 0, "sessions_failed": rng.choice([0, 1])}, {}])  # {}: at once
+            events.append(
+                did(when, scheduled, rng.choice([None, 0, 2, 3]), request_id=request_id, outcome="unchanged", **counts)
+                if counts
+                else event_at(when, "contain", outcome="unchanged", request_id=request_id)
+            )
+            for number in sweeps.decode_numbers(events[-1].sweeps_scheduled_numbers):
+                if rng.random() < 0.6:
+                    outcome = rng.choice(["allowed", "failed", "skipped"])
+                    delay = containment_timing.SWEEP_DELAYS_SECONDS[number - 1]
+                    events.append(event_at(when + delay + 5, outcome=outcome, sweep=number, request_id=request_id))
+        now = T0 + dt.timedelta(seconds=rng.uniform(0, 7000))
+        expected = sweeps.repeat_too_soon(events, now, **TIMING)
+        got = sweeps.repeat_signal(
+            events,
+            stamp(0),
+            now,
+            contain_delay_seconds=containment_timing.CONTAIN_DELAY_SECONDS,
+            sweep_delays_seconds=containment_timing.SWEEP_DELAYS_SECONDS,
+            **TIMING,
+        )
+        assert got.after_seconds == (expected.wait_seconds if expected else None)
+        assert got.reason is None or got.reason in sweeps.REPEAT_REASONS
+        seen.add(got.after_seconds if got.after_seconds is None else got.after_seconds > 60)
+    assert seen == {None, True, False}  # the three kinds of answer all occurred
+
+
+# --- the signal on the view, for every role ---------------------------------------------------------
+
+REPEAT_KEYS = ("repeat_after_seconds", "repeat_reason", "repeat_detail")
+
+
+def repeat(view: dict[str, Any]) -> tuple[Any, ...]:
+    """The three fields, which every view carries (a missing one fails the test)."""
+    return tuple(view[key] for key in REPEAT_KEYS)
+
+
+def set_clock(monkeypatch: pytest.MonkeyPatch) -> dict[str, float]:
+    """One clock for the events, the containment function and the read API: seconds after ``T0``."""
+    from portal_api import service
+
+    clock = {"t": 0.0}
+
+    def now() -> dt.datetime:
+        return T0 + dt.timedelta(seconds=clock["t"])
+
+    monkeypatch.setattr(audit_writer, "now_stamp", lambda: stamp(clock["t"]))
+    monkeypatch.setattr(containment_flow, "_now", now)
+    monkeypatch.setattr(service, "_now", now)
+    return clock
+
+
+def sweep_body(world: SweepWorld, number: int) -> str:
+    return next(m["MessageBody"] for m in world.queue.messages if json.loads(m["MessageBody"])["sweep"] == number)
+
+
+def test_every_role_gets_the_same_signal_and_only_responders_get_the_events(world, read, monkeypatch):
+    clock = set_clock(monkeypatch)
+    # Not contained: the three fields are there, and null.
+    for claims in (SEC, PAT, test_containment.DEV, VIEW):
+        assert repeat(read(world.record_id, claims)[1]) == (None, None, None)
+    code, result = world.post("contain", claims=SEC)
+    assert code == 200 and result["sweeps_wanted"] == 2 and result["sweeps_scheduled_in_seconds"] == [120, 900]
+    clock["t"] = 100.0
+    security, developer = read(world.record_id, SEC)[1], read(world.record_id, test_containment.DEV)[1]
+    assert repeat(security) == repeat(developer) == (800, None, None)
+    assert security["events"] and developer["events"] == []
+    # The view and the containment function apply one rule: at one time they give one figure.
+    code, again = world.post("contain", claims=PAT)
+    assert code == 200 and again["retry_after_seconds"] == 800 == read(world.record_id, VIEW)[1]["repeat_after_seconds"]
+    assert again["sweeps_wanted"] == 0  # answered at once: it meant to schedule nothing
+
+    # Quiet after sweep 2, and then sweep 3 fails: every role reads that, with the time it was last quiet.
+    run = Run(world, minutes_later=0)
+    clock["t"] = 125.0
+    assert run.handle(sweep_body(world, 2)) == "allowed"
+    assert repeat(read(world.record_id, VIEW)[1]) == (775, None, None)
+    world.cell.streams[log_group()] = [session_stream("late")]
+    world.cell.stop_errors[sid("late")] = "AccessDeniedException"
+    clock["t"] = 905.0
+    assert run.handle(sweep_body(world, 3)) == "failed"
+    for claims in (SEC, test_containment.DEV, VIEW):
+        view = read(world.record_id, claims)[1]
+        assert repeat(view) == (None, "sweep_failed", "The latest background sweep did not complete.")
+        assert view["quiet_at"] == stamp(125) and view["sweeps"] == {"scheduled": 2, "done": 2}
+    # Containing again does its work, and the signal follows the new contain.
+    world.cell.stop_errors.clear()
+    clock["t"] = 1000.0
+    code, repeated = world.post("contain", claims=PAT)
+    assert code == 200 and repeated["retry_after_seconds"] is None and repeated["sweeps_wanted"] == 2
+    assert repeat(read(world.record_id, VIEW)[1])[:2] == (900, "sweep_failed")  # until a sweep of it reports
+    clock["t"] = 1125.0
+    assert run.handle(world.queue.messages[-2]["MessageBody"]) == "allowed"
+    assert repeat(read(world.record_id, test_containment.DEV)[1]) == (775, None, None)
+    # Released: null again.
+    clock["t"] = 1200.0
+    assert world.post("release", claims=PAT)[0] == 200
+    assert repeat(read(world.record_id, SEC)[1]) == (None, None, None)
+
+
+def test_a_sweep_that_completes_last_leaves_no_reason(world, read, monkeypatch):
+    """The twin of the failed third sweep: the same containment with a third sweep that completes."""
+    clock = set_clock(monkeypatch)
+    assert world.post("contain", claims=SEC)[0] == 200
+    run = Run(world, minutes_later=0)
+    for number, seconds in ((2, 125.0), (3, 905.0)):
+        clock["t"] = seconds
+        assert run.handle(sweep_body(world, number)) == "allowed"
+    for claims in (SEC, VIEW):
+        view = read(world.record_id, claims)[1]
+        assert repeat(view) == (None, None, None) and view["quiet_at"] == stamp(125)
+
+
+def test_a_sweep_that_never_reports_is_said_on_the_view_once_it_is_given_up(world, read, monkeypatch):
+    clock = set_clock(monkeypatch)
+    assert world.post("contain", claims=SEC)[0] == 200
+    clock["t"] = 125.0
+    assert Run(world, minutes_later=0).handle(sweep_body(world, 2)) == "allowed"
+    clock["t"] = 1799.0
+    assert repeat(read(world.record_id, VIEW)[1]) == (1, None, None)
+    clock["t"] = 1801.0
+    view = read(world.record_id, VIEW)[1]
+    assert repeat(view) == (None, "sweep_not_reported", "A background sweep of this containment never reported.")
+    assert view["quiet_at"] == stamp(125) and view["sweeps"] == {"scheduled": 2, "done": 1}
+
+
+@pytest.mark.parametrize(
+    ("fail_on", "wanted", "scheduled", "after"),
+    [({1}, 2, None, None), ({2}, 2, "1", 890), (set(), 2, "2", 890)],
+)
+def test_a_queue_that_refuses_is_on_record_and_on_the_view(world, read, monkeypatch, fail_on, wanted, scheduled, after):
+    clock = set_clock(monkeypatch)
+    world.queue.fail_on = fail_on
+    code, result = world.post("contain", claims=SEC)
+    assert code == 200 and result["sweeps_wanted"] == wanted
+    event = [e for e in world.dynamo.events() if e["phase"] == "result"][-1]
+    assert (event["sweeps_wanted"], event.get("sweeps_scheduled")) == (str(wanted), scheduled)
+    clock["t"] = 10.0
+    refused = bool(fail_on)
+    expected = (
+        (after, "sweeps_missing", "Not every background sweep of this containment could be scheduled.")
+        if refused
+        else (after, None, None)
+    )
+    for claims in (SEC, test_containment.DEV):
+        assert repeat(read(world.record_id, claims)[1]) == expected
+
+
+def test_a_contain_that_left_sessions_schedules_three_and_says_so(world):
+    world.cell.streams[log_group()] = [session_stream("a")]
+    world.cell.stop_errors[sid("a")] = "ThrottlingException"
+    code, result = world.post("contain", claims=SEC)
+    assert code == 200 and result["sweeps_wanted"] == 3 and len(result["sweeps_scheduled_in_seconds"]) == 3
+    assert [e for e in world.dynamo.events() if e["phase"] == "result"][-1]["sweeps_wanted"] == "3"
+
+
+def test_a_malformed_queue_setting_is_a_queue_that_refused_not_a_portal_without_one(world, read, monkeypatch):
+    monkeypatch.setenv("PORTAL_SWEEP_QUEUE_URL", "not-a-queue")
+    code, result = world.post("contain", claims=SEC)
+    assert code == 200 and (result["sweeps_wanted"], result["sweeps_scheduled_in_seconds"]) == (2, [])
+    assert [e for e in world.dynamo.events() if e["phase"] == "result"][-1]["sweeps_wanted"] == "2"
+    assert repeat(read(world.record_id, VIEW)[1])[:2] == (None, "sweeps_missing")
+
+
+def test_a_lost_result_is_said_on_the_view_until_a_sweep_proves_quiet(world, read, monkeypatch):
+    clock = set_clock(monkeypatch)
+    world.dynamo.fail_put_numbers = {2}  # the intent is written, the result is not
+    code, result = world.post("contain", claims=SEC)
+    assert code == 200 and result["audit_complete"] is False
+    clock["t"] = 10.0
+    for claims in (SEC, VIEW):
+        view = read(world.record_id, claims)[1]
+        assert view["partial"] is True
+        assert repeat(view)[:2] == (None, "result_missing") and view["repeat_detail"].startswith("The result of")
+    clock["t"] = 125.0
+    assert Run(world, minutes_later=0).handle(sweep_body(world, 2)) == "allowed"
+    assert repeat(read(world.record_id, VIEW)[1]) == (None, None, None)
+
+
+def test_the_signal_is_null_when_the_portal_holds_no_containment_or_cannot_act(world, read, monkeypatch):
+    # Contained by other means: the statement is there and nobody is on record.
+    world.cell.policies[RUNTIME_ARN] = containment_policy.with_containment(
+        None, RUNTIME_ARN, containment_policy.ALL_INVOKE_ACTIONS
+    )
+    for claims in (SEC, VIEW):
+        view = read(world.record_id, claims)[1]
+        assert (view["state"], view["contained_at"], view["enabled"]) == ("contained", None, True)
+        assert repeat(view) == (None, None, None)
+    # Contained by the portal, with a reason to contain again ...
+    world.queue.fail_on = {1}
+    assert world.post("contain", claims=SEC)[0] == 200
+    assert repeat(read(world.record_id, VIEW)[1])[1] == "sweeps_missing"
+    # ... which is not said once the cell has no containment role: the action cannot work.
+    without = {k: v for k, v in CELLS[0].items() if k not in ("containmentRoleArn", "sweepRoleArn", "containmentSpans")}
+    monkeypatch.setenv("PORTAL_CELLS", json.dumps([without, *CELLS[1:]]))
+    for claims in (SEC, VIEW):
+        view = read(world.record_id, claims)[1]
+        assert (view["state"], view["enabled"]) == ("contained", False) and view["contained_at"]
+        assert repeat(view) == (None, None, None)
+    # The state cannot be read: nothing is said.
+    world.cell.fail["get_resource_policy"] = "AccessDeniedException"
+    view = read(world.record_id, SEC)[1]
+    assert view["state"] == "unknown" and repeat(view) == (None, None, None)
+
+
 # --- the documents say what the code does ------------------------------------------------------------
 
 
@@ -1526,7 +1942,9 @@ def test_the_contract_and_the_readme_state_what_the_code_does():
     assert "a sweep calls stop for every session of the last eight hours, ended or not" in contract
     assert "names the setting, and a release is not affected at all" in contract
     iam = " ".join((root / "IAM_ACTIONS.md").read_text().split())
-    assert "`OnlyTheContainmentRoleHandlesMessages`" in iam and "a second layer, not a replacement" in iam
+    assert "`OnlyTheContainmentRoleHandlesMessages`" not in iam and "a second layer, not a replacement" in iam
+    for statement in ("OnlyTheContainmentFunctionSends", "OnlyTheSweeperTakesMessages", "NobodyPurges"):
+        assert f"`{statement}`" in iam, statement
     for action in ("SendMessage", "ReceiveMessage", "DeleteMessage", "ChangeMessageVisibility", "PurgeQueue"):
         assert f"`sqs:{action}`" in iam, action
 

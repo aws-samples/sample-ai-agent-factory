@@ -58,9 +58,14 @@ def export_agents(
     service: Service,
     format: Annotated[str, Query(pattern="^(csv|json)$")] = "csv",  # noqa: A002 - the query parameter's name
 ) -> Response:
-    """The whole inventory as a downloadable file. Declared before the agent id route on purpose."""
+    """The inventory the caller reads, as a downloadable file. Declared before the agent id route on purpose.
+
+    The columns are the same for every caller. A file that holds only the caller's tenants says
+    so in its name (``agents-scoped-<date>``) and in the ``X-Portal-Read-Scope`` header.
+    """
     rows = service.export_rows()
     stamp = dt.datetime.now(dt.UTC).date().isoformat()
+    name = "agents" if service.scope.all_tenants else "agents-scoped"
     if format == "json":
         body, media_type = export.to_json(rows), "application/json"
     else:
@@ -69,7 +74,7 @@ def export_agents(
         content=body,
         media_type=media_type,
         headers={
-            "Content-Disposition": f'attachment; filename="agents-{stamp}.{format}"',
+            "Content-Disposition": f'attachment; filename="{name}-{stamp}.{format}"',
             "Cache-Control": "no-store",
         },
     )

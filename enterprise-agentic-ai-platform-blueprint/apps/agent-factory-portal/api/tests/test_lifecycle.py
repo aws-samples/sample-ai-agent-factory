@@ -171,13 +171,14 @@ def test_retire_needs_the_records_tenant(world, caplog):
     recorded = len(world.dynamo.events())
     with caplog.at_level("WARNING", logger="portal_api.actions.engine"):
         code, body = retire(world, record_id, ANN2)
-    assert code == 403 and body["detail"] == "the record belongs to a tenant the principal does not hold (RET-02-N)"
+    # The answer of an id that does not exist: it does not say that the record is there (TR-6).
+    assert (code, body) == (404, {"detail": "Registration not found"})
     assert world.status(record_id) == "APPROVED"
     # An approver of another tenant has no part in this record: the refusal is in the function's
-    # log, under the request id of the answer, and not in the record's history.
+    # log, with the rule that refused it, and not in the record's history.
     assert events_of(world, record_id, "retire") == [] and len(world.dynamo.events()) == recorded
     (logged,) = [r.getMessage() for r in caplog.records if "not written to the audit trail" in r.getMessage()]
-    assert body["request_id"] in logged and "RET-02-N" in logged and f"record={record_id}" in logged
+    assert "request_id=" in logged and "RET-02-N" in logged and f"record={record_id}" in logged
     # Security holds both tenants here; platform holds every tenant.
     assert retire(world, record_id, SEC)[0] == 200
 
@@ -453,12 +454,12 @@ def test_review_needs_the_records_tenant(world, caplog):
     recorded = len(world.dynamo.events())
     with caplog.at_level("WARNING", logger="portal_api.actions.engine"):
         code, body = review(world, record_id, ANN2)
-    assert code == 403 and body["detail"] == "the record belongs to a tenant the principal does not hold (REV-02-N)"
+    assert (code, body) == (404, {"detail": "Registration not found"})
     assert reviews_items(world) == []
     # Logged, not written into the history of a record the caller has no part in.
     assert events_of(world, record_id, "review") == [] and len(world.dynamo.events()) == recorded
     (logged,) = [r.getMessage() for r in caplog.records if "not written to the audit trail" in r.getMessage()]
-    assert body["request_id"] in logged and "REV-02-N" in logged
+    assert "request_id=" in logged and "REV-02-N" in logged
 
 
 @pytest.mark.parametrize(

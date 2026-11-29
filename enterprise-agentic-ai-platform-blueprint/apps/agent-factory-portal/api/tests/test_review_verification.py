@@ -42,6 +42,7 @@ from tests.test_review_wave2 import policy_of, portal_statement
 from tests.test_sweeps import (
     KEY,
     REQUEST_ID,
+    SWEEP_KEY,
     Context,
     Run,
     SweepWorld,
@@ -216,8 +217,8 @@ def test_a_refusal_of_someone_with_no_part_in_the_record_leaves_no_mark_either(r
     record_id = records.new_record("APPROVED")
     stored = dict(records.dynamo.items)
     for _ in range(5):
-        assert records.decide("approve", record_id, ANN2)[0] == 403  # an approver of another tenant
-        assert review(records, record_id, ANN2)[0] == 403
+        assert records.decide("approve", record_id, ANN2)[0] == 404  # an approver of another tenant
+        assert review(records, record_id, ANN2)[0] == 404
         assert retire(records, record_id, DEV)[0] == 403  # no approver authority
     assert records.dynamo.items == stored
 
@@ -464,8 +465,11 @@ def test_a_first_sweep_that_is_here_before_its_contains_result_waits_for_it(worl
     world.cell.streams[log_group()] = [session_stream("a")]
     run.arrivals.append((3, lambda: on_record(world, minutes_ago=0, intent=False, numbers="1,2,3")))
     assert run.handle(body_of(1)) == "allowed"
-    # Four looks at the history, each one request for each of its two ranges.
-    assert slept == [1.0, 1.0, 1.0] and world.dynamo.prefixes == [(KEY, "EVENT#"), (KEY, "OTHER#")] * 4
+    # Four looks at the history, each of three requests: its two ranges and the sweeper's partition.
+    assert (
+        slept == [1.0, 1.0, 1.0]
+        and world.dynamo.prefixes == [(KEY, "EVENT#"), (KEY, "OTHER#"), (SWEEP_KEY, "OTHER#")] * 4
+    )
     assert world.cell.stopped == [(sid("a"), "DEFAULT")]
 
 
@@ -494,7 +498,7 @@ def test_the_wait_for_a_result_ends_when_the_containment_function_cannot_still_b
     # Forty seconds from the contain's intent, and no longer. The result was lost.
     assert containment_timing.CONTAIN_RESULT_WAIT_SECONDS == 40 > 29
     assert sum(slept) == 40.0 and len(slept) == 40
-    assert world.dynamo.prefixes == [(KEY, "EVENT#"), (KEY, "OTHER#")] * 41
+    assert world.dynamo.prefixes == [(KEY, "EVENT#"), (KEY, "OTHER#"), (SWEEP_KEY, "OTHER#")] * 41
     assert world.cell.calls == [] and world.dynamo.claims() == []
     assert "the contain with that id has left no result that lists it" in caplog.text
     # The second and the third sweep of that contain are admitted when they are due.
@@ -605,24 +609,55 @@ def test_a_release_of_a_runtime_with_no_such_statement_still_says_that_it_was_no
 # === T4: the limit on the sweeper's session ==================================================================
 
 
-def test_nothing_says_that_the_sweepers_session_is_limited_whatever_its_code_does():
-    """The session policy is asked for by the code it limits, under a role that may ask for more."""
-    stronger = ("whatever its code does", "whatever this code", "even if its code did", "whatever the code does")
-    for path in [*SOURCES, *(ROOT / name for name in DOCUMENTS)]:
-        text = " ".join(path.read_text().split())
-        for phrase in stronger:
-            assert phrase not in text, (path.name, phrase)
-    source = " ".join((Path(sweeper.__file__)).read_text().split())
-    assert "That is a restraint this code puts on itself, not a limit on the role." in source
-    iam = document("IAM_ACTIONS.md")
-    for said in (
-        "**The session its code asks for cannot either.**",
-        "It is a restraint the sweeper's code puts on itself, not a limit on the role",
+def test_the_sweepers_limit_is_its_roles_and_every_document_says_so():
+    """The sweeper has a role of its own, in the Platform account and in each cell.
+
+    Before, it ran under the containment function's role and narrowed itself
+    with a session policy, and nothing was allowed to say that the limit
+    held whatever its code did. Now the roles are the limit, the documents
+    say so, and none of them still describes the earlier arrangement.
+    """
+    texts = {path.name: " ".join(path.read_text().split()) for path in [*SOURCES, ROOT / "sweep_handler.py"]}
+    texts.update({name: document(name) for name in DOCUMENTS})
+    earlier = (
+        "That is a restraint this code puts on itself",
+        "It is a restraint the sweeper's code puts on itself",
+        "The session its code asks for cannot either",
+        "The sweeper's own code asks for that session",
+        "runs under the containment function's role",
+        "under the containment function role)",
         "may assume a cell's role without a session policy",
+        "the same role and a session policy",
+    )
+    for name, text in texts.items():
+        for phrase in earlier:
+            assert phrase not in text, (name, phrase)
+    # No text gives the session policy the credit: where it is named, it is a second layer.
+    for name, text in texts.items():
+        for sentence in re.split(r"(?<=[.:]) ", text):
+            if "whatever its code does" in sentence or "whatever this code does" in sentence:
+                assert "session policy" not in sentence, (name, sentence)
+    source = texts["sweeper.py"]
+    assert "So the role is the limit, whatever this code does" in source
+    assert "The session policy (``session_policy``) stays as a second layer." in source
+    assert "The sweeper never falls back to the containment role" in source
+    assert "which is not the containment function's" in texts["sweep_handler.py"]
+    iam = texts["IAM_ACTIONS.md"]
+    for said in (
+        "**The sweeper cannot write or delete a resource policy, whatever its code does.**",
+        "**The session policy is a second layer.**",
+        "Trust: the sweeper function's role only, with the cell's external id.",
+        "The roles are the limit, not the sweeper's code.",
+        "the sweeper function's role may not assume the cell's containment role",
+        sweeper.SWEEP_ROLE_NOT_DEPLOYED,
     ):
         assert said in iam, said
-    readme = document("README.md")
-    assert "The sweeper's own code asks for that session" in readme
+    readme = texts["README.md"]
+    assert "So IAM, not the sweeper's code, keeps it from writing or deleting a resource policy." in readme
+    assert "repeats that list as a second layer" in readme
+    contract = texts["CONTAINMENT_CONTRACT.md"]
+    assert "So IAM, not the sweeper's code, keeps a sweep from changing a Runtime's policy" in contract
+    assert sweeper.SWEEP_ROLE_NOT_DEPLOYED in contract and sweeper.SWEEP_ROLE_NOT_CONFIGURED in contract
     # What the wording rests on is still pinned: every assumption the sweeper makes carries the policy.
     assert Path(sweeper.__file__).read_text().count("session_policy=narrowed") == 1
     assert Path(sweeper.__file__).read_text().count(".assumed(") == 1
@@ -725,6 +760,7 @@ def test_the_spelling_rule_is_about_configured_cells_only(records):
         **CELLS[0],
         "readerRoleArn": CELLS[0]["readerRoleArn"].replace("arn:aws:", "arn:aws-cn:"),
         "containmentRoleArn": CELLS[0]["containmentRoleArn"].replace("arn:aws:", "arn:aws-cn:"),
+        "sweepRoleArn": CELLS[0]["sweepRoleArn"].replace("arn:aws:", "arn:aws-cn:"),
     }
     there = load_settings({**BASE_ENV, "PORTAL_CELLS": json.dumps([china])}).cells
     assert reference_rules.misspelled_reference({"runtimeArn": RUNTIME_ARN}, there) == (

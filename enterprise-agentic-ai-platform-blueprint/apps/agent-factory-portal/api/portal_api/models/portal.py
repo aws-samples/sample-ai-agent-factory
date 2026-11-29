@@ -13,6 +13,19 @@ from portal_api.containment_timing import CONTAIN_DELAY_SECONDS, RELEASE_DELAY_S
 HealthState = Literal["healthy", "needs_attention", "critical", "no_data"]
 
 
+class ReadScopeInfo(BaseModel):
+    """What the caller was allowed to read for this answer.
+
+    ``fleet``: everything the portal knows, and ``tenants`` is empty. ``tenants``:
+    only the agents, Tool Gateways, registrations and cells of the tenants
+    listed (sorted), which can be none. An answer that carries this counts and
+    lists only what the scope holds, and gives no count of what it leaves out.
+    """
+
+    mode: Literal["fleet", "tenants"] = "tenants"
+    tenants: list[str] = Field(default_factory=list)
+
+
 class CellHealth(BaseModel):
     tenant_id: str
     agent_id: str
@@ -43,6 +56,8 @@ class FleetHealth(BaseModel):
     checked_at: str
     cells: list[CellHealth] = Field(default_factory=list)
     totals: FleetTotals = Field(default_factory=FleetTotals)
+    # The cells listed and the totals are those of this scope.
+    read_scope: ReadScopeInfo = Field(default_factory=ReadScopeInfo)
 
 
 class AgentAttention(BaseModel):
@@ -54,7 +69,7 @@ class AgentAttention(BaseModel):
 
 
 class FleetSummary(BaseModel):
-    """Counts across the whole inventory, for the fleet overview."""
+    """Counts across the inventory the caller reads (``read_scope``), for the fleet overview."""
 
     generated_at: str
     agents_total: int = 0
@@ -79,6 +94,8 @@ class FleetSummary(BaseModel):
     # The agents at risk level high or critical, most severe first, at most 20.
     needs_attention: list[AgentAttention] = Field(default_factory=list)
     warnings: list[str] = Field(default_factory=list)
+    # Every count above is of this scope. A Tool Gateway shown only as a reference is not counted.
+    read_scope: ReadScopeInfo = Field(default_factory=ReadScopeInfo)
 
 
 class OmniDomain(BaseModel):
@@ -115,6 +132,7 @@ class ObservedServices(BaseModel):
     # The Omni domains that were read: "Observed by CloudWatch Omni in <region> of <account_alias>".
     domains: list[OmniDomain] = Field(default_factory=list)
     warnings: list[str] = Field(default_factory=list)
+    read_scope: ReadScopeInfo = Field(default_factory=ReadScopeInfo)
 
 
 class CatalogModel(BaseModel):
@@ -294,6 +312,9 @@ class AuditEvent(BaseModel):
     # "2,3"). The sweeper runs a sweep only when its number is in that list.
     sweeps_scheduled: int | None = None
     sweeps_scheduled_numbers: str | None = None
+    # The result of a contain that did its work: how many background sweeps it meant to schedule.
+    # 0 without a sweep queue. Absent on an event written before results held it.
+    sweeps_wanted: int | None = None
     # A background sweep (action "sweep"): which one it is (1, 2 or 3), how many sessions had
     # already ended, and how long the sweep took.
     sweep: int | None = None
@@ -384,6 +405,10 @@ class ContainmentResult(BaseModel):
     # Contain only: the background sweeps that were scheduled, as seconds from now. Empty when
     # background sweeps are not configured, or could not be scheduled (a step then says why).
     sweeps_scheduled_in_seconds: list[int] = Field(default_factory=list)
+    # Contain only: how many background sweeps this contain meant to schedule. 0 when background
+    # sweeps are not configured, and on a contain that was answered at once. More than the length
+    # of sweeps_scheduled_in_seconds when some could not be scheduled.
+    sweeps_wanted: int = 0
     # Contain only, with outcome "unchanged": set when the agent was contained a moment ago and
     # this request therefore did nothing (no session was stopped, nothing was scheduled). It says
     # in how many seconds to ask again: when a contain does its work again, or, while a background
@@ -423,6 +448,16 @@ class ContainmentView(BaseModel):
     # left none running. Null until such a sweep has run.
     sweeps: ContainmentSweeps = Field(default_factory=ContainmentSweeps)
     quiet_at: str | None = None
+    # Whether containing again is worth it, for every role. All three are null when the agent is
+    # not contained, when enabled is false, and when nobody is on record as holding the containment.
+    # In how many seconds a contain would do its work again; null means now. The rule the
+    # containment function applies (sweeps.repeat_too_soon), on the events this view reads. It
+    # can be set while repeat_reason is null (right after a clean contain).
+    repeat_after_seconds: int | None = None
+    # Why containing again is worth it: one word of sweeps.REPEAT_REASONS, or null.
+    repeat_reason: str | None = None
+    # The reason as a sentence, with no person, no cause and no duration.
+    repeat_detail: str | None = None
     # The newest events of the Runtime's containment history, newest first: at most 200.
     events: list[AuditEvent] = Field(default_factory=list)
     events_truncated: bool = False  # the history holds older events that are not listed

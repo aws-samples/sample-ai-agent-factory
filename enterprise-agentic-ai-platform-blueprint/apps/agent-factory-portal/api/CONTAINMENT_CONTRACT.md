@@ -139,7 +139,21 @@ schedules sweeps again, but only once the sweeps of the last contain are
 over: no sooner than 15 minutes after the last contain that scheduled
 sweeps, and not while one of those sweeps has yet to report (a sweep that has
 not reported 30 minutes after its contain is given up). Until then it
-answers at once:
+answers at once.
+
+**When a sweep of that contain failed, the wait is one minute.** The pause
+rests on the sweeps doing what the request left undone. When the newest
+sweep of the containment has outcome `failed`, and it is a sweep of the last
+contain that did its work or newer than that contain, nothing says that the
+sweeps still to come will do better: in a cell that has not deployed the
+sweep role, every one fails. A contain then does its work again 60 seconds
+after the last contain that did, whether or not other sweeps have yet to
+report. The 60 seconds stay, so that a contain repeated without a break does
+its work at most once a minute. A sweep that failed before the last contain
+did its work shortens nothing: that contain has done since what the sweep
+did not, and its own 15 minutes hold until one of its sweeps fails too.
+
+The answer at once:
 
 - `outcome` is `unchanged` and `retry_after_seconds` says in how many seconds
   to ask again. In every other answer that field is null. While a sweep has
@@ -150,7 +164,12 @@ answers at once:
   are `policy` (`unchanged`), `verify` (`done`) and `sessions` (`skipped`),
   whose `detail` says "The background sweeps of this containment are still
   running, so nothing more was done. A contain stops sessions again once they
-  have run: ask again in about N minutes."
+  have run: ask again in about N minutes." A time of two minutes or more
+  is said in whole minutes, a half minute rounded up (150 seconds is "about
+  3 minutes"). Inside the one minute after a failed sweep the `detail` is
+  "The latest background sweep of this containment did not complete, and a
+  contain did its work less than about 60 seconds ago, so nothing more was
+  done. A contain stops sessions again in about N seconds."
 - No session is listed or stopped and nothing is scheduled.
 - The history gets one `result` event for it (`contain`, `unchanged`, with
   no intent before it and no session counts), once for each person who asks
@@ -233,8 +252,42 @@ Each sweep, on its own:
    it does, it reads the policy again every 30 seconds, and if the agent was
    released meanwhile the sweep ends there (outcome `skipped`, with the
    counts of what it had stopped until then).
-5. Writes one event in the Runtime's history: action `sweep`, with what it
+5. Writes one event for the Runtime's history: action `sweep`, with what it
    found, what it stopped and how long it took.
+
+**The sweeper's own roles.** The sweeper runs under a role of its own and,
+in the cell, assumes a role of its own: the cell's `sweepRoleArn`, never the
+cell's containment role. That role can read the Runtime's policy, list its
+sessions and stop them. It cannot write or delete a resource policy and
+cannot read tags, and it trusts the sweeper's role alone. So IAM, not the
+sweeper's code, keeps a sweep from changing a Runtime's policy
+(IAM_ACTIONS.md, section 7).
+
+**A cell that has not deployed the sweep role.** A cell that deployed
+containment before the sweeper had a role of its own gets the sweep role
+when its `agent-factory-portal-containment` stage is deployed again. Until
+then contain and release work there as before, and each background sweep
+stops nothing and leaves its one event, outcome `failed`, with this reason
+(`N` is the sweep number, and the code in brackets is what AssumeRole
+answered):
+
+"Background sweep N stopped nothing: the cell has not deployed the sweep
+role; redeploy the agent-factory-portal-containment stage in the cell
+account (AssumeRole answered AccessDenied)."
+
+The message is not tried again. In the view such a containment shows
+`repeat_reason` `sweep_failed`, and `sweeps.done` counts the failed sweeps
+as done. Containing again stops the sessions that can be found at that
+moment; its background sweeps fail the same way until the cell's stage is
+redeployed. Because a sweep failed, containing again does its work one
+minute after the last contain that did, not fifteen: in such a cell that is
+the only way to stop the sessions a contain left running, or one that
+started late (`repeat_after_seconds` is at most 60, then null). Two more reasons of the same kind exist: the role could not be
+assumed for another cause ("the cell's sweep role could not be assumed
+(code), so it is not known whether the Runtime is still contained"), and
+the portal's configuration names no sweep role for a cell with a
+containment role ("the portal's configuration names no sweep role for the
+cell (sweepRoleArn); deploy the portal stage again").
 
 **What a sweep writes, and how often.** A history is never shortened. So the
 sweeper writes into a
@@ -242,14 +295,15 @@ history only for a sweep that a contain on record scheduled, and once: one
 event for each sweep that the contain scheduled, so two or three for one
 contain, whoever sends or replays messages or invokes the function. A sweep
 changes nothing about who holds a containment, so its event is written into
-the range of the history that a release does not read. The
+a partition of the sweeper's own, `SWEEP#<Runtime ARN>`, which a release
+does not read (see "The Runtime's history"). The
 event carries the agent id of the contain, taken from the contain's own
 events, and nothing of the message but the request id and the sweep number
 that the history confirmed. Beside the event the sweeper writes one item that
 is not an event, the claim of step 1: sort key
-`SWEEP#<request id>#<sweep number>`, in the Runtime's own partition. No read
-of a history returns a claim, and like every item of the table it is never
-changed or deleted.
+`SWEEP#<request id>#<sweep number>`, in the same partition of the sweeper's
+own. No read of a history returns a claim, and like every item of the table
+it is never changed or deleted.
 
 **One invocation, one sweep.** The sweeper runs exactly one message for each
 invocation. The queue hands it one at a time. An invocation with no record,
@@ -307,18 +361,158 @@ Limits, so that nothing here reads as more than it is:
   `sweeps_scheduled_in_seconds` is empty, and the view shows
   `sweeps.scheduled` 0 and `quiet_at` null.
 
+**Is containing again worth it?** The containment view answers that with
+three fields, for every role, so that a page needs no clock and no rule of
+its own:
+
+- `repeat_reason` is one word of the table below, or null when nothing
+  calls for containing again. An unknown word (a later version) still means
+  that containing again is worth it.
+- `repeat_detail` is that reason as a sentence, to show as it is. It names
+  no person, no cause and no duration.
+- `repeat_after_seconds` says in how many seconds a contain would do its
+  work again; null means now. It is the figure the containment function
+  would answer with (`retry_after_seconds`, see "What contain does"),
+  computed by the same rule at the time of the read. It can be set while
+  `repeat_reason` is null (right after a clean contain); it matters only
+  with a reason.
+
+All three are null when the agent is not contained, when `enabled` is
+false, and when nobody is on record as holding the containment (contained
+by other means, or a history too long to say who). The first that applies:
+
+| Order | `repeat_reason` | When | `repeat_detail` |
+| --- | --- | --- | --- |
+| 0 | `result_missing` | No contain of this containment that did its work is on record (its result was lost, or it failed after the statement may have been written), and no sweep has proved the agent quiet since | The result of the contain is not on record, so it is not known whether the sessions that were running were stopped. |
+| 1 | `no_background_sweeps` | The last contain that did its work meant to schedule no sweep (`sweeps_wanted` 0: the portal runs without a sweep queue) | No background sweep was scheduled for this containment, so a session that started after the contain has not been looked for. |
+| 2 | `sweeps_missing` | It scheduled fewer sweeps than it meant to (`sweeps_scheduled` below `sweeps_wanted`) | Not every background sweep of this containment could be scheduled. |
+| 3 | `sweep_failed` | The newest sweep of this containment has outcome `failed`. When that sweep is one of the last contain that did its work, or newer than that contain, `repeat_after_seconds` is at most 60 | The latest background sweep did not complete. |
+| 4 | `sweep_not_reported` | A scheduled sweep left no event within 30 minutes of its contain, and no sweep that is proof of quiet ended after it was due | A background sweep of this containment never reported. |
+| 5 | `sessions_left` | The last contain left sessions running or could not list them cleanly, no proof of quiet is newer than it, and no sweep is still due | The contain left sessions running, and no background sweep has confirmed since that none is. |
+| 6 | `not_confirmed_quiet` | No sweep has proved the agent quiet, and none is still due | Every background sweep has run, and none confirmed that no session is still running. |
+
+Notes on the rule:
+
+- "The last contain that did its work" is the newest contain result of this
+  containment with outcome `allowed` or `unchanged` and session counts. A
+  contain that was answered at once is not one.
+- A sweep is proof of quiet as for `quiet_at`: outcome `allowed`, started
+  at least 90 seconds after the containment began.
+- A sweep is still due while its contain is less than 30 minutes old and
+  the sweep has left no event. `sessions_left` and `not_confirmed_quiet`
+  wait for that, so that the word appears when containing again can do
+  something. `sweep_failed` does not wait: with a wait still running, show
+  the reason and offer the action once `repeat_after_seconds` is over. That
+  wait is the short one (60 seconds from the last contain that did its
+  work) when the sweep failed since that contain, and it does not wait for
+  a sweep that is still due. It is the long one only when a contain did its
+  work after the failure and none of its own sweeps has failed.
+- The wait, the reason and the answer at once go by the same sweep: one
+  function says whether the newest sweep failed (`newest_sweep_failed` in
+  `portal_api/sweeps.py`), and `repeat_too_soon`, which the containment
+  function and the view both call, is the only place a wait is worked out.
+- With no contain on record that did its work, a sweep that proved the
+  agent quiet clears `result_missing`; if the newest sweep then failed, the
+  word is `sweep_failed`.
+- A given-up sweep stops counting once a later sweep proved the agent quiet
+  after the moment the lost one was due, and `sweeps_missing` looks only at
+  the last contain that did its work. So containing again, with sweeps
+  that report clean, clears both.
+- `quiet_at` is not taken back by a later sweep that failed or never
+  reported. With `repeat_reason` `sweep_failed` or `sweep_not_reported` it
+  says when the agent was last known to be quiet, not that it still is.
+- A result event written before `sweeps_wanted` existed is read as meaning
+  two sweeps when it scheduled one, and as many as it scheduled otherwise.
+  Such a contain that scheduled two of three shows no `sweeps_missing`.
+- The view computes this on the events it reads (back to the event that
+  began the containment, at most 2000). The containment function decides
+  on the newest 200 events of each range. The two can differ only for a
+  containment that wrote more than 200 events in one range within its last
+  30 minutes. The function is the authority: an answer's
+  `retry_after_seconds` wins over the view's `repeat_after_seconds`.
+
 ## The Runtime's history
 
 Every contain, release, refusal and sweep leaves events in the Runtime's
-history, which is one partition of the audit table:
-`CONTAINMENT#<Runtime ARN>`. Every event is written once, into one of two
-ranges of that partition:
+history. The containment function writes into one partition of the audit
+table, `CONTAINMENT#<Runtime ARN>`, and the sweeper into another,
+`SWEEP#<Runtime ARN>`. Every event is written once. The containment
+function's events go into one of two ranges of its partition:
 
 | Sort key begins with | Holds | Read by |
 | --- | --- | --- |
 | `EVENT#` | The events that can change who holds the containment: the intent and the result of a contain that writes the statement, of a release that removes it, and of the first contain that finds the statement in place with nobody on record as holding it | A release, to find who contained the Runtime. Also the view, the sweeper and the check before a contain |
-| `OTHER#` | Every other event: a background sweep, a refusal, a contain of a Runtime that is already contained and held (it stops sessions and schedules sweeps, and changes nothing about who holds it), a contain that was answered at once, a release of a Runtime that is not contained, and an attempt that could not read the Runtime's policy | The view, the sweeper and the check before a contain. Never a release |
+| `OTHER#` | Every other event of the containment function: a refusal, a contain of a Runtime that is already contained and held (it stops sessions and schedules sweeps, and changes nothing about who holds it), a contain that was answered at once, a release of a Runtime that is not contained, and an attempt that could not read the Runtime's policy. Also the background sweeps written before the sweeper had a partition of its own | The view, the sweeper and the check before a contain. Never a release. Of the sweeps there, the sweeper reads none and the other two only those dated before the sweeper's first (see below) |
+| `OTHER#`, in the partition `SWEEP#<Runtime ARN>` | The background sweeps, written by the sweeper | The view, the sweeper and the check before a contain. Never a release |
 
+- **The sweeper writes into a partition of its own, and cannot write into
+  the Runtime's.** Its one event for each sweep lies under
+  `SWEEP#<Runtime ARN>` with a sort key that begins with `OTHER#`, beside
+  its claims. The sweeper's role may write under the leading key `SWEEP#*`
+  and under no other; IAM can tell partitions apart, and cannot tell the
+  ranges of one partition apart. The view, the check before a contain and
+  the sweeper read the sweeps from there and merge them into the history by
+  time, so the events of a view and their order are what they were. From
+  that partition they take sweep events and nothing else: an item there
+  that says `contain` or `release` is ignored. A release reads
+  `CONTAINMENT#<Runtime ARN>` / `EVENT#` alone. So nothing the sweeper can
+  write names a holder, releases a holder, or lets the person who contained
+  a Runtime release it alone. What it can still write is a false sweep
+  event, and with it a false `quiet_at` or sweep count.
+- **An item in the sweeper's partition that is not an event breaks
+  nothing.** The sweeper's role may put any item there. One that lacks a
+  field an event must have, or holds a value of the wrong kind (a sweep
+  number that is no number), is skipped by every read that merges the
+  partition in: the view, the check before a contain and the sweeper's own
+  read. It is in no list, it is counted, and the count goes to the
+  function's log (`N item(s) of a sweeper's partition are not events and
+  were skipped`) with nothing of the item. A skipped item counts toward the
+  bound of the read like an event, so a partition filled with such items is
+  read no further than any other. The partitions the portal's own functions
+  write are read strictly as before: an item that is no event there is a
+  fault, and the read stops on it.
+- **Sweep events from before the sweeper's own partition.** They lie in the
+  Runtime's partition (in `OTHER#`, or in `EVENT#` in a history older than
+  the two ranges) and stay there. Nothing is migrated, and nothing in the
+  table says who wrote an item or when, other than the item itself. The
+  containment function's role can still write under that partition, so a
+  sweep event there is not proof that the sweeper wrote it. One rule
+  decides which of them are read, by the time each event carries (`at`):
+  - **The sweeper reads none of them.** Whether a sweep has already left
+    its event is decided on `SWEEP#<Runtime ARN>` alone. Nothing written
+    into the Runtime's partition can make the sweeper leave a scheduled
+    sweep out as one that has run.
+  - **A view and the check before a contain read one only when it is dated
+    before the oldest sweep event that the same read took from
+    `SWEEP#<Runtime ARN>`.** While the sweeper has written nothing for a
+    Runtime, that is every one of them, as before the change. From the
+    sweeper's first event on, the sweeps of that Runtime come from the
+    sweeper's partition alone, and the older ones stay readable beside
+    them.
+
+  What this costs and what it leaves open:
+  - A sweep that left its event in the old place can run once more if its
+    message comes again (a redelivery across the upgrade, or a replay by
+    someone who can invoke the sweeper). It then leaves its claim and its
+    event in the sweeper's partition and runs no third time. A stop is
+    idempotent, and a view counts a sweep once whatever number of events it
+    has.
+  - A sweep event that an invocation of the sweeper from before the upgrade
+    wrote into the old place after an invocation from after it had already
+    written for the same Runtime is not read. That takes two sweeps of one
+    Runtime that overlap at the moment of the upgrade.
+  - The containment function's role can still write a sweep event that a
+    view reads, when it dates it before the sweeper's first event for that
+    Runtime, and at any time for a Runtime the sweeper has not written for
+    yet. For a containment that began after the sweeper's first event such
+    an event is older than the containment: it is no proof of quiet for it
+    (`quiet_at` needs a sweep that started after the containment began) and
+    it is not among the events the wait and the reason are decided on. For a
+    containment that began before, it can show a sweep as done, or a quiet
+    time, that no sweep found. It never changes who holds a containment and
+    never keeps a sweep from running. Closing this as well needs something
+    the role cannot write, for example a cut-over time in the deployment's
+    configuration; it is not done.
 - **A release finds who holds a containment whatever number of sweeps and
   repeated contains were recorded since.** It reads the first range only,
   back to the event that settles the holder. One settled contain is followed
@@ -397,6 +591,7 @@ interface ContainmentResult {
   denied_actions: string[];           // contain: the invoke actions the statement denies
   enforcement_delay_seconds: number;  // how long this change can take to apply everywhere: 90 for contain, 300 for release
   sweeps_scheduled_in_seconds: number[];  // contain: the delay of each background sweep it scheduled, for example [120, 900]. Empty on a release and without a sweep queue
+  sweeps_wanted: number;                  // contain: how many background sweeps it meant to schedule (2, or 3 when the request left something undone). 0 without a sweep queue, on a contain answered at once, and on a release. More than the length of sweeps_scheduled_in_seconds when some could not be scheduled
   retry_after_seconds: number | null;     // contain with outcome "unchanged": set when the request did nothing because the sweeps of the last contain are still at work; in how many seconds to ask again. Null otherwise
   audit_complete: boolean;            // false: done, but its result event could not be written
 }
@@ -439,6 +634,9 @@ interface ContainmentView {
   release_delay_seconds: number;      // 300: how long a release can take to apply everywhere
   sweeps: { scheduled: number; done: number };   // background sweeps of the containment that holds: how many it scheduled, and how many of those have run
   quiet_at: string | null;            // ISO 8601 UTC: since when no session the portal can find is running; see "Background sweeps"
+  repeat_after_seconds: number | null;   // in how many seconds a contain would do its work again; null: now. Always present, for every role
+  repeat_reason: string | null;          // why containing again is worth it: "result_missing" | "no_background_sweeps" | "sweeps_missing" | "sweep_failed" | "sweep_not_reported" | "sessions_left" | "not_confirmed_quiet", or null. See "Is containing again worth it?"
+  repeat_detail: string | null;          // that reason as a sentence to show as it is, or null
   events: AuditEvent[];               // the newest 200 events of the Runtime's history, newest first; the AuditEvent of ACTIONS_CONTRACT.md
   events_truncated: boolean;          // true: the history holds older events that are not listed
 }
@@ -454,6 +652,11 @@ The result event of a contain that scheduled background sweeps also has
 `sweeps_scheduled` (how many) and `sweeps_scheduled_numbers` (which, as text:
 `"2,3"` when the request dealt with every session it found, `"1,2,3"` when it
 left something undone, fewer when not every message could be sent).
+The result event of every contain that did its work also has `sweeps_wanted`:
+how many sweeps it meant to schedule, `0` when the portal runs without a
+sweep queue. That is what tells "no queue" from "the queue refused" when the
+history is read back. A contain answered at once, a release, and an event
+written before this field existed have none.
 
 A `sweep` event is written by the sweeper, one per sweep, with no intent
 event before it:
@@ -538,16 +741,30 @@ the history of attempts (`contained_by`, `contained_by_label`, `reason`,
 `events`) are returned only to a caller whose role can contain or release
 (`security`, `platform`, `sre`). Every other mapped role gets them as null and
 an empty list, and still gets `state`, `enabled`, `contained_at`, `partial`,
-`contained_by_me`, `sweeps`, `quiet_at` and the two delays. Show "Contained
+`contained_by_me`, `sweeps`, `quiet_at`, the two delays, and
+`repeat_after_seconds`, `repeat_reason` and `repeat_detail` with the same
+values a responder gets. Show "Contained
 since <time>" to those roles and no history table.
 
 The role that decides this is the one the caller's token gives. The read
 API verifies the token itself, as the containment function does, and takes
 nothing about the caller from the invocation event.
 
-Status codes: 200; 401; 403 (no mapped group); 404 (no such agent); 422
-(malformed id); 503 (the identity provider's signing keys could not be
+Status codes: 200; 401; 403 (no mapped group); 404 (no such agent, or an
+agent of a tenant the caller does not read: the same `"Agent not found"`);
+422 (malformed id); 503 (the identity provider's signing keys could not be
 fetched, so the caller could not be verified and nothing was read).
+
+**Who reads it.** The view is scoped like every read about an agent (API
+README, "Read scope"): `platform`, `security`, `sre` and `finops` read it for
+every agent; `developer`, `approver` and `readonly` for the agents of the
+tenants their groups hold. The rule that says whose a Runtime is, is the one
+that decides who may contain it (`tenant_for`, now in
+`portal_api/authorities.py` and imported by the containment rules, unchanged).
+Reading the view gives no authority: `sre` and `security` read every agent's
+state and still contain only in the tenants they hold. Within what a caller
+reads, the incident record stays limited to the roles that can contain or
+release, as above.
 
 ## Action endpoints (containment function)
 
@@ -600,6 +817,12 @@ Notes for the UI:
 - **`partial` and `quiet_at`.** `partial` describes the contain request and
   does not change afterwards. `quiet_at` is the later and stronger statement:
   once it is set, show it in place of the partial warning.
+- **"Stop remaining sessions" follows `repeat_reason`.** Offer a repeated
+  contain to a caller who may contain when `repeat_reason` is not null, show
+  `repeat_detail` to every role, and keep the action disabled for
+  `repeat_after_seconds`. With `sweep_failed` or `sweep_not_reported`,
+  `quiet_at` is when the agent was last known to be quiet, not a statement
+  about now.
 - **A 502 always says what state the agent is in.** After a 502, re-read
   `GET /agents/{id}/containment` and show its `state`. After a write that may
   have been applied, the caller is on record as the one who contained the
@@ -607,7 +830,9 @@ Notes for the UI:
   someone else has to release it.
 - **A contain that did nothing because it came too soon** is a 200 with
   `retry_after_seconds` set. Say that the background sweeps are still
-  running, and offer "Stop remaining sessions" again once that time is over.
+  running (or show the `sessions` step's `detail`, which says when the
+  latest sweep did not complete instead), and offer "Stop remaining
+  sessions" again once that time is over.
   If a sweep is still at work then, the answer is the same again with a
   shorter time; the view's `sweeps.done` reaching `sweeps.scheduled` says
   that none is.
@@ -661,17 +886,19 @@ three. The sweeper function serves no route. The sweep queue invokes it, and
 so can any principal of the Platform account that holds
 `lambda:InvokeFunction` on it. That is why the sweeper treats every message
 as untrusted input, why it runs and records only a sweep that a contain on
-record scheduled, and why it assumes the cell's containment role with a
-session policy that leaves out writing and deleting a resource policy
+record scheduled, and why it has a role of its own in the Platform account
+and in each cell, neither of which can write or delete a resource policy
 (IAM_ACTIONS.md, section 7).
 
 As the blueprint deploys the portal:
 
-- Only the containment function's role can send, receive, delete, change the
-  visibility of or purge a message of the sweep queue. The queue's own
-  policy denies those five to every other principal, an administrator of
-  the account included, so nobody else can put a message on the queue or
-  take one off it. That is the queue's messages, not the queue: a principal
+- Only the containment function's role can send a message to the sweep
+  queue, only the sweeper's role can receive, delete or change the
+  visibility of one, and nobody can purge the queue. The queue's own policy
+  denies each of these to every other principal, an administrator of the
+  account included, so nobody else can put a message on the queue or take
+  one off it, and neither function can do the other's part. That is the
+  queue's messages, not the queue: a principal
   that may change the queue's attributes or delete it (the role that deploys
   the portal, for one) can still make scheduled sweeps disappear, for
   example by shortening how long the queue keeps a message.

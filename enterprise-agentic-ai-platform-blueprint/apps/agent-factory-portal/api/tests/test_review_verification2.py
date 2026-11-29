@@ -70,7 +70,7 @@ from tests.test_lifecycle import (
 )
 from tests.test_review_followup import FORGED, body_of, put, sweep_event
 from tests.test_review_wave2 import forget, move_clock, refusals_logged, seed, stored
-from tests.test_sweeps import KEY, Run, SweepWorld, again, contained, on_record
+from tests.test_sweeps import KEY, SWEEP_KEY, Run, SweepWorld, again, contained, on_record
 
 backend = test_api.backend  # the read API's fake backend
 read = test_containment.read  # the read API over the same cell, record and audit table as the action functions
@@ -422,11 +422,13 @@ def long_incident(world: SweepWorld, cycles: int, prefix: str | None = None) -> 
 def test_a_release_finds_the_holder_after_days_of_repeated_contains_and_their_sweeps(world, caplog):
     long_incident(world, 520)  # five days and eighteen hours
     assert len(others(world)) == 2080 > audit_reader.MAX_DECISION_EVENTS and len(settling(world)) == 2
-    # One more contain of it: one look at each range, one page each, however long the incident.
+    # One more contain of it: one look at each range and at the sweeper's partition, one page
+    # each, however long the incident. These sweeps were written before the sweeper had a partition
+    # of its own, so that one holds nothing.
     forget(world.dynamo)
     assert world.post("contain", claims=PAT)[1]["outcome"] == "unchanged"
-    assert world.dynamo.prefixes == [(KEY, "EVENT#"), (KEY, "OTHER#")]
-    assert (world.dynamo.pages_read, world.dynamo.items_read) == (2, 2 + audit_reader.PAGE_SIZE)
+    assert world.dynamo.prefixes == [(KEY, "EVENT#"), (KEY, "OTHER#"), (SWEEP_KEY, "OTHER#")]
+    assert (world.dynamo.pages_read, world.dynamo.items_read) == (3, 2 + audit_reader.PAGE_SIZE)
     assert len(settling(world)) == 2
     # The person who contained it is still known, and still cannot release it.
     forget(world.dynamo)
@@ -484,9 +486,12 @@ def test_every_event_is_written_once_into_the_range_it_belongs_to(world, monkeyp
         ("release", "intent", "allowed"),
         ("release", "result", "allowed"),
     ]
+    # The two sweeps are not among them: the sweeper writes into a partition of its own.
+    assert [(e["action"], e["outcome"], e["sk"][:6]) for e in world.dynamo.events() if e["pk"] == SWEEP_KEY] == [
+        ("sweep", "allowed", "OTHER#"),
+        ("sweep", "allowed", "OTHER#"),
+    ]
     assert others(world) == [
-        ("sweep", "result", "allowed"),
-        ("sweep", "result", "allowed"),
         ("contain", "result", "unchanged"),  # answered at once
         ("contain", "intent", "allowed"),  # the contain that did its work again
         ("contain", "result", "unchanged"),
@@ -495,7 +500,7 @@ def test_every_event_is_written_once_into_the_range_it_belongs_to(world, monkeyp
         ("release", "result", "unchanged"),
     ]
     # Every event is one item, under one key: nothing is written twice.
-    events = [e for e in world.dynamo.events() if e["pk"] == KEY]
+    events = [e for e in world.dynamo.events() if e["pk"] in (KEY, SWEEP_KEY)]
     assert len({e["event_id"] for e in events}) == len(events) == 12
     assert len({(e["pk"], e["sk"]) for e in events}) == 12
     for e in events:
@@ -623,9 +628,10 @@ def test_when_the_newest_events_do_not_say_who_holds_it_the_contain_reads_as_a_r
     by_other_means(world)
     forget(world.dynamo)
     assert world.post("contain", claims=SEC)[1]["outcome"] == "unchanged"
-    # One look at each range, which did not settle it, and then the read a release makes: two pages.
-    assert world.dynamo.prefixes == [(KEY, "EVENT#"), (KEY, "OTHER#"), (KEY, "EVENT#")]
-    assert world.dynamo.pages_read == 4 and world.dynamo.items_read == 200 + 251
+    # One look at each range and at the sweeper's partition, which did not settle it, and then the
+    # read a release makes: two pages.
+    assert world.dynamo.prefixes == [(KEY, "EVENT#"), (KEY, "OTHER#"), (SWEEP_KEY, "OTHER#"), (KEY, "EVENT#")]
+    assert world.dynamo.pages_read == 5 and world.dynamo.items_read == 200 + 251
     # Nobody held it, so this person does, on record where a release looks.
     assert settling(world)[-2:] == [("contain", "intent", "allowed"), ("contain", "result", "unchanged")]
     assert world.post("release", claims=SEC)[0] == 403 and world.post("release", claims=PAT)[0] == 200
@@ -791,8 +797,9 @@ def test_the_view_names_the_holder_and_lists_the_newest_events_of_both_ranges(wo
     newest = sorted(world.dynamo.events(), key=lambda e: (e["at"], e["event_id"]), reverse=True)[:limit]
     assert [e["event_id"] for e in view["events"]] == [e["event_id"] for e in newest]
     assert {e["action"] for e in view["events"]} == {"contain", "sweep"}
-    # Both reads are bounded: the two events of the contain, and no more of the others than a decision reads.
-    assert world.dynamo.prefixes[-2:] == [(KEY, "EVENT#"), (KEY, "OTHER#")]
+    # Every read is bounded: the two events of the contain, no more of the others than a decision
+    # reads, and one request for the sweeper's partition, which holds nothing here.
+    assert world.dynamo.prefixes[-3:] == [(KEY, "EVENT#"), (KEY, "OTHER#"), (SWEEP_KEY, "OTHER#")]
     page_size = limit + 1
     assert world.dynamo.items_read == 2 + page_size * 10  # ten pages of the others, to the bound
     # The sweeps counted are those of the events that were read, and never more done than scheduled.
@@ -829,8 +836,9 @@ def test_the_view_reads_the_other_events_back_to_the_containment_that_holds_and_
     # Of the other events it read one page: far enough to list the newest 200 of the two ranges
     # together, and past the event that began this containment. Not the 600 of the earlier one.
     limit = audit_reader.MAX_VIEW_EVENTS
-    assert world.dynamo.prefixes[-2:] == [(KEY, "EVENT#"), (KEY, "OTHER#")]
-    assert world.dynamo.pages_read == 2 + 2  # two of the attestations, one of each range of the history
+    assert world.dynamo.prefixes[-3:] == [(KEY, "EVENT#"), (KEY, "OTHER#"), (SWEEP_KEY, "OTHER#")]
+    # Two of the attestations, one of each range of the history, one of the sweeper's partition.
+    assert world.dynamo.pages_read == 2 + 3
     assert world.dynamo.items_read == 6 + (limit + 1)  # the six events a release reads, and one page of the others
 
 
@@ -864,8 +872,11 @@ def test_what_reads_both_ranges_never_decides_the_holder_on_them_together():
     audit = source("aws/audit.py")
     # Inside the reader: on the first range's own events, never on the merged list.
     uses = [use for use in re.findall(r"\bholder\(([^)]*)\)", audit) if ":" not in use]  # not its own definition
-    assert uses == ["events", "events", "trail.events", "settling.events"]
-    assert "found = holder(settling.events)" in inspect.getsource(audit_reader._history)
+    assert uses == ["events", "events", "trail.events", "settling_events"]
+    # The first range's events, less the sweep events that are not read from there any more (SWP-4):
+    # a sweep names no holder, so the holder is the one the whole range gives.
+    history = inspect.getsource(audit_reader._history)
+    assert "settling_events = taken(settling.events)" in history and "found = holder(settling_events)" in history
     # Outside it nobody works out a holder from events: they ask for a history, or for the holder.
     for path in SOURCES:
         text = path.read_text()
@@ -918,7 +929,7 @@ def test_every_event_of_the_containment_function_and_of_the_sweeper_names_its_ra
 # --- the sweeper over two ranges ------------------------------------------------------------------------
 
 
-def test_a_sweep_finds_its_contain_in_either_range_and_writes_among_the_other_events(world):
+def test_a_sweep_finds_its_contain_in_either_range_and_writes_into_its_own_partition(world):
     world.cell.streams[log_group()] = [session_stream("a")]
     first = contained(world, minutes_ago=60)
     repeated = again(world, minutes_ago=30)
@@ -926,12 +937,13 @@ def test_a_sweep_finds_its_contain_in_either_range_and_writes_among_the_other_ev
     forget(world.dynamo)
     # The contain that holds the Runtime: found among the events a release reads.
     assert run.handle(body_of(2, first)) == "allowed"
-    assert world.dynamo.prefixes == [(KEY, "EVENT#"), (KEY, "OTHER#")]
+    assert world.dynamo.prefixes == [(KEY, "EVENT#"), (KEY, "OTHER#"), (SWEEP_KEY, "OTHER#")]
     # A contain of the contained Runtime: found among the others.
     assert run.handle(body_of(2, repeated)) == "allowed"
     assert [e["request_id"] for e in run.sweep_events()] == [first, repeated]
-    assert all(e["sk"].startswith("OTHER#") for e in run.sweep_events())
-    assert len(settling(world)) == 2  # nothing was added to what a release reads
+    assert all(e["pk"] == SWEEP_KEY and e["sk"].startswith("OTHER#") for e in run.sweep_events())
+    # Nothing was added to the Runtime's own partition: not to what a release reads, and not beside it.
+    assert len(settling(world)) == 2 and len(others(world)) == 2
     # Each is found again by the next delivery, and not run twice.
     assert run.handle(body_of(2, first)) == "repeated" and run.handle(body_of(2, repeated)) == "repeated"
 

@@ -202,7 +202,7 @@ def test_containment_calls_only_its_allow_listed_operations():
 
 
 def test_the_sweeper_only_reads_the_policy_and_stops_sessions():
-    """It runs under the containment role, but its code reaches for a small part of what that role can do."""
+    """Its roles hold only what a sweep does, and its code reaches for nothing more than they hold."""
     source = SWEEPER_FILE.read_text()
     # It makes no SDK call of its own: everything goes through the containment module and the audit writer.
     assert operations([SWEEPER_FILE]) == set()
@@ -211,25 +211,75 @@ def test_the_sweeper_only_reads_the_policy_and_stops_sessions():
     # So it can never write or delete a resource policy, read the registry, or send a queue message.
     assert not used & {"put_policy", "delete_policy", "get_record", "stop_sessions"}
     assert "sweep_queue" not in source and "query_events" not in source and "query_items" not in source
-    # Of the audit table it uses three things, all under the Runtime's own key: the history read
-    # back to the contain a message names, the claim of the sweep, and the sweep's one event, which
-    # goes into the range of the events that cannot change who holds the containment. Who holds it
-    # is the history's to say (``audit.History``): the sweeper never works that out from events itself.
+    # Of the audit table it uses three things: the history read back to the contain a message
+    # names, the claim of the sweep, and the sweep's one event. It writes the last two into its
+    # own partition for the Runtime, never into the Runtime's containment partition, which its
+    # role may not write. Who holds a containment is the history's to say (``audit.History``):
+    # the sweeper never works that out from events itself.
     assert set(re.findall(r"\baudit_reader\.([A-Za-z_]+)", source)) == {
         "read_for_sweep",
         "History",
-        "containment_key",
+        "sweep_key",
         "OTHER_PREFIX",
     }
     assert "prefix=audit_reader.OTHER_PREFIX" in source and "EVENT_PREFIX" not in source
     assert set(re.findall(r"\baudit_writer\.([A-Za-z_]+)", source)) == {"claim_sweep", "put_event", "now_stamp"}
-    assert source.count("containment_key(") == 1  # the one place a key is made: the sweep's own event
+    assert source.count("sweep_key(") == 1  # the one place a key is made: the sweep's own event
+    assert "containment_key" not in source  # it makes no key of the partition that names the holder
+    writer = (ACTIONS / "audit_writer.py").read_text()
+    claim = writer.split("def claim_sweep", 1)[1].split("\ndef ", 1)[0]
+    assert "audit.sweep_key(runtime_arn)" in claim and "containment_key" not in claim
+    # In a cell it assumes its own role. The containment role is named once, to know that the cell
+    # opted in, and is never handed to the client factory.
+    assert source.count("containment_role_arn") == 1 and "if c.containment_role_arn]" in source
+    assert "role_arn = cell.sweep_role_arn" in source and source.count("self.clients.assumed(") == 1
     # The queue send is the containment function's, and its one operation is documented for that role.
     assert operations([ACTIONS / "sweep_queue.py"]) == {"send_message"}
     assert "sqs:SendMessage" in documented("Containment function role")
     section = (ROOT / "IAM_ACTIONS.md").read_text().split("## 7. Sweeper function", 1)[1].split("\n## ", 1)[0]
     for needed in ("sqs:ReceiveMessage", "sqs:DeleteMessage", "sqs:GetQueueAttributes", "sweep_handler.handler"):
         assert needed in section, needed
+
+
+def sweeper_tables() -> tuple[set[str], set[str]]:
+    """The actions in the two tables of section 7: the sweeper function's role, and the cell's sweep role."""
+    section = (ROOT / "IAM_ACTIONS.md").read_text().split("## 7. Sweeper function", 1)[1].split("\n## ", 1)[0]
+    _, function_role, cell_role = section.split("\n### ", 2)
+    assert function_role.startswith("The sweeper function role") and cell_role.startswith("The cell sweep role")
+    cell_role = cell_role.split("**The session policy is a second layer.**", 1)[0]
+
+    def actions(text: str) -> set[str]:
+        rows = [line for line in text.splitlines() if line.startswith("| `")]
+        return {action for row in rows for action in re.findall(r"`([a-z-]+:[A-Za-z]+)`", row.split("|")[1])}
+
+    return actions(function_role), actions(cell_role)
+
+
+def test_the_sweepers_two_roles_are_documented_as_the_code_uses_them():
+    from portal_api.actions import sweeper
+
+    function_role, cell_role = sweeper_tables()
+    # The cell's sweep role: exactly what a sweep does there, which is also all its session policy allows.
+    assert cell_role == {*sweeper.SWEEP_ACTIONS, *sweeper.SWEEP_SPANS_ACTIONS}
+    assert function_role == {
+        "sts:AssumeRole",
+        "dynamodb:Query",
+        "dynamodb:PutItem",
+        "sqs:ReceiveMessage",
+        "sqs:DeleteMessage",
+        "sqs:GetQueueAttributes",
+    }
+    # What neither holds, and the containment roles do.
+    containment_function = documented("Containment function role")
+    containment_cell = documented("Cell containment role")
+    writes = {"bedrock-agentcore:PutResourcePolicy", "bedrock-agentcore:DeleteResourcePolicy"}
+    assert writes <= containment_cell and not writes & cell_role
+    assert "bedrock-agentcore:ListTagsForResource" in containment_cell - cell_role
+    assert cell_role < containment_cell  # the sweep role is a strict part of the containment role
+    assert "sqs:SendMessage" in containment_function - function_role
+    assert "agent-registry:GetRegistryRecord" in containment_function - function_role
+    # The queue is split: the one sends, the other takes.
+    assert not {a for a in containment_function if a.startswith("sqs:")} & function_role
 
 
 def test_only_the_containment_code_changes_a_resource_policy():

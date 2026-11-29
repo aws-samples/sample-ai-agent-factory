@@ -12,7 +12,8 @@ from botocore.exceptions import BotoCoreError, ClientError
 from fastapi import APIRouter, FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
-from starlette.types import ASGIApp, Receive, Scope, Send
+from starlette.datastructures import MutableHeaders
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from portal_api.aws.logs import UnsafeQueryValue
 from portal_api.aws.session import error_code
@@ -20,6 +21,7 @@ from portal_api.config import ConfigError
 from portal_api.identity import verify as tokens
 from portal_api.identity.deps import KEYS_UNAVAILABLE
 from portal_api.identity.provider import NotAuthenticated, NotAuthorized
+from portal_api.read_scope import HEADER as READ_SCOPE_HEADER
 from portal_api.routes import (
     agents,
     catalog,
@@ -32,7 +34,7 @@ from portal_api.routes import (
     registrations,
     users,
 )
-from portal_api.service import BadRequest, Forbidden, NotFound
+from portal_api.service import BadRequest, Forbidden, NotFound, ScopeRequired
 
 logger = logging.getLogger("portal_api")
 
@@ -55,6 +57,38 @@ class ReadOnlyMiddleware:
             await response(scope, receive, send)
             return
         await self.app(scope, receive, send)
+
+
+class ReadScopeHeaderMiddleware:
+    """Adds ``X-Portal-Read-Scope: fleet | tenants`` to every answer to a caller whose scope was settled.
+
+    The scope is put on the request's state by the dependency that resolves
+    the caller (``portal_api.deps.caller_scope``). It is read here, when the
+    response starts, and not set by the dependency on the response, because
+    a route that returns its own ``Response`` (the export and the evidence
+    document) and an error answer would both drop a header set that way.
+    An answer to a request with no caller (401, 403 for an unmapped identity,
+    the liveness probe) carries no such header.
+    """
+
+    def __init__(self, app: ASGIApp) -> None:
+        self.app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+        # The request's state is this dictionary: made here, so it is the one read below.
+        state = scope.setdefault("state", {})
+
+        async def send_with_scope(message: Message) -> None:
+            if message["type"] == "http.response.start":
+                read_scope = state.get("read_scope")
+                if read_scope is not None:
+                    MutableHeaders(scope=message)[READ_SCOPE_HEADER] = read_scope.mode
+            await send(message)
+
+        await self.app(scope, receive, send_with_scope)
 
 
 def _allowed_origins() -> list[str]:
@@ -81,6 +115,7 @@ def create_app() -> FastAPI:
     # Added first so it sits inside CORS: a CORS preflight is answered by the CORS layer,
     # and every other non-GET request is refused here before any route or dependency runs.
     app.add_middleware(ReadOnlyMiddleware)
+    app.add_middleware(ReadScopeHeaderMiddleware)
     origins = _allowed_origins()
     if origins:
         app.add_middleware(
@@ -88,8 +123,8 @@ def create_app() -> FastAPI:
             allow_origins=origins,
             allow_methods=["GET"],
             allow_headers=["authorization", "content-type"],
-            # Lets a browser script read the export's file name.
-            expose_headers=["content-disposition"],
+            # Lets a browser script read the export's file name, and how the answer was scoped.
+            expose_headers=["content-disposition", READ_SCOPE_HEADER.lower()],
             max_age=600,
         )
 
@@ -97,6 +132,12 @@ def create_app() -> FastAPI:
     async def config_error(_: Request, exc: ConfigError) -> JSONResponse:
         logger.error("Refusing request, configuration is invalid: %s", exc)
         return JSONResponse({"detail": f"Portal configuration error: {exc}"}, status_code=500)
+
+    @app.exception_handler(ScopeRequired)
+    async def scope_required(_: Request, exc: ScopeRequired) -> JSONResponse:
+        # A route reached the service without the scoped dependency. Nothing is served.
+        logger.error("Refusing request, the service was not bound to a read scope: %s", exc)
+        return JSONResponse({"detail": "Portal configuration error"}, status_code=500)
 
     @app.exception_handler(NotAuthenticated)
     async def not_authenticated(_: Request, exc: NotAuthenticated) -> JSONResponse:

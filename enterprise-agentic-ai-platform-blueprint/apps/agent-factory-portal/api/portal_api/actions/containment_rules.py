@@ -11,7 +11,7 @@
 - The tenant is decided by where the Runtime runs (the cells configured for its
   account and Region) and, in an account that several tenants share, by the
   Runtime's own ``tenant-id`` tag. It is never decided by what a registration
-  claims (``tenant_for``).
+  claims (``authorities.tenant_for``).
 - A release needs the Runtime's tenant to be the one it was contained under
   (CON-06-N). In a shared account the tenant comes from a tag, and whoever
   can change the tag could otherwise move a contained Runtime into their own
@@ -28,14 +28,16 @@ the Runtime's history.
 
 from __future__ import annotations
 
-from collections.abc import Iterable
 from dataclasses import dataclass
 
-from portal_api.authorities import CONTAIN_ROLES, RELEASE_ROLES
+# ``tenant_for`` lives in ``portal_api.authorities``: the read API applies the same rule to decide
+# who reads a Runtime, and must not import this package.
+from portal_api.authorities import CONTAIN_ROLES, RELEASE_ROLES, tenant_for
 
 # Only the role that holds every tenant may act when the tenant cannot be determined.
 TENANTLESS_ROLES = frozenset({"platform"})
 ACTIONS = ("contain", "release")
+__all__ = ["ACTIONS", "TENANTLESS_ROLES", "ContainmentDecision", "access_refusal", "evaluate", "tenant_for"]
 
 
 @dataclass(frozen=True)
@@ -46,30 +48,6 @@ class ContainmentDecision:
 
 def _deny(reason: str) -> ContainmentDecision:
     return ContainmentDecision(False, reason)
-
-
-def tenant_for(cell_tenants: Iterable[str], runtime_tenant_tag: str | None = None) -> str | None:
-    """The tenant that decides who may act on a Runtime, or ``None`` when it cannot be determined.
-
-    ``cell_tenants`` are the tenants of the cells configured for the Runtime's
-    account and Region. That configuration is the operator's, so it is the
-    authority. A registration plays no part: it is written by the people it
-    governs, approved or not, and cannot move a Runtime into their tenant.
-
-    - One tenant there: that tenant.
-    - Several (a shared account): the value of the Runtime's own ``tenant-id``
-      tag, when it is one of those tenants. Only the cell's pipeline changes a
-      Runtime, so the tag is set by the cell, not by a registration.
-    - Otherwise unknown, which only the ``platform`` role may act on. That
-      includes a Runtime with no such tag, a tag that names a tenant the
-      account does not host, and a tag that could not be read.
-    """
-    tenants = set(cell_tenants)
-    if len(tenants) == 1:
-        return next(iter(tenants))
-    if runtime_tenant_tag and runtime_tenant_tag in tenants:
-        return runtime_tenant_tag
-    return None
 
 
 def access_refusal(

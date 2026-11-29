@@ -4,9 +4,9 @@ This file lists every IAM action the code calls, per role, and nothing else.
 `tests/test_readonly.py` fails if a role's code calls an operation that is not
 in its table, or if a table lists an action that role's code does not call.
 
-There are five Lambda functions. Four have their own role; the sweeper runs
-under the containment function's role. Each cell account has a reader role
-and, where the cell opts in, a containment role:
+There are five Lambda functions, each with a role of its own. Each cell
+account has a reader role and, where the cell opts in, a containment role and
+a sweep role:
 
 | Function | Handler | Role | Can change |
 | --- | --- | --- | --- |
@@ -14,25 +14,28 @@ and, where the cell opts in, a containment role:
 | Registrar | `registrar_handler.handler` | registrar role | Registry records (create, update, submit, delete); appends audit events |
 | Approver | `approver_handler.handler` | approver role | A registry record's status (approve, reject, retire); appends audit events, and keeps the latest review attestation of a record |
 | Containment | `containment_handler.handler` | containment function role, and each opted-in cell's containment role | One deny statement in a Runtime's resource policy; stops Runtime sessions; appends audit events; sends sweep messages |
-| Sweeper | `sweep_handler.handler` | the containment function role, and each opted-in cell's containment role | Stops the sessions of a Runtime that is contained; appends audit events. It serves no route |
+| Sweeper | `sweep_handler.handler` | sweeper function role, and each opted-in cell's sweep role | Stops the sessions of a Runtime that is contained; appends its own audit events, in a partition of its own. It serves no route and cannot write a resource policy |
 
 The read API has no code path that creates, updates, deletes, tags or invokes
 anything, and it does not import the action code at all.
 
-**Role session names.** Each function that assumes a role in a cell does so
-under a session name of its own, which is the last part of the caller's ARN
-in every CloudTrail event of the cell account that it causes:
+**Roles and role session names in a cell.** Each function assumes a role of
+its own in a cell, under a session name of its own. Both are in every
+CloudTrail event of the cell account that the function causes: the role, and
+the session name as the last part of the caller's ARN.
 
 | Function | Role it assumes in a cell | Role session name |
 | --- | --- | --- |
-| Read API | the cell's reader role | `portal-reader` |
-| Containment | the cell's containment role | `portal-containment` |
-| Sweeper | the cell's containment role, with a session policy (section 7) | `portal-sweeper` |
+| Read API | the cell's reader role (`readerRoleArn`) | `portal-reader` |
+| Containment | the cell's containment role (`containmentRoleArn`) | `portal-containment` |
+| Sweeper | the cell's sweep role (`sweepRoleArn`, section 7), with a session policy as a second layer | `portal-sweeper` |
 
-So a `PutResourcePolicy` on a Runtime by a session named `portal-sweeper`
-cannot occur (its session policy leaves that action out), and an alarm in
-the cell on any policy write that is not by `portal-containment` says more
-than one on the role alone.
+The cell's sweep role holds no `PutResourcePolicy` and no
+`DeleteResourcePolicy`, and the sweeper function's role may not assume the
+cell's containment role. So a policy write on a Runtime by the sweeper cannot
+occur, whatever its code does. An alarm in the cell on any
+`PutResourcePolicy` or `DeleteResourcePolicy` on a Runtime whose role is not
+the cell's containment role is therefore exact.
 
 Placeholders: `PLATFORM` is the platform account id, `CELL` is a cell account
 id, `REGION` is the Region of the resource, `AUDIT_TABLE` is the table named in
@@ -98,7 +101,7 @@ cell sets `externalId`. Session duration used by the code is 900 seconds.
 | `bedrock-agentcore:GetGateway` | `arn:aws:bedrock-agentcore:REGION:CELL:gateway/*` | Same as `ListGateways` (URL, authorizer type, policy engine configuration) |
 | `bedrock-agentcore:ListGatewayTargets` | `arn:aws:bedrock-agentcore:REGION:CELL:gateway/*` | Same as `ListGateways` (tools) |
 | `bedrock-agentcore:GetGatewayTarget` | `arn:aws:bedrock-agentcore:REGION:CELL:gateway/*` | Same as `ListGateways` (tool schemas) |
-| `bedrock-agentcore:ListTagsForResource` | `arn:aws:bedrock-agentcore:REGION:CELL:runtime/*` and `arn:aws:bedrock-agentcore:REGION:CELL:gateway/*` | Same as `ListAgentRuntimes` and `ListGateways` (tenant, agent and environment tags). Optional: without it, tags read as empty |
+| `bedrock-agentcore:ListTagsForResource` | `arn:aws:bedrock-agentcore:REGION:CELL:runtime/*` and `arn:aws:bedrock-agentcore:REGION:CELL:gateway/*` | Same as `ListAgentRuntimes` and `ListGateways` (tenant, agent and environment tags). Optional: without it, tags read as empty. In an account several tenants share, the `tenant-id` tag also decides who reads a Runtime or a Tool Gateway while reads are scoped by tenant: without this action every one of them there is read only by a caller who holds every tenant of the account, and by the fleet readers |
 | `bedrock-agentcore:ListPolicies` | `arn:aws:bedrock-agentcore:REGION:CELL:policy-engine/*` | `/mcp-servers/{id}/policies` |
 | `bedrock-agentcore:GetPolicy` | `arn:aws:bedrock-agentcore:REGION:CELL:policy-engine/*/policy/*` | `/mcp-servers/{id}/policies` (only when the list response omits the Cedar statement) |
 | `cloudwatch:DescribeAlarms` | `arn:aws:cloudwatch:REGION:CELL:alarm:*` | `/fleet/health`; also every endpoint that returns agents with their risk (`/agents*`, `/agents/export`, `/fleet/summary`, `/governance-graph`), because the cell's health state is a risk fact |
@@ -182,8 +185,11 @@ Function `containment_handler.handler`, `PORTAL_ACTION_ROLE=containment`.
 
 This role can read a record of that one registry and nothing more of it: it
 cannot list records, cannot change any record's content or status, cannot
-assume a cell's reader role, and has no `bedrock-agentcore` permission of its
-own.
+assume a cell's reader role or sweep role, and has no `bedrock-agentcore`
+permission of its own. On the sweep queue it sends and does nothing else: it
+cannot receive, delete or purge a message. Of the audit table it writes
+under `CONTAINMENT#*` and reads `CONTAINMENT#*` and `SWEEP#*` (the sweeps a
+history is merged from); it cannot write under `SWEEP#*`.
 
 ## 6. Cell containment role (each cell that opts in)
 
@@ -234,71 +240,98 @@ of the Platform account; and every change is a CloudTrail management event
 in the cell account, which the cell can alarm on (any `PutResourcePolicy` by
 this role whose statement Sid is not `AgenticAIPortalContainment`).
 
-## 7. Sweeper function (platform account, under the containment function role)
+## 7. Sweeper function (platform account) and the cell sweep role
 
 Function `sweep_handler.handler`, `PORTAL_ACTION_ROLE=sweeper`. It is invoked
 by the sweep queue through an event source mapping and serves no route. The
 mapping must hand it one message at a time (batch size 1): the function runs
-an invocation that holds exactly one record and nothing of any other. It
-runs under the containment function's role, so that the cells' containment
-roles keep trusting exactly one role.
+an invocation that holds exactly one record and nothing of any other.
 
-What the sweeper's code uses of the two roles:
+It runs under a role of its own, which is not the containment function's,
+and in a cell it assumes a role of its own, which is not the cell's
+containment role. The sweeper parses input that anyone who can reach the
+queue or the function chose, so these two roles hold only what a sweep does.
+The roles are the limit, not the sweeper's code.
 
-| Call | Role | Action it uses (listed above) |
+### The sweeper function role (platform account)
+
+| Action | Resource it can be narrowed to | Needed by |
 | --- | --- | --- |
-| Assume the cell's containment role | containment function role | sts AssumeRole |
-| Read the Runtime's containment history back to the contain a message names, and look at a claim that was refused | containment function role | dynamodb Query |
-| Claim the sweep, then write its one audit event | containment function role | dynamodb PutItem |
-| Read the Runtime's resource policy, to see that it is still contained | cell containment role | bedrock-agentcore GetResourcePolicy |
-| List the Runtime's endpoints and the names of its session log streams | cell containment role | bedrock-agentcore ListAgentRuntimeEndpoints, logs DescribeLogStreams |
-| Query the cell's spans for session ids, only with the spans option | cell containment role | logs StartQuery and GetQueryResults |
-| Stop each session | cell containment role | bedrock-agentcore StopRuntimeSession |
+| `sts:AssumeRole` | The `sweepRoleArn` of each cell that opts in to containment (exact role ARNs). No `containmentRoleArn` | Every sweep. Everything in the cell is done with that role |
+| `dynamodb:Query` | `arn:aws:dynamodb:REGION:PLATFORM:table/AUDIT_TABLE`, leading keys `CONTAINMENT#*` and `SWEEP#*` | The Runtime's containment history back to the contain a message names, the sweeps recorded since, and a look at a claim that was refused (strongly consistent reads) |
+| `dynamodb:PutItem` | `arn:aws:dynamodb:REGION:PLATFORM:table/AUDIT_TABLE`, leading key `SWEEP#*` only | The claim of a sweep, then its one audit event |
+| `sqs:ReceiveMessage` | The ARN of the sweep queue | The Lambda service reads the queue with the function's role, not the code |
+| `sqs:DeleteMessage` | The ARN of the sweep queue | Same: a message that was handled is deleted |
+| `sqs:GetQueueAttributes` | The ARN of the sweep queue | Same: the event source mapping |
 
-The sweeper never writes or deletes a resource policy and never reads a
-registry record: its code calls none of `PutResourcePolicy`,
-`DeleteResourcePolicy` or `GetRegistryRecord` (`tests/test_readonly.py`
-checks that). Of the audit table it uses three things, all under the
-Runtime's own key: the history read back to the contain a message names
-(`dynamodb:Query`), the claim of the sweep, and the sweep's one event (both
-`dynamodb:PutItem`, with the condition that the item does not exist). The
-event goes into the `OTHER#` range of the Runtime's partition.
+It holds no `sqs:SendMessage`, so it cannot schedule a sweep; no
+`agent-registry` action, so it reads no record; and no `dynamodb:PutItem`
+under `CONTAINMENT#*`, so it cannot write into the partition that says who
+holds a containment (see "The audit table, by partition key").
 
-**The session its code asks for cannot either.** The sweeper parses input
-that anyone who can reach the queue or the function chose, so it asks for
-less than the containment function uses. It assumes the cell's containment
-role with a session policy (`session_policy` in
-`portal_api/actions/sweeper.py`), and a session can do only what both the
-role and that policy allow:
+### The cell sweep role (each cell that opts in to containment)
+
+Trust: the sweeper function's role only, with the cell's external id. The
+cell's containment stage deploys it beside the containment role (section 6),
+whose trust is unchanged: the containment function's role only.
+
+| Action | Resource it can be narrowed to | Needed by |
+| --- | --- | --- |
+| `bedrock-agentcore:GetResourcePolicy` | `arn:aws:bedrock-agentcore:REGION:CELL:runtime/*` | Every sweep: only a Runtime that the portal's statement contains at that moment is swept, and the policy is read again every half minute while sessions are stopped |
+| `bedrock-agentcore:StopRuntimeSession` | `arn:aws:bedrock-agentcore:REGION:CELL:runtime/*` | Stop each session |
+| `bedrock-agentcore:ListAgentRuntimeEndpoints` | `arn:aws:bedrock-agentcore:REGION:CELL:runtime/*` | The Runtime's endpoint names, to find its session log groups |
+| `logs:DescribeLogStreams` | `arn:aws:logs:REGION:CELL:log-group:/aws/bedrock-agentcore/runtimes/*` | The names of the Runtime's session log streams |
+| `logs:StartQuery` (only with the spans option) | `arn:aws:logs:REGION:CELL:log-group:aws/spans:*` | Session ids in the Runtime's spans, when the cell sets `containmentSpans` |
+| `logs:GetQueryResults` (only with the spans option) | `*` (no resource-level permissions) | Same query |
+
+It holds no `bedrock-agentcore:PutResourcePolicy`, no
+`bedrock-agentcore:DeleteResourcePolicy` and no
+`bedrock-agentcore:ListTagsForResource`. The list is `SWEEP_ACTIONS` and
+`SWEEP_SPANS_ACTIONS` in `portal_api/actions/sweeper.py`.
+
+**The sweeper cannot write or delete a resource policy, whatever its code
+does.** Its own role may assume a cell's sweep role and no other role, and
+that role has no statement that writes or deletes a resource policy. The
+code agrees (it calls none of `PutResourcePolicy`, `DeleteResourcePolicy` or
+`GetRegistryRecord`; `tests/test_readonly.py` checks that), but the limit no
+longer rests on the code.
+
+**The session policy is a second layer.** The sweeper still assumes the role
+with a session policy (`session_policy` in `portal_api/actions/sweeper.py`),
+and a session can do only what both the role and that policy allow:
 
 | The session policy allows | In which cells |
 | --- | --- |
 | `bedrock-agentcore:GetResourcePolicy`, `bedrock-agentcore:StopRuntimeSession`, `bedrock-agentcore:ListAgentRuntimeEndpoints`, `logs:DescribeLogStreams` | every cell |
 | `logs:StartQuery`, `logs:GetQueryResults` | a cell with the spans option |
 
-`PutResourcePolicy`, `DeleteResourcePolicy` and `ListTagsForResource` are not
-among them. Its `Resource` is `*` because the role's own policy already names
-the resources; the session policy only takes actions away. This needs no
-change in any cell: a session policy travels with the `AssumeRole` request.
+That is the list the role itself allows, so the document takes nothing away
+from a role that is as it should be. It holds a sweep role that was given
+more by mistake to a sweep's actions. Its `Resource` is `*` because the
+role's own policy already names the resources.
 
-It is a restraint the sweeper's code puts on itself, not a limit on the role.
-The function runs under the containment function's role, and that role may
-assume a cell's role without a session policy. So the limit holds for the
-code as it is: every assumption the sweeper makes goes through one function
-that always passes the policy, and a test pins that. It would not hold for a
-later change that left the policy out. A limit that does not depend on the
-sweeper's code needs a role of the sweeper's own, which every cell's
-containment role would have to trust under a condition; that is a change in
-the cells and is not made here.
+**A cell that has not deployed the sweep role yet.** A cell that deployed
+containment before the sweeper had a role of its own has no sweep role until
+its containment stage is deployed again. The sweeper never uses the cell's
+containment role instead (its own role may not assume it). Until then,
+contain and release work in that cell as before, and each background sweep
+stops nothing and leaves one event with outcome `failed` and the reason
+"Background sweep N stopped nothing: the cell has not deployed the sweep
+role; redeploy the agent-factory-portal-containment stage in the cell account
+(AssumeRole answered AccessDenied)." The containment view then says that a
+sweep failed and that containing again is the remedy
+(`CONTAINMENT_CONTRACT.md`). Deploy the cells first, then the portal.
 
-Reading the queue is done by the Lambda service with the function's role, not
-by the code. The role therefore also needs, on the sweep queue only:
-`sqs:ReceiveMessage`, `sqs:DeleteMessage` and `sqs:GetQueueAttributes`.
+Of the audit table the sweeper uses three things: the Runtime's containment
+history read back to the contain a message names (`dynamodb:Query` on
+`CONTAINMENT#<Runtime ARN>` and on `SWEEP#<Runtime ARN>`), the claim of the
+sweep, and the sweep's one event (both `dynamodb:PutItem` under
+`SWEEP#<Runtime ARN>`, with the condition that the item does not exist).
 
 A queue encrypted with the key that Amazon SQS manages needs nothing more. A
 queue encrypted with a customer managed AWS KMS key needs, on that key,
-`kms:GenerateDataKey` and `kms:Decrypt` for the role (the first to send, the
-second to send and to receive).
+`kms:GenerateDataKey` and `kms:Decrypt` for the containment function's role
+(to send) and `kms:Decrypt` for the sweeper function's role (to receive).
 
 The message is input, not authority. It names a Runtime; the sweeper finds
 the cell, the role and the external id in its own configuration, accepts the
@@ -324,16 +357,26 @@ waiting, by purging the queue or by receiving and deleting messages. A
 message that waits longer than the queue keeps it is dropped without
 reaching the dead-letter queue.
 
-**As the construct deploys it.** The queue carries a resource policy
-(statement `OnlyTheContainmentRoleHandlesMessages`) that denies `sqs:SendMessage`,
-`sqs:ReceiveMessage`, `sqs:DeleteMessage`, `sqs:ChangeMessageVisibility` and
-`sqs:PurgeQueue` to every principal whose `aws:PrincipalArn` is not the
-containment function's role (the role the Lambda service reads the queue
-with), so an administrator of the Platform account can neither put a message
-on it nor take one off it. The statement covers the queue's messages, not the
-queue itself: a principal that may change the queue's attributes or delete
-the queue can still make scheduled sweeps disappear. Two alarms notice sweeps
-that are not being run:
+**As the construct deploys it.** The queue carries a resource policy of
+three Deny statements. `OnlyTheContainmentFunctionSends` denies
+`sqs:SendMessage` to every principal whose `aws:PrincipalArn` is not the
+containment function's role. `OnlyTheSweeperTakesMessages` denies
+`sqs:ReceiveMessage`, `sqs:DeleteMessage` and `sqs:ChangeMessageVisibility`
+to every principal whose `aws:PrincipalArn` is neither the sweeper
+function's role (the role the Lambda service reads the queue with) nor the
+containment function's role. The containment function's role is left out of
+that statement so that an upgrade has no moment in which the role that still
+reads the queue is denied; the statement gives it nothing, because a Deny
+that leaves a role out allows nothing, and that role's own policy allows
+`sqs:SendMessage` and no other queue action. `NobodyPurges` denies
+`sqs:PurgeQueue` to every principal, the two functions included. So an
+administrator of the Platform account can neither put a message on the
+queue nor take one off it, the containment function cannot take away a sweep
+it scheduled (through its own role's policy, not through the queue's), and
+the sweeper cannot schedule one. The statements cover the
+queue's messages, not the queue itself: a principal that may change the
+queue's attributes or delete the queue can still make scheduled sweeps
+disappear. Two alarms notice sweeps that are not being run:
 one on the dead-letter queue, one on the age of the oldest message (one
 hour). That is a second layer, not a replacement: the sweeper validates
 every message as described above, whoever sent it.
@@ -343,9 +386,10 @@ every message as described above, whoever sent it.
 Each function reads and writes only its own part of the audit table. The
 keys below are exact; a policy that narrows the table actions with a
 `dynamodb:LeadingKeys` condition can use the patterns in the last column,
-and the construct does so for the three action roles. Nothing below needs a
-partition key or an action that the tables above do not already name: what
-differs is the sort key, which IAM does not look at.
+and the construct does so for the action roles and the sweeper. IAM looks at
+the partition key and not at the sort key. That is why the sweeper has a
+partition of its own: within one partition IAM could not keep it from
+writing an item in the range that says who holds a containment.
 
 The sort key of an event begins with `EVENT#`. In a Runtime's partition
 (`CONTAINMENT#<Runtime ARN>`) there is a second range, `OTHER#`, for the
@@ -353,8 +397,45 @@ events that cannot change who holds a containment (a sweep, a refusal, a
 contain of a Runtime that is already contained and held, a release of one
 that is not contained, an attempt that could not read the policy); an event
 is written into one of the two and never into both, and a release reads the
-first alone. Three kinds of item are not events, and no read of a history
-returns them:
+first alone.
+
+The sweeper writes into a partition of its own, `SWEEP#<Runtime ARN>`: the
+one event of each sweep, with a sort key that begins with `OTHER#`, and its
+claim. A view, the check before a contain and the sweeper read the sweeps
+from there and merge them into the Runtime's history by time. They take
+sweep events from that partition and nothing else: an item there that says
+`contain` or `release` is not read as one. The read that settles who holds a
+containment, which the release rule uses, reads `CONTAINMENT#<Runtime ARN>`
+/ `EVENT#` and never looks at `SWEEP#`. So the sweeper cannot write a
+contain or a release that the release rule honours. It can still write a
+false sweep event, which is its own kind: a false quiet time, never a
+changed holder. An item it writes there that is not a complete event (a
+missing field, a sweep number that is no number) is skipped and counted in
+the log, and breaks no read.
+
+Sweep events written before the sweeper had a partition of its own lie in
+the Runtime's partition; they stay there, and nothing is migrated. IAM
+cannot keep the containment function's role from writing one more there:
+it may write under `CONTAINMENT#*`, and a condition can look at the
+partition key and at attribute names, not at the value that makes an item a
+sweep event. So the readers decide which of them count
+(`CONTAINMENT_CONTRACT.md`, "Sweep events from before the sweeper's own
+partition"):
+
+- the sweeper reads none of them, so nothing that role writes can keep a
+  scheduled sweep from running;
+- a view and the check before a contain read one only when it is dated
+  before the oldest sweep event that the same read took from
+  `SWEEP#<Runtime ARN>`.
+
+What is left: the containment function's role can still write a sweep event
+that a view shows, dated before the sweeper's first event for that Runtime
+(any time at all for a Runtime the sweeper has not written for yet). That
+is a false sweep count or quiet time on a view, never a changed holder and
+never a sweep that does not run. The role gains nothing by it: it already
+writes the events that name the holder, and the Runtime's policy.
+
+Three kinds of item are not events, and no read of a history returns them:
 
 - The latest review attestation of a record: `RECORD#<record id>` in the
   partition `REVIEWS`. One item for a record, and the only item of the table
@@ -363,7 +444,10 @@ returns them:
   `EVENT#<UTC timestamp>#<record id>` in the same partition; nothing writes
   those any more and the read API still reads them.
 - The sweeper's claim of a sweep: `SWEEP#<request id>#<sweep number>`, in the
-  Runtime's own partition.
+  sweeper's partition for the Runtime (`SWEEP#<Runtime ARN>`). A claim
+  written before that change lies in the Runtime's own partition and is not
+  looked for any more, so a sweep that was running at the moment of the
+  upgrade can run once more; its stops are idempotent.
 - The mark that a refusal, or an answer that nothing was changed, is on
   record for one person and one state of a record: `ONCE#<hash>`, in the
   record's own partition (or, for a refused create, in the partition of the
@@ -375,11 +459,11 @@ returns them:
 
 | Function (role) | Writes (`PutItem`) | Reads (`Query`) | Leading keys |
 | --- | --- | --- | --- |
-| Read API (read role) | nothing | `RECORD#<record id>`, `RECORD#NAME#<record name>`, `CONTAINMENT#<Runtime ARN>`, `REVIEWS` | `RECORD#*`, `CONTAINMENT#*`, `REVIEWS` |
+| Read API (read role) | nothing | `RECORD#<record id>`, `RECORD#NAME#<record name>`, `CONTAINMENT#<Runtime ARN>`, `SWEEP#<Runtime ARN>`, `REVIEWS` | `RECORD#*`, `CONTAINMENT#*`, `SWEEP#*`, `REVIEWS` |
 | Registrar (registrar role) | `RECORD#<record id>`, `RECORD#NAME#<record name>` | nothing | `RECORD#*` |
 | Approver (approver role) | `RECORD#<record id>`, `REVIEWS` | `RECORD#<record id>` | `RECORD#*`, `REVIEWS` |
-| Containment (containment function role) | `CONTAINMENT#<Runtime ARN>`: events in either range, and marks | `CONTAINMENT#<Runtime ARN>` | `CONTAINMENT#*` |
-| Sweeper (the same role) | `CONTAINMENT#<Runtime ARN>`: one claim and one event for each sweep | `CONTAINMENT#<Runtime ARN>` | `CONTAINMENT#*` |
+| Containment (containment function role) | `CONTAINMENT#<Runtime ARN>`: events in either range, and marks | `CONTAINMENT#<Runtime ARN>`, `SWEEP#<Runtime ARN>` | write `CONTAINMENT#*`; read `CONTAINMENT#*`, `SWEEP#*` |
+| Sweeper (sweeper function role) | `SWEEP#<Runtime ARN>`: one claim and one event for each sweep | `CONTAINMENT#<Runtime ARN>`, `SWEEP#<Runtime ARN>` | write `SWEEP#*`; read `CONTAINMENT#*`, `SWEEP#*` |
 
 - The registrar writes under `RECORD#NAME#<record name>` what is decided
   before a record has an id: the intent of a create, and the refusal of a
@@ -439,6 +523,19 @@ the read role's query and the approver role's write.
 - **The tenant in a shared account.** The one new action of this set is
   `bedrock-agentcore:ListTagsForResource` on the cell's containment role
   (section 6).
+
+- **The read scope.** Scoping reads by tenant adds no AWS operation, no role
+  and no resource. It narrows, in the read function, what was already read:
+  the inventory is still loaded for the fleet with the read role and the cell
+  reader roles, and the Runtime and Tool Gateway tags it decides by are
+  already read by the cell reader (`bedrock-agentcore:ListTagsForResource`,
+  section 2). The read function gains one environment variable
+  (`PORTAL_READ_SCOPE`) and is given `PORTAL_GROUP_TENANT_MAP` whether or not
+  the action functions are deployed. For a Tool Gateway shown as a reference
+  the cell reader's `ListPolicies` and `GetPolicy` are not called. The one
+  thing that changes in effect is in section 2: in an account several
+  tenants share, the cell reader's `ListTagsForResource` now also decides
+  who reads.
 
 ## 10. Notes on the action set
 

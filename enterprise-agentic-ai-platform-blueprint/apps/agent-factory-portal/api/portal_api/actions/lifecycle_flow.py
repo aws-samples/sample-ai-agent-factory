@@ -60,6 +60,10 @@ def _load(engine: ActionEngine, action: str, record_id: str) -> tuple[dict[str, 
     read, so the answer does not reveal whether the record exists. That
     refusal is logged, not written to the record's history: nothing has been
     resolved, and the id is whatever the caller sent.
+
+    An approver who does not hold the record's tenant gets the 404 of an id
+    that does not exist (``ActionEngine.hidden``). The rule that refuses it
+    (``RET-02-N``, ``REV-02-N``) goes to the log with the refusal.
     """
     principal = engine.principal
     refusal = rules.authority_refusal(action, principal.role, principal.subject)
@@ -85,6 +89,8 @@ def _load(engine: ActionEngine, action: str, record_id: str) -> tuple[dict[str, 
         document_sha256=registrations.sha256(registrations.canonical(document)),
     )
     target.state = record_state(target.status_before, target.document_sha256)
+    if not authority.holds_tenant(principal, engine.settings, target.tenant_id):
+        raise engine.hidden(target, rules.tenant_refusal(action))
     return record, target
 
 

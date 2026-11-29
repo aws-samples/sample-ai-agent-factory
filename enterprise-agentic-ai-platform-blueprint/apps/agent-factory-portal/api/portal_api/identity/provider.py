@@ -17,6 +17,7 @@ import re
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from typing import Any, Protocol
+from urllib.parse import unquote_plus
 
 from portal_api.config import PORTAL_ROLES
 
@@ -101,11 +102,44 @@ def parse_multi_value(value: Any) -> tuple[str, ...]:
     return tuple(seen)
 
 
-def parse_delimited(value: Any) -> tuple[str, ...]:
-    """A claim that is a JSON array string, a bracketed list or a comma-separated string."""
-    if isinstance(value, str) and "," in value and not value.strip().startswith("["):
-        return parse_multi_value([part for part in value.split(",")])
-    return parse_multi_value(value)
+def parse_saml_groups(value: Any) -> tuple[str, ...]:
+    """The groups in ``custom:groups``, as Amazon Cognito writes a mapped SAML attribute. Nothing else is read.
+
+    Amazon Cognito documents the form (Developer Guide, "Mapping IdP
+    attributes to profiles and tokens", "Things to know about mappings"):
+    when the identity provider's attribute holds several values, Cognito
+    "flattens all values into a single comma-delimited string enclosed in the
+    square-bracket characters" and "URL form-encodes the values containing
+    non-alphanumeric characters except for ``.``, ``-``, ``*``, and ``_``".
+    So two groups named ``Platform Admins`` and ``Dev Team`` arrive as
+    ``[Platform+Admins, Dev+Team]``.
+
+    - A bracketed value is split on commas and on nothing else, and each part
+      is form-decoded (``+`` is a space, ``%2C`` a comma). A comma inside a
+      name was encoded, so a comma in the string always separates two names.
+      A space never separates: ``[Dev Admins]`` is the one group
+      ``Dev Admins``, never ``Dev`` and ``Admins``.
+    - Any other string is one group, taken as it is: a single value is not
+      flattened, so it is neither split nor decoded. An identity provider
+      that sends several groups must send them as several values of the
+      attribute, not as one comma-separated value.
+    - A real list (a token that carries one) is taken value by value.
+
+    Unlike ``parse_multi_value`` this never reads a JSON array and never
+    splits on spaces: those are the forms of ``cognito:groups``, and applied
+    here they would let a word of one group's name stand for another group.
+    """
+    if isinstance(value, (list, tuple, set)):
+        parts = [item.strip() for item in value if isinstance(item, str)]
+    elif isinstance(value, str):
+        text = value.strip()
+        if text.startswith("[") and text.endswith("]"):
+            parts = [unquote_plus(part.strip()).strip() for part in text[1:-1].split(",")]
+        else:
+            parts = [text]
+    else:
+        return ()
+    return tuple(dict.fromkeys(part for part in parts if part))
 
 
 def resolve_role(groups: Iterable[str], role_map: Mapping[str, str]) -> str | None:
@@ -191,11 +225,12 @@ class CognitoProvider:
         if not claims:
             raise NotAuthenticated("no validated claims on the request")
         # Users federated through a SAML identity provider carry their groups in custom:groups.
-        groups = tuple(
-            dict.fromkeys(
-                (*parse_multi_value(claims.get("cognito:groups")), *parse_delimited(claims.get("custom:groups")))
-            )
-        )
+        # The attribute is honoured only on a federated user's token (it has an ``identities``
+        # claim, which the user pool writes and no user can): a local user who managed to set
+        # the attribute on themselves gains nothing by it.
+        federated = _present(claims.get("identities"))
+        saml = parse_saml_groups(claims.get("custom:groups")) if federated else ()
+        groups = tuple(dict.fromkeys((*parse_multi_value(claims.get("cognito:groups")), *saml)))
         return _build(
             _text(claims, "sub"),
             _text(claims, "email"),

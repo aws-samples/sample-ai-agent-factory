@@ -11,6 +11,7 @@ from portal_api.identity.provider import (
     NotAuthorized,
     console_role,
     parse_multi_value,
+    parse_saml_groups,
     resolve_role,
 )
 
@@ -78,26 +79,96 @@ def test_cognito_principal_from_json_array_groups():
 @pytest.mark.parametrize(
     ("custom", "expected_groups", "role"),
     [
-        ("devs,sec", ("viewers", "devs", "sec"), "security"),
-        ("devs, platform-admins", ("viewers", "devs", "platform-admins"), "platform"),
-        ('["devs","viewers"]', ("viewers", "devs"), "developer"),
-        ("[devs sec]", ("viewers", "devs", "sec"), "security"),
+        # As Amazon Cognito writes several values: bracketed, comma-delimited, each value form-encoded.
+        ("[devs, sec]", ("viewers", "devs", "sec"), "security"),
+        ("[devs,platform-admins]", ("viewers", "devs", "platform-admins"), "platform"),
+        ("[devs, viewers, devs]", ("viewers", "devs"), "developer"),
+        ("[Portal.Admin]", ("viewers", "Portal.Admin"), "platform"),
+        # A single value is one group, as it is.
         ("devs", ("viewers", "devs"), "developer"),
         ("", ("viewers",), "readonly"),
+        ("[]", ("viewers",), "readonly"),
     ],
 )
 def test_cognito_unions_saml_custom_groups(custom, expected_groups, role):
-    claims = {"sub": "sub-1", "cognito:groups": "[viewers]", "custom:groups": custom}
+    claims = {"sub": "sub-1", "identities": "[x]", "cognito:groups": "[viewers]", "custom:groups": custom}
     principal = CognitoProvider().principal(claims, ROLE_MAP)
     assert principal.groups == expected_groups
     assert principal.role == role
 
 
 def test_cognito_saml_user_with_only_custom_groups():
-    principal = CognitoProvider().principal({"sub": "sub-1", "custom:groups": "sec,strangers"}, ROLE_MAP)
+    federated = {"sub": "sub-1", "identities": "[x]"}
+    principal = CognitoProvider().principal({**federated, "custom:groups": "[sec, strangers]"}, ROLE_MAP)
     assert principal.role == "security"
     with pytest.raises(NotAuthorized):
-        CognitoProvider().principal({"sub": "sub-1", "custom:groups": "strangers"}, ROLE_MAP)
+        CognitoProvider().principal({**federated, "custom:groups": "strangers"}, ROLE_MAP)
+
+
+def test_cognito_ignores_custom_groups_on_a_local_users_token():
+    """CDK-ID-1: only a federated token (identities claim) may carry groups in custom:groups."""
+    local = {"sub": "sub-1", "cognito:groups": "[viewers]", "custom:groups": "[sec]"}
+    assert CognitoProvider().principal(local, ROLE_MAP).role == "readonly"
+    with pytest.raises(NotAuthorized):
+        CognitoProvider().principal({"sub": "sub-1", "custom:groups": "[sec]"}, ROLE_MAP)
+    assert CognitoProvider().principal({**local, "identities": "[x]"}, ROLE_MAP).role == "security"
+
+
+# --- CDK-ID-2: custom:groups is read exactly as Amazon Cognito writes a multi-valued SAML attribute ----
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        # The documented form: comma-delimited in square brackets, values URL form-encoded.
+        ("[Platform+Admins, Dev+Team]", ("Platform Admins", "Dev Team")),
+        ("[Platform+Admins,Dev+Team]", ("Platform Admins", "Dev Team")),
+        ("[Research%2C+EU, Ops%2FSRE]", ("Research, EU", "Ops/SRE")),
+        ("[a1b2c3d4-0000, e5f6.g7_h8*]", ("a1b2c3d4-0000", "e5f6.g7_h8*")),
+        ("[C%2B%2B+Guild]", ("C++ Guild",)),
+        # A space never separates, encoded or not: one name stays one name.
+        ("[Platform Admins, Dev Team]", ("Platform Admins", "Dev Team")),
+        ("[Dev Admins]", ("Dev Admins",)),
+        ("[devs sec]", ("devs sec",)),
+        # A single value is not flattened: it is one group, neither split nor decoded.
+        ("Platform Admins", ("Platform Admins",)),
+        ("devs,sec", ("devs,sec",)),
+        ("A+B", ("A+B",)),
+        # Never a JSON array: the quotes stay, so nothing maps.
+        ('["devs","sec"]', ('"devs"', '"sec"')),
+        ("[]", ()),
+        ("[ , ]", ()),
+        ("", ()),
+        (None, ()),
+        (42, ()),
+        (["Platform Admins", "devs", 7, "devs"], ("Platform Admins", "devs")),
+    ],
+)
+def test_saml_groups_are_split_on_commas_and_form_decoded(raw, expected):
+    assert parse_saml_groups(raw) == expected
+
+
+def test_a_word_of_a_group_name_does_not_stand_for_another_group():
+    """The defect: ``[Dev Admins]`` was split on the space, and ``Admins`` mapped to platform."""
+    role_map = {"Admins": "platform", "Platform Admins": "platform", "Dev Team": "developer", "Dev": "security"}
+    for raw in ("[Dev Admins]", "[Dev+Admins]", "[Dev+Admins, Team+Admins]", "Dev Admins", "Dev,Admins"):
+        with pytest.raises(NotAuthorized):
+            CognitoProvider().principal({"sub": "s", "identities": "[x]", "custom:groups": raw}, role_map)
+    # The twin: the same names, each a whole group, map.
+    for raw, role in (
+        ("[Platform+Admins, Dev+Team]", "platform"),
+        ("[Dev+Team]", "developer"),
+        ("[Dev+Admins, Admins]", "platform"),
+        ("Dev Team", "developer"),
+    ):
+        principal = CognitoProvider().principal({"sub": "s", "identities": "[x]", "custom:groups": raw}, role_map)
+        assert principal.role == role, raw
+
+
+def test_cognito_groups_keeps_its_own_forms():
+    """``cognito:groups`` is still read as a list, a JSON array or a bracketed, space-separated string."""
+    for raw in ("[devs sec]", '["devs","sec"]', ["devs", "sec"]):
+        assert CognitoProvider().principal({"sub": "s", "cognito:groups": raw}, ROLE_MAP).groups == ("devs", "sec")
 
 
 def test_entra_principal_uses_roles_and_groups():

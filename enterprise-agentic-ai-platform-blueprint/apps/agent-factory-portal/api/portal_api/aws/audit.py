@@ -36,12 +36,44 @@ nothing until the next contain or release that changes something. A view,
 the sweeper and the check before a contain need both ranges and read them
 as one list (``History``). A history written before there were two ranges
 holds everything in the first, and is read the same way.
+
+The background sweeper writes into a partition of its own, ``SWEEP#<Runtime
+ARN>`` (``sweep_key``): its one event for each sweep, and the claim that
+makes a sweep run once. Its role may write under that leading key and under
+no other, and IAM can tell partitions apart but not the ranges of one. So
+the sweeper cannot write into the partition that says who holds a
+containment, whatever its code does. A view, the sweeper and the check
+before a contain read the sweeps from there and merge them into the same
+list, and take nothing from that partition but sweep events
+(``_read_sweeps``): a contain or a release written there is not one, and
+an item there that is not a complete event is skipped and counted, never
+raised (``_sweep_event``). The read that settles the holder
+(``read_holder``) never looks there at all.
+
+Sweep events written before the sweeper had a partition of its own lie in
+the Runtime's containment partition, and stay there. Which of them are
+still read is one rule (``_history``):
+
+- A view and the check before a contain read a sweep event from the
+  containment partition only when it is dated before the oldest sweep event
+  the same read took from the sweeper's partition. Before the sweeper's
+  first event for a Runtime that is every one of them, as it was. From then
+  on the sweeps of that Runtime come from the sweeper's partition alone.
+- The sweeper reads none of them. Whether a sweep has already left its
+  event is decided on the sweeper's own partition, so nothing written into
+  the containment partition can keep a sweep from running.
+
+Nothing in the table says who wrote an item or when, other than the item
+itself, so the rule goes by the time an event carries. See
+``CONTAINMENT_CONTRACT.md`` ("Sweep events from before the sweeper's own
+partition") for what that leaves open.
 """
 
 from __future__ import annotations
 
 import datetime as dt
 import hashlib
+import logging
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from typing import Any
@@ -50,6 +82,8 @@ from portal_api import sweeps
 from portal_api.mappers.common import parse_instant
 from portal_api.models.portal import AuditEvent
 from portal_api.reviews import KIND_APPROVAL, KIND_REVIEW, Attestation, approval_reason, parse_date
+
+logger = logging.getLogger(__name__)
 
 _FIELDS = (
     "event_id",
@@ -77,6 +111,7 @@ _FIELDS = (
     "sessions_failed",
     "sweeps_scheduled",
     "sweeps_scheduled_numbers",
+    "sweeps_wanted",
     "sweep",
     "sessions_not_active",
     "duration_ms",
@@ -116,6 +151,18 @@ def containment_key(runtime_arn: str) -> str:
     return f"CONTAINMENT#{runtime_arn}"
 
 
+def sweep_key(runtime_arn: str) -> str:
+    """The partition the background sweeper writes into for a Runtime: its sweep events and its claims.
+
+    Not the partition of the Runtime's containment history
+    (``containment_key``). The sweeper's role may write under this leading
+    key only, so nothing the sweeper writes can be among the events that
+    settle who holds a containment. Keyed by the same Runtime ARN, in the
+    one spelling the portal builds.
+    """
+    return f"SWEEP#{runtime_arn}"
+
+
 def once_sort_key(state: str, subject: str, action: str, rule: str) -> str:
     """The sort key of the item that says: this is on record, for this person and this state of the record.
 
@@ -136,11 +183,19 @@ def once_sort_key(state: str, subject: str, action: str, rule: str) -> str:
 def sweep_claim_sort_key(request_id: str, number: int) -> str:
     """The sort key of the item that claims one background sweep of one contain.
 
-    The item lies in the Runtime's own partition and is not an event: every
-    read of a history asks for sort keys that begin with ``EVENT#``, so none
-    returns it. It is written with the condition every write here carries
-    (the item must not exist), which is what makes it a claim: of two
-    deliveries of the same sweep message, only one gets it.
+    The item lies in the sweeper's partition for the Runtime (``sweep_key``)
+    and is not an event: every read of a history asks for sort keys that
+    begin with ``EVENT#`` or ``OTHER#``, so none returns it. It is written
+    with the condition every write here carries (the item must not exist),
+    which is what makes it a claim: of two deliveries of the same sweep
+    message, only one gets it.
+
+    A claim written before the sweeper had a partition of its own lies in
+    the Runtime's containment partition and is not looked for any more, and
+    neither is the event such a sweep left there (``read_for_sweep``). A
+    sweep from before that change can therefore run once more if its
+    message comes again; its stops are idempotent, and that run leaves its
+    claim and its event here.
     """
     return f"SWEEP#{request_id}#{number}"
 
@@ -155,7 +210,7 @@ def sweep_claim_id(client: Any, table: str, runtime_arn: str, request_id: str, n
     One request for one item, by its whole key.
     """
     sort_key = sweep_claim_sort_key(request_id, number)
-    for page in _pages(client, table, containment_key(runtime_arn), page_size=1, prefix=sort_key):
+    for page in _pages(client, table, sweep_key(runtime_arn), page_size=1, prefix=sort_key):
         for item in page.get("Items") or []:
             if item.get("sk", {}).get("S") == sort_key:
                 return item.get(CLAIM_ID_ATTRIBUTE, {}).get("S")
@@ -267,6 +322,22 @@ def from_item(item: dict[str, Any]) -> AuditEvent:
     return AuditEvent(**values)
 
 
+def _sweep_event(item: Any) -> AuditEvent | None:
+    """An item of the sweeper's partition as an event, or ``None`` when it is not a complete one.
+
+    The sweeper's role may put any item under its partition. One that
+    lacks a field an event must have, or holds a value of the wrong kind (a
+    sweep number that is no number), must not stop the reads that merge
+    that partition in: the containment view, the check before a contain
+    and the sweeper's own admission. It is no event, so it is left out, as
+    a contain or a release written there is.
+    """
+    try:
+        return from_item(item)
+    except (ValueError, TypeError, KeyError, AttributeError):  # pydantic's ValidationError is a ValueError
+        return None
+
+
 # Attribute of an approve result event that holds the approved document (canonical JSON).
 DOCUMENT_ATTRIBUTE = "document"
 
@@ -316,6 +387,9 @@ class Trail:
     items: list[dict[str, Any]]  # the raw items
     events: list[AuditEvent]  # the same items as events
     ended: bool  # True when the read reached the oldest event: the history holds nothing older
+    # Items that were read and are not events, so they are in neither list. Always 0 unless the
+    # read was given a ``parse`` that can say so (the sweeper's partition, ``_read_sweeps``).
+    skipped: int = 0
 
 
 def read_back(
@@ -328,26 +402,41 @@ def read_back(
     page_size: int = PAGE_SIZE,
     oldest_first: bool = False,
     prefix: str = EVENT_PREFIX,
+    parse: Callable[[dict[str, Any]], AuditEvent | None] = from_item,
 ) -> Trail:
     """Read one history back from its newest event, a page at a time, and stop as soon as possible.
 
     The read stops when ``enough(events so far)`` is true, when the history
-    ends, or when ``max_events`` have been read, whichever comes first. It is
-    the only way this module reads a history, so no read is without a bound.
-    ``oldest_first`` reads forward from the oldest event instead. ``prefix``
-    names the range that is read: one request reads one range.
+    ends, or when ``max_events`` items have been read, whichever comes
+    first. It is the only way this module reads a history, so no read is
+    without a bound. ``oldest_first`` reads forward from the oldest event
+    instead. ``prefix`` names the range that is read: one request reads one
+    range.
+
+    ``parse`` turns an item into an event. The one every history is read
+    with raises on an item that is no event: the portal's own functions
+    write those partitions, and an item that does not parse there is a
+    fault to stop on. A ``parse`` that returns ``None`` instead has that
+    item skipped: it is in neither list of the trail and is counted in
+    ``skipped``. A skipped item still counts toward ``max_events``, so a
+    partition filled with such items is read no further than any other.
     """
     items: list[dict[str, Any]] = []
     events: list[AuditEvent] = []
+    read = 0
     for page in _pages(client, table, partition_key, page_size=page_size, oldest_first=oldest_first, prefix=prefix):
         found = page.get("Items") or []
-        items.extend(found)
-        events.extend(from_item(item) for item in found)
+        read += len(found)
+        for item in found:
+            event = parse(item)
+            if event is not None:
+                items.append(item)
+                events.append(event)
         if not page.get("LastEvaluatedKey"):
-            return Trail(items, events, True)
-        if len(events) >= max_events or (enough is not None and enough(events)):
-            return Trail(items, events, False)
-    return Trail(items, events, True)
+            return Trail(items, events, True, read - len(events))
+        if read >= max_events or (enough is not None and enough(events)):
+            return Trail(items, events, False, read - len(events))
+    return Trail(items, events, True, read - len(events))
 
 
 def latest(client: Any, table: str, partition_key: str, count: int) -> list[AuditEvent]:
@@ -393,6 +482,8 @@ class History:
     settled: bool
     # The events since the containment began are not all here: a bound of the read was reached.
     cut: bool = False
+    # Items of the sweeper's partition that were read and are not events. They are in no list.
+    malformed: int = 0
 
 
 def _newest_first(*groups: list[AuditEvent]) -> list[AuditEvent]:
@@ -400,15 +491,47 @@ def _newest_first(*groups: list[AuditEvent]) -> list[AuditEvent]:
     return sorted((event for group in groups for event in group), key=lambda e: (e.at, e.event_id), reverse=True)
 
 
-def _history(settling: Trail, other: Trail, cut: bool = False) -> History:
-    """Both ranges as one history. The holder comes from the first alone (``holder``)."""
-    found = holder(settling.events)
-    events = _newest_first(settling.events, other.events)
+def _history(settling: Trail, other: Trail, swept: Trail, *, cut: bool = False, earlier_sweeps: bool = True) -> History:
+    """Both ranges and the sweeper's partition as one history. The holder comes from the first alone (``holder``).
+
+    ``swept`` is the sweeper's partition, and its sweep events are all
+    taken. A sweep event in the containment partition (either range: a
+    history from before there were two holds them in the first) was written
+    before the sweeper had a partition of its own, or by something that is
+    not the sweeper. It is taken only when ``earlier_sweeps`` is true and
+    it is dated before the oldest sweep event of ``swept``; when ``swept``
+    holds none, every one is taken. So once the sweeper has written for a
+    Runtime, a sweep event that turns up in the containment partition with
+    a later time is not read. With ``earlier_sweeps`` false none is taken
+    (the sweeper's own read).
+
+    A sweep names no holder, so the holder is the same with and without
+    those events.
+    """
+    first_of_the_sweeper = min((event.at for event in swept.events), default=None)
+
+    def taken(events: list[AuditEvent]) -> list[AuditEvent]:
+        if earlier_sweeps and first_of_the_sweeper is None:
+            return events
+        return [
+            event
+            for event in events
+            if event.action != "sweep" or (earlier_sweeps and event.at < str(first_of_the_sweeper))
+        ]
+
+    settling_events = taken(settling.events)
+    found = holder(settling_events)
+    events = _newest_first(settling_events, taken(other.events), swept.events)
     current = len(events)
     if found.decided:
-        settled_by = settling.events[found.current - 1]
+        settled_by = settling_events[found.current - 1]
         current = next(index for index, event in enumerate(events) if event is settled_by) + 1
-    return History(events, Holder(found.event, found.decided, current), found.decided or settling.ended, cut)
+    if swept.skipped:
+        # Said without a word of the items themselves: whoever wrote them chose what they hold.
+        logger.warning("%s item(s) of a sweeper's partition are not events and were skipped", swept.skipped)
+    return History(
+        events, Holder(found.event, found.decided, current), found.decided or settling.ended, cut, swept.skipped
+    )
 
 
 def _older_than(events: list[AuditEvent], at: str | None) -> bool:
@@ -416,16 +539,45 @@ def _older_than(events: list[AuditEvent], at: str | None) -> bool:
     return at is not None and bool(events) and events[-1].at < at
 
 
+def _read_sweeps(
+    client: Any,
+    table: str,
+    runtime_arn: str,
+    enough: Callable[[list[AuditEvent]], bool] | None = None,
+    **bounds: Any,
+) -> tuple[Trail, list[AuditEvent]]:
+    """The sweeper's partition for a Runtime, read back like a range of the history: one bounded read.
+
+    Returns the trail a history is built from, and every event that was
+    read, for the caller's test of how far back the read went.
+
+    The trail holds sweep events and nothing else. The sweeper's role can
+    write any item under this partition, and a contain or a release found
+    here was not written by the containment function. Such an item is
+    dropped: it names no holder (``read_holder`` never reads this
+    partition), it schedules no sweep, and it does not hold a later contain
+    back as one "that did its work". An item that is not a complete event
+    is skipped and counted (``_sweep_event``, ``Trail.skipped``): it breaks
+    no read.
+    """
+    trail = read_back(client, table, sweep_key(runtime_arn), enough, prefix=OTHER_PREFIX, parse=_sweep_event, **bounds)
+    kept = [(item, event) for item, event in zip(trail.items, trail.events, strict=True) if event.action == "sweep"]
+    swept = Trail([item for item, _ in kept], [event for _, event in kept], trail.ended, trail.skipped)
+    return swept, trail.events
+
+
 def read_history(client: Any, table: str, runtime_arn: str, *, at_least: int = 0) -> History:
     """A Runtime's containment history for a view: who holds it, and the events since.
 
     The events that can settle the holder are read back to the one that
-    does (``read_holder``). The other events are read back to the time of
-    that event: the sweeps and repeated contains of the containment that
-    holds are all newer. ``at_least`` asks for more than that many events of
-    each range when it has them, so that the newest ``at_least`` of the two
-    together are among them. Each read stops at ``MAX_DECISION_EVENTS``;
-    ``cut`` says when that left out events of the containment that holds.
+    does (``read_holder``). The other events, and the sweeps in the
+    sweeper's own partition, are read back to the time of that event: the
+    sweeps and repeated contains of the containment that holds are all
+    newer. ``at_least`` asks for more than that many events of each read
+    when it has them, so that the newest ``at_least`` of all together are
+    among them. Each read stops at ``MAX_DECISION_EVENTS``; ``cut`` says
+    when that left out events of the containment that holds, in either of
+    the two reads.
     """
     key = containment_key(runtime_arn)
     settling, found = read_holder(client, table, runtime_arn, at_least=at_least)
@@ -434,12 +586,17 @@ def read_history(client: Any, table: str, runtime_arn: str, *, at_least: int = 0
     def enough(events: list[AuditEvent]) -> bool:
         return len(events) > at_least and _older_than(events, began)
 
-    other = read_back(client, table, key, enough, page_size=max(PAGE_SIZE, at_least + 1), prefix=OTHER_PREFIX)
-    return _history(settling, other, cut=not other.ended and not _older_than(other.events, began))
+    page_size = max(PAGE_SIZE, at_least + 1)
+    other = read_back(client, table, key, enough, page_size=page_size, prefix=OTHER_PREFIX)
+    swept, swept_read = _read_sweeps(client, table, runtime_arn, enough, page_size=page_size)
+    cut = (not other.ended and not _older_than(other.events, began)) or (
+        not swept.ended and not _older_than(swept_read, began)
+    )
+    return _history(settling, other, swept, cut=cut)
 
 
 def read_newest(client: Any, table: str, runtime_arn: str) -> History:
-    """The newest events of a Runtime's containment history: one request for each range, and no more.
+    """The newest events of a Runtime's containment history: one request for each of its three reads, and no more.
 
     For the check before a contain, which must never wait for a history
     however long it is. ``settled`` says whether those events were enough to
@@ -448,7 +605,8 @@ def read_newest(client: Any, table: str, runtime_arn: str) -> History:
     key = containment_key(runtime_arn)
     settling = read_back(client, table, key, max_events=PAGE_SIZE)
     other = read_back(client, table, key, max_events=PAGE_SIZE, prefix=OTHER_PREFIX)
-    return _history(settling, other)
+    swept, _ = _read_sweeps(client, table, runtime_arn, max_events=PAGE_SIZE)
+    return _history(settling, other, swept)
 
 
 def read_for_sweep(client: Any, table: str, runtime_arn: str, request_id: str) -> History:
@@ -460,11 +618,18 @@ def read_for_sweep(client: Any, table: str, runtime_arn: str, request_id: str) -
     that carries the contain's request id is newer than its intent, so each
     range is read back to there: the contain is in one of them (the first
     when it wrote the statement, the second when the Runtime was already
-    contained), and its sweeps are in the second. A contain that is not
-    among the newest ``MAX_DECISION_EVENTS`` events of either range is not
-    found, and no sweep is run for it. ``cut`` says that the contain was
-    found and the events since were not all read: whether one of its sweeps
-    has left its event is then not known.
+    contained). Its sweeps are taken from the sweeper's own partition and
+    from nowhere else, read back to the same time: a sweep event in the
+    containment partition was not written by this sweeper, and must not
+    make it leave a sweep out as one that has run. A sweep that left its
+    event there before the sweeper had a partition of its own can therefore
+    run once more if its message comes again; it then leaves its event and
+    its claim in the sweeper's partition, and runs no third time. A contain
+    that is not among the newest
+    ``MAX_DECISION_EVENTS`` events of either range is not found, and no
+    sweep is run for it. ``cut`` says that the contain was found and the
+    events since were not all read: whether one of its sweeps has left its
+    event is then not known.
     """
     key = containment_key(runtime_arn)
 
@@ -481,7 +646,20 @@ def read_for_sweep(client: Any, table: str, runtime_arn: str, request_id: str) -
         return named(events) or _older_than(events, began)
 
     other = read_back(client, table, key, reached, prefix=OTHER_PREFIX)
-    return _history(settling, other, cut=not other.ended and not reached(other.events))
+    # The contain's own events are never in the sweeper's partition, so the time of its intent says
+    # how far back that one is read. The intent is in whichever range the contain was written to.
+    since = began or next(
+        (e.at for e in other.events if e.action == "contain" and e.phase == "intent" and e.request_id == request_id),
+        None,
+    )
+
+    def past(events: list[AuditEvent]) -> bool:
+        # No intent was read: no sweep is run for that contain, and one request is all this read gets.
+        return since is None or _older_than(events, since)
+
+    swept, swept_read = _read_sweeps(client, table, runtime_arn, past)
+    cut = (not other.ended and not reached(other.events)) or (not swept.ended and not past(swept_read))
+    return _history(settling, other, swept, cut=cut, earlier_sweeps=False)
 
 
 def read_submitter(client: Any, table: str, record_id: str) -> tuple[AuditEvent | None, bool]:

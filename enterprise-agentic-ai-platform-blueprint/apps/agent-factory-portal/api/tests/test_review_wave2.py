@@ -77,7 +77,7 @@ from tests.test_lifecycle import (
     review,
     reviews_items,
 )
-from tests.test_sweeps import KEY, SWEEPER_ENV, Run, SweepWorld, contained
+from tests.test_sweeps import KEY, SWEEP_KEY, SWEEP_ROLE, SWEEPER_ENV, Run, SweepWorld, contained
 
 read = test_containment.read  # the read API over the same cell, record and audit table
 
@@ -515,11 +515,11 @@ def test_a_contain_never_waits_or_fails_for_the_history(world):
     # A history written before there were two ranges: its sweeps lie among the events a release reads.
     seed(world.dynamo, KEY, [stored(later(n), "sweep", "skipped", "agent-factory-portal") for n in range(2500)])
     # It looks at the newest events once, to see whether it was contained a moment ago: one request
-    # for each range of the history, one page each.
+    # for each range of the history and one for the sweeper's partition, one page each.
     code, body = world.post("contain", claims=SEC)
     assert code == 200 and body["state"] == "contained", body
-    assert (world.dynamo.calls.count("query"), world.dynamo.pages_read) == (2, 2)
-    assert world.dynamo.prefixes == [(KEY, "EVENT#"), (KEY, "OTHER#")]
+    assert (world.dynamo.calls.count("query"), world.dynamo.pages_read) == (3, 3)
+    assert world.dynamo.prefixes == [(KEY, "EVENT#"), (KEY, "OTHER#"), (SWEEP_KEY, "OTHER#")]
     assert world.dynamo.items_read == audit_reader.PAGE_SIZE
     assert world.post("release", claims=PAT)[0] == 409  # the holder is too far back: see the next test
     # And when the trail cannot be read at all, it goes on as it always did.
@@ -703,16 +703,17 @@ def test_someone_of_another_tenant_cannot_write_into_a_records_history(records, 
     forget(records.dynamo)
     with caplog.at_level("WARNING", logger="portal_api.actions.engine"):
         answers = [OUTSIDERS[action](records, record_id) for _ in range(25)]
-    assert {code for code, _ in answers} == {403}
-    assert all("tenant" in body["detail"] and body["request_id"] for _, body in answers)
+    # Every one is the answer of an id that does not exist, and carries nothing else (TR-6).
+    assert all(answer == (404, {"detail": "Registration not found"}) for answer in answers)
     # Not one event, in this record's history or anywhere else, and the record's history was not read.
     assert record_events(records, record_id) == before
     assert records.dynamo.calls == []
     assert records.status(record_id) == status
     logged = [r.getMessage() for r in caplog.records if "not written to the audit trail" in r.getMessage()]
     assert len(logged) == 25
-    for (_, body), line in zip(answers, logged, strict=True):
-        assert body["request_id"] in line and f"action={action}" in line and f"record={record_id}" in line
+    for line in logged:
+        assert "request_id=" in line and f"action={action}" in line and f"record={record_id}" in line
+        assert "tenant" in line and "answered 404" in line
 
 
 def test_a_refusal_of_someone_who_has_a_part_in_the_record_is_still_in_its_history(records):
@@ -830,10 +831,17 @@ def test_the_containment_view_shows_the_newest_events_and_says_when_there_are_mo
     # Who holds it, and the sweeps of this containment, are right although the history was cut.
     assert (view["state"], view["contained_by"], view["detail"]) == ("contained", "sec-1", None)
     assert view["sweeps"] == {"scheduled": 2, "done": 0}
-    # One request for each range of the Runtime's history, for one more event than is shown. (The
-    # other two requests are the inventory's, for the review attestations.)
-    assert world.dynamo.prefixes == [("REVIEWS", "RECORD#"), ("REVIEWS", "EVENT#"), (KEY, "EVENT#"), (KEY, "OTHER#")]
-    assert (world.dynamo.pages_read, world.dynamo.items_read) == (4, limit + 1)
+    # One request for each range of the Runtime's history and one for the sweeper's partition, for
+    # one more event than is shown. (The other two requests are the inventory's, for the review
+    # attestations.)
+    assert world.dynamo.prefixes == [
+        ("REVIEWS", "RECORD#"),
+        ("REVIEWS", "EVENT#"),
+        (KEY, "EVENT#"),
+        (KEY, "OTHER#"),
+        (SWEEP_KEY, "OTHER#"),
+    ]
+    assert (world.dynamo.pages_read, world.dynamo.items_read) == (5, limit + 1)
     # A role that is not shown the incident record is not told anything about its length either.
     other = read(world.record_id, VIEW)[1]
     assert (other["events"], other["events_truncated"], other["state"]) == ([], False, "contained")
@@ -860,7 +868,9 @@ def test_a_registrations_history_shows_the_newest_events_and_says_when_there_are
     name = "agent-ws1-travel-agent-nonprod"
     whole = records.call("read", "GET", f"/registrations/{record_id}/history", ANN)[1]
     assert whole["events_truncated"] is False and [e["action"] for e in whole["events"]][-1] == "create"
-    extra = [stored(later(n), "update", "denied", "dev-1", record_name=name) for n in range(450)]
+    # As the action functions write them: every event of a record names the record's tenant, and
+    # the history is shown to a caller who holds it.
+    extra = [stored(later(n), "update", "denied", "dev-1", record_name=name, tenant_id="ws1") for n in range(450)]
     seed(records.dynamo, f"RECORD#{record_id}", extra)
 
     code, history = records.call("read", "GET", f"/registrations/{record_id}/history", ANN)
@@ -1090,6 +1100,7 @@ def test_the_portal_builds_the_arn_from_the_cell():
             **CELLS[0],
             "readerRoleArn": CELLS[0]["readerRoleArn"].replace("arn:aws:", "arn:aws-cn:"),
             "containmentRoleArn": CELLS[0]["containmentRoleArn"].replace("arn:aws:", "arn:aws-cn:"),
+            "sweepRoleArn": CELLS[0]["sweepRoleArn"].replace("arn:aws:", "arn:aws-cn:"),
         },
         {**CELLS[1], "readerRoleArn": CELLS[1]["readerRoleArn"].replace("arn:aws:", "arn:aws-us-gov:")},
     ]
@@ -1151,7 +1162,10 @@ def test_every_call_and_the_history_use_the_arn_the_portal_built(world, lenient,
         assert run.handle(sent["MessageBody"]) == "allowed"
     assert world.post("release", claims=PAT)[0] == 200
     assert lenient.arns_seen == {RUNTIME_ARN}
-    assert {e["pk"] for e in world.dynamo.events()} == {KEY}
+    # The Runtime's history and the sweeper's partition for it: the same ARN in both keys.
+    assert {e["pk"] for e in world.dynamo.events()} == {KEY, SWEEP_KEY}
+    assert {e["action"] for e in world.dynamo.events() if e["pk"] == SWEEP_KEY} == {"sweep"}
+    assert "sweep" not in {e["action"] for e in world.dynamo.events() if e["pk"] == KEY}
     assert {e["runtime_arn"] for e in world.dynamo.events()} == {RUNTIME_ARN}
 
 
@@ -1180,6 +1194,7 @@ def test_in_a_cell_of_another_partition_the_arn_carries_that_partition(world, mo
         **CELLS[0],
         "readerRoleArn": CELLS[0]["readerRoleArn"].replace("arn:aws:", "arn:aws-cn:"),
         "containmentRoleArn": CELLS[0]["containmentRoleArn"].replace("arn:aws:", "arn:aws-cn:"),
+        "sweepRoleArn": CELLS[0]["sweepRoleArn"].replace("arn:aws:", "arn:aws-cn:"),
     }
     monkeypatch.setenv("PORTAL_CELLS", json.dumps([china]))
     expected = SPELLINGS[0]  # arn:aws-cn:...
@@ -1214,7 +1229,8 @@ def test_a_sweep_message_under_another_spelling_is_not_run_and_writes_nothing(wo
     assert run.handle(sweeps.encode(sweeps.SweepMessage(2, RUNTIME_ARN, RUNTIME_ID, request_id))) == "allowed"
     assert run.handle(json.dumps({"runtime_arn": RUNTIME_ARN, "sweep": 9})) == "invalid"
     assert [e["outcome"] for e in run.sweep_events()] == ["allowed"]
-    assert world.dynamo.prefixes == [(KEY, "EVENT#"), (KEY, "OTHER#")]  # the one history that was read
+    # The one history that was read.
+    assert world.dynamo.prefixes == [(KEY, "EVENT#"), (KEY, "OTHER#"), (SWEEP_KEY, "OTHER#")]
 
 
 @pytest.mark.parametrize(
@@ -1321,6 +1337,8 @@ def cells_with(**changes: Any) -> dict[str, str]:
         ({"readerRoleArn": CELLS[0]["readerRoleArn"].replace(CELL_ACCOUNT, FULLWIDTH_FOUR * 12)}, "readerRoleArn"),
         ({"readerRoleArn": CELLS[0]["readerRoleArn"] + "é"}, "readerRoleArn"),  # a letter ``\w`` matches
         ({"containmentRoleArn": CELLS[0]["containmentRoleArn"] + "\n"}, "containmentRoleArn"),
+        ({"sweepRoleArn": CELLS[0]["sweepRoleArn"] + "\n"}, "sweepRoleArn"),
+        ({"sweepRoleArn": CELLS[0]["sweepRoleArn"] + "é"}, "sweepRoleArn"),
         # Both roles are in the cell account, so in one partition. The ARN is built from it.
         (
             {"containmentRoleArn": CELLS[0]["containmentRoleArn"].replace("arn:aws:", "arn:aws-cn:")},
@@ -1905,7 +1923,7 @@ def test_the_sweepers_session_can_do_what_a_sweep_does_and_nothing_else():
         assert len(sweeper_module.session_policy(cell)) < 2048  # the most a session policy may hold
 
 
-def test_the_sweeper_assumes_the_cells_role_with_that_session_policy_and_the_containment_function_without(world):
+def test_the_sweeper_assumes_its_own_role_in_the_cell_with_that_session_policy_and_never_the_containment_role(world):
     world.cell.streams[log_group()] = [session_stream("running")]
     assert world.post("contain", claims=SEC)[0] == 200
     # The containment function writes the policy: its session is not narrowed.
@@ -1918,10 +1936,14 @@ def test_the_sweeper_assumes_the_cells_role_with_that_session_policy_and_the_con
     assert world.assumed.session_policies and set(world.assumed.session_policies) == {
         sweeper_module.session_policy(cell)
     }
-    # The same role and external id as the containment function, so the cell trusts one role.
-    assert {(role, external) for role, external, _, _ in world.cell.assumed} == {
-        (cell.containment_role_arn, "portal-ext-id")
-    }
+    # A role of its own, with the cell's external id. Never the role that can write a resource policy.
+    assert {(role, external) for role, external, _, _ in world.cell.assumed} == {(SWEEP_ROLE, "portal-ext-id")}
+    assert cell.sweep_role_arn == SWEEP_ROLE != cell.containment_role_arn
+    assert cell.containment_role_arn not in {role for role, _, _, _ in world.cell.assumed}
+    # The containment function, in turn, never assumes the sweep role.
+    world.cell.assumed.clear()
+    assert world.post("release", claims=PAT)[0] == 200
+    assert {role for role, _, _, _ in world.cell.assumed} == {cell.containment_role_arn}
 
 
 def test_each_function_assumes_a_cells_role_under_a_name_of_its_own():
@@ -1940,7 +1962,7 @@ def test_each_function_assumes_a_cells_role_under_a_name_of_its_own():
     assert "session_name=SESSION_CONTAINMENT" in (package / "actions" / "app.py").read_text()
     assert "session_name=SESSION_SWEEPER" in (package / "actions" / "sweeper.py").read_text()
 
-    role = CELLS[0]["containmentRoleArn"]
+    role = CELLS[0]["sweepRoleArn"]  # the role the sweeper assumes in the cell
     policy = sweeper_module.session_policy(load_settings(BASE_ENV).cells[0])
     credentials = {
         "AccessKeyId": "ASIAEXAMPLEEXAMPLE00",
@@ -2107,7 +2129,7 @@ def test_a_review_reads_the_records_history_only_as_far_as_it_needs_and_fails_cl
 def test_a_review_by_someone_of_another_tenant_is_refused_before_the_history_is_read(records):
     record_id = records.new_record("APPROVED")
     forget(records.dynamo)
-    assert review(records, record_id, ANN2)[0] == 403
+    assert review(records, record_id, ANN2)[0] == 404
     assert records.dynamo.calls == []
     # And a date that is not allowed is refused before it as well.
     assert review(records, record_id, ANN, day(400))[0] == 422
@@ -2205,7 +2227,7 @@ def test_the_documents_say_what_the_code_does_about_the_rest_of_the_review():
         "`CON-06-N` (release: the Runtime's tenant changed since it was contained",
         "**A tenant that changed.**",
         # S7
-        "a session policy that leaves out writing and deleting a resource policy",
+        "neither of which can write or delete a resource policy",
         # S13
         f"{containment_flow.NOT_KNOWN_WHETHER_WRITTEN}",
     ):
@@ -2238,14 +2260,18 @@ def test_the_documents_say_what_the_code_does_about_the_rest_of_the_review():
         assert said in readme, said
     assert "no 366-day rule" not in readme
     for said in (
-        "**Role session names.**",
-        "| Sweeper | the cell's containment role, with a session policy (section 7) | `portal-sweeper` |",
-        "**The session its code asks for cannot either.**",
+        "**Roles and role session names in a cell.**",
+        "| Sweeper | the cell's sweep role (`sweepRoleArn`, section 7), with a session policy as a second layer "
+        "| `portal-sweeper` |",
+        "**The session policy is a second layer.**",
         "### The audit table, by partition key",
         "| Registrar (registrar role) | `RECORD#<record id>`, `RECORD#NAME#<record name>` | nothing | `RECORD#*` |",
         "| Approver (approver role) | `RECORD#<record id>`, `REVIEWS` | `RECORD#<record id>` | `RECORD#*`, `REVIEWS` |",
-        "`sqs:SendMessage`, `sqs:ReceiveMessage`, `sqs:DeleteMessage`, `sqs:ChangeMessageVisibility` and",
-        "`sqs:PurgeQueue`",
+        "| Sweeper (sweeper function role) | `SWEEP#<Runtime ARN>`: one claim and one event for each sweep "
+        "| `CONTAINMENT#<Runtime ARN>`, `SWEEP#<Runtime ARN>` | write `SWEEP#*`; read `CONTAINMENT#*`, `SWEEP#*` |",
+        "`OnlyTheContainmentFunctionSends` denies `sqs:SendMessage`",
+        "`sqs:ReceiveMessage`, `sqs:DeleteMessage` and `sqs:ChangeMessageVisibility`",
+        "`NobodyPurges` denies `sqs:PurgeQueue` to every principal",
         "any principal of the Platform account that holds `lambda:InvokeFunction` on it",
     ):
         assert said in iam, said
@@ -2255,6 +2281,7 @@ def test_the_documents_say_what_the_code_does_about_the_rest_of_the_review():
     # The partition keys in the document are the ones the code writes and reads.
     assert audit_reader.record_key("x") == "RECORD#x" and audit_reader.name_key("n") == "RECORD#NAME#n"
     assert audit_reader.containment_key("arn") == "CONTAINMENT#arn" and audit_reader.REVIEWS_KEY == "REVIEWS"
+    assert audit_reader.sweep_key("arn") == "SWEEP#arn"
     package = Path(portal_api.__file__).resolve().parent
     for name in ("registrar_flow.py", "registrar.py"):
         source = (package / "actions" / name).read_text()

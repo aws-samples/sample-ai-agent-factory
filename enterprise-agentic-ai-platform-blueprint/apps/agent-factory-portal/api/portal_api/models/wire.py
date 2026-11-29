@@ -14,6 +14,8 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
+from portal_api.models.portal import ReadScopeInfo
+
 # --- Current user ------------------------------------------------------------
 
 
@@ -38,6 +40,9 @@ class UserInfo(BaseModel):
     authorities: list[str] = Field(default_factory=list)  # "registrar", "approver"
     # Tenants the caller acts for: ["*"] for every tenant, null when the read API is not told.
     registration_tenants: list[str] | None = None
+    # What the caller reads: the whole fleet, or only the tenants listed. ``tenants`` above (the
+    # name list) holds the same tenants for a caller who reads by tenant.
+    read_scope: ReadScopeInfo = Field(default_factory=ReadScopeInfo)
 
 
 # --- Agents ------------------------------------------------------------------
@@ -269,6 +274,7 @@ class AgentMetricRow(BaseModel):
 
 class ScopeMetrics(AgentMetrics):
     by_agent: list[AgentMetricRow] = Field(default_factory=list)
+    read_scope: ReadScopeInfo = Field(default_factory=ReadScopeInfo)
 
 
 class ObservabilitySettings(BaseModel):
@@ -404,7 +410,13 @@ class McpServer(BaseModel):
     # used) or "not_listed" (the reader works but did not list this gateway).
     reader_status: str = "ok"
     protocol: str | None = None  # for example MCP
-    detail: str | None = None  # for a gateway no reader read: why its targets and policy are not shown
+    # For a gateway no reader read: why its targets and policy are not shown. For a reference: the
+    # note that says what is shown and what is not.
+    detail: str | None = None
+    # True for a Tool Gateway of a tenant the caller does not hold, shown only because an agent
+    # the caller reads links to it. It carries its name, policy mode and the tools those agents
+    # subscribe to; no description, address, tenant, account, policy engine or target.
+    reference: bool = False
 
 
 class CedarPolicyRow(BaseModel):
@@ -487,6 +499,7 @@ class GraphEdge(BaseModel):
 class GovernanceGraph(BaseModel):
     nodes: list[GraphNode] = Field(default_factory=list)
     edges: list[GraphEdge] = Field(default_factory=list)
+    read_scope: ReadScopeInfo = Field(default_factory=ReadScopeInfo)
 
 
 class PrincipalDetail(BaseModel):

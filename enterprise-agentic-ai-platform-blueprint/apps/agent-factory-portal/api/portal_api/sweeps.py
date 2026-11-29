@@ -273,6 +273,44 @@ class Repeat:
     wait_seconds: int
     sweeps_pending: bool  # background sweeps of this containment have not all reported yet
     since: str = ""  # the time of the last contain that did its work, as its event carries it
+    # A sweep failed since the last contain that did its work: the wait is the short one.
+    sweep_failed: bool = False
+
+
+def newest_sweep(events: Iterable[Any]) -> tuple[dt.datetime, Any] | None:
+    """The newest background sweep among these events, with its time. A sweep whose time cannot be read is not one."""
+    swept = [(at, event) for event in events if event.action == "sweep" and (at := parse_instant(event.at)) is not None]
+    return max(swept, key=lambda pair: pair[0]) if swept else None
+
+
+def newest_sweep_failed(events: Iterable[Any], since: tuple[dt.datetime, Any] | None = None) -> bool:
+    """Whether the newest background sweep among these events did not complete (outcome ``failed``).
+
+    One test for the reason the view gives (``repeat_signal``) and for the
+    wait (``repeat_too_soon``), so that the two go by the same sweep.
+
+    ``since`` is a contain that did its work, with the time of its result.
+    With it the answer is narrower: the failed sweep must also be one of
+    that contain's own, or newer than its result. A sweep that failed
+    before a contain did its work again says nothing about the sweeps of
+    that contain.
+    """
+    newest = newest_sweep(events)
+    if newest is None or newest[1].outcome != FAILED:
+        return False
+    if since is None:
+        return True
+    return newest[1].request_id == since[1].request_id or newest[0] > since[0]
+
+
+def _worked(events: Iterable[Any]) -> list[tuple[dt.datetime, Any]]:
+    """The contains that did their work, each with the time of its result. See ``repeat_too_soon``."""
+    return [
+        (at, event)
+        for event in events
+        if event.action == "contain" and event.phase == "result" and event.outcome in (ALLOWED, "unchanged")
+        if event.sessions_found is not None and (at := parse_instant(event.at)) is not None
+    ]
 
 
 def repeat_too_soon(
@@ -300,23 +338,35 @@ def repeat_too_soon(
     not since the last one: a sweep that was lost long ago holds nothing
     back). Whatever the request left undone, those sweeps do.
 
+    That holds only while the sweeps work. When the newest sweep of this
+    containment did not complete, and it is a sweep of the last contain
+    that did its work or newer than that contain (``newest_sweep_failed``),
+    the pause is ``recheck_seconds`` from that contain and no longer, and a
+    sweep that has not reported holds nothing back: nothing says that the
+    sweeps still to come will do what that one did not. In a cell that has
+    no sweep role yet every sweep fails, and containing again is then the
+    only way to stop the sessions a contain left running, or one that
+    started late. The short pause stays, so that a contain repeated without
+    a break still does its work at most once in that time. A sweep that
+    failed before the last contain did its work shortens nothing: that
+    contain has done since what the sweep did not.
+
     ``None`` means: do the work. That is always the answer when the last
     contain scheduled no sweep (no queue is configured, or the sweeps could
     not be scheduled): containing again is then the only way to go on.
     """
     events = list(events)
-    worked = [
-        (at, event)
-        for event in events
-        if event.action == "contain" and event.phase == "result" and event.outcome in (ALLOWED, "unchanged")
-        if event.sessions_found is not None and (at := parse_instant(event.at)) is not None
-    ]
+    worked = _worked(events)
     if not worked:
         return None
     last_at, last = max(worked, key=lambda pair: pair[0])
     if not last.sweeps_scheduled:
         return None
     age = (now - last_at).total_seconds()
+    if newest_sweep_failed(events, (last_at, last)):
+        if age < recheck_seconds:
+            return Repeat(math.ceil(recheck_seconds - age), False, last.at, sweep_failed=True)
+        return None
     done = {(e.request_id, e.sweep) for e in events if e.action == "sweep" and e.sweep}
     # For each contain with a sweep that has not reported: how much longer that sweep can be running.
     unreported = [
@@ -383,15 +433,157 @@ def summary(events: Iterable[Any], contained_at: str | None, contain_delay_secon
     swept = [event for event in events if event.action == "sweep"]
     done = len({(event.request_id, event.sweep) for event in swept if event.sweep and event.request_id in contains})
     earliest = began + dt.timedelta(seconds=contain_delay_seconds)
-    proofs = []
-    for event in swept:
-        at = parse_instant(event.at)
-        if at is None or event.outcome != ALLOWED:
-            continue
-        if at - dt.timedelta(milliseconds=int(event.duration_ms or 0)) >= earliest:
-            proofs.append((at, event.at))
+    proofs = [
+        (at, event.at)
+        for event in swept
+        if (at := parse_instant(event.at)) is not None and _is_proof(event, at, earliest)
+    ]
     return SweepSummary(
         scheduled=scheduled,
         done=min(done, scheduled),
         quiet_at=min(proofs)[1] if proofs else None,
     )
+
+
+def _is_proof(event: Any, at: dt.datetime, earliest: dt.datetime) -> bool:
+    """Whether a sweep that ended at ``at`` is proof of quiet: it completed and started at ``earliest`` or later."""
+    return event.outcome == ALLOWED and at - dt.timedelta(milliseconds=int(event.duration_ms or 0)) >= earliest
+
+
+# --- whether containing again is worth it, as the view says it ------------------------------
+
+# Why containing again is worth it: the word the view carries, and the sentence for it. A sentence
+# names no person, no cause and no duration, so every role may read it.
+REPEAT_REASONS: dict[str, str] = {
+    "result_missing": (
+        "The result of the contain is not on record, so it is not known whether the sessions that were "
+        "running were stopped."
+    ),
+    "no_background_sweeps": (
+        "No background sweep was scheduled for this containment, so a session that started after the "
+        "contain has not been looked for."
+    ),
+    "sweeps_missing": "Not every background sweep of this containment could be scheduled.",
+    "sweep_failed": "The latest background sweep did not complete.",
+    "sweep_not_reported": "A background sweep of this containment never reported.",
+    "sessions_left": ("The contain left sessions running, and no background sweep has confirmed since that none is."),
+    "not_confirmed_quiet": ("Every background sweep has run, and none confirmed that no session is still running."),
+}
+
+
+@dataclass(frozen=True)
+class RepeatSignal:
+    """What the view says about containing again: when it does its work, and why it is worth it."""
+
+    # In how many seconds a contain does its work again. ``None`` means now.
+    after_seconds: int | None = None
+    reason: str | None = None  # one word of ``REPEAT_REASONS``, or ``None``: nothing calls for it
+
+    @property
+    def detail(self) -> str | None:
+        """The reason as a sentence."""
+        return REPEAT_REASONS.get(self.reason or "")
+
+
+def repeat_signal(
+    events: Iterable[Any],
+    contained_at: str | None,
+    now: dt.datetime,
+    *,
+    contain_delay_seconds: int,
+    sweep_delays_seconds: Sequence[int],
+    repeat_after_seconds: int,
+    sweeps_over_after_seconds: int,
+    recheck_seconds: int,
+) -> RepeatSignal:
+    """Whether containing again is worth it, and when a contain does its work again.
+
+    ``events`` are the Runtime's events of the containment that holds, which
+    began at ``contained_at``, in any order. The wait is the one the
+    containment function applies (``repeat_too_soon``, on the same events).
+    The reason is the first of these that applies; ``None`` when none does:
+
+    - ``result_missing``: no contain of this containment that did its work
+      is on record, and no sweep has proved the agent quiet. A sweep that
+      failed last gives ``sweep_failed`` there instead.
+    - ``no_background_sweeps``: the last contain that did its work meant to
+      schedule none (no queue is configured).
+    - ``sweeps_missing``: it scheduled fewer than it meant to.
+    - ``sweep_failed``: the newest sweep did not complete
+      (``newest_sweep_failed``). When it failed since the last contain that
+      did its work, the wait is the short one: a contain does its work
+      again ``recheck_seconds`` after that contain, and not later.
+    - ``sweep_not_reported``: a sweep was given up (it left no event within
+      ``sweeps_over_after_seconds`` of its contain) and no sweep that is
+      proof of quiet ended after it was due.
+    - ``sessions_left``: the last contain left sessions running or did not
+      list them cleanly, no proof of quiet is newer than it, and no sweep is
+      still due.
+    - ``not_confirmed_quiet``: there is no proof of quiet at all, and no
+      sweep is still due.
+
+    A sweep is proof of quiet as in ``summary``. A result written before
+    results said how many sweeps were meant (``sweeps_wanted``) is read as
+    meaning two when it scheduled one, and as many as it scheduled otherwise.
+    """
+    began = parse_instant(contained_at)
+    if began is None:
+        return RepeatSignal()
+    kept = [event for event in events if (at := parse_instant(event.at)) is not None and at >= began]
+    after = repeat_too_soon(
+        kept,
+        now,
+        repeat_after_seconds=repeat_after_seconds,
+        sweeps_over_after_seconds=sweeps_over_after_seconds,
+        recheck_seconds=recheck_seconds,
+    )
+    after_seconds = after.wait_seconds if after is not None else None
+
+    earliest = began + dt.timedelta(seconds=contain_delay_seconds)
+    swept = [(at, event) for event in kept if event.action == "sweep" and (at := parse_instant(event.at)) is not None]
+    proof = max((at for at, event in swept if _is_proof(event, at, earliest)), default=None)
+    failed_last = newest_sweep_failed(kept)
+
+    worked = _worked(kept)
+    if not worked:
+        if proof is None:
+            return RepeatSignal(after_seconds, "result_missing")
+        return RepeatSignal(after_seconds, "sweep_failed" if failed_last else None)
+    last_at, last = max(worked, key=lambda pair: pair[0])
+    scheduled = int(last.sweeps_scheduled or 0)
+    if getattr(last, "sweeps_wanted", None) is not None:
+        wanted = int(last.sweeps_wanted)
+    else:
+        wanted = 2 if scheduled == 1 else scheduled
+
+    reported = {(event.request_id, event.sweep) for _, event in swept if event.sweep}
+    due = given_up = False
+    for contain_at, contain in worked:
+        numbers = decode_numbers(contain.sweeps_scheduled_numbers)
+        if not numbers and contain.sweeps_scheduled:
+            numbers = frozenset(SWEEP_NUMBERS[-int(contain.sweeps_scheduled) :])
+        for number in numbers:
+            if (contain.request_id, number) in reported:
+                continue
+            if (now - contain_at).total_seconds() < sweeps_over_after_seconds:
+                due = True
+            elif proof is None or proof < contain_at + dt.timedelta(seconds=sweep_delays_seconds[number - 1]):
+                given_up = True
+
+    left = bool(last.sessions_failed) or last.detail not in (None, "ok")
+    unproven = proof is None or proof < last_at
+    if wanted == 0:
+        reason = "no_background_sweeps"
+    elif scheduled < wanted:
+        reason = "sweeps_missing"
+    elif failed_last:
+        reason = "sweep_failed"
+    elif given_up:
+        reason = "sweep_not_reported"
+    elif left and unproven and not due:
+        reason = "sessions_left"
+    elif proof is None and not due:
+        reason = "not_confirmed_quiet"
+    else:
+        reason = None
+    return RepeatSignal(after_seconds, reason)

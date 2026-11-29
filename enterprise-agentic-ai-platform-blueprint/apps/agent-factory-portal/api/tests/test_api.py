@@ -453,6 +453,7 @@ def test_current_user_shape(call):
         "can_release": True,
         "authorities": ["registrar", "approver"],
         "registration_tenants": ["*"],
+        "read_scope": {"mode": "fleet", "tenants": []},
     }
 
 

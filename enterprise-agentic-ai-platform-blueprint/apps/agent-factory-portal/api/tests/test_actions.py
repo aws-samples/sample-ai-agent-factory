@@ -424,7 +424,8 @@ def test_reference_change_is_allowed_while_not_approved(world):
 
 def test_update_authorization(world):
     record_id = world.new_record()
-    assert "cross-tenant update is denied" in world.update(record_id, DEV2)[1]["detail"]
+    # A registrar of another tenant gets the answer of an id that does not exist (TR-6).
+    assert world.update(record_id, DEV2) == (404, {"detail": "Registration not found"})
     assert "REG-08-N" in world.update(record_id, ANN)[1]["detail"]
     assert "REG-08-N" in world.update(record_id, VIEW)[1]["detail"]
     assert world.update(record_id, PAT, contact="x@example.com")[0] == 200
@@ -467,7 +468,7 @@ def test_submit_in_a_state_that_does_not_permit_it_is_409(world, status, message
 
 def test_submit_authorization(world):
     record_id = world.new_record()
-    assert world.submit(record_id, DEV2)[0] == 403
+    assert world.submit(record_id, DEV2) == (404, {"detail": "Registration not found"})
     assert "REG-08-N" in world.submit(record_id, ANN)[1]["detail"]
     assert world.status(record_id) == "DRAFT"
 
@@ -491,7 +492,7 @@ def test_delete_of_an_approved_record_is_409(world):
 
 def test_delete_authorization(world):
     record_id = world.new_record()
-    assert "cross-tenant delete is denied" in world.delete(record_id, DEV2)[1]["detail"]
+    assert world.delete(record_id, DEV2) == (404, {"detail": "Registration not found"})
     assert "REG-10-N" in world.delete(record_id, SEC)[1]["detail"]
     assert record_id in world.registry.records
 
@@ -553,14 +554,20 @@ def test_a_denied_submit_does_not_make_someone_the_submitter(world):
     [
         (DEV, "REG-09-N"),
         (VIEW, "REG-09-N"),
-        (ANN2, "cross-tenant approve is denied"),
     ],
 )
-def test_decision_without_authority_or_tenant_is_403(world, claims, reason):
+def test_decision_without_authority_is_403(world, claims, reason):
     record_id = world.new_record("PENDING_APPROVAL")
     for action in ("approve", "reject"):
         code, body = world.decide(action, record_id, claims)
         assert code == 403 and reason in body["detail"]
+    assert world.status(record_id) == "PENDING_APPROVAL"
+
+
+def test_decision_by_an_approver_of_another_tenant_is_404(world):
+    record_id = world.new_record("PENDING_APPROVAL")
+    for action in ("approve", "reject"):
+        assert world.decide(action, record_id, ANN2) == (404, {"detail": "Registration not found"})
     assert world.status(record_id) == "PENDING_APPROVAL"
 
 
@@ -777,8 +784,7 @@ def test_a_caller_without_authority_is_refused_before_the_record_is_read(world):
         assert code == 403 and body["request_id"] and body["action"]
     assert len(world.dynamo.events()) == before
     # Nor is a refusal of someone who holds the authority but not the record's tenant.
-    code, body = world.update(existing, DEV2)
-    assert code == 403 and "cross-tenant" in body["detail"] and body["request_id"]
+    assert world.update(existing, DEV2) == (404, {"detail": "Registration not found"})
     assert len(world.dynamo.events()) == before
     # A refusal of someone who has a part in the record is still in its history.
     code, body = world.submit(existing, DEV)
@@ -1254,7 +1260,8 @@ def test_the_documents_state_the_reference_rule_and_what_is_not_written():
         "The rule is checked on create, on update, and again on approve",
         "**Who writes into a record's history.** Only a caller who has a part in the record",
         "It is **not** in a history",
-        "kept in the function's log under that id",
+        "Every other refusal is kept in the function's log under a request id.",
+        'Answered with 404 `"Registration not found"`, as an id that does not exist is',
         "A history therefore shows fewer refusals than before this rule.",
     ):
         assert said in contract, said

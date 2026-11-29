@@ -42,6 +42,7 @@ from tests.test_evidence import NOTHING_CHANGED, decided, evidence, registry_hol
 from tests.test_sweeps import (
     KEY,
     REQUEST_ID,
+    SWEEP_KEY,
     Context,
     Run,
     SweepWorld,
@@ -257,9 +258,10 @@ def test_a_message_whose_request_id_no_contain_scheduled_sweeps_under_is_not_run
                 assert run.handle(body_of(number, FORGED)) == "no_contain"
     # Nothing was done in the cell: no role assumed, no policy read, no session stopped.
     assert world.cell.calls == [] and world.cell.assumed == [] and world.cell.stopped == []
-    # Nothing was written: no event, no claim. The table was only read, under the Runtime's own key.
+    # Nothing was written: no event, no claim. The table was only read, under the Runtime's own keys:
+    # its containment history and the sweeper's partition for it.
     assert world.dynamo.items == before and set(world.dynamo.calls) == {"query"}
-    assert set(world.dynamo.queried) == {KEY}
+    assert set(world.dynamo.queried) == {KEY, SWEEP_KEY}
     # The function's log has it.
     assert len(caplog.messages) == 30
     assert caplog.messages[0] == (
@@ -379,7 +381,7 @@ def test_a_sweep_that_was_claimed_and_never_finished_is_not_run_again_and_keeps_
     assert Run(world).handle(body_of(3)) == "allowed"
 
 
-def test_the_claim_is_one_conditional_write_in_the_runtimes_own_partition():
+def test_the_claim_is_one_conditional_write_in_the_sweepers_partition_for_the_runtime():
     table = FakeDynamo()
     assert audit_writer.claim_sweep(table, TABLE, RUNTIME_ARN, REQUEST_ID, 2) is True
     assert audit_writer.claim_sweep(table, TABLE, RUNTIME_ARN, REQUEST_ID, 2) is False
@@ -388,11 +390,14 @@ def test_the_claim_is_one_conditional_write_in_the_runtimes_own_partition():
     assert audit_writer.claim_sweep(table, TABLE, RUNTIME_ARN, FORGED, 2) is True
     assert audit_writer.claim_sweep(table, TABLE, ORPHAN_RUNTIME_ARN, REQUEST_ID, 2) is True
     assert sorted(table.items) == [
-        (f"CONTAINMENT#{ORPHAN_RUNTIME_ARN}", f"SWEEP#{REQUEST_ID}#2"),
-        (KEY, f"SWEEP#{REQUEST_ID}#2"),
-        (KEY, f"SWEEP#{REQUEST_ID}#3"),
-        (KEY, f"SWEEP#{FORGED}#2"),
+        (f"SWEEP#{ORPHAN_RUNTIME_ARN}", f"SWEEP#{REQUEST_ID}#2"),
+        (SWEEP_KEY, f"SWEEP#{REQUEST_ID}#2"),
+        (SWEEP_KEY, f"SWEEP#{REQUEST_ID}#3"),
+        (SWEEP_KEY, f"SWEEP#{FORGED}#2"),
     ]
+    # The sweeper's role may write under ``SWEEP#`` only: no claim is in a containment history's partition.
+    assert not any(pk.startswith("CONTAINMENT#") for pk, _ in table.items)
+    assert SWEEP_KEY == f"SWEEP#{RUNTIME_ARN}" == audit_reader.sweep_key(RUNTIME_ARN) != KEY
     assert audit_reader.sweep_claim_sort_key(REQUEST_ID, 2) == f"SWEEP#{REQUEST_ID}#2"
     # Each attempt writes an id of its own, which is how a refused attempt knows the claim is not its own.
     ids = {item["claim_id"]["S"] for item in table.items.values()}
@@ -402,7 +407,7 @@ def test_the_claim_is_one_conditional_write_in_the_runtimes_own_partition():
     table.fail_put_numbers = {table._puts + 1}
     with pytest.raises(ClientError):
         audit_writer.claim_sweep(table, TABLE, RUNTIME_ARN, REQUEST_ID, 1)
-    assert (KEY, f"SWEEP#{REQUEST_ID}#1") not in table.items
+    assert (SWEEP_KEY, f"SWEEP#{REQUEST_ID}#1") not in table.items
 
 
 class LostAnswer(FakeDynamo):
@@ -428,7 +433,7 @@ def test_a_claim_whose_answer_was_lost_is_still_this_attempts_claim(world):
     """Otherwise the sweep would count as claimed by another delivery, and would never be run."""
     table = LostAnswer()
     assert audit_writer.claim_sweep(table, TABLE, RUNTIME_ARN, REQUEST_ID, 2) is True
-    assert table.lost == 1 and table.queried == [KEY] and table.pages_read == 1
+    assert table.lost == 1 and table.queried == [SWEEP_KEY] and table.pages_read == 1
     # The next attempt finds a claim that is not its own.
     assert audit_writer.claim_sweep(table, TABLE, RUNTIME_ARN, REQUEST_ID, 2) is False
 
@@ -472,11 +477,15 @@ def test_the_claim_as_the_service_receives_it():
         # Refused: one look at the item that is there, by its whole key, with a consistent read.
         stub.add_response(
             "query",
-            {"Items": [{"pk": {"S": KEY}, "sk": {"S": f"SWEEP#{REQUEST_ID}#2"}, "claim_id": {"S": "someone-else"}}]},
+            {
+                "Items": [
+                    {"pk": {"S": SWEEP_KEY}, "sk": {"S": f"SWEEP#{REQUEST_ID}#2"}, "claim_id": {"S": "someone-else"}}
+                ]
+            },
             {
                 "TableName": TABLE,
                 "KeyConditionExpression": "pk = :pk AND begins_with(sk, :prefix)",
-                "ExpressionAttributeValues": {":pk": {"S": KEY}, ":prefix": {"S": f"SWEEP#{REQUEST_ID}#2"}},
+                "ExpressionAttributeValues": {":pk": {"S": SWEEP_KEY}, ":prefix": {"S": f"SWEEP#{REQUEST_ID}#2"}},
                 "ConsistentRead": True,
                 "ScanIndexForward": False,
                 "Limit": 1,
@@ -496,20 +505,20 @@ def test_the_claim_as_the_service_receives_it():
         audit_writer.claim_sweep(client, TABLE, RUNTIME_ARN, REQUEST_ID, 2)
     (sent,) = captured
     assert sent["TableName"] == TABLE and sent["ConditionExpression"] == "attribute_not_exists(pk)"
-    assert (sent["Item"]["pk"], sent["Item"]["sk"]) == ({"S": KEY}, {"S": f"SWEEP#{REQUEST_ID}#2"})
+    assert (sent["Item"]["pk"], sent["Item"]["sk"]) == ({"S": SWEEP_KEY}, {"S": f"SWEEP#{REQUEST_ID}#2"})
     assert set(sent) == {"TableName", "Item", "ConditionExpression"}
     assert set(sent["Item"]) == {"pk", "sk", "kind", "claim_id", "at", "request_id", "sweep", "runtime_arn"}
 
 
 def test_a_claim_is_in_no_history_and_changes_no_decision(world, read):
-    """It lies in the Runtime's partition, and nothing that reads a history returns it."""
+    """It lies in the sweeper's partition for the Runtime, and nothing that reads a history returns it."""
     world.cell.streams[log_group()] = [session_stream("a")]
     assert world.post("contain", claims=SEC)[0] == 200
     run = Run(world)
     for sent in world.queue.messages:
         assert run.handle(sent["MessageBody"]) == "allowed"
     assert len(world.dynamo.claims()) == 2
-    assert {claim["pk"] for claim in world.dynamo.claims()} == {KEY}
+    assert {claim["pk"] for claim in world.dynamo.claims()} == {SWEEP_KEY}
     # A read of the history: four events (intent, result, two sweeps), and no claim.
     history = audit_reader.read_history(world.dynamo, TABLE, RUNTIME_ARN)
     assert [(e.action, e.phase) for e in history.events] == [
@@ -518,11 +527,14 @@ def test_a_claim_is_in_no_history_and_changes_no_decision(world, read):
         ("contain", "result"),
         ("contain", "intent"),
     ]
-    # Each of its two ranges read to its end: the contain's events in one, the sweeps in the other.
+    # Each part read to its end: the contain's events in the one range of the Runtime's partition,
+    # nothing in the other, and the sweeps in the sweeper's partition, beside the claims.
     settling = audit_reader.read_back(world.dynamo, TABLE, KEY)
     other = audit_reader.read_back(world.dynamo, TABLE, KEY, prefix=audit_reader.OTHER_PREFIX)
+    swept = audit_reader.read_back(world.dynamo, TABLE, SWEEP_KEY, prefix=audit_reader.OTHER_PREFIX)
     assert (settling.ended, [e.action for e in settling.events]) == (True, ["contain", "contain"])
-    assert (other.ended, [e.action for e in other.events]) == (True, ["sweep", "sweep"])
+    assert (other.ended, other.events) == (True, [])
+    assert (swept.ended, [e.action for e in swept.events]) == (True, ["sweep", "sweep"])
     # The view lists the same four and counts the sweeps.
     view = read(world.record_id, SRE)[1]
     assert [e["action"] for e in view["events"]] == ["sweep", "sweep", "contain", "contain"]
@@ -692,16 +704,18 @@ def test_the_history_is_read_back_to_the_contain_and_never_further_than_the_boun
     # A contain near the top. The events that can change who holds the containment are two, and
     # they are read to their end; of the others, one request of one page finds the contain.
     assert run.handle(body_of(2, recent)) == "allowed"
-    assert world.dynamo.prefixes == [(KEY, "EVENT#"), (KEY, "OTHER#")]
-    assert (world.dynamo.pages_read, world.dynamo.items_read) == (2, 2 + audit_reader.PAGE_SIZE)
+    # The sweeper's own partition is read as well: one request, and it holds nothing yet.
+    assert world.dynamo.prefixes == [(KEY, "EVENT#"), (KEY, "OTHER#"), (SWEEP_KEY, "OTHER#")]
+    assert (world.dynamo.pages_read, world.dynamo.items_read) == (3, 2 + audit_reader.PAGE_SIZE)
     # The contain that holds the Runtime is found at once, and more was recorded since than a sweep
     # reads back: whether its sweep has run is not known, so it is not run. An id that nobody has
     # costs the same.
     for request_id in (REQUEST_ID, FORGED):
         world.dynamo.pages_read = world.dynamo.items_read = 0
         assert run.handle(body_of(2, request_id)) == "no_contain"
-        assert world.dynamo.items_read == 2 + audit_reader.MAX_DECISION_EVENTS == 2002
-        assert world.dynamo.pages_read == 1 + 10
+        # The sweeper's partition costs one request more, for the one sweep that has run since.
+        assert world.dynamo.items_read == 2 + audit_reader.MAX_DECISION_EVENTS + 1 == 2003
+        assert world.dynamo.pages_read == 1 + 10 + 1
     assert len(run.sweep_events()) == 1 and len(world.dynamo.claims()) == 1
 
 
@@ -713,16 +727,17 @@ def test_a_history_written_before_there_were_two_ranges_is_read_the_same_way(wor
     recent = again(world, minutes_ago=30, prefix=before)
     run = Run(world)
     assert run.handle(body_of(2, recent)) == "allowed"
-    assert (world.dynamo.pages_read, world.dynamo.items_read) == (2, audit_reader.PAGE_SIZE)
+    assert (world.dynamo.pages_read, world.dynamo.items_read) == (3, audit_reader.PAGE_SIZE)
     for request_id in (REQUEST_ID, FORGED):
         world.dynamo.pages_read = world.dynamo.items_read = 0
         assert run.handle(body_of(2, request_id)) == "no_contain"
-        # The one range to the bound, and the other, which holds the one sweep that has run since.
+        # The one range to the bound, the other, which is empty, and the sweeper's partition, which
+        # holds the one sweep that has run since.
         assert world.dynamo.items_read == audit_reader.MAX_DECISION_EVENTS + 1 == 2001
-        assert world.dynamo.pages_read == 10 + 1
+        assert world.dynamo.pages_read == 10 + 1 + 1
     # The sweep's own event goes where sweeps go now, and is found there by the next delivery.
     (event,) = run.sweep_events()
-    assert event["sk"].startswith("OTHER#")
+    assert event["pk"] == SWEEP_KEY and event["sk"].startswith("OTHER#")
     assert run.handle(body_of(2, recent)) == "repeated"
     assert len(run.sweep_events()) == 1 and len(world.dynamo.claims()) == 1
 

@@ -249,7 +249,12 @@ def test_a_full_document_for_a_registered_agent():
     assert set(body) == SECTIONS
     assert body["schema_version"] == SCHEMA_VERSION == "agenticai.agent-evidence/1.0"
     assert body["generated_at"] == "2026-06-01T12:00:05Z" and body["portal_environment"] == "nonprod"
-    assert body["generated_by"] == {"label": "Vera Viewer", "role": "readonly"}
+    # ``build`` is pure: given no scope, the document claims the narrowest one.
+    assert body["generated_by"] == {
+        "label": "Vera Viewer",
+        "role": "readonly",
+        "read_scope": {"mode": "tenants", "tenants": []},
+    }
 
     assert body["agent"] == {
         "id": "recAgent0001",
@@ -457,6 +462,8 @@ def test_every_section_is_present_for_an_agent_with_no_registration():
         "sweeps_scheduled": 0,
         "sweeps_done": 0,
         "quiet_at": None,
+        "repeat_reason": None,
+        "repeat_detail": None,
         "enforcement_delay_seconds": CONTAIN_DELAY_SECONDS,
         "release_delay_seconds": RELEASE_DELAY_SECONDS,
         "timing": body["containment"]["timing"],
@@ -509,6 +516,36 @@ def test_who_contained_an_agent_and_why_is_withheld_from_a_role_that_cannot_cont
         agent_id="a", state="contained", events=[audit_event("contain", "2030-01-01T00:00:00.000000Z")]
     )
     assert build(containment=late, containment_details=False).limitations == [evidence_builder.WITHHELD]
+
+
+def test_the_containment_section_says_whether_containing_again_was_worth_it_to_every_caller():
+    from portal_api import sweeps
+
+    sentence = sweeps.REPEAT_REASONS["sweep_failed"]
+    view = ContainmentView(
+        agent_id="a",
+        state="contained",
+        contained_at="2026-05-01T08:00:00.000001Z",
+        quiet_at="2026-05-01T08:02:05.000001Z",
+        repeat_after_seconds=640,
+        repeat_reason="sweep_failed",
+        repeat_detail=sentence,
+    )
+    for details in (True, False):
+        document = build(containment=view, containment_details=details)
+        held = document.containment
+        assert (held.repeat_reason, held.repeat_detail, held.quiet_at) == ("sweep_failed", sentence, view.quiet_at)
+        # The wait is true only at the moment of the read, so the document does not carry it.
+        section = document.model_dump()["containment"]
+        assert "repeat_after_seconds" not in section and {"repeat_reason", "repeat_detail"} <= set(section)
+    # Nothing calls for containing again: both are there, and null.
+    for calm in (
+        ContainmentView(agent_id="a", state="contained"),
+        ContainmentView(agent_id="a", state="not_contained"),
+    ):
+        for details in (True, False):
+            section = build(containment=calm, containment_details=details).model_dump()["containment"]
+            assert (section["repeat_reason"], section["repeat_detail"]) == (None, None)
 
 
 def test_the_containment_section_states_the_delays_the_view_reports():
@@ -634,7 +671,11 @@ def test_the_evidence_is_a_json_download(backend):
     assert headers["content-disposition"] == f'attachment; filename="agent-evidence-travel-agent-{today}.json"'
     assert headers["cache-control"] == "no-store"
     assert set(body) == SECTIONS and body["schema_version"] == SCHEMA_VERSION
-    assert body["generated_by"] == {"label": "admin@example.com", "role": "platform"}
+    assert body["generated_by"] == {
+        "label": "admin@example.com",
+        "role": "platform",
+        "read_scope": {"mode": "fleet", "tenants": []},
+    }
     assert body["portal_environment"] == "nonprod"
     assert body["agent"]["id"] == "recAgent0001" and body["agent"]["runtime_arn"] == RUNTIME_ARN
     assert body["agent"]["reader_status"] == "ok"
@@ -666,7 +707,12 @@ def test_the_evidence_is_a_json_download(backend):
 
 def test_the_evidence_is_open_to_every_mapped_role_and_to_no_one_else(backend):
     status, body, _ = evidence(backend, claims=VIEWER_CLAIMS)
-    assert status == 200 and body["generated_by"] == {"label": "viewer@example.com", "role": "readonly"}
+    # The viewers group is the auditors' one in this configuration: a readonly role that reads the fleet.
+    assert status == 200 and body["generated_by"] == {
+        "label": "viewer@example.com",
+        "role": "readonly",
+        "read_scope": {"mode": "fleet", "tenants": []},
+    }
     assert evidence(backend, claims=None)[0] == 401
     assert evidence(backend, claims={"sub": "x", "cognito:groups": "[strangers]"})[0] == 403
     assert evidence(backend, "recMissing00")[:2] == (404, {"detail": "Agent not found"})

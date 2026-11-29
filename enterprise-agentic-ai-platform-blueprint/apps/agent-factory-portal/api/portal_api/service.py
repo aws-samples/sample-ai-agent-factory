@@ -4,10 +4,23 @@
 
 Nothing in this module (or anything it calls) creates, updates or deletes an
 AWS resource. Workstream cells are changed only by their pipelines.
+
+Every read is made for a read scope (``portal_api/read_scope.py``): the whole
+fleet, or the tenants the caller holds. The routes are handed a view of the
+service that is bound to the caller's scope (``PortalService.for_scope``, from
+``portal_api/deps.py``). ``inventory()`` narrows the cached fleet inventory
+to that scope, and the few reads that do not go through the inventory apply
+the scope themselves, each beginning with ``_require_scope()``. A service
+that is bound to no scope refuses to serve any of them (``ScopeRequired``).
+
+What is cached is always the fleet, whoever asked first: nothing that fills
+the cache (``_load_inventory``, ``_assess``, ``_cell_states``, ``_detections``,
+``_load_attestations``, ``_load_fleet_health``) may look at the scope.
 """
 
 from __future__ import annotations
 
+import copy
 import datetime as dt
 import logging
 import time
@@ -18,7 +31,7 @@ from typing import Any
 
 from botocore.exceptions import ClientError
 
-from portal_api import arns, authorities, containment_policy, containment_timing, reviews, risk, sweeps
+from portal_api import arns, authorities, containment_policy, containment_timing, read_scope, reviews, risk, sweeps
 from portal_api import evidence as evidence_builder
 from portal_api import registrations as registration_helpers
 from portal_api.aws import agentcore, cloudwatch, guardrails, logs, omni, pipelines, registry
@@ -51,6 +64,7 @@ from portal_api.models.portal import (
     ContainmentView,
     FleetHealth,
     FleetSummary,
+    ObservedService,
     ObservedServices,
     OmniDomain,
     Registration,
@@ -75,6 +89,7 @@ from portal_api.models.wire import (
     ScopeMetrics,
     TracePage,
 )
+from portal_api.read_scope import ReadScope
 
 logger = logging.getLogger(__name__)
 
@@ -112,6 +127,18 @@ def _day_bounds(start: dt.datetime, end: dt.datetime) -> tuple[dt.datetime, dt.d
     return floor, ceiling
 
 
+# Said in place of "Agent not found" to a caller who holds the tenant an agent is registered to,
+# while the account its Runtime runs in cannot be read (``read_scope._withheld``).
+AGENT_WITHHELD = (
+    "This agent is not shown for now: the account its Runtime runs in could not be read, so it is not "
+    "known which tenant the Runtime belongs to. Its registration can still be read."
+)
+AGENTS_WITHHELD = (
+    "{count} registered agent(s) of your tenants are not listed: the account their Runtime runs in could "
+    "not be read, so it is not known which tenant each Runtime belongs to. Their registrations are still listed."
+)
+
+
 class NotFound(Exception):
     """The requested entity does not exist (HTTP 404)."""
 
@@ -122,6 +149,23 @@ class Forbidden(Exception):
 
 class BadRequest(Exception):
     """A request parameter is invalid (HTTP 400)."""
+
+
+class ScopeRequired(Exception):
+    """A read was asked of a service that is bound to no read scope (HTTP 500).
+
+    The routes get a scope-bound view through ``portal_api.deps.Service``. A
+    service reached another way has no caller to scope for, and serves nothing
+    rather than the fleet.
+    """
+
+
+@dataclass
+class _ReloadLimiter:
+    """When a decision last made a request load the inventory again. One for a service and all of its views."""
+
+    clock: Callable[[], float]
+    reloaded_at: float | None = None
 
 
 @dataclass
@@ -140,6 +184,14 @@ class Inventory:
     # it. What the audit trail recorded before it is reflected in the agents' registration,
     # reviews, flags and risk; an event later than it may not be.
     assessed_at: str = ""
+    # For a registered agent whose Runtime was detected in an account with no cell: the agent as
+    # its registration alone states it, with nothing of the Runtime, by agent id. A caller who
+    # reads by tenant gets this in place of the agent (``read_scope.filter_inventory``): such a
+    # Runtime is read by fleet readers only. Empty in an inventory that was filtered for a scope.
+    as_claimed: dict[str, AgentEntry] = field(default_factory=dict)
+    # In an inventory filtered for a scope: the ids of the registered agents of a tenant the scope
+    # holds that are not listed only because the account their Runtime runs in could not be read.
+    withheld: tuple[str, ...] = ()
 
     def gateway_index(self) -> dict[str, GatewayEntry]:
         """The gateways by id. A gateway that a reader read is never replaced by one that was only detected."""
@@ -170,15 +222,52 @@ class PortalService:
         clients: AwsClients | None = None,
         cache: TTLCache | None = None,
         clock: Callable[[], float] = time.monotonic,
+        scope: ReadScope | None = None,
     ) -> None:
         self.settings = settings
         self.clients = clients or AwsClients(home_region=settings.registry_region, session_name=SESSION_READER)
         self.cache = cache or TTLCache()
         # Cache keys that are being loaded again whatever is cached (see ``_reading_afresh``).
         self._afresh: frozenset[Any] = frozenset()
-        self._clock = clock
         # When a decision last made a request load the inventory again (see ``_may_reload``).
-        self._reloaded_at: float | None = None
+        # Shared by every view of this service, like the settings, the clients and the cache.
+        self._reloads = _ReloadLimiter(clock)
+        # What this service reads for. None: bound to no caller, and it serves no scoped read.
+        self._scope = scope
+
+    # --- read scope ----------------------------------------------------------
+
+    def for_scope(self, scope: ReadScope) -> PortalService:
+        """A view of this service that reads for ``scope``. It shares the settings, clients, cache and reload limit."""
+        view = copy.copy(self)
+        view._scope = scope
+        return view
+
+    @property
+    def scope(self) -> ReadScope:
+        """The read scope this view is bound to. Raises ``ScopeRequired`` on a service bound to none."""
+        return self._require_scope()
+
+    def _require_scope(self) -> ReadScope:
+        if self._scope is None:
+            raise ScopeRequired("this service is bound to no read scope")
+        return self._scope
+
+    @property
+    def _clock(self) -> Callable[[], float]:
+        return self._reloads.clock
+
+    @_clock.setter
+    def _clock(self, clock: Callable[[], float]) -> None:
+        self._reloads.clock = clock
+
+    @property
+    def _reloaded_at(self) -> float | None:
+        return self._reloads.reloaded_at
+
+    @_reloaded_at.setter
+    def _reloaded_at(self, value: float | None) -> None:
+        self._reloads.reloaded_at = value
 
     # --- cached reads --------------------------------------------------------
 
@@ -205,7 +294,10 @@ class PortalService:
         return self.clients.platform("agent-registry-control", self.settings.registry_region)
 
     def records(self) -> list[dict[str, Any]]:
-        """Records of the platform registry (``PORTAL_REGISTRY_ID``): the tool records."""
+        """Records of the platform registry (``PORTAL_REGISTRY_ID``): the tool records.
+
+        A loader of the fleet: it is not scoped, and no route calls it.
+        """
 
         def load() -> list[dict[str, Any]]:
             return registry.list_records(self._registry_client(), self.settings.registry_id)
@@ -217,6 +309,8 @@ class PortalService:
 
         That is ``PORTAL_AGENT_REGISTRY_ID`` when set. Otherwise one registry holds both
         kinds of record and this is the same (cached) list as ``records()``.
+
+        A loader of the fleet: it is not scoped, and no route calls it.
         """
         registry_id = self.settings.effective_agent_registry_id
         if registry_id == self.settings.registry_id:
@@ -234,6 +328,12 @@ class PortalService:
         return scopes
 
     def inventory(self) -> Inventory:
+        """The inventory as this view's scope reads it. For the fleet scope, the cached inventory itself."""
+        scope = self._require_scope()
+        return read_scope.filter_inventory(self._fleet_inventory(), scope, self.settings.cells)
+
+    def _fleet_inventory(self) -> Inventory:
+        """The cached inventory of the whole fleet. Only ``inventory()`` and the fleet loaders read it."""
         return self._cached("inventory", self._load_inventory)
 
     def _load_inventory(self) -> Inventory:
@@ -332,9 +432,13 @@ class PortalService:
             if runtime:
                 referenced.add(runtime.arn)
             cell = self.settings.cell_for(governance.tenant_id, governance.agent_id, governance.environment)
-            inventory.agents.append(
-                agent_mapper.registered_agent(record, runtime, cell, self._access_cell(governance.runtime_arn))
-            )
+            access_cell = self._access_cell(governance.runtime_arn)
+            entry = agent_mapper.registered_agent(record, runtime, cell, access_cell)
+            inventory.agents.append(entry)
+            if runtime is not None and access_cell is None:
+                # Detected in an account with no cell: fleet readers read the Runtime. The tenant
+                # the registration claims reads the registration alone, as if nothing was detected.
+                inventory.as_claimed[entry.agent.id] = agent_mapper.registered_agent(record, None, cell, None)
         for arn, runtime in runtimes.items():
             if arn in referenced:
                 continue
@@ -342,6 +446,16 @@ class PortalService:
             entry.links = graph_mapper.derive_links(entry, inventory.gateways)
             entry.agent.mcp_server_ids = [link.gateway_id for link in entry.links]
             inventory.agents.append(entry)
+
+        # A registration's link counts for the gateway whose ARN it names, never for one that only
+        # shares its id (``graph_mapper.unmistakable``).
+        listed = inventory.gateway_index()
+        for entry in (*inventory.agents, *inventory.as_claimed.values()):
+            links = [graph_mapper.unmistakable(link, listed) for link in entry.links]
+            if links != entry.links:
+                entry.links = links
+                entry.agent.mcp_server_ids = [link.gateway_id for link in links]
+                entry.agent.declared_mcp_server_ids = [link.gateway_id for link in links]
 
         inventory.agents.sort(key=lambda e: (e.agent.name.lower(), e.agent.id))
         inventory.gateways.sort(key=lambda g: (g.server.name.lower(), g.server.id))
@@ -372,7 +486,7 @@ class PortalService:
     def _cell_states(self) -> dict[str, str]:
         """Fleet-health state per cell key, for the cells that could be read."""
         try:
-            fleet = self.fleet_health()
+            fleet = self._fleet_health()
         except Exception as exc:  # noqa: BLE001 - health is then unknown for every agent
             logger.warning("Fleet health could not be read for risk: %s", error_code(exc))
             return {}
@@ -385,7 +499,7 @@ class PortalService:
         today = dt.datetime.now(dt.UTC).date()
         aliases = {c.account_id: c.account_alias for c in self.settings.cells if c.account_alias}
         roster = self.settings.owner_groups
-        for entry in inventory.agents:
+        for entry in (*inventory.agents, *inventory.as_claimed.values()):
             agent, runtime, governance = entry.agent, entry.runtime, entry.agent.governance
             registered = agent.registration == "registered"
             omni_cell = entry.cell or entry.access_cell
@@ -510,10 +624,16 @@ class PortalService:
         return self.inventory().agents
 
     def agent(self, agent_id: str) -> AgentEntry:
-        for entry in self.inventory().agents:
-            if entry.agent.id == agent_id:
-                return entry
-        raise NotFound("Agent not found")
+        inventory = self.inventory()
+        entry = self._entry_of(inventory, agent_id)
+        if entry is None:
+            raise self._agent_not_found(inventory, agent_id)
+        return entry
+
+    @staticmethod
+    def _agent_not_found(inventory: Inventory, agent_id: str) -> NotFound:
+        """The 404 for an agent the caller's inventory does not hold, with the reason when one may be said."""
+        return NotFound(AGENT_WITHHELD if agent_id in inventory.withheld else "Agent not found")
 
     def agent_current(self, agent_id: str) -> AgentEntry:
         """The agent for its own page: as the inventory has it, unless something was decided about it since.
@@ -542,9 +662,10 @@ class PortalService:
             fresh = self._inventory_afresh()
             if fresh is not None:
                 # Also when the agent is gone from it: a registration that was deleted, for example.
+                inventory = fresh
                 entry = self._entry_of(fresh, agent_id)
         if entry is None:
-            raise NotFound("Agent not found")
+            raise self._agent_not_found(inventory, agent_id)
         return entry
 
     def _decided_since(self, inventory: Inventory, entry: AgentEntry | None, agent_id: str) -> bool:
@@ -722,6 +843,24 @@ class PortalService:
         swept = sweeps.summary(events, view.contained_at, containment_timing.CONTAIN_DELAY_SECONDS)
         view.sweeps = ContainmentSweeps(scheduled=swept.scheduled, done=swept.done)
         view.quiet_at = swept.quiet_at
+        # Whether containing again is worth it is part of the state too, for every role: the rule
+        # the containment function applies, on the events of the containment that holds.
+        if holder is not None and view.state == "contained" and view.enabled:
+            signal = sweeps.repeat_signal(
+                events[: history.holder.current],
+                view.contained_at,
+                _now(),
+                contain_delay_seconds=containment_timing.CONTAIN_DELAY_SECONDS,
+                sweep_delays_seconds=containment_timing.SWEEP_DELAYS_SECONDS,
+                repeat_after_seconds=containment_timing.REPEAT_AFTER_SECONDS,
+                sweeps_over_after_seconds=containment_timing.SWEEPS_OVER_AFTER_SECONDS,
+                recheck_seconds=containment_timing.REPEAT_RECHECK_SECONDS,
+            )
+            view.repeat_after_seconds, view.repeat_reason, view.repeat_detail = (
+                signal.after_seconds,
+                signal.reason,
+                signal.detail,
+            )
         shown = events[: audit_reader.MAX_VIEW_EVENTS]
         if incident_reader:
             view.events = shown
@@ -809,7 +948,7 @@ class PortalService:
         )
 
     def scope_metrics(self, date_from: str | None, date_to: str | None) -> ScopeMetrics:
-        """Fleet metrics: one GetMetricData call and one spans query per cell account."""
+        """Metrics of the agents the caller reads: one GetMetricData call and one spans query per cell account."""
         start, end = self.window(date_from, date_to)
         by_scope: dict[tuple[Any, ...], list[AgentEntry]] = {}
         for entry in self.agents():
@@ -845,7 +984,7 @@ class PortalService:
                 metrics.append(item)
             return metrics, warnings
 
-        result = ScopeMetrics()
+        result = ScopeMetrics(read_scope=self._require_scope().info())
         daily: dict[str, Any] = {}
         groups = list(by_scope.values())
         for entries, loaded in zip(groups, pmap(load, groups), strict=True):
@@ -919,6 +1058,10 @@ class PortalService:
         return self._policies(self.gateway(gateway_id))
 
     def _policies(self, entry: GatewayEntry) -> CedarPolicySet:
+        if entry.reference:
+            # A gateway of a tenant the caller does not hold: its mode and a note, before any
+            # read of its cell. The policy engine is not named either.
+            return mcp_mapper.policy_set(replace(entry, policy_engine_arn=None), [], [mcp_mapper.REFERENCE_NOTE])
         if entry.cell is None:
             # Known from the organization registry only: no policy is claimed, and none is denied.
             return mcp_mapper.policy_set(
@@ -940,6 +1083,7 @@ class PortalService:
         return mcp_mapper.policy_set(entry, self._cached(("policies", cell.scope, engine_id), load))
 
     def mcp_grants(self, gateway_id: str) -> list[Grant]:
+        """The agents linked to a gateway, among the agents the caller reads."""
         if not self.gateway(gateway_id).read:
             return []  # who can call a gateway that no reader read is not known
         return graph_mapper.mcp_grants(gateway_id, self.agents())
@@ -948,7 +1092,9 @@ class PortalService:
 
     def graph(self) -> GovernanceGraph:
         inventory = self.inventory()
-        return graph_mapper.build_graph(inventory.agents, inventory.gateways)
+        graph = graph_mapper.build_graph(inventory.agents, inventory.gateways)
+        graph.read_scope = self._require_scope().info()
+        return graph
 
     def principal(self, principal_id: str) -> PrincipalDetail:
         detail = graph_mapper.owner_group_detail(principal_id, self.agents())
@@ -983,6 +1129,17 @@ class PortalService:
     # --- fleet health --------------------------------------------------------
 
     def fleet_health(self) -> FleetHealth:
+        """The health of the cells of the tenants the caller reads, with totals of those cells."""
+        scope = self._require_scope()
+        fleet = self._fleet_health()
+        if scope.all_tenants:
+            return fleet.model_copy(update={"read_scope": scope.info()})
+        visible = health_mapper.fleet(fleet.checked_at, [cell for cell in fleet.cells if scope.holds(cell.tenant_id)])
+        visible.read_scope = scope.info()
+        return visible
+
+    def _fleet_health(self) -> FleetHealth:
+        """The cached health of every configured cell. Only ``fleet_health()`` and the risk assessment read it."""
         return self._cached("fleet-health", self._load_fleet_health)
 
     def fleet_health_with_agents(self) -> FleetHealth:
@@ -1037,13 +1194,19 @@ class PortalService:
     # --- registrations -------------------------------------------------------
 
     def registrations(self, status: str | None = None, tenant_id: str | None = None) -> list[Registration]:
-        """Agent governance records, read fresh so the list reflects an action that just completed."""
+        """Agent governance records, read fresh so the list reflects an action that just completed.
+
+        A record is listed for a caller who holds the tenant its document names.
+        """
+        scope = self._require_scope()
         result = []
         for record in registry.list_records(self._registry_client(), self.settings.effective_agent_registry_id):
             document = registration_helpers.agent_document(record)
             if document is None:
                 continue
             item = registration_helpers.to_registration(record, document)
+            if not scope.holds(item.tenant_id):
+                continue
             if status and item.status != status:
                 continue
             if tenant_id and item.tenant_id != tenant_id:
@@ -1052,7 +1215,11 @@ class PortalService:
         return sorted(result, key=lambda r: (r.updated_at or "", r.name), reverse=True)
 
     def registration(self, record_id: str, caller_subject: str) -> RegistrationDetail:
-        """One agent governance record, with who created, submitted and decided it."""
+        """One agent governance record, with who created, submitted and decided it.
+
+        A record of a tenant the caller does not hold is answered like one that does not exist.
+        """
+        scope = self._require_scope()
         try:
             record = self._registry_client().get_registry_record(
                 registryId=self.settings.effective_agent_registry_id, recordId=record_id
@@ -1064,6 +1231,9 @@ class PortalService:
         document = registration_helpers.agent_document(record)
         if document is None:
             raise NotFound("Registration not found")
+        tenant = document.get("tenantId")
+        if not scope.holds(tenant if isinstance(tenant, str) else None):
+            raise NotFound("Registration not found")  # before anything of its history is read
         detail = RegistrationDetail(**registration_helpers.to_registration(record, document).model_dump())
         registration_review_by = registry_mapper.agent_governance(record).review_by
         detail.effective_review_by = registration_review_by
@@ -1109,12 +1279,21 @@ class PortalService:
         return detail
 
     def registration_history(self, record_id: str) -> RegistrationHistory:
-        """The audit trail of one record, newest first. Works for a deleted record too."""
+        """The audit trail of one record, newest first. Works for a deleted record too.
+
+        The record may be gone, so the tenant is taken from the events that
+        were read: the history is shown when at least one of them names a
+        tenant and the caller holds every tenant they name. Otherwise the
+        answer is the one a record with no history gets.
+        """
+        scope = self._require_scope()
         table = self.settings.audit_table
         if not table:
             raise ConfigError("PORTAL_AUDIT_TABLE is not set")
         events, truncated = self._record_events(table, record_id)
         if not events:
+            raise NotFound("No history for this registration")
+        if not scope.holds_all(event.tenant_id for event in events if event.tenant_id):
             raise NotFound("No history for this registration")
         return RegistrationHistory(record_id=record_id, events=events, events_truncated=truncated)
 
@@ -1130,17 +1309,27 @@ class PortalService:
         events, truncated = audit_reader.newest(dynamodb, table, audit_reader.record_key(record_id), limit)
         # Decisions taken before the record had an id (its creation) are filed under its name.
         names = {event.record_name for event in events if event.record_name}
+        # A record's name is built from its tenant, agent and environment, and two tenants can
+        # arrive at the same name (``ws1`` with ``alpha-agent``, ``ws1-alpha`` with ``agent``). What
+        # is filed under the name is therefore taken only when it carries a tenant the record's
+        # own events carry: another tenant's create under that name is not part of this record.
+        own = {event.tenant_id for event in events if event.tenant_id}
         for name in sorted(names):
             named, cut = audit_reader.newest(dynamodb, table, audit_reader.name_key(name), limit)
+            # Older events under the name may be this record's own, whoever wrote the newer ones.
             truncated = truncated or cut
-            events.extend(event for event in named if event.record_id in (None, record_id))
+            events.extend(e for e in named if e.record_id in (None, record_id) and e.tenant_id in own)
         events.sort(key=lambda e: (e.at, e.event_id), reverse=True)
         return events[:limit], truncated or len(events) > limit
 
     # --- fleet summary and export --------------------------------------------
 
     def fleet_summary(self) -> FleetSummary:
+        """Counts of what the caller reads. Nothing here counts, or hints at, what the scope leaves out."""
+        scope = self._require_scope()
         inventory = self.inventory()
+        # A reference is a gateway of another tenant: it is shown, and it is not one of the caller's.
+        gateways = [gateway for gateway in inventory.gateways if not gateway.reference]
         summary = FleetSummary(
             generated_at=now_iso(),
             agents_total=len(inventory.agents),
@@ -1150,13 +1339,14 @@ class PortalService:
             by_risk_level=dict.fromkeys(risk.SEVERITIES, 0),
             flags=dict.fromkeys(FLAG_NAMES, 0),
             flags_unknown=dict.fromkeys(FLAG_NAMES, 0),
-            gateways_total=len(inventory.gateways),
+            gateways_total=len(gateways),
             # "unknown": gateways that no reader read. They are not counted as having no policy engine.
             gateways_by_policy_mode=dict.fromkeys(("enforce", "log_only", "none", mcp_mapper.UNKNOWN_MODE), 0),
             organization_registry=inventory.discovery,
             review_attestations=inventory.review_attestations,
             unreachable_cells=len(inventory.unreachable),
             inactive_days=self.settings.inactive_days,
+            read_scope=scope.info(),
         )
         for entry in inventory.agents:
             agent = entry.agent
@@ -1173,11 +1363,13 @@ class PortalService:
                     summary.flags[name] += 1
                 elif value is None:
                     summary.flags_unknown[name] += 1
-        for gateway in inventory.gateways:
+        for gateway in gateways:
             mode = gateway.enforcement_mode
             summary.gateways_by_policy_mode[mode] = summary.gateways_by_policy_mode.get(mode, 0) + 1
         seen: set[str] = set()
         for cell in self.settings.cells:
+            if not scope.holds(cell.tenant_id):
+                continue
             if cell.omni_domain_url and cell.omni_domain_url not in seen:
                 seen.add(cell.omni_domain_url)
                 summary.omni_domains.append(
@@ -1202,6 +1394,8 @@ class PortalService:
         ]
         if inventory.unreachable:
             summary.warnings.append(f"{len(inventory.unreachable)} cell account(s) could not be read.")
+        if inventory.withheld:
+            summary.warnings.append(AGENTS_WITHHELD.format(count=len(inventory.withheld)))
         if inventory.discovery not in ("ok", "disabled"):
             summary.warnings.append(f"The organization registry could not be read ({inventory.discovery}).")
         summary.warnings.extend(self._review_warnings(inventory))
@@ -1233,11 +1427,20 @@ class PortalService:
         sees its own Region, so what it reports can be an agent that is
         neither registered nor detected: ``inventory_state`` is then
         ``observed_only``. Cells in other accounts are skipped with a warning.
+
+        A caller who reads by tenant is answered for the cells of the tenants
+        held (another tenant's cell is "Cell not found"), and is shown a node
+        when it is an agent the caller reads, or when it is no agent of the
+        fleet inventory and its Runtime runs in a place that hosts exactly
+        one tenant, which the caller holds. A node of an agent the caller
+        does not read, and a node with no Runtime ARN, are shown to fleet
+        readers only.
         """
+        scope = self._require_scope()
         end = dt.datetime.now(dt.UTC)
         start = end - dt.timedelta(hours=hours)
-        result = ObservedServices(checked_at=now_iso(), window_hours=hours)
-        cells = list(self.settings.cells)
+        result = ObservedServices(checked_at=now_iso(), window_hours=hours, read_scope=scope.info())
+        cells = [c for c in self.settings.cells if scope.holds(c.tenant_id)]
         if cell_key:
             cells = [c for c in cells if c.key == cell_key or c.key.rsplit("/", 1)[0] == cell_key]
             if not cells:
@@ -1252,6 +1455,19 @@ class PortalService:
             for entry in self.inventory().agents
             if entry.runtime_arn
         }
+        # Only to recognise a node of an agent the caller does not read: nothing of it is returned.
+        fleet_arns = (
+            set() if scope.all_tenants else {e.runtime_arn for e in self._fleet_inventory().agents if e.runtime_arn}
+        )
+
+        def shown(service: ObservedService) -> bool:
+            if scope.all_tenants or service.matched_agent_id is not None:
+                return True
+            if not service.runtime_arn or service.runtime_arn in fleet_arns:
+                return False
+            place = read_scope.hosted(self.settings.cells, service.runtime_arn)
+            return len(place) == 1 and scope.holds(next(iter(place)))
+
         by_account: dict[str, list[Cell]] = {}
         for cell in cells:
             by_account.setdefault(cell.account_id, []).append(cell)
@@ -1280,7 +1496,7 @@ class PortalService:
                     continue
                 result.domains.append(domain)
                 result.omni_url = result.omni_url or url
-                result.services.extend(omni_mapper.observed_services(found, known, domain))
+                result.services.extend(s for s in omni_mapper.observed_services(found, known, domain) if shown(s))
                 if truncated:
                     result.warnings.append(f"{alias}: only the first {omni.MAX_NODES} agents in {region} are listed.")
         result.services.sort(key=lambda s: (s.last_observed_at or "", s.name), reverse=True)
@@ -1333,12 +1549,14 @@ class PortalService:
         was assessed. The audit events, the containment state, the gateways'
         policies and the latest pipeline execution are read for the document.
         Whatever cannot be read is left empty and named in ``limitations``.
+        A Tool Gateway of a tenant the caller does not hold contributes its
+        policy mode and a limitation, never its policies or their hashes.
         """
         # One inventory for the whole document, so its sections describe the same moment.
         inventory = self.inventory()
         entry = self._entry_of(inventory, agent_id)
         if entry is None:
-            raise NotFound("Agent not found")
+            raise self._agent_not_found(inventory, agent_id)
         limitations: list[str] = []
         table = self.settings.audit_table
 
@@ -1460,11 +1678,28 @@ class PortalService:
             gateways=gateways,
             release=release,
             limitations=limitations,
+            read_scope=self._require_scope().info(),
         )
 
     @staticmethod
     def _entry_of(inventory: Inventory, agent_id: str) -> AgentEntry | None:
-        return next((e for e in inventory.agents if e.agent.id == agent_id), None)
+        """The agent with this id in an inventory, or ``None``.
+
+        An agent is addressed by its id: its registration's record id, or
+        its Runtime's id while it has no registration. A Runtime that was
+        detected first and registered afterwards keeps answering under the
+        Runtime id it was known by, so a link to it, or a person who knows
+        the Runtime and not the record, still finds it. Only an agent the
+        inventory holds is found, so a caller who reads by tenant learns
+        nothing from it about a Runtime that inventory leaves out.
+        """
+        found = next((e for e in inventory.agents if e.agent.id == agent_id), None)
+        if found is not None:
+            return found
+        return next(
+            (e for e in inventory.agents if e.runtime is not None and e.runtime.runtime_id == agent_id),
+            None,
+        )
 
     @staticmethod
     def _recorded_after(assessed_at: str, *event_lists: Iterable[AuditEvent]) -> bool:
@@ -1480,7 +1715,8 @@ class PortalService:
 
     def _reload_allowed(self) -> bool:
         """Whether a decision may make a request load the inventory again now. Asking counts for nothing."""
-        return self._reloaded_at is None or self._clock() - self._reloaded_at >= DECISION_RELOAD_SECONDS
+        reloads = self._reloads
+        return reloads.reloaded_at is None or reloads.clock() - reloads.reloaded_at >= DECISION_RELOAD_SECONDS
 
     def _may_reload(self) -> bool:
         """Whether this request may load the inventory again now. Saying yes counts as doing it.
@@ -1490,7 +1726,7 @@ class PortalService:
         """
         if not self._reload_allowed():
             return False
-        self._reloaded_at = self._clock()
+        self._reloads.reloaded_at = self._reloads.clock()
         return True
 
     def _inventory_afresh(self) -> Inventory | None:
@@ -1517,3 +1753,8 @@ class PortalService:
     def catalog_tools(self) -> list[CatalogTool]:
         tools = [registry_mapper.catalog_tool(r) for r in registry_mapper.tool_records(self.records())]
         return sorted(tools, key=lambda t: t.tool_id)
+
+
+def _now() -> dt.datetime:
+    """The time of day the containment view decides by. A test can set it."""
+    return dt.datetime.now(dt.UTC)

@@ -13,7 +13,7 @@ from typing import Any
 from pydantic import BaseModel, Field
 
 from portal_api.containment_timing import CONTAIN_DELAY_SECONDS, RELEASE_DELAY_SECONDS, delay_words
-from portal_api.models.portal import AuditEvent
+from portal_api.models.portal import AuditEvent, ReadScopeInfo
 from portal_api.models.wire import AgentFlags, RiskReason
 
 SCHEMA_VERSION = "agenticai.agent-evidence/1.0"
@@ -31,6 +31,9 @@ def timing_sentence(contain_seconds: int, release_seconds: int) -> str:
 class EvidenceAuthor(BaseModel):
     label: str  # the caller's name, else email, else subject id
     role: str  # the caller's portal role
+    # What that caller reads. The document is about one agent the caller reads; a Tool Gateway
+    # of another tenant contributes its policy mode and a limitation, never its policies.
+    read_scope: ReadScopeInfo = Field(default_factory=ReadScopeInfo)
 
 
 class EvidenceAgent(BaseModel):
@@ -105,6 +108,11 @@ class EvidenceContainment(BaseModel):
     sweeps_scheduled: int = 0
     sweeps_done: int = 0
     quiet_at: str | None = None
+    # Whether containing again was worth it when the document was made, as the containment view
+    # says it: one word (see the containment contract) and its sentence, or null. Without it
+    # quiet_at can say more than is known: a sweep after that time may have failed or never reported.
+    repeat_reason: str | None = None
+    repeat_detail: str | None = None
     # The state is what the Runtime's resource policy says. The service applies a change to that
     # policy host by host, so calls follow a contain, and a release, only after these delays.
     enforcement_delay_seconds: int = CONTAIN_DELAY_SECONDS  # how long a contain can take to apply everywhere

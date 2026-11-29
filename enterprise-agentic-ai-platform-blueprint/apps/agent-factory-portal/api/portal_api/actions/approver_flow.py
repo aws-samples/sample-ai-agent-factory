@@ -70,13 +70,15 @@ def decide(engine: ActionEngine, action: str, record_id: str, body: DecisionInpu
         "status": record.get("status"),
         "references": authority.approved_references(document),
     }
-    # The submitter is whoever the audit trail says submitted the record last. The record's history
-    # is read only for a caller who holds its tenant: anyone else is refused for the tenant, and
-    # that refusal is logged, not written into a history the caller has no part in.
-    if authority.holds_tenant(engine.principal, engine.settings, target.tenant_id):
-        submitted = engine.submitter(record_id)
-        if submitted is not None:
-            state["submittedBy"] = submitted.actor_subject
+    # An approver who does not hold the record's tenant gets the 404 of an id that does not exist.
+    # The refusal is logged, not written into a history the caller has no part in, and the
+    # record's history is not read for it.
+    if not authority.holds_tenant(engine.principal, engine.settings, target.tenant_id):
+        raise engine.hidden(target, f"cross-tenant {action} is denied")
+    # The submitter is whoever the audit trail says submitted the record last.
+    submitted = engine.submitter(record_id)
+    if submitted is not None:
+        state["submittedBy"] = submitted.actor_subject
     allow_reason = engine.authorize(target, {"recordId": record_id, "tenantId": target.tenant_id}, state)
     if action == "approve":
         # Checked again here, so that a record written before the rule, or by other means, is not approved.

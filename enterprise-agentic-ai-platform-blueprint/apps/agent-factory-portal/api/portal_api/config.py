@@ -69,6 +69,9 @@ class Cell:
     account_alias: str | None = None
     # Opt-in per cell: the role the containment function assumes (with the cell's external id).
     containment_role_arn: str | None = None
+    # The role the background sweeper assumes in the cell (with the cell's external id). A role of
+    # its own, which holds no resource policy write. Only a cell with a containment role has one.
+    sweep_role_arn: str | None = None
     # Opt-in per cell: also look for session ids in the cell's spans. Off by default, because it
     # needs a Logs Insights query permission on the containment role, which can read span content.
     containment_spans: bool = False
@@ -133,8 +136,12 @@ class Settings:
     inactive_days: int = 30
     # Optional in the read API: only the registration history route needs the audit table.
     audit_table: str | None = None
-    # Optional in the read API: lets /users/me say which tenants the caller can register for.
+    # Which tenants each group holds. In the read API it says which tenants the caller can
+    # register for (``/users/me``) and, while reads are scoped by tenant, what the caller reads.
     group_tenant_map: Mapping[str, tuple[str, ...]] | None = None
+    # "tenant": the developer, approver and readonly roles read only the tenants their groups
+    # hold. "fleet": every mapped role reads everything. Scoped unless the deployment says otherwise.
+    read_scope: str = "tenant"
     # How the read API verifies the caller's bearer token. None only in local development with
     # the header-based identity; inside AWS Lambda it is always set, or the configuration is refused.
     token: TokenSettings | None = None
@@ -221,6 +228,7 @@ def _parse_cells(raw: Any) -> tuple[Cell, ...]:
             pipeline_name=_optional(_PIPELINE_NAME, item.get("pipelineName"), f"{label}.pipelineName"),
             account_alias=_optional(_SLUG, item.get("accountAlias"), f"{label}.accountAlias"),
             containment_role_arn=_optional(_ROLE_ARN, item.get("containmentRoleArn"), f"{label}.containmentRoleArn"),
+            sweep_role_arn=_optional(_ROLE_ARN, item.get("sweepRoleArn"), f"{label}.sweepRoleArn"),
             containment_spans=_flag(item.get("containmentSpans"), f"{label}.containmentSpans"),
             omni_domain_url=_optional(_HTTPS_URL, item.get("omniDomainUrl"), f"{label}.omniDomainUrl"),
             omni_region=_optional(_REGION, item.get("omniRegion"), f"{label}.omniRegion"),
@@ -229,6 +237,15 @@ def _parse_cells(raw: Any) -> tuple[Cell, ...]:
             raise ConfigError(f"{label}.containmentRoleArn is not in the cell account")
         if cell.containment_role_arn and _partition(cell.containment_role_arn) != _partition(cell.reader_role_arn):
             raise ConfigError(f"{label}.containmentRoleArn is not in the partition of readerRoleArn")
+        if cell.sweep_role_arn and not cell.containment_role_arn:
+            raise ConfigError(f"{label}.sweepRoleArn needs containmentRoleArn")
+        if cell.sweep_role_arn and f":{cell.account_id}:" not in cell.sweep_role_arn:
+            raise ConfigError(f"{label}.sweepRoleArn is not in the cell account")
+        if cell.sweep_role_arn and _partition(cell.sweep_role_arn) != _partition(cell.reader_role_arn):
+            raise ConfigError(f"{label}.sweepRoleArn is not in the partition of readerRoleArn")
+        if cell.sweep_role_arn and cell.sweep_role_arn == cell.containment_role_arn:
+            # The sweeper has a role of its own so that it cannot write a resource policy.
+            raise ConfigError(f"{label}.sweepRoleArn must not be the role named by containmentRoleArn")
         if cell.containment_spans and not cell.containment_role_arn:
             raise ConfigError(f"{label}.containmentSpans needs containmentRoleArn")
         if f":{cell.account_id}:" not in cell.reader_role_arn:
@@ -306,6 +323,19 @@ def _parse_inactive_days(env: Mapping[str, str]) -> int:
     return days
 
 
+READ_SCOPES = ("tenant", "fleet")
+
+
+def _parse_read_scope(env: Mapping[str, str]) -> str:
+    """``PORTAL_READ_SCOPE``. Unset means ``tenant``: a deployment that says nothing is scoped."""
+    value = (env.get("PORTAL_READ_SCOPE") or "").strip()
+    if not value:
+        return "tenant"
+    if value not in READ_SCOPES:
+        raise ConfigError("PORTAL_READ_SCOPE must be tenant or fleet")
+    return value
+
+
 def load_settings(env: Mapping[str, str] | None = None) -> Settings:
     """Parse and validate the environment. Raises ``ConfigError`` on any problem."""
     env = os.environ if env is None else env
@@ -374,6 +404,7 @@ def load_settings(env: Mapping[str, str] | None = None) -> Settings:
             if (env.get("PORTAL_GROUP_TENANT_MAP") or "").strip()
             else None
         ),
+        read_scope=_parse_read_scope(env),
         # The read API verifies the caller's token itself, like the action functions: a role read
         # from the invocation event would be whatever a direct invoker wrote there.
         token=_parse_token_settings(env, provider),
@@ -398,6 +429,7 @@ _CONFIG_KEYS = (
     "PORTAL_OWNER_GROUPS",
     "PORTAL_INACTIVE_DAYS",
     "PORTAL_GROUP_TENANT_MAP",
+    "PORTAL_READ_SCOPE",
     "PORTAL_ACTION_ROLE",
     "PORTAL_SWEEP_QUEUE_URL",
     "PORTAL_JWT_ISSUER",
@@ -425,6 +457,8 @@ def get_settings() -> Settings:
 
 ACTION_ROLES = ("registrar", "approver", "containment")
 ALL_TENANTS = "*"  # same marker as portal_api.authorities.ALL_TENANTS
+# The roles whose group may be mapped to "*" in the tenant map.
+ALL_TENANTS_ROLES = ("platform", "readonly")
 
 _COGNITO_ISSUER = re.compile(
     r"https://cognito-idp\.[a-z0-9-]{1,30}\.amazonaws\.com(\.cn)?/[A-Za-z0-9-]{1,30}_[A-Za-z0-9]{1,60}", re.ASCII
@@ -565,8 +599,13 @@ def _parse_tenant_map(raw: Any, role_map: Mapping[str, str]) -> dict[str, tuple[
             raise ConfigError("PORTAL_GROUP_TENANT_MAP maps a group to something that is not a list")
         for tenant in tenants:
             if tenant == ALL_TENANTS:
-                if role_map.get(group) != "platform":
-                    raise ConfigError("PORTAL_GROUP_TENANT_MAP allows '*' only for a group mapped to platform")
+                # For platform it says what the role already holds. For readonly it gives a fleet
+                # read and nothing else: no rule takes an authority from it (``authorities.tenants_of``
+                # drops it, and ``holds_all_tenants`` looks at the role only).
+                if role_map.get(group) not in ALL_TENANTS_ROLES:
+                    raise ConfigError(
+                        "PORTAL_GROUP_TENANT_MAP allows '*' only for a group mapped to platform or readonly"
+                    )
             elif not isinstance(tenant, str) or not _TENANT.fullmatch(tenant):
                 raise ConfigError("PORTAL_GROUP_TENANT_MAP holds a malformed tenant id")
         result[group] = tuple(dict.fromkeys(tenants))

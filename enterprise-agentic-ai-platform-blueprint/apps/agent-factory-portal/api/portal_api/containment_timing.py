@@ -68,7 +68,10 @@ REPEAT_RECHECK_SECONDS = 60
 
 
 def delay_words(seconds: int) -> str:
-    """A delay in words: "about 90 seconds" below two minutes, "about 5 minutes" from there on."""
+    """A delay in words: "about 90 seconds" below two minutes, "about 5 minutes" from there on.
+
+    A half minute rounds up (150 seconds is "about 3 minutes"), as the page rounds the same figure.
+    """
     if seconds < 120:
         return f"about {seconds} seconds"
-    return f"about {round(seconds / 60)} minutes"
+    return f"about {(seconds + 30) // 60} minutes"

@@ -49,7 +49,8 @@ def put_event(
     ``attributes`` are extra string attributes stored with the event (the approved document on an approval).
     ``prefix`` is the range of the history the event belongs to. Only a Runtime's containment
     history has a second one, for the events that cannot change who holds the containment
-    (``audit.OTHER_PREFIX``); an event is written into one range and never into both.
+    (``audit.OTHER_PREFIX``); an event is written into one range and never into both. A sweep's
+    event goes under that second prefix into the sweeper's own partition (``audit.sweep_key``).
     """
     item = {"pk": {"S": partition_key}, "sk": {"S": audit.event_sort_key(event, prefix)}}
     for name, value in (attributes or {}).items():
@@ -154,8 +155,10 @@ def mark_once(
 def claim_sweep(client: Any, table: str, runtime_arn: str, request_id: str, number: int) -> bool:
     """Claim one background sweep of one contain. True for the first to ask, false for everyone after.
 
-    The claim is one item in the Runtime's own partition, written with the
-    same condition as every event: the item must not exist yet. Two
+    The claim is one item in the sweeper's partition for the Runtime
+    (``audit.sweep_key``), the only one the sweeper's role may write under,
+    written with the same condition as every event: the item must not exist
+    yet. Two
     deliveries of one message, a replay, or two direct invocations at the
     same moment therefore cannot both get it, so a sweep is run once and
     leaves one event. The item is never updated or deleted, like every other
@@ -172,7 +175,7 @@ def claim_sweep(client: Any, table: str, runtime_arn: str, request_id: str, numb
     """
     claim_id = str(uuid.uuid4())
     item = {
-        "pk": {"S": audit.containment_key(runtime_arn)},
+        "pk": {"S": audit.sweep_key(runtime_arn)},
         "sk": {"S": audit.sweep_claim_sort_key(request_id, number)},
         "kind": {"S": "sweep_claim"},
         audit.CLAIM_ID_ATTRIBUTE: {"S": claim_id},

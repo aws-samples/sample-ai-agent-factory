@@ -485,7 +485,7 @@ def test_a_caller_without_the_role_is_refused_before_anything_is_looked_up(world
 
 
 def test_containment_not_enabled_for_the_cell_is_409(world, monkeypatch, caplog):
-    without = {k: v for k, v in CELLS[0].items() if k not in ("containmentRoleArn", "containmentSpans")}
+    without = {k: v for k, v in CELLS[0].items() if k not in ("containmentRoleArn", "sweepRoleArn", "containmentSpans")}
     monkeypatch.setenv("PORTAL_CELLS", json.dumps([without, CELLS[1]]))
     with caplog.at_level("WARNING"):
         code, body = world.post("contain")
@@ -1318,6 +1318,52 @@ def test_the_delays_are_stated_in_words():
     assert delay_words(300) == "about 5 minutes"
 
 
+def test_a_half_minute_rounds_up_as_the_page_rounds_it():
+    import math
+
+    from portal_api.containment_timing import delay_words
+
+    # Below two minutes the figure is said in seconds, whatever it is.
+    assert (delay_words(90), delay_words(119)) == ("about 90 seconds", "about 119 seconds")
+    for seconds in range(120, 3601):
+        assert delay_words(seconds) == f"about {math.floor(seconds / 60 + 0.5)} minutes", seconds
+    # The seven values up to 15 minutes that rounding a half to the even minute said otherwise.
+    halves = {150: 3, 270: 5, 390: 7, 510: 9, 630: 11, 750: 13, 870: 15}
+    assert {s: delay_words(s) for s in halves} == {s: f"about {m} minutes" for s, m in halves.items()}
+    assert [s for s in range(120, 901) if round(s / 60) != (s + 30) // 60] == list(halves)
+    # Its neighbours, and the figures the portal states, are what they were.
+    assert (delay_words(149), delay_words(151)) == ("about 2 minutes", "about 3 minutes")
+    assert (delay_words(120), delay_words(300), delay_words(900)) == (
+        "about 2 minutes",
+        "about 5 minutes",
+        "about 15 minutes",
+    )
+
+
+def test_without_a_queue_the_contain_says_it_meant_no_sweep_and_the_view_offers_the_way_on(world, read):
+    code, result = world.post("contain", claims=SEC)
+    assert code == 200 and result["sweeps_wanted"] == 0 and result["sweeps_scheduled_in_seconds"] == []
+    event = world.dynamo.events()[-1]
+    # "0" is on record: that is what tells no queue from a result written before this was recorded.
+    assert (event["phase"], event["sweeps_wanted"]) == ("result", "0") and "sweeps_scheduled" not in event
+    for claims in (SEC, DEV, VIEW):
+        view = read(world.record_id, claims)[1]
+        assert (view["repeat_after_seconds"], view["repeat_reason"]) == (None, "no_background_sweeps")
+        assert view["repeat_detail"] == (
+            "No background sweep was scheduled for this containment, so a session that started after the "
+            "contain has not been looked for."
+        )
+    # Containing again is never too soon there, and does its work.
+    code, again = world.post("contain", claims=PAT)
+    assert code == 200 and again["retry_after_seconds"] is None and again["sessions"] is not None
+    # A release meant to schedule nothing, and its event does not say how many.
+    code, released = world.post("release", claims=PAT)
+    assert code == 200 and released["sweeps_wanted"] == 0
+    assert "sweeps_wanted" not in world.dynamo.events()[-1]
+    view = read(world.record_id, SEC)[1]
+    assert (view["repeat_after_seconds"], view["repeat_reason"], view["repeat_detail"]) == (None, None, None)
+
+
 # --- what an independent review found: each attack, and the request that must still work ---------------
 
 
@@ -1561,7 +1607,7 @@ def test_spans_are_not_searched_unless_the_cell_opted_in(world, monkeypatch):
 
 
 def test_the_spans_option_needs_a_containment_role():
-    cells = [{**{k: v for k, v in CELLS[0].items() if k != "containmentRoleArn"}}, CELLS[1]]
+    cells = [{**{k: v for k, v in CELLS[0].items() if k not in ("containmentRoleArn", "sweepRoleArn")}}, CELLS[1]]
     with pytest.raises(ConfigError, match="containmentSpans needs containmentRoleArn"):
         load_action_settings({**BASE_ENV, "PORTAL_ACTION_ROLE": "containment", "PORTAL_CELLS": json.dumps(cells)})
     not_a_flag = [{**CELLS[0], "containmentSpans": "yes"}, CELLS[1]]

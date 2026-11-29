@@ -6,11 +6,16 @@ Platform-account data is read with the function's own role. Cell-account data
 is read by assuming the cell's reader role (with its external id when set); the
 temporary credentials are cached until shortly before they expire.
 
-Each function assumes a cell's role under a session name of its own, so the
-cell's CloudTrail says which function made a call. A function can also narrow
-what the assumed role may do with a session policy. The sweeper does: the
-session it works with cannot write or delete a resource policy. The caller
-chooses that narrowing; the role itself allows more.
+Each function assumes a role of its own in a cell: the read API the cell's
+reader role, the containment function the containment target role, and the
+sweeper the sweep target role, which trusts the sweeper's role alone and
+holds no resource policy write. So the role is the limit of what a function
+can do in a cell, not the function's code. Each also uses a session name of
+its own, so the cell's CloudTrail names both the role and the function.
+
+A function can narrow what the assumed role may do with a session policy.
+The sweeper does, as a second layer: the document repeats what its role
+allows, so a role that was given more by mistake is still held to it.
 """
 
 from __future__ import annotations
@@ -37,7 +42,7 @@ _SESSION_DURATION_SECONDS = 900
 # event of the cell account that the function causes, as the last part of the caller's ARN.
 SESSION_READER = "portal-reader"  # the read API, with a cell's reader role
 SESSION_CONTAINMENT = "portal-containment"  # the containment function, with a cell's containment role
-SESSION_SWEEPER = "portal-sweeper"  # the sweeper, with the same role and a session policy
+SESSION_SWEEPER = "portal-sweeper"  # the sweeper, with a cell's sweep role and a session policy
 
 
 class AwsClients:

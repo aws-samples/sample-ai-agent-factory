@@ -37,7 +37,7 @@ from portal_api.models.evidence import (
     EvidenceRisk,
     timing_sentence,
 )
-from portal_api.models.portal import AuditEvent, ContainmentView
+from portal_api.models.portal import AuditEvent, ContainmentView, ReadScopeInfo
 from portal_api.models.wire import CedarPolicySet, EvalRun
 from portal_api.reviews import Attestation
 
@@ -177,6 +177,8 @@ def _containment(view: ContainmentView | None, details: bool) -> EvidenceContain
         sweeps_scheduled=view.sweeps.scheduled,
         sweeps_done=view.sweeps.done,
         quiet_at=view.quiet_at,
+        repeat_reason=view.repeat_reason,
+        repeat_detail=view.repeat_detail,
         enforcement_delay_seconds=view.enforcement_delay_seconds,
         release_delay_seconds=view.release_delay_seconds,
         timing=timing_sentence(view.enforcement_delay_seconds, view.release_delay_seconds),
@@ -252,6 +254,7 @@ def build(
     gateways: Iterable[GatewayPolicies] = (),
     release: EvalRun | None = None,
     limitations: Iterable[str] = (),
+    read_scope: ReadScopeInfo | None = None,
 ) -> AgentEvidence:
     """The evidence document of ``entry``. Every section is present; ``limitations`` says what is missing."""
     registration = _registration(entry)
@@ -273,7 +276,9 @@ def build(
     agent = entry.agent
     return AgentEvidence(
         generated_at=generated_at,
-        generated_by=EvidenceAuthor(label=generated_by_label, role=generated_by_role),
+        generated_by=EvidenceAuthor(
+            label=generated_by_label, role=generated_by_role, read_scope=read_scope or ReadScopeInfo()
+        ),
         portal_environment=portal_environment,
         agent=_agent(entry),
         registration=registration,

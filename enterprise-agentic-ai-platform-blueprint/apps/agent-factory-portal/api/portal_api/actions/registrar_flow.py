@@ -46,6 +46,10 @@ def _load(engine: ActionEngine, action: str, record_id: str) -> tuple[dict[str, 
     read, so the answer does not reveal whether the record exists. That
     refusal is logged, not written to the record's history: nothing has been
     resolved, and the id is whatever the caller sent.
+
+    A registrar who does not hold the record's tenant gets the 404 of an id
+    that does not exist, before anything else about the record is decided
+    or said (``ActionEngine.hidden``).
     """
     if not authority.has_authority(engine.principal, action):
         target = Target(action=action, tenant_id=authority.NO_TENANT, record_name="", record_id=record_id)
@@ -60,6 +64,8 @@ def _load(engine: ActionEngine, action: str, record_id: str) -> tuple[dict[str, 
     if document is None:
         # Not an agent governance record: the portal does not touch it.
         raise ActionError(404, "Registration not found")
+    if not authority.holds_tenant(engine.principal, engine.settings, str(document.get("tenantId"))):
+        raise engine.hidden(_target(action, record, document), f"cross-tenant {action} is denied")
     return record, document
 
 
@@ -167,9 +173,6 @@ def create(engine: ActionEngine, body: RegistrationInput) -> ActionResult:
 
 def update(engine: ActionEngine, record_id: str, body: RegistrationInput) -> ActionResult:
     record, current = _load(engine, "update", record_id)
-    if not authority.holds_tenant(engine.principal, engine.settings, str(current.get("tenantId"))):
-        # Refuse a caller who does not hold the record's tenant before telling it anything about the record.
-        engine.authorize(_target("update", record, current), {"recordId": record_id}, _state(record, current))
     # Said before the body is looked at: nothing a caller sends can change a retired record.
     _not_retired(engine, _target("update", record, current))
     for field, value in (("tenantId", body.tenant_id), ("agentId", body.agent_id), ("environment", body.environment)):

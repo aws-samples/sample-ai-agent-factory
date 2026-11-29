@@ -29,8 +29,9 @@ def metrics(
     date_from: Annotated[str | None, Query(max_length=40)] = None,
     date_to: Annotated[str | None, Query(max_length=40)] = None,
 ) -> ScopeMetrics:
-    # The default profile has no per-tenant membership, so every scope answers with the fleet the
-    # portal is configured to read. The platform scope is still reserved for the platform role.
+    # Whatever ``scope`` is asked for, the answer holds the agents the caller reads: the fleet for
+    # a fleet reader, the tenants the caller's groups hold otherwise (``read_scope`` in the body
+    # says which). The platform scope is still reserved for the platform role.
     if scope == "platform" and console_role(principal.role)[1] < 2:
         raise Forbidden("The platform scope requires the platform role")
     return service.scope_metrics(date_from, date_to)

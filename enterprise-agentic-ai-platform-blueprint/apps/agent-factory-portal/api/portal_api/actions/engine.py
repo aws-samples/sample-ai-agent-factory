@@ -10,6 +10,12 @@ For one action on one record:
    comes before a record is resolved (the key of its event would be an id or a name the
    caller chose), and one from a caller who does not hold the record's tenant (anyone could
    otherwise fill another tenant's history, which is never shortened).
+
+   A caller who holds the authority and not the record's tenant is answered 404, with the
+   body an id that does not exist gets (``ActionEngine.hidden``): the read API answers the
+   same, so that neither says which record ids exist in another tenant. The refusal is
+   logged like any other of a caller with no part in the record. A caller without the
+   authority is refused with 403 before the record is read, whether it exists or not.
 2. The record's status is checked. A status that does not permit the action is written to the
    audit trail as denied and answered with 409.
 
@@ -54,6 +60,8 @@ logger = logging.getLogger(__name__)
 
 _STATE_ERRORS = ("ConflictException", "ValidationException")
 _NOT_FOUND = "ResourceNotFoundException"
+# The whole answer for a record id that does not exist, and for one of a tenant the caller does not hold.
+NOT_FOUND = "Registration not found"
 HISTORY_NOT_READ_FAR_ENOUGH = (
     f"The record's history holds more than {audit_reader.MAX_DECISION_EVENTS} events since it was last "
     "submitted or in the last 24 hours, so who submitted it and when it was last reviewed could not be "
@@ -238,6 +246,25 @@ class ActionEngine:
             reason,
         )
         return ActionError(status, reason, action=target.action, request_id=request_id)
+
+    def hidden(self, target: Target, reason: str) -> ActionError:
+        """The answer to a caller who holds the authority and not the record's tenant: 404, as for an unknown id.
+
+        The read API hides a record of another tenant behind the answer an
+        id that does not exist gets. An action that answered 403 for such a
+        record and 404 for an unknown id would say which ids exist. So the
+        error returned here is the one an unknown id raises, with nothing
+        added: no request id, no action, no rule.
+
+        The refusal itself is kept as before: logged with a request id,
+        the caller's subject, the record id and ``reason`` (the rule that
+        refuses it), and not written to the audit trail, because the caller
+        has no part in the record (``refuse_unrecorded``). A refusal of
+        someone who does have a part is not touched by this: it is still
+        written to the record's history (``deny``).
+        """
+        self.refuse_unrecorded(target, 403, f"{reason}; answered 404 as for an id that does not exist")
+        return ActionError(404, NOT_FOUND)
 
     def unchanged(self, target: Target, reason: str, registration: Registration | None) -> ActionResult:
         """Record that an allowed action found nothing to change, and answer without a registry call.

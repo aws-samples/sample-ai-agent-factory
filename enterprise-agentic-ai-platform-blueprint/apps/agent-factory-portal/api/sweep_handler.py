@@ -2,8 +2,9 @@
 # SPDX-License-Identifier: MIT-0
 """AWS Lambda entry point of the sweeper function (background sweeps of a contained Runtime).
 
-It is invoked by its queue, serves no route, and runs under the containment
-function's role. ``PORTAL_ACTION_ROLE`` must be ``sweeper``.
+It is invoked by its queue, serves no route, and runs under a role of its
+own, which is not the containment function's. ``PORTAL_ACTION_ROLE`` must be
+``sweeper``.
 """
 
 import logging
