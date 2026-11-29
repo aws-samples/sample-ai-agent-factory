@@ -31,13 +31,24 @@ Every refusal has a positive twin in the same run:
     that denies nothing              -> not contained   the portal's own statement -> contained
   the person who contained releases
     under another spelling of the ARN -> refused   a different person -> 200
+  the sweeper's role assumes the cell's
+    containment role, sends to or purges
+    the sweep queue, or writes where the
+    holder is read (role probe)       -> not allowed   its own sweep role, receive,
+                                                       its own partition -> allowed
+  the containment role receives from
+    the queue or writes a sweep claim -> not allowed   send, its own partition -> allowed
 
 It also proves that containment keeps every statement of the Runtime's
 resource policy that it did not write, that a registration naming the Runtime
 for another tenant changes neither the tenant that decides nor the history,
 that the incident record is shown only to the roles that can act, and that a
 caller without the role or without the tenant leaves nothing in the Runtime's
-history.
+history. It proves that the containment view tells every role whether
+containing again is worth it and in how many seconds a contain would do its
+work again (`repeat_reason`, `repeat_detail`, `repeat_after_seconds`), by the
+rule the containment function applies, and that the background sweeper
+records its sweeps in a partition of its own, from which the view reads them.
 
 THE TARGET MUST BE SAFE TO BLOCK. The module blocks the Runtime named by
 PORTAL_CONTAINMENT_RUNTIME_ARN for a few minutes. It refuses to start unless
@@ -90,6 +101,19 @@ Configuration: the variables of test_agent_factory_portal.py, plus
                                        cannot name a Runtime of a shared
                                        account unless its author holds every
                                        tenant there
+  PORTAL_CONTAINMENT_ROLE_PROBE=1      optional: read the deployed roles, the
+                                       sweep queue's policy and the sweeper's
+                                       event source mapping, and ask the IAM
+                                       policy simulator what each role may do.
+                                       Read-only: nothing is created. The
+                                       Platform credentials need iam:GetRole,
+                                       iam:SimulatePrincipalPolicy,
+                                       lambda:ListEventSourceMappings,
+                                       lambda:GetFunctionConfiguration,
+                                       sqs:GetQueueUrl, sqs:GetQueueAttributes
+                                       and cloudformation:ListStackResources;
+                                       the cell credentials need iam:GetRole
+                                       and the reads of a role's policies
   PORTAL_STACK_NAME                    optional: the portal stack, to find the
                                        action functions for the direct
                                        invocation check (default
@@ -101,6 +125,10 @@ Configuration: the variables of test_agent_factory_portal.py, plus
 
 The `security-and-risk` group must hold the agent's tenant and the
 `platform-sre` group must not (PORTAL_GROUP_TENANT_MAP of the deployment).
+Reads are scoped by tenant: at least one of the `product-teams` and
+`portal-readonly` groups must hold the Runtime's tenant, so that someone
+without the authority to act reads the agent and is shown no incident record.
+The one that does not hold it gets 404, which is checked as well.
 
 The run creates users whose names carry a per-run marker and removes exactly
 those. If it stops part-way, it removes the containment statement it added
@@ -109,6 +137,7 @@ and nothing else.
 from __future__ import annotations
 
 import base64
+import fnmatch
 import json
 import os
 import secrets
@@ -147,6 +176,7 @@ EXPECT_SWEEPS = os.environ.get("PORTAL_CONTAINMENT_EXPECT_SWEEPS") == "1"
 SHARED_ACCOUNT = os.environ.get("PORTAL_CONTAINMENT_SHARED_ACCOUNT") == "1"
 SHARED_OTHER_TENANT = os.environ.get("PORTAL_CONTAINMENT_SHARED_OTHER_TENANT", "")
 SHARED_UNHELD_TENANT = os.environ.get("PORTAL_CONTAINMENT_SHARED_UNHELD_TENANT", "")
+ROLE_PROBE = os.environ.get("PORTAL_CONTAINMENT_ROLE_PROBE") == "1"
 TENANT_TAG = "tenant-id"
 
 _ARN = RUNTIME_ARN.split(":")
@@ -178,6 +208,10 @@ GROUPS = {
 # refusals continue, at a falling rate, for several minutes. So "closed" is asserted as a quiet
 # period with no successful call, and "open again" as the first successful call.
 CLOSED_QUIET_SECONDS = 45
+# The view's signal about containing again. Always present; null when there is nothing to say.
+REPEAT_KEYS = ("repeat_after_seconds", "repeat_reason", "repeat_detail")
+# For this long after a contain that scheduled sweeps, a repeated contain is answered at once.
+REPEAT_PAUSE_SECONDS = 900
 CLOSED_TIMEOUT_SECONDS = 240
 FIRST_ANSWER_TIMEOUT_SECONDS = 180
 
@@ -407,6 +441,40 @@ def _view(token) -> dict:
     return body
 
 
+def _readers_without_authority(live) -> list[str]:
+    """The developer and the read-only user, as far as they read the Runtime at all.
+
+    Reads are scoped by tenant. Whoever holds the Runtime's tenant reads its containment view
+    with no incident record. Whoever does not gets 404, as for an agent that does not exist.
+    """
+    if "readers_without_authority" not in live:
+        readers = []
+        for persona in ("developer", "readonly"):
+            token = live["tokens"][persona]
+            status, body = _call("GET", f"/agents/{AGENT_ID}/containment", token)
+            if status == 200:
+                readers.append(persona)
+                continue
+            assert status == 404, (persona, status, body)
+            scope = (_call("GET", "/users/me", token)[1] or {}).get("read_scope") or {}
+            assert scope.get("mode") == "tenants", f"{persona} reads the fleet and was still refused the agent: {scope}"
+            if CELL_TENANT:
+                assert CELL_TENANT not in scope.get("tenants", []), f"{persona} holds {CELL_TENANT} and was refused the agent"
+        assert readers, (
+            "neither the product-teams nor the portal-readonly group holds the Runtime's tenant, so nobody "
+            "without authority reads the agent; add one of them to the tenant map for that tenant"
+        )
+        live["readers_without_authority"] = readers
+    return live["readers_without_authority"]
+
+
+def _repeat_signal(view: dict) -> tuple:
+    """The three keys of the view's signal. A missing key is a contract break, not a null."""
+    missing = [key for key in REPEAT_KEYS if key not in view]
+    assert not missing, f"the containment view does not carry {missing}"
+    return tuple(view[key] for key in REPEAT_KEYS)
+
+
 def test_the_target_is_invocable_and_containment_is_enabled_for_its_cell(live):
     cell, tokens = live["cell"], live["tokens"]
     # Tolerant of an earlier run: refusals can linger for minutes after a release.
@@ -415,6 +483,10 @@ def test_the_target_is_invocable_and_containment_is_enabled_for_its_cell(live):
     assert view["state"] == "not_contained", view
     assert view["enabled"] is True, "the Runtime's cell has not deployed the containment stage"
     assert view["runtime_arn"] == RUNTIME_ARN
+    # Nothing is contained, so there is nothing to say about containing again: the three keys are
+    # there and null, for those who can act and for those who cannot.
+    for persona in ("security", "platform", *_readers_without_authority(live)):
+        assert _repeat_signal(_view(tokens[persona])) == (None, None, None), persona
 
 
 def test_contain_is_refused_without_the_role_the_tenant_or_a_reason(live):
@@ -462,6 +534,13 @@ def test_contain_blocks_invocation_and_stops_the_running_session(live):
     assert result["audit_complete"] is True
     assert {s["id"]: s["status"] for s in result["steps"]}["policy"] == "done"
     live["contain_request"] = result["request_id"]
+    # How many background sweeps this contain meant to schedule: two, or three when the request
+    # left something undone. None without a sweep queue.
+    if EXPECT_SWEEPS:
+        assert result["sweeps_wanted"] in (2, 3), result
+        assert len(result["sweeps_scheduled_in_seconds"]) == result["sweeps_wanted"], result
+    else:
+        assert result["sweeps_wanted"] in (0, 2, 3), result
 
     # The effect, measured from the cell account: the statement is there, and invocation is denied
     # for a new session and for the one that was running.
@@ -484,12 +563,41 @@ def test_contain_blocks_invocation_and_stops_the_running_session(live):
     assert view["state"] == "contained" and view["contained_by_me"] is True
     assert MARKER in (view["contained_by_label"] or "")
     assert _view(tokens["platform"])["contained_by_me"] is False
-    # The incident record is for the roles that can act. Everyone else sees that it is contained.
-    for persona in ("developer", "readonly"):
+    # The stored result holds what the answer said, read back through the view as a number.
+    stored = next(e for e in view["events"] if e["request_id"] == result["request_id"] and e["phase"] == "result")
+    assert stored["sweeps_wanted"] == result["sweeps_wanted"], stored
+
+    def signal_after_a_clean_contain(shown: dict, who: str) -> None:
+        after, reason, detail = _repeat_signal(shown)
+        if EXPECT_SWEEPS:
+            # The sweeps are still to run: nothing says that containing again is worth it, and a
+            # contain would be answered at once for the rest of the pause.
+            assert reason is None and detail is None, (who, reason, detail)
+            assert after is not None and 0 < after <= REPEAT_PAUSE_SECONDS, (who, after)
+        else:
+            assert reason in (None, "no_background_sweeps"), (who, reason)
+            assert (detail is None) == (reason is None), (who, reason, detail)
+
+    signal_after_a_clean_contain(view, "security")
+    # The incident record is for the roles that can act. Everyone else who reads the agent sees
+    # that it is contained, and the same signal, with no person, cause or history.
+    for persona in _readers_without_authority(live):
         redacted = _view(tokens[persona])
         assert redacted["state"] == "contained" and redacted["contained_at"], persona
         assert redacted["contained_by"] is None and redacted["contained_by_label"] is None, persona
         assert redacted["reason"] is None and redacted["events"] == [], persona
+        signal_after_a_clean_contain(redacted, persona)
+    # Whoever does not hold the Runtime's tenant is told nothing, not even that it is contained.
+    for persona in {"developer", "readonly"} - set(_readers_without_authority(live)):
+        assert _call("GET", f"/agents/{AGENT_ID}/containment", tokens[persona])[0] == 404, persona
+
+    # The evidence document made while the agent is contained carries the same signal.
+    status, evidence = _call("GET", f"/agents/{AGENT_ID}/evidence", tokens["security"])
+    assert status == 200, evidence
+    section = evidence["containment"]
+    assert section["state"] == "contained", section
+    assert "repeat_reason" in section and "repeat_detail" in section, sorted(section)
+    assert section["repeat_reason"] == view["repeat_reason"], (section["repeat_reason"], view["repeat_reason"])
 
 
 def test_containing_a_contained_agent_changes_nothing(live):
@@ -506,7 +614,19 @@ def test_containing_a_contained_agent_changes_nothing(live):
         # The sweeps of the first contain are still to run: a repeated contain neither stops
         # sessions again nor schedules more, so it cannot be used to hold the function's capacity.
         assert result["sweeps_scheduled_in_seconds"] == [], result
+        assert result["sweeps_wanted"] == 0, "a contain answered at once means to schedule nothing"
         assert elapsed < 8, f"a repeated contain took {elapsed:.1f} s while sweeps were pending"
+        # The view and the containment function apply one rule: read right after the at-once
+        # answer, the view's wait is the answer's.
+        asked = time.monotonic()
+        view = _view(tokens["platform"])
+        waited = time.monotonic() - asked
+        assert result["retry_after_seconds"] is not None and 0 < result["retry_after_seconds"] <= REPEAT_PAUSE_SECONDS, result
+        assert view["repeat_after_seconds"] is not None, view
+        assert abs(view["repeat_after_seconds"] - result["retry_after_seconds"]) <= 5 + waited, (
+            view["repeat_after_seconds"],
+            result["retry_after_seconds"],
+        )
     # The person who contained first is still the one on record.
     assert _view(tokens["security"])["contained_by_me"] is True
 
@@ -545,6 +665,9 @@ def test_a_different_person_releases_and_invocation_works_again(live):
     assert again["outcome"] == "unchanged" and again["changed"] is False
     view = _view(tokens["security"])
     assert view["state"] == "not_contained" and view["contained_by_me"] is False
+    # Released: nothing is left to say about containing again, for anyone.
+    for persona in ("security", "platform", *_readers_without_authority(live)):
+        assert _repeat_signal(_view(tokens[persona])) == (None, None, None), persona
 
 
 def test_the_audit_trail_records_the_refusals_and_the_decisions(live):
@@ -698,6 +821,7 @@ def test_containment_finishes_in_the_background(live, platform_session):
     assert status == 200 and result["changed"] is True, result
     scheduled = result["sweeps_scheduled_in_seconds"]
     assert 120 in scheduled and 900 in scheduled, scheduled
+    assert result["sweeps_wanted"] in (2, 3) and result["sweeps_wanted"] == len(scheduled), result
     background = next(step for step in result["steps"] if step["id"] == "background")
     # Nothing has been stopped in the background yet when the request answers.
     assert background["status"] == "scheduled", background
@@ -730,6 +854,11 @@ def test_containment_finishes_in_the_background(live, platform_session):
     assert sweep["actor_role"] == "system", "a sweep is the portal's own act, not a person's"
     assert view["quiet_at"], "a clean sweep after the enforcement delay means the agent is quiet"
     assert view["sweeps"]["scheduled"] >= 2 and view["sweeps"]["done"] >= 1, view["sweeps"]
+    # The agent is known to be quiet and no sweep failed or went missing: containing again is not
+    # worth it, and the view says so to everyone who reads it.
+    assert view["repeat_reason"] is None and view["repeat_detail"] is None, _repeat_signal(view)
+    for persona in _readers_without_authority(live):
+        assert _repeat_signal(_view(tokens[persona]))[1] is None, persona
     for session_id in late:
         assert cell.session_is_active(session_id) is False, "a session that slipped in was left running"
     # A sweep is not a decision: the person who contained it is still the one on record.
@@ -801,11 +930,11 @@ def test_containment_finishes_in_the_background(live, platform_session):
     )
     dynamodb = platform_session.client("dynamodb", region_name=REGION)
 
-    def stored(prefix: str) -> list[dict]:
+    def stored(prefix: str, partition: str = "CONTAINMENT") -> list[dict]:
         items = dynamodb.query(
             TableName=table,
             KeyConditionExpression="pk = :pk AND begins_with(sk, :prefix)",
-            ExpressionAttributeValues={":pk": {"S": f"CONTAINMENT#{RUNTIME_ARN}"}, ":prefix": {"S": prefix}},
+            ExpressionAttributeValues={":pk": {"S": f"{partition}#{RUNTIME_ARN}"}, ":prefix": {"S": prefix}},
             ScanIndexForward=False,
             Limit=100,
             ConsistentRead=True,
@@ -818,7 +947,25 @@ def test_containment_finishes_in_the_background(live, platform_session):
     assert deciding[0]["request_id"] == result["request_id"], "something after the contain was written where a release reads"
     beside = stored("OTHER#")
     kinds = {(e.get("action"), e.get("outcome")) for e in beside}
-    assert ("sweep", "allowed") in kinds and ("contain", "unchanged") in kinds, kinds
+    assert ("contain", "unchanged") in kinds, kinds
+    # The sweeper has a role and a partition of its own. The sweeps of this contain are recorded
+    # there and nowhere else, so nothing the sweeper writes lies where the holder is read; the
+    # view reads them from there (the sweep found above, outcome allowed, came through the API).
+    swept = [e for e in stored("OTHER#", "SWEEP") if e.get("request_id") == result["request_id"]]
+    assert swept, "this contain's sweeps are not in the sweeper's partition"
+    assert all(e.get("action") == "sweep" for e in stored("OTHER#", "SWEEP")), "the sweeper's partition holds something that is not a sweep"
+    second = [e for e in swept if str(e.get("sweep")) == "2"]
+    assert len(second) == 1 and second[0]["outcome"] == "allowed", second
+    assert second[0]["event_id"] == sweep["event_id"], "the view's sweep is not the item in the sweeper's partition"
+    assert not [e for e in beside + deciding if e.get("action") == "sweep" and e.get("request_id") == result["request_id"]], (
+        "a sweep of this contain was written into the Runtime's containment partition"
+    )
+    # Each sweep that ran left its claim beside its event: one item, which makes it run once.
+    claims = stored(f"SWEEP#{result['request_id']}#", "SWEEP")
+    assert {e["sk"].rsplit("#", 1)[1] for e in claims} >= {"2"}, [e["sk"] for e in claims]
+    assert not stored(f"SWEEP#{result['request_id']}#", "CONTAINMENT"), (
+        "a sweep claim of this contain was written into the Runtime's containment partition"
+    )
     # Refused releases of earlier containments in this run are in the same history: count the
     # ones that came after this contain.
     contained_at = max(e["at"] for e in mine)
@@ -836,7 +983,9 @@ def test_containment_finishes_in_the_background(live, platform_session):
 
     status, released = _release(tokens["platform"])
     assert status == 200, released
-    assert _view(tokens["platform"])["quiet_at"] is None, "quiet since applies to a containment that holds"
+    after = _view(tokens["platform"])
+    assert after["quiet_at"] is None, "quiet since applies to a containment that holds"
+    assert _repeat_signal(after) == (None, None, None), "the signal applies to a containment that holds"
     cell.first(200)
 
 
@@ -1202,3 +1351,218 @@ def test_another_principal_cannot_assume_the_cells_containment_role():
             ExternalId=EXTERNAL_ID,
         )
     assert denied.value.response["Error"]["Code"] == "AccessDenied"
+
+
+# --- The deployed roles (opt-in, read-only) -------------------------------------------------------
+
+
+def _role_names() -> dict[str, str]:
+    return {
+        "containment": f"AgenticAI-PortalContainment-{ENVIRONMENT}",
+        "sweeper": f"AgenticAI-PortalContainment-Sweeper-{ENVIRONMENT}",
+        "containment_target": f"AgenticAI-PortalContainmentTarget-{ENVIRONMENT}",
+        "sweep_target": f"AgenticAI-PortalContainmentTarget-Sweep-{ENVIRONMENT}",
+    }
+
+
+def _as_list(value: object) -> list:
+    return value if isinstance(value, list) else [value]
+
+
+@pytest.fixture(scope="module")
+def deployed(platform_session):
+    """The portal's containment roles, sweeper function, sweep queue and audit table, as deployed."""
+    if not ROLE_PROBE:
+        pytest.skip("PORTAL_CONTAINMENT_ROLE_PROBE=1 is not set")
+    names = _role_names()
+    iam = platform_session.client("iam")
+    account = platform_session.client("sts").get_caller_identity()["Account"]
+    partition = RUNTIME_ARN.split(":")[1]
+    functions, by_handler = _functions_by_handler(platform_session)
+    sweeper_function = by_handler["sweep_handler.handler"]
+    stack = os.environ.get("PORTAL_STACK_NAME") or f"AgenticAI-AgentFactoryPortal-{ENVIRONMENT}"
+    table = next(
+        resource["PhysicalResourceId"]
+        for page in platform_session.client("cloudformation", region_name=REGION)
+        .get_paginator("list_stack_resources")
+        .paginate(StackName=stack)
+        for resource in page["StackResourceSummaries"]
+        if resource["ResourceType"] == "AWS::DynamoDB::Table"
+    )
+    mappings = functions.list_event_source_mappings(FunctionName=sweeper_function)["EventSourceMappings"]
+    return {
+        "iam": iam,
+        "functions": functions,
+        "sqs": platform_session.client("sqs", region_name=REGION),
+        "sweeper_function": sweeper_function,
+        "containment_function": by_handler["containment_handler.handler"],
+        "mappings": mappings,
+        "table_arn": f"arn:{partition}:dynamodb:{REGION}:{account}:table/{table}",
+        "roles": {
+            "containment": iam.get_role(RoleName=names["containment"])["Role"]["Arn"],
+            "sweeper": iam.get_role(RoleName=names["sweeper"])["Role"]["Arn"],
+        },
+        "targets": {
+            "containment": f"arn:{partition}:iam::{CELL_ACCOUNT}:role/{names['containment_target']}",
+            "sweep": f"arn:{partition}:iam::{CELL_ACCOUNT}:role/{names['sweep_target']}",
+        },
+    }
+
+
+def _allowed(deployed, role: str, action: str, resource: str, leading_key: str | None = None) -> bool:
+    """What the IAM policy simulator says the role's own policies allow. Nothing is called for real."""
+    arguments = {"PolicySourceArn": deployed["roles"][role], "ActionNames": [action], "ResourceArns": [resource]}
+    if leading_key is not None:
+        # The audit statements are conditioned on the partition key. Without the key in the
+        # request context a ForAllValues condition is true, which would prove nothing.
+        arguments["ContextEntries"] = [
+            {"ContextKeyName": "dynamodb:LeadingKeys", "ContextKeyValues": [leading_key], "ContextKeyType": "stringList"}
+        ]
+    results = deployed["iam"].simulate_principal_policy(**arguments)["EvaluationResults"]
+    assert len(results) == 1, results
+    return results[0]["EvalDecision"] == "allowed"
+
+
+def test_probe_the_sweeper_runs_under_a_role_of_its_own(deployed):
+    functions, roles = deployed["functions"], deployed["roles"]
+    assert roles["sweeper"] != roles["containment"]
+    assert functions.get_function_configuration(FunctionName=deployed["sweeper_function"])["Role"] == roles["sweeper"]
+    # Twin: the function that writes policies keeps the containment role.
+    assert functions.get_function_configuration(FunctionName=deployed["containment_function"])["Role"] == roles["containment"]
+
+
+def test_probe_the_sweepers_role_cannot_assume_the_cells_containment_role(deployed):
+    targets = deployed["targets"]
+    assert not _allowed(deployed, "sweeper", "sts:AssumeRole", targets["containment"]), (
+        "the sweeper's role may assume the role that writes a Runtime's policy"
+    )
+    # Twin: it may assume its own role in the cell, and the containment role may assume its own.
+    assert _allowed(deployed, "sweeper", "sts:AssumeRole", targets["sweep"])
+    assert _allowed(deployed, "containment", "sts:AssumeRole", targets["containment"])
+    assert not _allowed(deployed, "containment", "sts:AssumeRole", targets["sweep"])
+
+
+def test_probe_the_cells_roles_trust_one_principal_each(deployed, workload_session):
+    """The cell's side of the same rule: whatever a role in the Platform account is allowed to
+    ask for, each role in the cell admits one caller, with the cell's external id."""
+    iam = workload_session.client("iam")
+    names = _role_names()
+    for target, role in (("containment_target", "containment"), ("sweep_target", "sweeper")):
+        document = iam.get_role(RoleName=names[target])["Role"]["AssumeRolePolicyDocument"]
+        statements = [s for s in _as_list(document["Statement"]) if s["Effect"] == "Allow"]
+        assert len(statements) == 1, (target, document)
+        conditions = statements[0].get("Condition", {})
+        admitted = _as_list(conditions.get("ArnEquals", {}).get("aws:PrincipalArn", []))
+        assert admitted == [deployed["roles"][role]], (target, admitted)
+        assert conditions.get("StringEquals", {}).get("sts:ExternalId") == EXTERNAL_ID, target
+    # What each role holds in the cell, read from its policies: the sweep role reads a policy and
+    # stops sessions; it cannot write or delete a policy, or read the tag that names the tenant.
+    # Twin: the containment target, beside it, holds all three.
+    sweep, containment = _granted_actions(iam, names["sweep_target"]), _granted_actions(iam, names["containment_target"])
+    for action in ("PutResourcePolicy", "DeleteResourcePolicy", "ListTagsForResource"):
+        assert not _grants(sweep, f"bedrock-agentcore:{action}"), (action, sorted(sweep))
+        assert _grants(containment, f"bedrock-agentcore:{action}"), (action, sorted(containment))
+    for action in ("GetResourcePolicy", "StopRuntimeSession"):
+        assert _grants(sweep, f"bedrock-agentcore:{action}"), (action, sorted(sweep))
+    assert not _grants(sweep, "iam:PassRole") and not _grants(sweep, "sts:AssumeRole"), sorted(sweep)
+
+
+def _granted_actions(iam, role_name: str) -> set[str]:
+    """Every action pattern an Allow statement of the role's policies names, lower case."""
+    documents = []
+    for page in iam.get_paginator("list_attached_role_policies").paginate(RoleName=role_name):
+        for attached in page["AttachedPolicies"]:
+            version = iam.get_policy(PolicyArn=attached["PolicyArn"])["Policy"]["DefaultVersionId"]
+            documents.append(iam.get_policy_version(PolicyArn=attached["PolicyArn"], VersionId=version)["PolicyVersion"]["Document"])
+    for page in iam.get_paginator("list_role_policies").paginate(RoleName=role_name):
+        for name in page["PolicyNames"]:
+            documents.append(iam.get_role_policy(RoleName=role_name, PolicyName=name)["PolicyDocument"])
+    granted: set[str] = set()
+    for document in documents:
+        for statement in _as_list(document["Statement"]):
+            assert "NotAction" not in statement, f"{role_name} has a statement that allows by exclusion"
+            if statement["Effect"] == "Allow":
+                granted.update(action.lower() for action in _as_list(statement["Action"]))
+    assert granted, f"{role_name} has no policy this probe could read"
+    return granted
+
+
+def _grants(granted: set[str], action: str) -> bool:
+    return any(fnmatch.fnmatchcase(action.lower(), pattern) for pattern in granted)
+
+
+def test_probe_the_sweep_queue_admits_one_sender_and_one_receiver(deployed):
+    mappings, roles = deployed["mappings"], deployed["roles"]
+    assert len(mappings) == 1, f"the sweeper has {len(mappings)} event source mappings"
+    queue_arn = mappings[0]["EventSourceArn"]
+    sqs = deployed["sqs"]
+    url = sqs.get_queue_url(QueueName=queue_arn.rsplit(":", 1)[1], QueueOwnerAWSAccountId=queue_arn.split(":")[4])["QueueUrl"]
+    document = json.loads(sqs.get_queue_attributes(QueueUrl=url, AttributeNames=["Policy"])["Attributes"]["Policy"])
+    by_sid = {s.get("Sid"): s for s in _as_list(document["Statement"])}
+
+    def exempt(sid: str) -> set[str]:
+        statement = by_sid.get(sid)
+        assert statement is not None, f"the queue policy has no statement {sid}: {sorted(by_sid)}"
+        assert statement["Effect"] == "Deny" and statement["Principal"] in ("*", {"AWS": "*"}), statement
+        return set(_as_list(statement.get("Condition", {}).get("ArnNotEquals", {}).get("aws:PrincipalArn", [])))
+
+    def actions(sid: str) -> set[str]:
+        return set(_as_list(by_sid[sid]["Action"]))
+
+    # Only the containment function sends.
+    assert exempt("OnlyTheContainmentFunctionSends") == {roles["containment"]}
+    assert actions("OnlyTheContainmentFunctionSends") == {"sqs:SendMessage"}
+    # Only the sweeper takes a message. During an upgrade the containment role may be exempt as
+    # well, so that the poller never meets a refusal; it holds no permission to receive, which
+    # the simulator shows below. Nobody else is ever exempt.
+    takers = exempt("OnlyTheSweeperTakesMessages")
+    assert roles["sweeper"] in takers and takers <= {roles["sweeper"], roles["containment"]}, takers
+    assert actions("OnlyTheSweeperTakesMessages") == {"sqs:ReceiveMessage", "sqs:DeleteMessage", "sqs:ChangeMessageVisibility"}
+    # Nobody purges, with no exception.
+    assert exempt("NobodyPurges") == set() and "Condition" not in by_sid["NobodyPurges"], by_sid["NobodyPurges"]
+    assert actions("NobodyPurges") == {"sqs:PurgeQueue"}
+
+    # What each role's own policy allows on the queue, each refusal beside what the other may do.
+    assert _allowed(deployed, "sweeper", "sqs:ReceiveMessage", queue_arn)
+    assert _allowed(deployed, "sweeper", "sqs:DeleteMessage", queue_arn)
+    assert not _allowed(deployed, "sweeper", "sqs:SendMessage", queue_arn), "the sweeper could queue a sweep for itself"
+    assert not _allowed(deployed, "sweeper", "sqs:PurgeQueue", queue_arn)
+    assert _allowed(deployed, "containment", "sqs:SendMessage", queue_arn)
+    assert not _allowed(deployed, "containment", "sqs:ReceiveMessage", queue_arn)
+    assert not _allowed(deployed, "containment", "sqs:DeleteMessage", queue_arn)
+    assert not _allowed(deployed, "containment", "sqs:PurgeQueue", queue_arn)
+
+
+def test_probe_the_sweepers_event_source_mapping_is_enabled(deployed):
+    """An upgrade switches the sweeper's role and the queue's policy in one stack update. If the
+    poller is refused in between, the service can deactivate the mapping, and nothing in the
+    stack turns it on again: every contain would report its sweeps as scheduled and none would run."""
+    mappings = deployed["mappings"]
+    assert len(mappings) == 1, f"the sweeper has {len(mappings)} event source mappings"
+    mapping = mappings[0]
+    assert mapping["State"] == "Enabled", (
+        f"the sweeper's event source mapping is {mapping['State']} ({mapping.get('StateTransitionReason')}); "
+        f"enable it: aws lambda update-event-source-mapping --uuid {mapping['UUID']} --enabled"
+    )
+    assert mapping["EventSourceArn"].split(":")[2] == "sqs", mapping["EventSourceArn"]
+    assert mapping["BatchSize"] == 1, "the sweeper handles one sweep for each invocation"
+
+
+def test_probe_each_role_writes_only_its_own_partition_of_the_audit_table(deployed):
+    table = deployed["table_arn"]
+    holder, sweeps = f"CONTAINMENT#{RUNTIME_ARN}", f"SWEEP#{RUNTIME_ARN}"
+    # The sweeper cannot write where the holder of a containment is read.
+    assert not _allowed(deployed, "sweeper", "dynamodb:PutItem", table, holder), "the sweeper could write who holds a containment"
+    assert _allowed(deployed, "sweeper", "dynamodb:PutItem", table, sweeps)
+    # The containment function cannot write a sweep claim or a sweeper event.
+    assert not _allowed(deployed, "containment", "dynamodb:PutItem", table, sweeps)
+    assert _allowed(deployed, "containment", "dynamodb:PutItem", table, holder)
+    # Both read both: a view of the history needs the two.
+    for role in ("sweeper", "containment"):
+        for key in (holder, sweeps):
+            assert _allowed(deployed, role, "dynamodb:Query", table, key), (role, key)
+    # Neither changes or removes an item, or writes outside the two partitions.
+    for role in ("sweeper", "containment"):
+        for action in ("dynamodb:UpdateItem", "dynamodb:DeleteItem"):
+            assert not _allowed(deployed, role, action, table, sweeps), (role, action)
+        assert not _allowed(deployed, role, "dynamodb:PutItem", table, f"RECORD#{MARKER}"), role
