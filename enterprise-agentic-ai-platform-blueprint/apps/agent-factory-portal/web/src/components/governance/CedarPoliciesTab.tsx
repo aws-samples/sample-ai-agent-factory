@@ -3,8 +3,10 @@
 import { useState } from 'react';
 import { mcpServersApi } from '../../api/client';
 import type { CedarPolicyRow, McpServer } from '../../api/client';
-import { enforcementView, postureWarning, toEnforcementMode } from './cedarPosture';
+import { enforcementView, policyModeChip, postureWarning, toEnforcementMode } from './cedarPosture';
 import { DataNotes } from './agent-tabs/ObsEmptyCard';
+import PromotionCheckCard from './PromotionCheckCard';
+import { offersPromotionCheck } from './promotionView';
 import { maskAccountIds } from '../shared/arnDisplay';
 import { Badge, CARD, ErrorCard, Loading, TABLE_HEAD, TD, TH } from '../shared/ui';
 import { useAsync } from '../shared/useAsync';
@@ -18,6 +20,7 @@ function effectBadge(effect: string): { cls: string; label: string } {
 function PolicyRow({ policy }: { policy: CedarPolicyRow }) {
   const [open, setOpen] = useState(false);
   const effect = effectBadge(policy.effect);
+  const ownMode = policyModeChip(policy.policy_mode);
   const detailId = `cedar-${policy.policy_id}`;
   return (
     <>
@@ -25,7 +28,17 @@ function PolicyRow({ policy }: { policy: CedarPolicyRow }) {
         <td className={`${TD} font-mono text-xs text-slate-700 break-all`}>{policy.policy_id}</td>
         <td className={`${TD} text-slate-600`}>{policy.user_label || policy.user_oid || 'Any authorised caller'}</td>
         <td className={`${TD} text-slate-600`}>{policy.tool || 'All tools'}</td>
-        <td className={TD}><Badge cls={effect.cls} label={effect.label} /></td>
+        <td className={TD}>
+          <span className="inline-flex flex-wrap items-center gap-1">
+            <Badge cls={effect.cls} label={effect.label} />
+            {ownMode && (
+              <>
+                <Badge cls={ownMode.cls} label={ownMode.label} title={ownMode.hint} />
+                <span className="sr-only"> {ownMode.hint}</span>
+              </>
+            )}
+          </span>
+        </td>
         <td className={`${TD} text-slate-600`}>{(policy.conditions ?? []).length || 'None'}</td>
         <td className={`${TD} text-right`}>
           <button
@@ -88,6 +101,9 @@ export default function CedarPoliciesTab({ mcp }: { mcp: McpServer }) {
           </p>
         </div>
       )}
+
+      {/* Only while the engine logs without enforcing; the mode is the one the banner shows. */}
+      {!modePending && offersPromotionCheck(mode) && <PromotionCheckCard gatewayId={mcp.id} />}
 
       <DataNotes notes={policies.data?.warnings ?? []} />
 

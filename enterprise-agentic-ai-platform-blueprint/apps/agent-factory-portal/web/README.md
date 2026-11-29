@@ -4,9 +4,11 @@ The Agent Factory Portal is the product surface of the Enterprise Agentic AI Pla
 This directory holds its web front end: a single-page application built with React, Vite and
 Tailwind CSS.
 
-**Read-only by default.** It covers the assurance and operations plane and the governance
-catalog. No screen offers an action that changes an agent, a tool gateway, a policy or a
-Workstream cell: those change through code, descriptors and pipelines.
+**Read-only by default.** It covers the developer experience (the agents matched to the
+caller, the golden-path catalog and an onboarding intake that is built in the browser), the
+assurance and operations plane, and the governance catalog. No screen offers an action that
+changes an agent, a tool gateway, a policy or a Workstream cell: those change through code,
+descriptors and pipelines.
 
 **Governed actions** are optional and off unless `features.governedActions` is `true` in
 `/config.json`. There are two groups:
@@ -40,9 +42,12 @@ anything outside `src/actions/` imports that folder other than through the dynam
 
 | Plane | Screen | Route |
 |-------|--------|-------|
-| Assurance and operations | Fleet (home): inventory and risk counts, what needs attention, cell health, the agents telemetry observes | `/` |
-| | Agents: one inventory with state, risk, flags, filters, a "My tenants" switch and export; detail (Overview, Tool subscriptions, Deployment, Traces, Cost, Release evidence, and Containment with the feature flag), with "Download evidence" for an auditor | `/agents`, `/agents/:id` |
-| | Tool gateways: list (with account, tools, policy mode and whether a reader read it) and detail (Overview, Tools, Policies, Connected agents) | `/tool-gateways`, `/tool-gateways/:id` |
+| Developer experience | My agents: the agents the caller's groups own or tenants hold, each with the latest run of its Workload pipeline | `/my-agents` |
+| | Golden paths: the published agent templates with their versions, support status, end of support and adoption | `/golden-paths` |
+| | Onboard an agent: an intake that produces a descriptor file, the scaffolding command and pull request text, in the browser only | `/onboarding` |
+| Assurance and operations | Fleet (home): inventory and risk counts, what needs attention, cell health, which security services could be read in each account, the accounts several tenants share, the agents telemetry observes | `/` |
+| | Agents: one inventory with state, risk, flags, filters, a "My tenants" switch and export; detail (Overview, Tool subscriptions with the effective access per tool, Deployment, Traces, Cost, Release evidence, Security posture, Data access, and Containment with the feature flag), with "Download evidence" for an auditor | `/agents`, `/agents/:id` |
+| | Tool gateways: list (with account, tools, policy mode and whether a reader read it) and detail (Overview, Tools, Policies with the promotion check while the engine only logs, Connected agents) | `/tool-gateways`, `/tool-gateways/:id` |
 | | Access graph | `/access-graph` |
 | | Observability | `/observability` |
 | | Release evidence | `/release-evidence`, `/release-evidence/:agentId` |
@@ -52,6 +57,126 @@ anything outside `src/actions/` imports that folder other than through the dynam
 | Resources | Documentation | `/docs` |
 
 `/auth/callback` is the sign-in redirect target.
+
+## Developer experience
+
+Three screens, offered to every role with the feature flag on or off. They read; none of
+them writes anywhere.
+
+- **Golden paths** (`GET /catalog/golden-paths`) lists the agent templates the platform
+  publishes: each version with its status (supported, deprecated, unsupported), its end of
+  support or the words "No end of support published", and the number of agents that declare
+  it. Two adoption figures state their denominators in words (of all agents, and of the
+  agents that declare a golden path), and a null figure is never drawn as 0%. Everything is
+  counted from what registrations declare and is not verified against the deployed image; the
+  page says so under the figures. An agent's page shows the support class of its declared
+  version, and the agents list adds a chip only for a deprecated or unsupported one.
+- **My agents** (`GET /me/agents`) lists the agents matched to the caller by owner group or
+  by tenant, with the latest execution of each one's Workload pipeline, or the reason there
+  is none: no cell configured, no pipeline configured, no executions yet, or not readable
+  with the error code. The page names what the caller was matched by, also when nothing
+  matched, and says that the list is a filter and not an access rule.
+- **Onboard an agent** is a form whose result is built in the browser by
+  `src/onboarding/intake.ts`. It makes one read (the golden-path catalog) and no other
+  request. It produces:
+  - a descriptor (`agenticai.agent-onboarding/1.0`, the schema is
+    `../api/schemas/agent-onboarding-1.0.json`) to download, with its path in the repository;
+  - `agenticai init <tenantId> <agentId> --workstream <workstreamId> --kind <kind>`, and the
+    two arguments (`--golden-path-name`, `--golden-path-version`) the Workload pipeline passes
+    to `pipelines/publish_agent_record.py`;
+  - markdown for a pull request, listing the request and the steps that follow;
+  - only when `/config.json` names an `onboardingRepository`: a link to the repository host's
+    own new-file page with the path and the descriptor filled in, opened in a new tab. The
+    person commits to a branch and opens the pull request there, signed in as themselves.
+    **The portal holds no repository credential and calls no repository.** A link longer than
+    6,000 characters is not offered and the page says to download instead. The pre-filled
+    address is a convenience that depends on the host; the download is the contract.
+  - with governed actions on: "Start the registration", which opens the registration form
+    with the same answers. The registration is still saved, submitted and approved there.
+
+  The identifiers follow the patterns of `agenticai init`, a version whose support has ended
+  cannot be chosen, and the page says above the form and with the result that nothing is
+  created in any account.
+- The registration form offers the golden path and its version as selects fed by the same
+  catalog, with "Other (not in the catalog)" keeping free text, so a record that names
+  something else stays editable.
+
+Against an API that does not serve one of these reads (it answers 404) nothing breaks: the
+Golden paths and My agents pages say that they are not available here, and the intake and
+the registration form take the golden path as free text.
+
+## Policy views
+
+Both read what a cell's reader role already reads. Neither changes a policy or a mode.
+
+- **Effective access per tool**, on an agent's Tool subscriptions tab
+  (`GET /agents/{id}/tool-access`): for each linked tool gateway and each of its tools, what
+  the gateway's policy engine decides for this agent today, and, while the engine only logs,
+  what it would decide if it enforced. It is one layer and not a full IAM evaluation: the
+  section always lists what was not evaluated (the role's identity policy, the gateway's
+  resource policy, service control policies, each tool alias's resource policy, the policy
+  inside a tool's own function). A verdict that could not be worked out reads "Not known",
+  never "Denied" and never "None" (`src/components/governance/toolAccessView.ts`).
+- **Promotion check**, on a tool gateway's Policies tab, only while its policy engine logs
+  without enforcing (`GET /mcp-servers/{id}/promotion-check?days=`): the engine's decision
+  counts for a window of 1, 7 or 14 days, per tool, with the tools that saw no decision. The
+  counts come from the engine's CloudWatch metrics and name no caller, so no result is worded
+  as safe: a window without denials covers only the calls that were made, and a window with
+  denials needs a person to decide (`src/components/governance/promotionView.ts`). A policy
+  whose own mode is log-only is marked "Logs only" in the policy list.
+
+Against an API that does not serve them, the section and the card are simply absent.
+
+## Security posture, data access and shared accounts
+
+Four reads, offered to every role with the feature flag on or off. None of them changes
+anything, and none of their screens holds a control other than Retry and a copy button.
+
+- **Security posture**, a tab of every agent (`GET /agents/{id}/posture`): what the security
+  services of the agent's account hold about that agent. One card per service (Amazon
+  GuardDuty, AWS Security Hub CSPM, Amazon Inspector, IAM Access Analyzer, AWS Config) with
+  its state: enabled, not enabled, not granted by the cell, not readable or not applicable.
+  The state of a service is kept apart from what it found. A service that is off, not
+  granted or not readable shows no count, is never worded as "no findings", and raises no
+  risk reason; its card says who decides (the owner of the account, or of the cell) and
+  offers nothing to press, because the portal enables no service. Above the cards the tab
+  shows what is known of the Runtime: the role it runs as, what it is deployed from, its
+  network mode, and whether its resource policy allows every principal. The findings
+  themselves, the role and the image are shown only when the API says the caller's role is
+  sent them (`details_shown`); the tab says once who is. The wording is in
+  `src/components/governance/agent-tabs/postureView.ts`; the names and the states of the
+  services, which the fleet page shares, are in `postureSources.ts` beside it.
+- On the agent's **Overview**, a risk reason that comes from these reads links to the tab,
+  and one line under the reasons names the services the risk level could not draw on
+  (`Agent.posture_sources`), so that a level is not read as covering what was never read.
+- **Data access**, the next tab (`GET /agents/{id}/data-access`): what the registration
+  declares about data (classification, Memory) beside what the identity policies of the
+  role the Runtime runs as allow it to reach (stores by kind, Memory settings, the guardrail
+  and whether it holds a sensitive-information policy), with the differences as findings.
+  What is observed is an upper bound read from Allow statements, so the tab lists what was
+  not evaluated on every answer, with or without findings. Whether a sensitive-information
+  policy is enough is never judged, an empty list of findings is worded as "nothing was
+  compared" when nothing could be read, and the findings are not part of the risk level.
+  The names of the role and the stores follow `details_shown` too. The wording is in
+  `src/components/governance/agent-tabs/dataAccessView.ts`.
+- **Posture sources**, a section of the fleet page (`GET /fleet/posture`): for each account
+  the portal reads, the state of the five services, GuardDuty AI Protection, and the
+  account's GuardDuty findings split into those that name an agent's role and the others,
+  which are counted against no agent.
+- **Shared accounts**, the next section (`GET /fleet/shared-accounts`): each account several
+  tenants share, its tenants, and whether the tenant-tag guard was found on it: verified
+  (with the policy and where it is attached), not found (with what to deploy) or not checked
+  (with the reason). In such an account the `tenant-id` tag on a Runtime decides the
+  tenant, so the Containment tab of an agent there carries one line that says so, with the
+  state of the guard. The state is reported only and changes nothing about who may act.
+  Only the word `verified` is ever shown as verified
+  (`src/components/sharedAccountsView.ts`).
+
+Against an API that does not serve one of these reads (it answers 404) the two tabs say
+that the view is not available here, the two fleet sections are absent, and the Overview and
+the Containment tab say nothing of them. Any other failure is shown as a failure with Retry; a failed read of the
+shared accounts says that the state of the guard is not known. Account ids are masked
+everywhere, including one inside a bucket's name or a registry address.
 
 ## What a caller is shown
 
@@ -91,24 +216,95 @@ infrastructure next to the bundle, and the application loads it before it render
   },
   "entra": { "tenantId": "<tenantId>", "clientId": "<spaClientId>", "apiScope": "api://<apiAppId>/access_as_user" },
   "environment": "nonprod",
-  "features": { "readOnly": true, "governedActions": false }
+  "features": { "readOnly": true, "governedActions": false },
+  "onboardingRepository": {
+    "provider": "github",
+    "webUrl": "https://<host>/<owner>/<repository>",
+    "branch": "main",
+    "pathTemplate": "onboarding/{tenantId}/{agentId}.json"
+  }
 }
 ```
 
-- `apiBaseUrl`: an `https` URL or a same-origin path. It includes `/api/v1`.
+- `apiBaseUrl`: the same-origin path `/api/v1` (what the portal stack writes), or an `https`
+  URL for an API on another origin. See "Reaching the API" below.
 - `authProvider`: `cognito` or `entra`. Only the matching block is required.
 - `environment`: `nonprod` or `prod`; shown in the sidebar.
 - `features.governedActions`: `true` enables the registration and approval screens, the review
   and retirement of a registration (also from the agent page), and the Containment tab.
   Anything else leaves them off, and then their code is never downloaded and only `GET`
   requests are made.
+- `onboardingRepository`: optional. The repository that receives onboarding descriptors;
+  leave the block out when there is none. `webUrl` is the `https` address of the repository
+  page (an owner and a repository, nothing after them), `branch` defaults to `main`, and
+  `pathTemplate` defaults to `onboarding/{tenantId}/{agentId}.json` and must contain
+  `{agentId}`. The values only build a link that a person opens; the portal holds no
+  credential for the repository.
 - A missing file, invalid JSON, or a value that is empty or still a `<placeholder>` shows a
   configuration error page that names each problem. The application never starts half
-  configured.
+  configured. The one exception is `onboardingRepository`: a block that is present and wrong
+  only loses the link, and the onboarding page says why.
 
 If `/config.json` is absent, the application falls back to `/config.local.json`, which is meant
 for local development. Both files and the example are removed from `dist/` at build time, so a
 build never ships a local configuration.
+
+## Reaching the API
+
+The portal serves its API on the site's own origin: the distribution that serves the bundle
+forwards `/api/*` to the API, and `apiBaseUrl` is `/api/v1`. The firewall in front of the site
+is then in front of every API request too.
+
+- **Caller header.** Each request to a same-origin API carries `X-Portal-Caller` next to the
+  bearer token. Its value is the subject claim of that token (`sub` for Amazon Cognito, `oid`
+  for Microsoft Entra ID), read from the token's payload in `src/auth/callerSubject.ts`. The
+  firewall limits requests per caller by this header, and the API's gateway refuses a request
+  whose header does not match the verified token, so it is a label and not a credential. The
+  retry after a 401 sends the subject of the refreshed token.
+- **An API on another origin still works.** A deployment made before the API moved behind the
+  distribution has an absolute `apiBaseUrl`. The header is not sent there, because that API
+  does not use it and its CORS configuration does not allow it. Nothing else differs.
+- **Refusals that are not the API's.** The API's own errors carry a sentence in `detail`, which
+  is shown as it is. The layers in front of it answer without one, so the front end says what
+  happened (`src/api/gatewayErrors.ts`):
+
+  | Answer | Shown |
+  |---|---|
+  | 401, any body | a fresh token and one retry, then one reload, then a sign-in configuration message |
+  | 403 `{"message":"Forbidden"}` from the API's gateway | "The portal's gateway refused the request before it reached the API. Reload the page and try again. If it is refused again, ask an administrator to check the portal deployment." |
+  | 403 with a page instead of JSON, from the firewall | "The request was blocked by the portal's firewall." |
+  | 429 with a `detail`, from the firewall's rate limit | that sentence ("Too many requests. Wait a minute and try again.") |
+  | 429 without one, from the gateway's request budget | "Too many requests. Wait a moment and try again." |
+
+  A 403 or 429 is not retried, except that the profile read at start repeats a 429 twice as
+  described under "Sign-in".
+
+### What the host must allow
+
+With a same-origin API the browser needs no CORS configuration and sends no preflight. The
+Content Security Policy needs these `connect-src` entries:
+
+| Destination | Why | `connect-src` |
+|---|---|---|
+| The site itself | `/config.json` and every request under `/api/v1` | `'self'` |
+| Amazon Cognito: the user pool's issuer endpoint and the hosted UI domain | the discovery document and the token endpoint, called from the browser | `https://cognito-idp.<region>.amazonaws.com` and `https://<prefix>.auth.<region>.amazoncognito.com` |
+| Microsoft Entra ID | MSAL's metadata and token requests | `https://login.microsoftonline.com` |
+| An API on another origin, only for a deployment that still has one | every API request | the API's origin |
+
+Only the block of the configured provider applies. The blueprint's policy is
+`connect-src 'self' https:`, which covers all of these; a stricter list is possible from the
+table. Sign-in and sign-out are page navigations to the identity provider and are not
+governed by `connect-src`.
+
+The path to the API must leave four things alone, because the front end depends on them:
+
+- `/api/*` goes to the API with its path, query string and the `Authorization`,
+  `X-Portal-Caller`, `Accept` and `Content-Type` headers. The rule that answers unknown paths
+  with `index.html` does not apply to it.
+- An error answer keeps its status and body. A page substituted for an API error would be
+  shown as a firewall block (403) or as a bare status.
+- Nothing under `/api/` is cached, error answers included.
+- `Content-Disposition` and `X-Portal-Read-Scope` come back on the two downloads.
 
 ## Sign-in
 
@@ -150,8 +346,16 @@ development server forward `/api`:
 AFP_DEV_API_TARGET=http://localhost:8000 npm run dev
 ```
 
+The development server is then the API's origin as far as the browser can tell, so
+`X-Portal-Caller` is sent; a local back end ignores it.
+
 Alternatively set `apiBaseUrl` to the API's full URL (`http` is accepted for `localhost` only)
-and allow the development origin in the API's CORS settings.
+and allow the development origin in the API's CORS settings. No caller header is sent that
+way, so this works only against an API that does not require it: a local back end, or a
+deployed API that is still reached directly. A deployed API behind the distribution has no
+CORS configuration and requires the header, so a local build can reach it only through the
+forwarding above, with `AFP_DEV_API_TARGET` set to the portal's URL. That path has not been
+tried against a deployment.
 
 Add `http://localhost:5173/auth/callback` and `http://localhost:5173/` to the identity
 provider's redirect and sign-out URLs for local sign-in. `public/config.local.json` and
@@ -233,14 +437,20 @@ Every request the front end makes, with its response type, is listed in
 src/
   main.tsx                 loads /config.json, selects the sign-in provider, renders
   config/                  runtime configuration loader and the error page
-  auth/                    provider-neutral context and token broker
+  auth/                    provider-neutral context, token broker and the caller header
     cognito/               Amazon Cognito provider (the only importer of oidc-client-ts)
     entra/                 Microsoft Entra ID provider (the only importer of MSAL)
-  api/                     typed read-only client and 401 handling
+  api/                     typed read-only client, 401 handling, wording of refusals in front
+                           of the API
   contexts/                the caller's profile and the rule for reading it again
   actions/                 governed actions: registration, approval, review, retirement and
                            containment (loaded only when enabled)
-  components/              screens, grouped as in the navigation
+  onboarding/              the onboarding intake: the form, and the pure module that builds
+                           the descriptor, the command, the pull request text and the link
+  components/              screens, grouped as in the navigation; the two fleet sections
+                           (posture sources, shared accounts) with their wording rules
+    developer/             Golden paths and My agents, with their wording rules
+    governance/agent-tabs/ the tabs of an agent, among them Security posture and Data access
 ```
 
 ## Licence and origin

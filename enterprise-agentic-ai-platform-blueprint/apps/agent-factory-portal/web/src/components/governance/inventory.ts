@@ -1,6 +1,7 @@
 // Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 // SPDX-License-Identifier: MIT-0
 import type { Agent, AgentFlags, RiskLevel } from '../../api/client';
+import { goldenPathAttentionChip } from '../developer/goldenPathView';
 import { arnAccount, maskAccountId, maskAccountIds } from '../shared/arnDisplay';
 import { downloadFilename } from '../shared/download';
 import { isScoped } from '../shared/readScope';
@@ -127,7 +128,7 @@ export function noReaderSentence(what: string): string {
 }
 
 type ChipAgent = Pick<Agent, 'flags' | 'reader_status' | 'agent_arn' | 'inventory_state' | 'registration' | 'governance'> &
-  Partial<Pick<Agent, 'obligations_closed'>>;
+  Partial<Pick<Agent, 'obligations_closed' | 'golden_path_support'>>;
 
 /**
  * True for a retired registration with nothing deployed. The API then applies no risk rule, and
@@ -167,6 +168,9 @@ export function agentChips(agent: ChipAgent): Tag[] {
       chips.push({ label: FLAG_VIEW[name].label, cls: `${FLAG_VIEW[name].cls} whitespace-nowrap`, hint: FLAG_VIEW[name].hint });
     }
   }
+  // A declared golden-path version that is deprecated or past its end of support.
+  const goldenPath = goldenPathAttentionChip(agent.golden_path_support);
+  if (goldenPath) chips.push(goldenPath);
   const reader = readerState(agent);
   if (reader === 'none') return [...chips, NO_READER_CHIP];
   if (reader === 'unreachable') return [...chips, READER_UNREACHABLE_CHIP];

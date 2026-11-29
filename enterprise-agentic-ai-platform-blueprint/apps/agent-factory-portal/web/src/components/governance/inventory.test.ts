@@ -144,6 +144,20 @@ describe('agentChips', () => {
     expect(READER_UNREACHABLE_CHIP.cls).not.toContain('whitespace-nowrap');
   });
 
+  it('adds a chip for a declared golden-path version that is deprecated or past its end of support, and for nothing else', () => {
+    const flags = { unmanaged: false, contained: false, ownerless: false, review_overdue: false, inactive: false };
+    expect(labels({ ...registered, flags, golden_path_support: 'unsupported' })).toEqual(['Unsupported golden path']);
+    expect(labels({ ...registered, flags, golden_path_support: 'deprecated' })).toEqual(['Deprecated golden path']);
+    // A supported version, a path outside the catalog, none declared, and an API that sends no class: no chip.
+    for (const support of ['supported', 'not_in_catalog', 'not_declared', 'mystery', null, undefined]) {
+      expect(labels({ ...registered, flags, golden_path_support: support })).toEqual([]);
+    }
+    // It comes after the flags that are set and before what cannot be read.
+    expect(
+      labels({ ...registered, reader_status: 'unreachable', flags: { ...flags, review_overdue: true }, golden_path_support: 'unsupported' }),
+    ).toEqual(['Review overdue', 'Unsupported golden path', READER_UNREACHABLE_CHIP.label]);
+  });
+
   it('shows one chip, not four, for an agent in an account with no reader role', () => {
     const flags = { unmanaged: true, contained: null, ownerless: null, review_overdue: null, inactive: null };
     expect(agentChips({ ...discovered, agent_arn: ELSEWHERE_ARN, reader_status: 'none', flags })).toEqual([NO_READER_CHIP]);

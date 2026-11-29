@@ -4,9 +4,12 @@ import { describe, expect, it } from 'vitest';
 import tabSrc from './CedarPoliciesTab.tsx?raw';
 import {
   ENFORCE_POSTURE_WARNING,
+  LOG_ONLY_POLICY_CHIP,
   UNKNOWN_ENFORCEMENT_VIEW,
+  UNKNOWN_POLICY_MODE_CHIP,
   enforcementLabel,
   enforcementView,
+  policyModeChip,
   postureWarning,
   toEnforcementMode,
 } from './cedarPosture';
@@ -59,10 +62,39 @@ describe('postureWarning', () => {
   });
 });
 
+describe('policyModeChip', () => {
+  it('marks a policy that only logs, whatever the case of the word', () => {
+    expect(policyModeChip('LOG_ONLY')).toBe(LOG_ONLY_POLICY_CHIP);
+    expect(policyModeChip(' log_only ')).toBe(LOG_ONLY_POLICY_CHIP);
+    expect(LOG_ONLY_POLICY_CHIP.label).toBe('Logs only');
+    expect(LOG_ONLY_POLICY_CHIP.hint).toContain('not enforced, whatever the mode of the gateway');
+  });
+
+  it('adds nothing for an active policy, or when the API sends no mode', () => {
+    for (const raw of ['ACTIVE', 'active', '', null, undefined]) {
+      expect(policyModeChip(raw)).toBeNull();
+    }
+  });
+
+  it('says that a mode it does not know is not known, and never takes it for active', () => {
+    expect(policyModeChip('SHADOW')).toBe(UNKNOWN_POLICY_MODE_CHIP);
+    expect(UNKNOWN_POLICY_MODE_CHIP.label).toBe('Policy mode not known');
+  });
+});
+
 describe('the Policies tab', () => {
   it('is a view: no form control and no handler that changes a policy', () => {
     expect(tabSrc).not.toMatch(/<(input|select|textarea|form)\b/);
     expect(tabSrc).not.toMatch(/setEnforcement|\.add\(|\.remove\(/);
     expect(tabSrc).toContain('cannot be changed from this portal');
+  });
+
+  it('shows a policy’s own mode next to its effect', () => {
+    expect(tabSrc).toContain('const ownMode = policyModeChip(policy.policy_mode);');
+    expect(tabSrc).toContain('<Badge cls={ownMode.cls} label={ownMode.label} title={ownMode.hint} />');
+  });
+
+  it('offers the promotion check only once the mode is known to be log-only', () => {
+    expect(tabSrc).toContain('{!modePending && offersPromotionCheck(mode) && <PromotionCheckCard gatewayId={mcp.id} />}');
   });
 });

@@ -66,3 +66,32 @@ export function postureWarning(raw: string | null | undefined): string | null {
 export function enforcementLabel(raw: string | null | undefined): string {
   return enforcementView(raw).heading;
 }
+
+export interface PolicyModeChip {
+  label: string;
+  cls: string;
+  hint: string;
+}
+
+export const LOG_ONLY_POLICY_CHIP: PolicyModeChip = {
+  label: 'Logs only',
+  cls: 'bg-amber-50 text-amber-900',
+  hint: 'This policy is evaluated and its decision is logged, but it is not enforced, whatever the mode of the gateway.',
+};
+
+export const UNKNOWN_POLICY_MODE_CHIP: PolicyModeChip = {
+  label: 'Policy mode not known',
+  cls: 'bg-slate-100 text-slate-700',
+  hint: 'The API gave a mode for this policy that this portal does not know, so it cannot say whether the policy is enforced.',
+};
+
+/**
+ * The chip for a policy's own mode. `ACTIVE` is the usual case and adds nothing, as does an
+ * API that sends no mode. A word this build does not know is said to be not known, never
+ * taken for active.
+ */
+export function policyModeChip(raw: string | null | undefined): PolicyModeChip | null {
+  const mode = (raw ?? '').trim().toUpperCase();
+  if (!mode || mode === 'ACTIVE') return null;
+  return mode === 'LOG_ONLY' ? LOG_ONLY_POLICY_CHIP : UNKNOWN_POLICY_MODE_CHIP;
+}

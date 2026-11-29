@@ -39,6 +39,7 @@ import {
 } from './inventory';
 import OmniLink, { OMNI_NOTE } from '../shared/OmniLink';
 import { resolveTenantName } from './tenantUi';
+import { goldenPathLine } from '../developer/goldenPathView';
 import AgentToolSubscriptionsTab from './AgentToolSubscriptionsTab';
 import EvidenceDownload from './EvidenceDownload';
 import { NoReaderCard } from './agent-tabs/ObsEmptyCard';
@@ -46,6 +47,9 @@ import TracesTab from './agent-tabs/TracesTab';
 import CostTab from './agent-tabs/CostTab';
 import EvaluationsTab from './agent-tabs/EvaluationsTab';
 import DeploymentTab from './agent-tabs/DeploymentTab';
+import PostureTab from './agent-tabs/PostureTab';
+import DataAccessTab from './agent-tabs/DataAccessTab';
+import { isPostureReason, postureGapLine } from './agent-tabs/postureView';
 import { Badge, CARD, CodeValue, ErrorCard, Field, Loading, MaskedText, NOT_SET, Page, TabBar, formatDate } from '../shared/ui';
 import { useAsync } from '../shared/useAsync';
 
@@ -238,6 +242,12 @@ export default function AgentDetail() {
         </div>
       ) : activeTab.id === 'cost' ? (
         noReader ? <NoReaderCard body={noReaderSentence('its usage and cost')} /> : <CostTab agentId={agent.id} />
+      ) : activeTab.id === 'posture' ? (
+        // The security services of the agent's account are read with the reader role.
+        noReader ? <NoReaderCard body={noReaderSentence('its security posture')} /> : <PostureTab agentId={agent.id} />
+      ) : activeTab.id === 'data-access' ? (
+        // What the Runtime's role can reach is read from that role's policies, with the reader role.
+        noReader ? <NoReaderCard body={noReaderSentence('what its role can reach')} /> : <DataAccessTab agentId={agent.id} />
       ) : activeTab.id === 'containment' && governedActions ? (
         <Suspense fallback={<Loading label="Loading…" />}>
           <ContainmentTab
@@ -273,6 +283,9 @@ function OverviewTab({ agent, tenantName, registrationPanel }: { agent: Agent; t
   const closed = obligationsClosed(agent);
   const stillDeployed = retiredRuntimeReason(agent);
   const reasons = agent.risk?.reasons ?? [];
+  // The security services that could not be drawn on for this level. Null against an API that sends none.
+  const postureGap = postureGapLine(agent.posture_sources);
+  const goldenPath = goldenPathLine(agent);
 
   return (
     <div className="space-y-5">
@@ -312,9 +325,19 @@ function OverviewTab({ agent, tenantName, registrationPanel }: { agent: Agent; t
                 <span className="text-xs font-semibold text-slate-700 w-16 shrink-0">{severityLabel(reason.severity)}</span>
                 <span className="text-slate-800 min-w-0 flex-1 break-words">{reasonText(reason)}</span>
                 {reason.code && <code className="text-[11px] font-mono text-slate-600 break-all">{reason.code}</code>}
+                {/* A reason that comes from a security service has its detail on the Security posture tab. */}
+                {isPostureReason(reason.code) && (
+                  <Link to="?tab=posture" className="text-xs text-blue-700 hover:underline">See Security posture</Link>
+                )}
               </li>
             ))}
           </ul>
+        )}
+        {/* A service that is off or was not read contributed nothing to the level, and the page says so. */}
+        {!closed && agent.risk && postureGap && (
+          <p className="text-xs text-slate-600 mt-3">
+            {postureGap} <Link to="?tab=posture" className="text-blue-700 hover:underline">See Security posture</Link>
+          </p>
         )}
       </section>
 
@@ -378,6 +401,19 @@ function OverviewTab({ agent, tenantName, registrationPanel }: { agent: Agent; t
           <Field label="Data classification">{agent.data_classification ?? <span className="text-slate-600">{NOT_SET}</span>}</Field>
           <Field label="Platform">{platformLabel(agent.platform)}</Field>
           <Field label="Framework">{agent.framework ?? <span className="text-slate-600">{NOT_SET}</span>}</Field>
+          {goldenPath && (
+            <Field label="Golden path">
+              {goldenPath.declared && <span className="font-mono text-xs break-all mr-2">{goldenPath.declared}</span>}
+              {/* The support class and the way to the catalog come only from an API that has one. */}
+              {goldenPath.chip && (
+                <>
+                  <Badge cls={goldenPath.chip.cls} label={goldenPath.chip.label} title={goldenPath.chip.hint} />
+                  <span className="sr-only"> {goldenPath.chip.hint}</span>
+                  <Link to="/golden-paths" className="block mt-0.5 text-blue-700 hover:underline">Golden-path catalog</Link>
+                </>
+              )}
+            </Field>
+          )}
           <Field label="Workload identity">{identityStatusLabel(agent.identity_status)}</Field>
         </dl>
       </div>

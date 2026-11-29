@@ -17,6 +17,8 @@ import AgentsList from './components/governance/AgentsList';
 import ToolGateways from './components/governance/ToolGateways';
 import McpServerDetail from './components/governance/McpServerDetail';
 import GovernanceCatalog from './components/catalog/GovernanceCatalog';
+import GoldenPaths from './components/developer/GoldenPaths';
+import MyAgents from './components/developer/MyAgents';
 import ScopeNotice from './components/shared/ScopeNotice';
 import { ErrorCard, Loading, Page } from './components/shared/ui';
 
@@ -24,6 +26,9 @@ import { ErrorCard, Loading, Page } from './components/shared/ui';
 const Observability = lazy(() => import('./components/Observability'));
 const AgentDetail = lazy(() => import('./components/governance/AgentDetail'));
 const GovernanceGraph = lazy(() => import('./components/governance/GovernanceGraph'));
+
+// The onboarding intake builds its result in the browser; it is loaded when first opened.
+const Onboarding = lazy(() => import('./onboarding/Onboarding'));
 
 // Governed registration and approval. These imports run only when a route below renders, and
 // the routes exist only when `features.governedActions` is true.
@@ -96,7 +101,13 @@ function AuthGate({ config }: { config: RuntimeConfig }) {
   return (
     <UserProvider>
       <ProfileGate>
-      <FeaturesProvider value={{ governedActions }}>
+      <FeaturesProvider
+        value={{
+          governedActions,
+          onboardingRepository: config.onboardingRepository,
+          onboardingRepositoryProblems: config.onboardingRepositoryProblems,
+        }}
+      >
       <a href="#main-content" className="skip-link">Skip to main content</a>
       <div className="h-screen flex overflow-hidden">
         <Sidebar environment={config.environment} />
@@ -109,6 +120,10 @@ function AuthGate({ config }: { config: RuntimeConfig }) {
             <div className="relative flex-1 min-h-0">
             <Suspense fallback={<RouteFallback />}>
             <Routes>
+              {/* Developer experience: three screens that only read */}
+              <Route path="/my-agents" element={<MyAgents />} />
+              <Route path="/golden-paths" element={<GoldenPaths />} />
+              <Route path="/onboarding" element={<Onboarding />} />
               {/* Assurance and operations */}
               <Route path="/" element={<Fleet />} />
               <Route path="/agents" element={<AgentsList />} />

@@ -30,6 +30,27 @@ export interface EntraConfig {
   apiScope: string;
 }
 
+/**
+ * The repository that receives onboarding descriptors. The portal holds no credential for it:
+ * the values only build a link to the host's own new-file page, which the person opens signed
+ * in as themselves.
+ */
+export interface OnboardingRepository {
+  provider: 'github';
+  /** `https://<host>/<owner>/<repository>`, no trailing slash, no query. */
+  webUrl: string;
+  /** The branch the new-file page starts from. `main` when the file names none. */
+  branch: string;
+  /**
+   * Path of a descriptor in the repository. `{agentId}` must be in it and `{tenantId}` may be;
+   * no other placeholder is known. `onboarding/{tenantId}/{agentId}.json` when the file names none.
+   */
+  pathTemplate: string;
+}
+
+export const DEFAULT_ONBOARDING_BRANCH = 'main';
+export const DEFAULT_ONBOARDING_PATH_TEMPLATE = 'onboarding/{tenantId}/{agentId}.json';
+
 export interface RuntimeConfig {
   /** Absolute `https://…/api/v1`, or a same-origin path such as `/api/v1`. No trailing slash. */
   apiBaseUrl: string;
@@ -42,6 +63,14 @@ export interface RuntimeConfig {
     /** Governed registration and approval screens. Off unless explicitly `true`. */
     governedActions: boolean;
   };
+  /** Absent unless the deployment names a usable repository for onboarding descriptors. */
+  onboardingRepository?: OnboardingRepository;
+  /**
+   * Why the repository block of the file cannot be used. Absent when the file has no such
+   * block or the block is usable. The portal still starts: only the pre-filled link is not
+   * offered, and the onboarding page says why.
+   */
+  onboardingRepositoryProblems?: string[];
 }
 
 export type ConfigResult =
@@ -135,6 +164,65 @@ function parseEntra(raw: unknown, errors: string[]): EntraConfig | undefined {
   };
 }
 
+const BRANCH = /^[A-Za-z0-9][A-Za-z0-9._/-]{0,99}$/;
+const PATH_TEMPLATE = /^[A-Za-z0-9._{}-]+(\/[A-Za-z0-9._{}-]+)*$/;
+
+/**
+ * The optional repository block. It only feeds a link on the onboarding page, so a block that
+ * is present and wrong does not stop the portal: the problems are returned, no repository is,
+ * and the page says that the link is not offered and why. An absent block is not a problem.
+ */
+export function parseOnboardingRepository(raw: unknown): { repository?: OnboardingRepository; problems: string[] } {
+  if (raw === undefined || raw === null) return { problems: [] };
+  if (!isRecord(raw)) return { problems: ['onboardingRepository: must be an object, or absent.'] };
+  const problems: string[] = [];
+  if (raw.provider !== 'github') problems.push('onboardingRepository.provider: must be "github".');
+  let webUrl = '';
+  if (isUnusableValue(raw.webUrl)) {
+    problems.push('onboardingRepository.webUrl: missing or still a placeholder.');
+  } else {
+    webUrl = trimTrailingSlash((raw.webUrl as string).trim());
+    let url: URL | null = null;
+    try {
+      url = new URL(webUrl);
+    } catch {
+      url = null;
+    }
+    // https only, no loopback exception: the link is opened by a person, not called by the page.
+    if (!url || url.protocol !== 'https:' || url.username || url.password || url.search || url.hash) {
+      problems.push('onboardingRepository.webUrl: must be an https URL without credentials, query or fragment.');
+    } else if (url.pathname.split('/').filter(Boolean).length !== 2 || url.pathname.endsWith('.git')) {
+      // The address of the repository's page: an owner and a repository, nothing after them.
+      problems.push('onboardingRepository.webUrl: must be the address of the repository page, as https://<host>/<owner>/<repository>.');
+    }
+  }
+  let branch = DEFAULT_ONBOARDING_BRANCH;
+  if (raw.branch !== undefined && raw.branch !== null) {
+    const value = typeof raw.branch === 'string' ? raw.branch.trim() : '';
+    if (BRANCH.test(value) && !value.includes('..') && !value.includes('//') && !value.endsWith('/')) branch = value;
+    else problems.push('onboardingRepository.branch: must be a branch name of letters, digits, ".", "_", "-" and "/".');
+  }
+  let pathTemplate = DEFAULT_ONBOARDING_PATH_TEMPLATE;
+  if (raw.pathTemplate !== undefined && raw.pathTemplate !== null) {
+    const value = typeof raw.pathTemplate === 'string' ? raw.pathTemplate.trim() : '';
+    const names = [...value.matchAll(/\{([^}]*)\}/g)].map((m) => m[1]);
+    const ok =
+      PATH_TEMPLATE.test(value) &&
+      !value.split('/').some((part) => part === '.' || part === '..') &&
+      value.replace(/\{[^}]*\}/g, '').match(/[{}]/) === null &&
+      names.every((n) => n === 'tenantId' || n === 'agentId') &&
+      names.includes('agentId');
+    if (ok) pathTemplate = value;
+    else {
+      problems.push(
+        'onboardingRepository.pathTemplate: must be a relative path that contains {agentId}, and may contain {tenantId}, for example "onboarding/{tenantId}/{agentId}.json".',
+      );
+    }
+  }
+  if (problems.length > 0) return { problems };
+  return { repository: { provider: 'github', webUrl, branch, pathTemplate }, problems: [] };
+}
+
 /** Validates a parsed `config.json`. Pure: no I/O, never throws. */
 export function parseRuntimeConfig(raw: unknown): { config: RuntimeConfig } | { errors: string[] } {
   if (!isRecord(raw)) return { errors: ['The configuration file must contain a JSON object.'] };
@@ -174,6 +262,8 @@ export function parseRuntimeConfig(raw: unknown): { config: RuntimeConfig } | { 
   const readOnly = features.readOnly !== false;
   // The only feature that issues writes. Anything other than the boolean `true` leaves it off.
   const governedActions = features.governedActions === true;
+  // Optional, and never an error of the file: see `parseOnboardingRepository`.
+  const onboarding = parseOnboardingRepository(raw.onboardingRepository);
 
   if (errors.length > 0) return { errors };
   return {
@@ -184,6 +274,8 @@ export function parseRuntimeConfig(raw: unknown): { config: RuntimeConfig } | { 
       ...(entra ? { entra } : {}),
       environment,
       features: { readOnly, governedActions },
+      ...(onboarding.repository ? { onboardingRepository: onboarding.repository } : {}),
+      ...(onboarding.problems.length > 0 ? { onboardingRepositoryProblems: onboarding.problems } : {}),
     },
   };
 }

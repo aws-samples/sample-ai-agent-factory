@@ -10,7 +10,10 @@ import {
   readAttempts,
   safeStorage,
 } from './authRetry';
+import { gatewayErrorMessage } from './gatewayErrors';
+import { CALLER_HEADER, isSameOriginTarget, subjectOf } from '../auth/callerSubject';
 import { currentBearerToken } from '../auth/tokenBroker';
+import type { AuthProviderName } from '../config/runtimeConfig';
 import type {
   ApiError,
   ApiValidationErrorItem,
@@ -38,18 +41,43 @@ const client = axios.create({
   headers: { Accept: 'application/json' },
 });
 
-/** Points the client at the API named by the runtime configuration. */
-export function configureApiClient(apiBaseUrl: string): void {
+/** The sign-in provider of this deployment. It decides which claim names the caller. */
+let callerProvider: AuthProviderName | null = null;
+
+/**
+ * Points the client at the API named by the runtime configuration. `authProvider` is needed
+ * for the caller header; without it the header is not sent.
+ */
+export function configureApiClient(apiBaseUrl: string, options?: { authProvider?: AuthProviderName | null }): void {
   client.defaults.baseURL = apiBaseUrl;
+  callerProvider = options?.authProvider ?? null;
 }
 
 type RetriableConfig = InternalAxiosRequestConfig & { _forceRefreshRetried?: boolean };
+
+const ABSOLUTE_URL = /^([a-z][a-z\d+\-.]*:)?\/\//i;
+
+/**
+ * Sets or removes `X-Portal-Caller` so that it always names the subject of the token this
+ * request carries. It is sent to a same-origin API only (see `isSameOriginTarget`), and left
+ * out when the subject cannot be read: a request without it is refused with a 401, which is
+ * better than one that names nobody or somebody else.
+ */
+function setCallerHeader(config: InternalAxiosRequestConfig, token: string | null): void {
+  const target = config.url && ABSOLUTE_URL.test(config.url) ? config.url : (config.baseURL ?? client.defaults.baseURL);
+  const pageOrigin = typeof window !== 'undefined' ? window.location?.origin : undefined;
+  const subject = isSameOriginTarget(target, pageOrigin) ? subjectOf(token, callerProvider) : null;
+  // Only this function writes the header, always under this exact name.
+  delete config.headers[CALLER_HEADER];
+  if (subject) config.headers[CALLER_HEADER] = subject;
+}
 
 client.interceptors.request.use(async (config: RetriableConfig) => {
   // A retry already carries the force-refreshed token; do not replace it with a cached one.
   if (config._forceRefreshRetried) return config;
   const token = await currentBearerToken();
   if (token) config.headers.Authorization = `Bearer ${token}`;
+  setCallerHeader(config, token);
   return config;
 });
 
@@ -134,6 +162,8 @@ client.interceptors.response.use(
         if (refreshed) {
           config._forceRefreshRetried = true;
           config.headers.Authorization = `Bearer ${refreshed}`;
+          // The refreshed token can belong to another session; the header follows the token.
+          setCallerHeader(config, refreshed);
           return client(config);
         }
       }
@@ -151,8 +181,10 @@ client.interceptors.response.use(
     }
     // A request that asked for a file (`responseType: 'blob'`) gets its error body as a Blob.
     const body = (await errorBodyOf(error.response?.data)) as ApiError | undefined;
-    const message = formatApiErrorDetail(body?.detail, error.message);
-    return Promise.reject(new ApiRequestError(message, error.response?.status, body?.detail, body));
+    const status = error.response?.status;
+    // A refusal from the gateway or the firewall carries no `detail`; say what it was.
+    const message = formatApiErrorDetail(body?.detail, gatewayErrorMessage(status, body) ?? error.message);
+    return Promise.reject(new ApiRequestError(message, status, body?.detail, body));
   },
 );
 
@@ -198,8 +230,52 @@ export interface CurrentUser {
   read_scope?: ReadScope | null;
 }
 
+/** The latest execution of an agent's Workload pipeline, or why there is none to show. */
+export interface MyAgentPipeline {
+  /** `ok`, `no_cell`, `no_pipeline_configured`, `no_executions` or `unreadable`. Another word is shown as not known. */
+  state: string;
+  /** With `unreadable`: the error code only. */
+  error_code?: string | null;
+  pipeline_name?: string | null;
+  execution_id?: string | null;
+  /** The pipeline service's own status word, for example `Succeeded` or `InProgress`. */
+  status?: string | null;
+  evaluation_gate_status?: string | null;
+  started_at?: string | null;
+  source_revision?: string | null;
+  source_summary?: string | null;
+}
+
+/** One row of `GET /me/agents`. */
+export interface MyAgent {
+  agent_id: string;
+  name: string;
+  tenant_id?: string | null;
+  environment?: string | null;
+  lifecycle_state: string;
+  inventory_state?: string | null;
+  risk_level?: string | null;
+  contained?: boolean | null;
+  golden_path?: { name: string; version: string } | null;
+  golden_path_support?: string | null;
+  pipeline: MyAgentPipeline;
+}
+
+/** `GET /me/agents`: the agents matched by the caller's owner groups or tenants. */
+export interface MyAgents {
+  matched_by: { groups: string[]; tenants: string[] };
+  agents: MyAgent[];
+  truncated?: boolean;
+  /** What the list is and is not, in the API's words. */
+  note?: string | null;
+  /** What the list was matched from. Absent from an API that does not scope reads. */
+  read_scope?: ReadScope | null;
+}
+
 export const userApi = {
   getCurrentUser: async (): Promise<CurrentUser> => (await client.get<CurrentUser>('/users/me')).data,
+  /** Answers 404 on an API that does not serve it; the page then says so. */
+  myAgents: async (): Promise<MyAgents> => (await client.get<MyAgents>('/me/agents')).data,
 };
 
 // --- Agents ------------------------------------------------------------------
@@ -252,6 +328,8 @@ export interface AgentGovernance {
   review_by?: string | null;
   risk_class?: string | null;
   cost_centre?: string | null;
+  /** The golden path and version the registration declares. Null or absent when it declares none. */
+  golden_path?: { name?: string; version?: string } | null;
 }
 
 /** `GET /agents` (array) and `GET /agents/{id}`. */
@@ -329,6 +407,17 @@ export interface Agent {
   last_invoked_on?: string | null;
   /** Link to this agent in CloudWatch Omni. Opened in a new tab, never embedded. */
   omni_url?: string | null;
+  /**
+   * Where the declared golden-path version stands in the catalog: `supported`, `deprecated`,
+   * `unsupported`, `not_in_catalog` or `not_declared`. Absent on an API without the catalog.
+   */
+  golden_path_support?: string | null;
+  /**
+   * The state of each security service the risk level could draw on for this agent, as
+   * `source -> state` (see `PostureSource`). A source that is not `enabled` contributed nothing
+   * to the level. Null when there is nothing to read; absent on an API without the posture reads.
+   */
+  posture_sources?: Record<string, string> | null;
   created_at: string;
   updated_at: string;
   created_by?: string | null;
@@ -379,7 +468,236 @@ export const agentsApi = {
     const response = await client.get<Blob>(`/agents/${encodeURIComponent(id)}/evidence`, { responseType: 'blob' });
     return { blob: response.data, ...downloadHeaders(response.headers) };
   },
+  /** Answers 404 on an API that does not serve it, and for an agent the caller is not shown. */
+  toolAccess: async (id: string): Promise<AgentToolAccess> =>
+    (await client.get<AgentToolAccess>(`/agents/${encodeURIComponent(id)}/tool-access`)).data,
+  /** Answers 404 on an API that does not serve it, and for an agent the caller is not shown. */
+  posture: async (id: string): Promise<AgentPosture> =>
+    (await client.get<AgentPosture>(`/agents/${encodeURIComponent(id)}/posture`)).data,
+  /** Answers 404 on an API that does not serve it, and for an agent the caller is not shown. */
+  dataAccess: async (id: string): Promise<AgentDataAccess> =>
+    (await client.get<AgentDataAccess>(`/agents/${encodeURIComponent(id)}/data-access`)).data,
 };
+
+// --- Security posture (what the account's security services hold about one agent) ---
+
+/** One finding a posture source holds about this agent. Sent only to a role that is shown detail. */
+export interface PostureItem {
+  id?: string | null;
+  /** The source's own type of the finding, for example a GuardDuty finding type or a control id. */
+  type?: string | null;
+  title?: string | null;
+  /** `critical`, `high`, `medium` or `low`. Another word is shown as recorded; none reads "Not rated". */
+  severity?: string | null;
+  /** The source's own status word where it has one, for example `FAILED` or `NON_COMPLIANT`. Shown as recorded. */
+  status?: string | null;
+  updated_at?: string | null;
+  /** What ties the finding to this agent: `execution_role`, `runtime` or `container_image`. */
+  matched_on?: string | null;
+}
+
+/** One security service of the agent's account, and what it holds about this agent. */
+export interface PostureSource {
+  /** `guardduty`, `security_hub`, `inspector`, `access_analyzer` or `config`. Another word is shown as recorded. */
+  source: string;
+  /** `enabled`, `not_enabled`, `not_granted`, `not_readable` or `not_applicable`. Another word is shown as not known. */
+  state: string;
+  /** Why the state is what it is, as a sentence to show. With `not_readable` it can be an error code alone. */
+  detail?: string | null;
+  /** Features of the source and their state, for example `{ ai_protection: 'not_enabled' }` for GuardDuty. */
+  features?: Record<string, string> | null;
+  /** Findings about this agent per severity. Null when nothing was counted. */
+  counts?: Record<string, number> | null;
+  /** True when more findings exist than were read. */
+  truncated?: boolean;
+  /** Security Hub CSPM: how many controls have evaluated this Runtime. Zero: nothing is known of its controls. */
+  evaluated?: number | null;
+  /** GuardDuty: unarchived findings of the account that do not name this agent's role. */
+  account_findings_not_attributed?: number | null;
+  /** Empty for a role that is not shown detail. */
+  items?: PostureItem[];
+}
+
+/** What the posture read knows of the agent's Runtime itself. */
+export interface PostureRuntime {
+  /** The role the Runtime runs as. Null for a role that is not shown detail. */
+  role_arn?: string | null;
+  /** How many other Runtimes run as the same role. A finding about a shared role names the role, not one Runtime. */
+  role_shared_with?: number | null;
+  /** `code` or `container`. */
+  artifact?: string | null;
+  /** The container image. Null for a code artifact, and for a role that is not shown detail. */
+  container_image?: string | null;
+  /** `PUBLIC` or `VPC`. */
+  network_mode?: string | null;
+  /** True when a statement of the Runtime's resource policy allows every principal without a condition. Null when not read. */
+  resource_policy_public?: boolean | null;
+}
+
+/** `GET /agents/{id}/posture`. */
+export interface AgentPosture {
+  agent_id: string;
+  assessed_at?: string | null;
+  /** False when nothing could be read for this agent; `detail` says why. */
+  readable: boolean;
+  detail?: string | null;
+  /** True when the caller's role is sent the findings, the role and the image. */
+  details_shown?: boolean;
+  runtime?: PostureRuntime | null;
+  sources?: PostureSource[];
+}
+
+// --- Data access (declared by the registration, beside what the Runtime's role can reach) ---
+
+/** A data store the identity policies of the Runtime's role name. */
+export interface DataStore {
+  /** `s3_bucket`, `knowledge_base`, `memory`, `dynamodb_table` or `secret`. Another word is shown as recorded. */
+  kind: string;
+  /** The store's ARN. Null for a role that is not shown detail. */
+  resource?: string | null;
+  /** `read` or `write`. */
+  access?: string | null;
+  /** True when the statement that grants it carries a condition, which is not evaluated. */
+  conditional?: boolean;
+  /** `code_artifact` for the bucket that holds the Runtime's own code. It takes part in no finding. */
+  label?: string | null;
+  /** The value of the store's classification tag. Null when it carries none, or the tag could not be read. */
+  classification?: string | null;
+  /** Whether the registration names the store. Null where a registration cannot name one. */
+  declared?: boolean | null;
+}
+
+/** What was read of one AgentCore Memory: settings only, never an event. */
+export interface ObservedMemory {
+  memory_id?: string | null;
+  /** The Memory's ARN. Null for a role that is not shown detail. */
+  resource?: string | null;
+  /** The registration names it. */
+  declared?: boolean | null;
+  /** The role's policies grant it. */
+  granted?: boolean | null;
+  /** Encrypted with a customer managed key. Null when the Memory could not be read. */
+  customer_managed_key?: boolean | null;
+  event_expiry_days?: number | null;
+  strategies?: number | null;
+  classification?: string | null;
+}
+
+/** The guardrails the role's policies name, and whether they hold a sensitive-information policy. */
+export interface ObservedGuardrail {
+  /** `named`: the policies name one or more guardrails. `none`: they name none. Another word is explained by `detail`. */
+  state: string;
+  count?: number | null;
+  detail?: string | null;
+  /** Null when the named guardrails hold no sensitive-information policy. */
+  sensitive_information?: {
+    pii_entity_types?: number | null;
+    blocked?: number | null;
+    anonymized?: number | null;
+    regexes?: number | null;
+  } | null;
+}
+
+/** A difference between what is declared and what is observed. `detail` is a sentence to show. */
+export interface DataFinding {
+  code: string;
+  severity: string;
+  detail?: string | null;
+}
+
+/** `GET /agents/{id}/data-access`. */
+export interface AgentDataAccess {
+  agent_id: string;
+  assessed_at?: string | null;
+  /** False when the role's policies could not be read for this agent; `detail` says why. */
+  readable: boolean;
+  detail?: string | null;
+  /** True when the caller's role is sent the names of the role and of the stores. */
+  details_shown?: boolean;
+  declared?: {
+    /** `public`, `internal`, `confidential` or `restricted`. */
+    data_classification?: string | null;
+    memory_id?: string | null;
+    /** False for an agent with no registration: nothing is declared then. */
+    registered?: boolean | null;
+  } | null;
+  observed?: {
+    /** What "observed" rests on, as words to show. */
+    basis?: string | null;
+    role_arn?: string | null;
+    policies_read?: number | null;
+    /** True when the role carries more policies than were read. */
+    policies_truncated?: boolean;
+    /** The kinds of store the policies do not bound: a kind as a word, or an object that names one. */
+    unbounded?: unknown[];
+    stores?: DataStore[];
+    /** Stores per kind. Sent to every role; a role that is not shown detail gets no `stores`. */
+    counts?: Record<string, number> | null;
+    memory?: ObservedMemory[];
+    guardrail?: ObservedGuardrail | null;
+  } | null;
+  findings?: DataFinding[];
+  /** What the comparison does not cover, as sentences. Always shown. */
+  limits?: string[];
+}
+
+// --- Tool-level effective access (policy-engine layer only) --------------------
+
+/** A reason behind a verdict. `text` is a sentence to show; `code` is for tests and support. */
+export interface ToolAccessReason {
+  code: string;
+  text: string;
+}
+
+/** One tool of one gateway, as the policy engine would decide a call from this agent. */
+export interface ToolAccess {
+  tool_name: string;
+  /** The action name a policy uses: `<target>___<tool>`. */
+  qualified_name?: string | null;
+  tool_id?: string | null;
+  target_name?: string | null;
+  target_status?: string | null;
+  /** `approved`, `deprecated`, `not_registered`, or the record's own status. */
+  catalogue?: string | null;
+  /** In the registration's subscribed tools. Null when there is no registration. */
+  declared?: boolean | null;
+  /** `permit`, `no_permit`, `conditional`, `not_analysed` or `not_evaluated`. */
+  policy: string;
+  policy_ids?: string[];
+  /** `runtime_role`, `any_oauth_user`, `oauth_groups`, `none` or `unknown`. */
+  principal_match?: string | null;
+  groups?: string[];
+  /** `allowed`, `conditional`, `allowed_unenforced`, `denied` or `unknown`. */
+  effective: string;
+  /** What enforcing would decide. Set only while the engine logs without enforcing. */
+  would_be?: string | null;
+  reasons?: ToolAccessReason[];
+}
+
+export interface GatewayToolAccess {
+  mcp_id: string;
+  mcp_name: string;
+  /** How the agent is linked to the gateway: `registry`, `runtime_env` or `tags`. */
+  link_source?: string | null;
+  /** `none`, `log_only`, `enforce` or `unknown`. */
+  enforcement_mode: string;
+  engine_id?: string | null;
+  tools: ToolAccess[];
+  /** Tool ids the registration declares that the gateway does not serve. */
+  declared_not_deployed?: string[];
+  warnings?: string[];
+}
+
+/** `GET /agents/{id}/tool-access`. */
+export interface AgentToolAccess {
+  agent_id: string;
+  evaluated_at?: string | null;
+  /** False when the role the agent runs as could not be read; no permit can then be matched. */
+  runtime_role_known: boolean;
+  gateways: GatewayToolAccess[];
+  /** The layers this analysis does not cover, as sentences. Always shown. */
+  not_evaluated?: string[];
+}
 
 // --- Runtime status, deployment history, release evidence --------------------
 
@@ -537,6 +855,11 @@ export interface CedarPolicyRow {
   cedar_text: string;
   kind?: 'contain' | null;
   agent_app_id?: string | null;
+  /**
+   * The policy's own enforcement mode: `ACTIVE`, or `LOG_ONLY` for a policy whose decision is
+   * logged and not enforced whatever the gateway's mode. Absent from an API that does not send it.
+   */
+  policy_mode?: string | null;
 }
 
 /** `GET /mcp-servers/{id}/policies`. */
@@ -640,7 +963,50 @@ export const mcpServersApi = {
     (await client.get<CedarEnforcement>(`/mcp-servers/${encodeURIComponent(id)}/policy-enforcement`)).data,
   connectedAgents: async (id: string): Promise<Grant[]> =>
     (await client.get<Grant[]>(`/mcp-servers/${encodeURIComponent(id)}/grants`)).data,
+  /** `days` is 1 to 14. Answers 404 on an API that does not serve it, and for a gateway the caller is not shown. */
+  promotionCheck: async (id: string, days: number): Promise<PromotionCheck> =>
+    (await client.get<PromotionCheck>(`/mcp-servers/${encodeURIComponent(id)}/promotion-check`, { params: { days } })).data,
 };
+
+/** Decision counts of one tool, for one operation, in the window of a promotion check. */
+export interface PromotionToolRow {
+  /** The tool as the decision metrics name it: `<target>___<tool>`. */
+  tool_name: string;
+  /** The policy engine's operation name: `AuthorizeAction` or `PartiallyAuthorizeActions`. */
+  operation?: string | null;
+  allow?: number | null;
+  deny?: number | null;
+  /** False for a tool name seen in the decisions that the gateway does not list. */
+  listed?: boolean | null;
+}
+
+/**
+ * `GET /mcp-servers/{id}/promotion-check`: what the policy engine decided while it only logged,
+ * read from its decision metrics. The metrics name no caller.
+ */
+export interface PromotionCheck {
+  gateway_id?: string | null;
+  engine_id?: string | null;
+  /** The gateway's policy mode when the check ran: `none`, `log_only`, `enforce` or `unknown`. */
+  mode: string;
+  window?: { from?: string | null; to?: string | null; days?: number | null } | null;
+  /** `clean`, `would_deny`, `no_traffic`, `not_applicable` or `not_readable`. Another word is shown as not known. */
+  verdict: string;
+  totals?: {
+    allow?: number | null;
+    deny?: number | null;
+    no_determining_policy?: number | null;
+    mismatch_errors?: number | null;
+  } | null;
+  tools?: PromotionToolRow[];
+  /** Tools the gateway lists for which no decision was logged in the window. */
+  tools_not_exercised?: string[];
+  /** `metrics`: `ok` or `not_readable`. `spans`: `ok`, `none` or `not_readable`. */
+  sources?: { metrics?: string | null; spans?: string | null } | null;
+  /** Hash of the check without its samples, so two people can tell they read the same one. */
+  check_sha256?: string | null;
+  warnings?: string[];
+}
 
 /** One row of `GET /agents/{id}/mcp-grants`: a tool gateway the agent is subscribed to. */
 export interface AgentMcpGrant {
@@ -827,9 +1193,66 @@ export interface OmniDomain {
   url?: string | null;
 }
 
+/** One account and Region the portal reads, and which of its security services could be read there. */
+export interface FleetPostureAccount {
+  /** The configured alias of the account. */
+  account_alias?: string | null;
+  /** Used only to derive a masked label; never shown in full. */
+  account_id?: string | null;
+  region?: string | null;
+  /** True when the cell granted the portal the posture reads. */
+  granted?: boolean | null;
+  /** The state of each source, as `source -> state` or as a list of `{ source, state }` (see `PostureSource`). */
+  sources?: Record<string, string> | { source: string; state: string }[] | null;
+  /** The state of the GuardDuty AI Protection feature: `enabled` or `not_enabled`. Null when GuardDuty was not read. */
+  ai_protection?: string | null;
+  /** Unarchived GuardDuty findings that name the role of an agent's Runtime in this account. */
+  findings_attributed?: number | null;
+  /** Unarchived GuardDuty findings of the account that name no agent's role. */
+  findings_not_attributed?: number | null;
+  /** The same count under the name an agent's posture uses for it. Read when the one above is absent. */
+  account_findings_not_attributed?: number | null;
+}
+
+/** `GET /fleet/posture`. The rows are also accepted as a bare array. */
+export interface FleetPosture {
+  generated_at?: string | null;
+  accounts: FleetPostureAccount[];
+  /** What the rows cover. Absent from an API that does not scope reads. */
+  read_scope?: ReadScope | null;
+}
+
+/** Whether the tenant-tag guard was found on a shared account. Reported only: it changes no authority. */
+export interface TenantTagGuard {
+  /** `verified`, `not_found` or `unknown`. Another word is treated as unknown, never as verified. */
+  state: string;
+  checked_at?: string | null;
+  /** With `verified`: the service control policy that holds the guard's statements. */
+  policy_name?: string | null;
+  /** With `verified`: `account`, `ou` or `root`. */
+  attached_to?: string | null;
+  /** Why the guard was not found or could not be checked, as a sentence to show. */
+  detail?: string | null;
+}
+
+/** One row of `GET /fleet/shared-accounts`: an account and Region that several tenants share. */
+export interface SharedAccount {
+  /** Used only to derive a masked label; never shown in full. */
+  account_id?: string | null;
+  account_alias?: string | null;
+  region?: string | null;
+  tenants: string[];
+  tenant_tag_guard?: TenantTagGuard | null;
+}
+
 export const fleetApi = {
   health: async (): Promise<FleetHealth> => (await client.get<FleetHealth>('/fleet/health')).data,
   summary: async (): Promise<FleetSummary> => (await client.get<FleetSummary>('/fleet/summary')).data,
+  /** Answers 404 on an API that does not serve it; the fleet page then shows no such section. */
+  posture: async (): Promise<FleetPosture | FleetPostureAccount[]> =>
+    (await client.get<FleetPosture | FleetPostureAccount[]>('/fleet/posture')).data,
+  /** Answers 404 on an API that does not serve it; the fleet page then shows no such section. */
+  sharedAccounts: async (): Promise<SharedAccount[]> => (await client.get<SharedAccount[]>('/fleet/shared-accounts')).data,
 };
 
 // --- CloudWatch Omni hand-off ----------------------------------------------------------
@@ -905,7 +1328,63 @@ export interface CatalogTool {
   target_arn?: string | null;
 }
 
+/** One published version of a golden path, with its support status computed by the API. */
+export interface GoldenPathVersion {
+  version: string;
+  /** YYYY-MM-DD. */
+  released?: string | null;
+  /** YYYY-MM-DD, or null when no end of support is published. */
+  supported_until?: string | null;
+  /** `supported`, `deprecated` or `unsupported`. */
+  status: string;
+  latest?: boolean;
+  days_left?: number | null;
+  notes?: string | null;
+  /** Inventory agents that declare this version. */
+  agents?: number | null;
+}
+
+export interface GoldenPath {
+  /** The value a registration puts in `golden_path.name`. */
+  name: string;
+  title?: string | null;
+  framework?: string | null;
+  /** The `--kind` of `agenticai init`. */
+  kind?: string | null;
+  best_fit?: string | null;
+  directory?: string | null;
+  versions: GoldenPathVersion[];
+}
+
+export interface GoldenPathAdoption {
+  agents_total: number;
+  /** Agents per class: `supported`, `deprecated`, `unsupported`, `not_in_catalog`, `not_declared`. */
+  by_class?: Record<string, number> | null;
+  /** Agents on a version that is still supported, deprecated ones included. */
+  on_supported_version?: number | null;
+  /** Of all agents. Null when there is no agent. */
+  share_of_all_pct?: number | null;
+  /** Of the agents that declare a golden path. Null when none does. */
+  share_of_declared_pct?: number | null;
+  not_in_catalog?: { agent_id: string; name: string; declared?: { name?: string; version?: string } | null }[];
+}
+
+/** `GET /catalog/golden-paths`. */
+export interface GoldenPathCatalog {
+  generated_at?: string | null;
+  paths: GoldenPath[];
+  adoption?: GoldenPathAdoption | null;
+  /** `declared`: what registrations state, not verified against what is deployed. */
+  basis?: string | null;
+  warnings?: string[];
+  /** What the adoption counts cover. Absent from an API that does not scope reads. */
+  read_scope?: ReadScope | null;
+}
+
 export const catalogApi = {
   models: async (): Promise<CatalogModel[]> => (await client.get<CatalogModel[]>('/catalog/models')).data,
   tools: async (): Promise<CatalogTool[]> => (await client.get<CatalogTool[]>('/catalog/tools')).data,
+  /** Answers 404 on an API that does not serve the catalog; callers then fall back or say so. */
+  goldenPaths: async (): Promise<GoldenPathCatalog> =>
+    (await client.get<GoldenPathCatalog>('/catalog/golden-paths')).data,
 };

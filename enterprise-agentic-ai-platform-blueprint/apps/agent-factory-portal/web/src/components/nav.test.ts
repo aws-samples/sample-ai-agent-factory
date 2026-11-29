@@ -6,8 +6,9 @@ import { PORTAL_NAV, isNavItemActive, navRoutes, portalNav } from './nav';
 
 describe('PORTAL_NAV', () => {
   it('groups the screens by plane, in order', () => {
-    expect(PORTAL_NAV.map((s) => s.label)).toEqual(['Assurance and operations', 'Platform control', 'Resources']);
-    expect(PORTAL_NAV[0].items.map((i) => i.label)).toEqual([
+    expect(PORTAL_NAV.map((s) => s.label)).toEqual(['Developer experience', 'Assurance and operations', 'Platform control', 'Resources']);
+    expect(PORTAL_NAV[0].items.map((i) => i.label)).toEqual(['My agents', 'Golden paths', 'Onboard an agent']);
+    expect(PORTAL_NAV[1].items.map((i) => i.label)).toEqual([
       'Fleet',
       'Agents',
       'Tool gateways',
@@ -15,8 +16,8 @@ describe('PORTAL_NAV', () => {
       'Observability',
       'Release evidence',
     ]);
-    expect(PORTAL_NAV[1].items.map((i) => i.label)).toEqual(['Governance catalog']);
-    expect(PORTAL_NAV[2].items.map((i) => i.label)).toEqual(['Documentation']);
+    expect(PORTAL_NAV[2].items.map((i) => i.label)).toEqual(['Governance catalog']);
+    expect(PORTAL_NAV[3].items.map((i) => i.label)).toEqual(['Documentation']);
   });
 
   it('has unique destinations, each with a route in the application', () => {
@@ -50,9 +51,27 @@ describe('portalNav', () => {
   });
 });
 
+describe('developer experience', () => {
+  it('is offered whether governed actions are on or off, to every role: its three screens only read', () => {
+    for (const governedActions of [false, true]) {
+      const first = portalNav({ governedActions, approver: false })[0];
+      expect(first.id).toBe('developer-experience');
+      expect(first.items.map((i) => i.to)).toEqual(['/my-agents', '/golden-paths', '/onboarding']);
+    }
+  });
+
+  it('does not light up Agents for My agents, nor My agents for Agents', () => {
+    const myAgents = PORTAL_NAV[0].items[0];
+    const agents = PORTAL_NAV[1].items[1];
+    expect(isNavItemActive(myAgents, '/my-agents')).toBe(true);
+    expect(isNavItemActive(myAgents, '/agents')).toBe(false);
+    expect(isNavItemActive(agents, '/my-agents')).toBe(false);
+  });
+});
+
 describe('isNavItemActive', () => {
-  const fleet = PORTAL_NAV[0].items[0];
-  const agents = PORTAL_NAV[0].items[1];
+  const fleet = PORTAL_NAV[1].items[0];
+  const agents = PORTAL_NAV[1].items[1];
 
   it('matches the home item exactly', () => {
     expect(isNavItemActive(fleet, '/')).toBe(true);

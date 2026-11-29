@@ -15,7 +15,7 @@ const PLANES: PlaneDoc[] = [
   {
     name: 'Developer experience',
     summary: 'Versioned agent templates, CLI and repository workflows, approved extension points and self-service onboarding.',
-    inPortal: 'Not in this milestone. Teams work through their repository and pipeline.',
+    inPortal: 'My agents, Golden paths and Onboard an agent. Repositories are still created and changed by the team, through its own repository and pipeline.',
   },
   {
     name: 'Platform control',
@@ -35,9 +35,12 @@ const PLANES: PlaneDoc[] = [
 ];
 
 const SCREENS: { to: string; name: string; text: string }[] = [
-  { to: '/', name: 'Fleet', text: 'Inventory and risk counts, the agents that need attention first, the health of every Workstream cell, and the agents telemetry observes.' },
-  { to: '/agents', name: 'Agents', text: 'One inventory of every agent, registered or only detected, with its state, risk, flags and account, filters and export. Each agent shows its owner group and sponsor, why it has its risk level, tool subscriptions, deployments, traces, cost and release evidence, and offers one evidence document to download for an auditor.' },
-  { to: '/tool-gateways', name: 'Tool gateways', text: 'Each gateway’s tools, its Cedar policies and enforcement mode, and the agents subscribed to it. A gateway in an account where the portal has no reader role is listed with what the organization registry detected.' },
+  { to: '/my-agents', name: 'My agents', text: 'The agents your groups own or your tenants hold, each with the latest run of its Workload pipeline, or the reason there is none to show. It is a filter over what you are shown, not an access rule.' },
+  { to: '/golden-paths', name: 'Golden paths', text: 'The agent templates the platform publishes, with their versions, support status and end of support, and how many agents declare each one. Adoption is counted from what registrations declare, not from what is deployed.' },
+  { to: '/onboarding', name: 'Onboard an agent', text: 'A form that turns your answers into a descriptor file, the command that scaffolds the repository and the text of a pull request. It creates nothing: you open the pull request yourself, and the Platform team reviews it.' },
+  { to: '/', name: 'Fleet', text: 'Inventory and risk counts, the agents that need attention first, the health of every Workstream cell, which security services could be read in each account, the accounts several tenants share, and the agents telemetry observes.' },
+  { to: '/agents', name: 'Agents', text: 'One inventory of every agent, registered or only detected, with its state, risk, flags and account, filters and export. Each agent shows its owner group and sponsor, why it has its risk level, tool subscriptions with what the gateway’s policy engine decides for each tool, deployments, traces, cost, release evidence, what the security services of its account hold about it, and what its role can reach beside what its registration declares. Each agent also offers one evidence document to download for an auditor.' },
+  { to: '/tool-gateways', name: 'Tool gateways', text: 'Each gateway’s tools, its Cedar policies and enforcement mode, and the agents subscribed to it. While a policy engine only logs, a check shows what it would have denied. A gateway in an account where the portal has no reader role is listed with what the organization registry detected.' },
   { to: '/access-graph', name: 'Access graph', text: 'Who can reach which agent, and which tool gateways each agent may call.' },
   { to: '/observability', name: 'Observability', text: 'Traces, cost and token usage across the fleet for a date range.' },
   { to: '/release-evidence', name: 'Release evidence', text: 'Evaluation runs and the release-gate result recorded for an agent’s builds.' },
@@ -195,6 +198,25 @@ export default function Documentation() {
           <p>
             The risk level is the most severe of its reasons, which are listed on the agent’s page. Traces, sessions, topology
             and evaluations live in CloudWatch Omni; the portal links to it and embeds nothing.
+          </p>
+          <p>
+            An agent’s <strong>Security posture</strong> tab shows what the security services of its account hold about it:
+            Amazon GuardDuty, AWS Security Hub CSPM, Amazon Inspector, IAM Access Analyzer and AWS Config. A service that is
+            not enabled, that the agent’s cell has not granted the portal, or that could not be read is stated as that. It
+            is never shown as clear and it raises no risk reason: the risk level rests only on what could be read, and the
+            agent’s page names what could not. The portal enables no service and changes no finding. The findings
+            themselves are shown to the security, platform and SRE roles.
+          </p>
+          <p>
+            The <strong>Data access</strong> tab puts what the registration declares about data beside what the role the
+            agent’s Runtime runs as is allowed to reach, and lists the differences. What is observed is read from that
+            role’s policies, so it is an upper bound, and the tab always lists what was not evaluated. Its findings are not
+            part of the risk level.
+          </p>
+          <p>
+            In an account that several tenants share, the tenant-id tag on a Runtime decides which tenant an agent belongs
+            to. The Fleet page lists such accounts and says whether the tenant-tag guard, a service control policy that
+            protects that tag, was found on them. The portal only reports this.
           </p>
         </div>
       </section>

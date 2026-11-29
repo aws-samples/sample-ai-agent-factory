@@ -7,6 +7,7 @@ import type { Agent, UserTenant } from '../api/client';
 import { attentionList, attentionTiles, gatewaysLine, partitionTiles, riskTiles, summaryNotes, type SummaryTile } from './fleetSummary';
 import { useUser } from '../contexts/UserContext';
 import { cellStateView, fleetTotals, sortCells } from './fleetHealth';
+import FleetPostureCard from './FleetPostureCard';
 import { DataNotes } from './governance/agent-tabs/ObsEmptyCard';
 import { BreakableName, lifecycleBadge } from './governance/agentUi';
 import { AgentChips, ContainedBadge, InventoryStateBadge, RiskBadge } from './governance/InventoryBadges';
@@ -23,6 +24,7 @@ import {
   windowWords,
 } from './governance/inventory';
 import { resolveTenantName } from './governance/tenantUi';
+import SharedAccountsCard from './SharedAccountsCard';
 import OmniLink, { OMNI_NOTE } from './shared/OmniLink';
 import { Badge, CARD, ErrorCard, Loading, Page, PageHeader, TABLE_HEAD, TD, TH, formatDate } from './shared/ui';
 import { documentScoped, scopeWording } from './shared/readScope';
@@ -89,7 +91,8 @@ function AttentionRow({ agent, tenants }: { agent: Agent; tenants: UserTenant[] 
 
 /**
  * Home screen, arranged around what needs attention: inventory and risk counts that open the
- * filtered agents list, the agents to look at first, the health of every Workstream cell, and
+ * filtered agents list, the agents to look at first, the health of every Workstream cell, which
+ * security services could be read in each account, the accounts several tenants share, and
  * the agents seen in telemetry.
  */
 export default function Fleet() {
@@ -257,6 +260,10 @@ export default function Fleet() {
         )}
         {anyOmni && <p className="text-xs text-slate-600 mt-2">{OMNI_NOTE}</p>}
       </section>
+
+      {/* Each reads on its own and is absent against an API that does not serve it. */}
+      <FleetPostureCard />
+      <SharedAccountsCard />
 
       <section aria-labelledby="fleet-observed">
         <div className="flex flex-wrap items-center justify-between gap-2">

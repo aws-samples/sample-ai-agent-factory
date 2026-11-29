@@ -1,10 +1,19 @@
 // Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 // SPDX-License-Identifier: MIT-0
 import { useId, useRef, useState, type FormEvent, type ReactNode } from 'react';
-import { Link, useNavigate, useParams, useSearchParams } from 'react-router-dom';
-import { agentsApi, catalogApi } from '../api/client';
-import type { Agent, UserTenant } from '../api/client';
+import { Link, useLocation, useNavigate, useParams, useSearchParams } from 'react-router-dom';
+import { agentsApi, catalogApi, isNotFound } from '../api/client';
+import type { Agent, GoldenPathCatalog, UserTenant } from '../api/client';
+import {
+  OTHER_CHOICE,
+  OTHER_LABEL,
+  defaultVersion,
+  findPath,
+  goldenPathChoice,
+  versionOptionLabel,
+} from '../components/developer/goldenPathView';
 import { useUser } from '../contexts/UserContext';
+import { ONBOARDING_STATE_KEY } from '../onboarding/intake';
 import { CARD, ErrorCard, Loading, Page, PageHeader } from '../components/shared/ui';
 import { useAsync } from '../components/shared/useAsync';
 import ActionFailurePanel from './ActionFailurePanel';
@@ -20,6 +29,7 @@ import {
   REVIEW_BY_MAX_DAYS,
   RISK_CLASSES,
   draftFromDocument,
+  draftFromIntake,
   inputFromDraft,
   latestReviewBy,
   validateDraft,
@@ -99,6 +109,129 @@ function FieldShell({
   );
 }
 
+const CATALOG_UNREADABLE_HINT = 'The golden-path catalog could not be loaded, so enter the name and the version by hand.';
+
+/**
+ * The golden path and its version as two selects fed by the catalog. "Other" keeps free text,
+ * so a record that names something the catalog does not list stays editable and is not
+ * rewritten. Every listed version can be chosen here, also one whose support has ended: the
+ * form records what is deployed, and the server decides what it accepts.
+ */
+function GoldenPathFields({
+  catalog,
+  draft,
+  errors,
+  set,
+}: {
+  catalog: GoldenPathCatalog;
+  draft: RegistrationDraft;
+  errors: FieldErrors;
+  set: (field: 'goldenPathName' | 'goldenPathVersion', value: string) => void;
+}) {
+  const [choice, setChoice] = useState(() => goldenPathChoice(draft.goldenPathName, draft.goldenPathVersion, catalog));
+  const path = choice.path === 'catalog' ? findPath(catalog, draft.goldenPathName.trim()) : null;
+  const freeInput = (field: 'goldenPathName' | 'goldenPathVersion', label: string, describedBy: string | undefined, invalid: boolean) => (
+    <input
+      type="text"
+      className={INPUT}
+      value={draft[field]}
+      maxLength={LENGTHS[field].max}
+      autoComplete="off"
+      spellCheck={false}
+      aria-label={label}
+      aria-invalid={invalid || undefined}
+      aria-describedby={describedBy}
+      onChange={(e) => set(field, e.target.value)}
+    />
+  );
+  return (
+    <>
+      <FieldShell field="goldenPathName" errors={errors} hint="The agent template this agent was built from. Optional.">
+        {({ id, describedBy, invalid }) => (
+          <>
+            <select
+              id={id}
+              className={INPUT}
+              value={choice.path === 'other' ? OTHER_CHOICE : choice.path === 'catalog' ? draft.goldenPathName.trim() : ''}
+              aria-invalid={invalid || undefined}
+              aria-describedby={describedBy}
+              onChange={(e) => {
+                const value = e.target.value;
+                if (value === OTHER_CHOICE) {
+                  setChoice({ path: 'other', version: 'other' });
+                  set('goldenPathName', '');
+                  set('goldenPathVersion', '');
+                } else if (value === '') {
+                  setChoice({ path: 'none', version: 'catalog' });
+                  set('goldenPathName', '');
+                  set('goldenPathVersion', '');
+                } else {
+                  setChoice({ path: 'catalog', version: 'catalog' });
+                  set('goldenPathName', value);
+                  set('goldenPathVersion', defaultVersion(findPath(catalog, value)));
+                }
+              }}
+            >
+              <option value="">None declared</option>
+              {catalog.paths.map((p) => (
+                <option key={p.name} value={p.name}>{p.title ? `${p.title} (${p.name})` : p.name}</option>
+              ))}
+              <option value={OTHER_CHOICE}>{OTHER_LABEL}</option>
+            </select>
+            {choice.path === 'other' && freeInput('goldenPathName', 'Golden path name, not in the catalog', describedBy, invalid)}
+          </>
+        )}
+      </FieldShell>
+      <FieldShell field="goldenPathVersion" errors={errors}>
+        {({ id, describedBy, invalid }) =>
+          choice.path === 'other' ? (
+            <input
+              id={id}
+              type="text"
+              className={INPUT}
+              value={draft.goldenPathVersion}
+              maxLength={LENGTHS.goldenPathVersion.max}
+              autoComplete="off"
+              spellCheck={false}
+              aria-invalid={invalid || undefined}
+              aria-describedby={describedBy}
+              onChange={(e) => set('goldenPathVersion', e.target.value)}
+            />
+          ) : (
+            <>
+              <select
+                id={id}
+                className={INPUT}
+                value={choice.version === 'other' ? OTHER_CHOICE : draft.goldenPathVersion.trim()}
+                disabled={choice.path === 'none'}
+                aria-invalid={invalid || undefined}
+                aria-describedby={describedBy}
+                onChange={(e) => {
+                  const value = e.target.value;
+                  if (value === OTHER_CHOICE) {
+                    setChoice({ path: 'catalog', version: 'other' });
+                    set('goldenPathVersion', '');
+                  } else {
+                    setChoice({ path: 'catalog', version: 'catalog' });
+                    set('goldenPathVersion', value);
+                  }
+                }}
+              >
+                <option value="">Choose…</option>
+                {(path?.versions ?? []).map((v) => (
+                  <option key={v.version} value={v.version}>{versionOptionLabel(v)}</option>
+                ))}
+                {choice.path === 'catalog' && <option value={OTHER_CHOICE}>{OTHER_LABEL}</option>}
+              </select>
+              {choice.version === 'other' && freeInput('goldenPathVersion', 'Golden path version, not in the catalog', describedBy, invalid)}
+            </>
+          )
+        }
+      </FieldShell>
+    </>
+  );
+}
+
 /**
  * Create or edit a registration. Saving stores a draft; submitting for approval is a separate
  * action on the record's page.
@@ -107,6 +240,10 @@ export default function RegistrationForm() {
   const { id: recordId } = useParams();
   const [searchParams] = useSearchParams();
   const fromAgentId = recordId ? null : searchParams.get('from');
+  // Answers carried over from the onboarding intake, for a new registration only.
+  const location = useLocation();
+  const intake =
+    recordId || fromAgentId ? null : draftFromIntake((location.state as Record<string, unknown> | null | undefined)?.[ONBOARDING_STATE_KEY]);
   const { user, isLoading: userLoading } = useUser();
   const who = authoritiesOf(user);
 
@@ -152,7 +289,7 @@ export default function RegistrationForm() {
     ? draftFromDocument(record.document)
     : source.data
       ? draftFromAgent(source.data)
-      : { ...EMPTY_DRAFT, tenantId: who.tenants?.length === 1 ? who.tenants[0] : '' };
+      : (intake ?? { ...EMPTY_DRAFT, tenantId: who.tenants?.length === 1 ? who.tenants[0] : '' });
 
   return (
     <RegistrationEditor
@@ -166,6 +303,7 @@ export default function RegistrationForm() {
       locks={record ? offeredActions(record, who).editLocksGovernedReferences : false}
       returnsToDraft={record ? offeredActions(record, who).editReturnsToDraft : false}
       sourceFailed={!!source.error}
+      fromIntake={!!intake}
       onRefresh={existing.reload}
     />
   );
@@ -181,6 +319,7 @@ function RegistrationEditor({
   locks,
   returnsToDraft,
   sourceFailed,
+  fromIntake,
   onRefresh,
 }: {
   recordId: string | undefined;
@@ -193,10 +332,16 @@ function RegistrationEditor({
   locks: boolean;
   returnsToDraft: boolean;
   sourceFailed: boolean;
+  /** True when the form starts from the answers of the onboarding intake. */
+  fromIntake: boolean;
   onRefresh: () => void;
 }) {
   const navigate = useNavigate();
   const tools = useAsync(() => catalogApi.tools(), [], 'Failed to load the tools catalog.');
+  // The golden-path catalog feeds the two selects. Without it (an API that does not serve it,
+  // or a failed read) the two fields stay free text, as they were.
+  const goldenPaths = useAsync(() => catalogApi.goldenPaths(), [], 'Failed to load the golden-path catalog.');
+  const catalog = goldenPaths.data && goldenPaths.data.paths.length > 0 ? goldenPaths.data : null;
   const [draft, setDraft] = useState<RegistrationDraft>(initial);
   // The latest review date the API accepts, counted from the day the form was opened.
   const [latestReview] = useState(() => latestReviewBy(new Date()));
@@ -332,6 +477,11 @@ function RegistrationEditor({
           </div>
         )}
         {sourceFailed && <p className="text-sm text-slate-600">The agent’s details could not be loaded, so the form starts empty.</p>}
+        {fromIntake && (
+          <p className="text-sm text-slate-700 bg-slate-100 rounded-lg px-3 py-2">
+            Filled in from your onboarding request. Check each answer: nothing is saved until you save the draft.
+          </p>
+        )}
         {auditGap && (
           <p className="text-sm text-amber-900 bg-amber-50 border border-amber-200 rounded-lg px-3 py-2" role="alert">
             {AUDIT_INCOMPLETE_NOTE} Reference: <span className="font-mono break-all">{auditGap}</span>{' '}
@@ -418,8 +568,28 @@ function RegistrationEditor({
                 ? 'Leave it as it is and the server raises the last number, or enter a higher version.'
                 : 'Three numbers separated by dots. Leave empty for 1.0.0.',
             })}
-            {text('goldenPathName', { maxLength: LENGTHS.goldenPathName.max })}
-            {text('goldenPathVersion', { maxLength: LENGTHS.goldenPathVersion.max })}
+            {goldenPaths.loading ? (
+              <div className="sm:col-span-2"><Loading label="Loading the golden-path catalog…" /></div>
+            ) : catalog ? (
+              <GoldenPathFields
+                // The choice between a listed value and free text starts from what the record holds.
+                key={`${initial.goldenPathName}/${initial.goldenPathVersion}`}
+                catalog={catalog}
+                draft={draft}
+                errors={errors}
+                set={set}
+              />
+            ) : (
+              <>
+                {text('goldenPathName', {
+                  maxLength: LENGTHS.goldenPathName.max,
+                  // An API that does not serve the catalog (404) leaves the form as it was. A read
+                  // that failed is said, so that free text is not taken for the whole choice.
+                  hint: goldenPaths.error && !isNotFound(goldenPaths.cause) ? CATALOG_UNREADABLE_HINT : undefined,
+                })}
+                {text('goldenPathVersion', { maxLength: LENGTHS.goldenPathVersion.max })}
+              </>
+            )}
             <div className="sm:col-span-2">{text('runtimeArn', { hint: 'The runtime the Workload pipeline deployed.' })}</div>
             <div className="sm:col-span-2">{text('gatewayArn', { hint: 'The tool gateway the agent calls through.' })}</div>
           </div>

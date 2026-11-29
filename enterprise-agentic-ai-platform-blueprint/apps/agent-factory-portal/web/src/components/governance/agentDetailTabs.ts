@@ -19,6 +19,8 @@ export const ALL_TABS: AgentTab[] = [
   { id: 'traces', label: 'Traces' },
   { id: 'cost', label: 'Cost' },
   { id: 'evaluations', label: 'Release evidence' },
+  { id: 'posture', label: 'Security posture' },
+  { id: 'data-access', label: 'Data access' },
   { id: 'containment', label: 'Containment', governedOnly: true },
 ];
 

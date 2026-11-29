@@ -1528,3 +1528,41 @@ describe('the Containment tab', () => {
     expect(tabSrc).toContain("lastSteps.some((step) => step.id === 'sessions' && !!step.detail) ? null : sessionsText(last?.result.sessions)");
   });
 });
+
+describe('an agent in an account several tenants share', () => {
+  it('shows one line about the tag that decides the tenant, and only when there is one', () => {
+    expect(tabSrc).toContain("import { sharedAccountNote } from '../components/sharedAccountsView';");
+    expect(tabSrc).toContain('const sharedNote = sharedAccountNote(view);');
+    expect(tabSrc).toContain('{sharedNote && (');
+    expect(tabSrc.match(/sharedNote/g)).toHaveLength(3);
+    // Under the state card and above the result of an action: every role reads it.
+    const at = tabSrc.indexOf('{sharedNote && (');
+    expect(at).toBeGreaterThan(tabSrc.indexOf('aria-labelledby="containment-state" className={`rounded-xl border p-5 ${stateView.cls}`}'));
+    expect(at).toBeLessThan(tabSrc.indexOf('{last && ('));
+  });
+
+  it('takes the line from the view that is shown, so it stays while the card holds what an action verified', () => {
+    const before: ContainmentView = { agent_id: 'a-1', state: 'not_contained', enabled: true, shared_account: true, tenant_tag_guard: 'verified' };
+    const action = verifiedAction('a-1', { action: 'contain', outcome: 'allowed', request_id: 'r1', state: 'contained' }, before, 1) as VerifiedAction;
+    const held = viewFromResult(before, action);
+    expect(held.state).toBe('contained');
+    expect(held.shared_account).toBe(true);
+    expect(held.tenant_tag_guard).toBe('verified');
+    expect(tabSrc.indexOf('const sharedNote = sharedAccountNote(view);')).toBeGreaterThan(tabSrc.indexOf('const view = shown;'));
+  });
+
+  it('reports the guard only: it changes nothing about who is offered what', () => {
+    // The rules that decide the offers never read the two fields.
+    expect(viewSrc).not.toMatch(/shared_account|tenant_tag_guard|sharedAccountNote/);
+    const who = { canContain: true, canRelease: true };
+    const base: ContainmentView = { agent_id: 'a-1', state: 'not_contained', enabled: true };
+    for (const guard of ['verified', 'not_found', 'unknown', null]) {
+      const shared: ContainmentView = { ...base, shared_account: true, tenant_tag_guard: guard };
+      expect(offeredContainment(shared, who)).toEqual(offeredContainment(base, who));
+    }
+    const contained: ContainmentView = { ...base, state: 'contained' };
+    const unguarded: ContainmentView = { ...contained, shared_account: true, tenant_tag_guard: 'not_found' };
+    expect(offeredContainment(unguarded, who)).toEqual(offeredContainment(contained, who));
+    expect(offeredContainment(unguarded, who).release).toBe(true);
+  });
+});

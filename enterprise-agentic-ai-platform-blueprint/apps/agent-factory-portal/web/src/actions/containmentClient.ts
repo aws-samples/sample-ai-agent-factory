@@ -77,6 +77,18 @@ export interface ContainmentView {
   /** The reason as a sentence, shown as sent. Null when `repeat_reason` is. */
   repeat_detail?: string | null;
   /**
+   * True when several tenants share the agent's account and Region. The tenant, and with it who
+   * may contain and release the agent, is then decided by the `tenant-id` tag on its Runtime.
+   * Absent from an older API.
+   */
+  shared_account?: boolean;
+  /**
+   * With `shared_account`: whether the tenant-tag guard was found on the account: `verified`,
+   * `not_found` or `unknown`. Null, or another word, is treated as unknown. It is reported only
+   * and changes nothing about who may act.
+   */
+  tenant_tag_guard?: string | null;
+  /**
    * Not sent by the API: the browser's clock when this view arrived, added by `containmentApi.get`.
    * It is used only to count `repeat_after_seconds` down as elapsed browser time, and is never
    * compared with a time the server sent.

@@ -5,6 +5,7 @@ import type { Agent } from '../api/client';
 import { ApiRequestError, isNotFound } from '../api/client';
 import { agentContext, hasRegistration, readerState } from '../components/governance/inventory';
 import { resolveTenantName } from '../components/governance/tenantUi';
+import { sharedAccountNote } from '../components/sharedAccountsView';
 import { Badge, CARD, ErrorCard, Loading, TABLE_HEAD, TD, TH, formatDate } from '../components/shared/ui';
 import { useAsync } from '../components/shared/useAsync';
 import { useUser } from '../contexts/UserContext';
@@ -354,6 +355,8 @@ export default function ContainmentTab({
   const context = agentContext(agent, resolveTenantName(agent.tenant_id, user?.tenants));
   const named = context ? `${agent.name} (${context})` : agent.name;
   const hasReason = reason.trim() !== '';
+  // In an account several tenants share, the Runtime's tenant-id tag decides the tenant. Null for any other agent.
+  const sharedNote = sharedAccountNote(view);
 
   return (
     <div className="space-y-5">
@@ -429,6 +432,13 @@ export default function ContainmentTab({
           </dl>
         )}
       </section>
+
+      {/* Information for every role. It is reported only: it changes nothing about who is offered what. */}
+      {sharedNote && (
+        <p role="note" className="text-sm text-slate-800 bg-slate-50 border border-slate-200 rounded-lg px-3 py-2">
+          {sharedNote}
+        </p>
+      )}
 
       {last && (
         <section

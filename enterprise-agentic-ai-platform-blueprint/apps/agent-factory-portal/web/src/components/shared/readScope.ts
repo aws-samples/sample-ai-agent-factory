@@ -136,6 +136,10 @@ export const SCOPE_WORDING = {
   },
   noRegistrations: { fleet: 'No registrations yet.', tenants: 'No registration of your tenants yet.' },
   graphScope: { fleet: '', tenants: 'Only the agents of your tenants are drawn, with the principals and tool gateways they connect to.' },
+  postureIntro: {
+    fleet: 'Which security services the portal could read in each account it reads agents in.',
+    tenants: 'Which security services the portal could read in the accounts of your tenants’ cells.',
+  },
 } as const;
 
 export type ScopeWordingKey = keyof typeof SCOPE_WORDING;

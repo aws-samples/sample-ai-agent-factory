@@ -28,10 +28,22 @@ const ICON = {
   // Plain outline shapes drawn for the portal.
   registrations: 'M7 3h7l5 5v13H7V3z M14 3v5h5 M10 13h6 M10 17h6',
   approvals: 'M12 3l7 3.5V12c0 4.4-2.9 7.9-7 9-4.1-1.1-7-4.6-7-9V6.5L12 3z M9 12l2 2 4-4',
+  myAgents: 'M12 12a4 4 0 100-8 4 4 0 000 8z M4 20c0-3.3 3.6-6 8-6s8 2.7 8 6',
+  goldenPaths: 'M4 6h16 M4 12h16 M4 18h16 M8 4v4 M14 10v4 M10 16v4',
+  onboarding: 'M12 5v14 M5 12h14 M4 4h16v16H4z',
   docs: 'M12 6.042A8.967 8.967 0 006 3.75c-1.052 0-2.062.18-3 .512v14.25A8.987 8.987 0 016 18c2.305 0 4.408.867 6 2.292m0-14.25a8.966 8.966 0 016-2.292c1.052 0 2.062.18 3 .512v14.25A8.987 8.987 0 0018 18a8.967 8.967 0 00-6 2.292m0-14.25v14.25',
 } as const;
 
 export const PORTAL_NAV: NavSection[] = [
+  {
+    id: 'developer-experience',
+    label: 'Developer experience',
+    items: [
+      { to: '/my-agents', label: 'My agents', icon: ICON.myAgents },
+      { to: '/golden-paths', label: 'Golden paths', icon: ICON.goldenPaths },
+      { to: '/onboarding', label: 'Onboard an agent', icon: ICON.onboarding },
+    ],
+  },
   {
     id: 'assurance-operations',
     label: 'Assurance and operations',

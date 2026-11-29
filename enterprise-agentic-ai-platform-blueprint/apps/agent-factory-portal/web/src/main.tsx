@@ -22,7 +22,7 @@ async function start() {
   }
   try {
     setRuntimeConfig(result.config)
-    configureApiClient(result.config.apiBaseUrl)
+    configureApiClient(result.config.apiBaseUrl, { authProvider: result.config.authProvider })
     const AuthProvider = await loadAuthProvider(result.config)
     root.render(
       <StrictMode>

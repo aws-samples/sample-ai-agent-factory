@@ -3,9 +3,12 @@
 import { describe, expect, it, vi } from 'vitest';
 import {
   CONFIG_PATHS,
+  DEFAULT_ONBOARDING_BRANCH,
+  DEFAULT_ONBOARDING_PATH_TEMPLATE,
   getRuntimeConfig,
   isUnusableValue,
   loadRuntimeConfig,
+  parseOnboardingRepository,
   parseRuntimeConfig,
   setRuntimeConfig,
 } from './runtimeConfig';
@@ -157,6 +160,121 @@ describe('parseRuntimeConfig', () => {
     for (const raw of [undefined, 0, { cognito: 1 }, { authProvider: {}, apiBaseUrl: {} }, { ...VALID, cognito: [] }]) {
       expect(() => parseRuntimeConfig(raw)).not.toThrow();
     }
+  });
+});
+
+describe('the onboarding repository', () => {
+  const REPO = {
+    provider: 'github',
+    webUrl: 'https://github.example.com/example-org/agent-onboarding',
+    branch: 'main',
+    pathTemplate: 'onboarding/{tenantId}/{agentId}.json',
+  };
+  const problems = (block: unknown) => parseOnboardingRepository(block).problems;
+
+  it('is absent, with nothing said, when the file names none', () => {
+    const config = ok(VALID);
+    expect(config.onboardingRepository).toBeUndefined();
+    expect(config.onboardingRepositoryProblems).toBeUndefined();
+    expect(ok({ ...VALID, onboardingRepository: null }).onboardingRepository).toBeUndefined();
+    expect(parseOnboardingRepository(undefined)).toEqual({ problems: [] });
+  });
+
+  it('carries a complete block as it is', () => {
+    const config = ok({ ...VALID, onboardingRepository: REPO });
+    expect(config.onboardingRepository).toEqual(REPO);
+    expect(config.onboardingRepositoryProblems).toBeUndefined();
+  });
+
+  it('defaults the branch and the path, and drops a trailing slash of the address', () => {
+    expect(ok({ ...VALID, onboardingRepository: { provider: 'github', webUrl: `${REPO.webUrl}/` } }).onboardingRepository).toEqual({
+      provider: 'github',
+      webUrl: REPO.webUrl,
+      branch: DEFAULT_ONBOARDING_BRANCH,
+      pathTemplate: DEFAULT_ONBOARDING_PATH_TEMPLATE,
+    });
+    expect(DEFAULT_ONBOARDING_BRANCH).toBe('main');
+    expect(DEFAULT_ONBOARDING_PATH_TEMPLATE).toBe('onboarding/{tenantId}/{agentId}.json');
+    expect(parseOnboardingRepository({ ...REPO, branch: null, pathTemplate: null }).repository?.branch).toBe('main');
+  });
+
+  it('accepts a branch with slashes and a path without a tenant', () => {
+    const repository = parseOnboardingRepository({ ...REPO, branch: 'intake/2026-q4', pathTemplate: 'requests/{agentId}.onboarding.json' }).repository;
+    expect(repository?.branch).toBe('intake/2026-q4');
+    expect(repository?.pathTemplate).toBe('requests/{agentId}.onboarding.json');
+  });
+
+  it('never stops the portal for a block that cannot be used: the portal starts without a repository and keeps the reason', () => {
+    const config = ok({ ...VALID, onboardingRepository: { ...REPO, webUrl: 'http://github.example.com/example-org/agent-onboarding' } });
+    expect(config.onboardingRepository).toBeUndefined();
+    expect(config.onboardingRepositoryProblems).toEqual([
+      'onboardingRepository.webUrl: must be an https URL without credentials, query or fragment.',
+    ]);
+    // Everything else of the file is as it was.
+    expect(config.apiBaseUrl).toBe('/api/v1');
+    expect(errors({ ...VALID, onboardingRepository: 'https://github.example.com/example-org/agent-onboarding' })).toEqual([]);
+  });
+
+  it('accepts only an https address of a repository page, with no credentials, query or fragment', () => {
+    const address = 'onboardingRepository.webUrl: must be an https URL without credentials, query or fragment.';
+    const page = 'onboardingRepository.webUrl: must be the address of the repository page, as https://<host>/<owner>/<repository>.';
+    for (const webUrl of [
+      'http://github.example.com/example-org/agent-onboarding',
+      'javascript:alert(1)',
+      'github.example.com/example-org/agent-onboarding',
+      'https://user:secret@github.example.com/example-org/agent-onboarding',
+      'https://github.example.com/example-org/agent-onboarding?tab=readme',
+      'https://github.example.com/example-org/agent-onboarding#readme',
+      'http://localhost:3000/example-org/agent-onboarding',
+    ]) {
+      expect(problems({ ...REPO, webUrl })).toEqual([address]);
+    }
+    for (const webUrl of [
+      'https://github.example.com',
+      'https://github.example.com/example-org',
+      'https://github.example.com/example-org/agent-onboarding/tree/main',
+      'https://github.example.com/example-org/agent-onboarding.git',
+    ]) {
+      expect(problems({ ...REPO, webUrl })).toEqual([page]);
+    }
+    expect(problems({ ...REPO, webUrl: 'https://<host>/<owner>/<repository>' })).toEqual(['onboardingRepository.webUrl: missing or still a placeholder.']);
+    expect(problems({ ...REPO, webUrl: undefined })).toEqual(['onboardingRepository.webUrl: missing or still a placeholder.']);
+  });
+
+  it('knows one provider', () => {
+    expect(problems({ ...REPO, provider: 'gitlab' })).toEqual(['onboardingRepository.provider: must be "github".']);
+    expect(problems({ ...REPO, provider: undefined })).toEqual(['onboardingRepository.provider: must be "github".']);
+  });
+
+  it('refuses a branch or a path that could leave its place in the address', () => {
+    const branch = 'onboardingRepository.branch: must be a branch name of letters, digits, ".", "_", "-" and "/".';
+    for (const value of ['', 'main?x=1', 'a b', '../main', 'a/../b', 'a//b', 'main/', '-main', 7]) {
+      expect(problems({ ...REPO, branch: value })).toEqual([branch]);
+    }
+    const path = problems({ ...REPO, pathTemplate: 'onboarding/{agent}.json' });
+    expect(path).toHaveLength(1);
+    expect(path[0]).toContain('must be a relative path that contains {agentId}');
+    for (const value of [
+      '',
+      '/onboarding/{agentId}.json',
+      'onboarding/../{agentId}.json',
+      'onboarding/{tenantId}.json',
+      'onboarding/{agentId}?x.json',
+      'onboarding/{agentId',
+      'onboarding/<tenantId>/<agentId>.json',
+      'onboarding//{agentId}.json',
+      9,
+    ]) {
+      expect(problems({ ...REPO, pathTemplate: value })).toHaveLength(1);
+    }
+  });
+
+  it('names every problem of a block, and gives no repository then', () => {
+    const result = parseOnboardingRepository({ provider: 'bitbucket', webUrl: '', branch: '..', pathTemplate: 'x' });
+    expect(result.repository).toBeUndefined();
+    expect(result.problems).toHaveLength(4);
+    expect(parseOnboardingRepository([])).toEqual({ problems: ['onboardingRepository: must be an object, or absent.'] });
+    expect(parseOnboardingRepository('x')).toEqual({ problems: ['onboardingRepository: must be an object, or absent.'] });
   });
 });
 

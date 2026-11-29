@@ -206,6 +206,31 @@ export function draftFromDocument(doc: RegistrationDocument | null | undefined):
   };
 }
 
+/** The fields an onboarding intake may fill in on a new registration. Nothing else is taken from it. */
+const INTAKE_FIELDS = [
+  'tenantId', 'agentId', 'ownerGroup', 'costCentre', 'businessPurpose', 'riskClass', 'dataClassification',
+  'goldenPathName', 'goldenPathVersion', 'framework',
+] as const;
+
+/**
+ * Form state for a new registration started from the onboarding intake. `state` is what the
+ * router carried and is not trusted: only the listed fields are read, only strings are kept,
+ * and the form validates the result like anything typed by hand. Null when it carries nothing.
+ */
+export function draftFromIntake(state: unknown): RegistrationDraft | null {
+  if (typeof state !== 'object' || state === null || Array.isArray(state)) return null;
+  const draft: RegistrationDraft = { ...EMPTY_DRAFT };
+  let taken = 0;
+  for (const field of INTAKE_FIELDS) {
+    const value = (state as Record<string, unknown>)[field];
+    if (typeof value === 'string' && value.trim() !== '') {
+      draft[field] = value.trim();
+      taken += 1;
+    }
+  }
+  return taken > 0 ? draft : null;
+}
+
 /** Keys of the request body this form owns. Everything else in `base` is carried through. */
 const EDITED_KEYS = [
   'schema_version', 'tenant_id', 'agent_id', 'environment', 'owner_group', 'business_purpose', 'risk_class',

@@ -5,6 +5,7 @@ import { Link } from 'react-router-dom';
 import { agentMcpGrantsApi } from '../../api/client';
 import type { Agent } from '../../api/client';
 import { computeDrift, type DriftState } from './mcpDrift';
+import ToolAccessPanel from './ToolAccessPanel';
 import { Badge, CARD, ErrorCard, Loading, TABLE_HEAD, TD, TH } from '../shared/ui';
 import { useAsync } from '../shared/useAsync';
 
@@ -85,6 +86,8 @@ export default function AgentToolSubscriptionsTab({ agent }: { agent: Agent }) {
           </table>
         </div>
       )}
+      {/* The policy-engine view per tool. Absent against an API that does not serve it. */}
+      <ToolAccessPanel agentId={agent.id} />
     </div>
   );
 }

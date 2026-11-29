@@ -1,0 +1,456 @@
+// Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
+// SPDX-License-Identifier: MIT-0
+import { describe, expect, it } from 'vitest';
+import type { AgentDataAccess } from '../../../api/client';
+import tabSrc from './DataAccessTab.tsx?raw';
+import viewSrc from './dataAccessView.ts?raw';
+import {
+  CODE_ARTIFACT_NOTE,
+  CONDITIONAL_NOTE,
+  DATA_ACCESS_DETAIL_NOTE,
+  DATA_ACCESS_NOT_READABLE_FALLBACK,
+  DATA_ACCESS_RISK_NOTE,
+  DATA_ACCESS_SCOPE_NOTE,
+  DEFAULT_LIMITS,
+  GUARDRAIL_NOT_KNOWN,
+  NONE_DECLARED,
+  NOT_COMPARED,
+  NOT_COMPARED_NOTE,
+  NOT_JUDGED_NOTE,
+  NOT_KNOWN,
+  NO_FINDING_NOTE,
+  NO_REGISTRATION_NOTE,
+  NO_STORE_NAMED,
+  NO_TAG_READ,
+  UPPER_BOUND_NOTE,
+  accessLabel,
+  basisText,
+  classificationLabel,
+  declaredView,
+  findingRows,
+  guardrailLines,
+  kindCounts,
+  kindCountsText,
+  kindLabel,
+  limitsList,
+  memoryRows,
+  noFindingText,
+  notReadableText,
+  policiesReadText,
+  showsDetail,
+  storeRows,
+  unboundedKinds,
+  unboundedText,
+  withheldText,
+} from './dataAccessView';
+
+// A placeholder account id: one repeated digit, as the repository's leak guard requires.
+const ACCOUNT = '1'.repeat(12);
+const ROLE_ARN = `arn:aws:iam::${ACCOUNT}:role/travel-agent-runtime`;
+const ASSETS_BUCKET = `arn:aws:s3:::cdk-assets-${ACCOUNT}-eu-west-1`;
+const KB_ARN = `arn:aws:bedrock:eu-west-1:${ACCOUNT}:knowledge-base/KB1`;
+const MEMORY_ARN = `arn:aws:bedrock-agentcore:eu-west-1:${ACCOUNT}:memory/trips-AbCd`;
+
+/** The answer the design gives for the travel agent, with one knowledge base added. */
+const DOCUMENT: AgentDataAccess = {
+  agent_id: 'a1',
+  assessed_at: '2026-11-29T10:00:00Z',
+  readable: true,
+  detail: null,
+  details_shown: true,
+  declared: { data_classification: 'internal', memory_id: null, registered: true },
+  observed: {
+    basis: 'identity policies of the Runtime’s execution role',
+    role_arn: ROLE_ARN,
+    policies_read: 1,
+    policies_truncated: false,
+    unbounded: [],
+    stores: [
+      { kind: 's3_bucket', resource: ASSETS_BUCKET, access: 'read', conditional: false, label: 'code_artifact', classification: null, declared: null },
+      { kind: 'knowledge_base', resource: KB_ARN, access: 'read', conditional: true, label: null, classification: 'restricted', declared: null },
+    ],
+    memory: [],
+    guardrail: { state: 'named', count: 1, sensitive_information: { pii_entity_types: 8, blocked: 5, anonymized: 3, regexes: 3 } },
+  },
+  findings: [],
+  limits: [
+    'Deny statements, conditions, permissions boundaries and organization policies were not evaluated.',
+    'Data reached by a tool behind the Tool Gateway is reached with the tool’s identity and is not listed.',
+  ],
+};
+
+describe('the limits of the comparison', () => {
+  it('shows the API’s list as sent, once each', () => {
+    expect(limitsList(DOCUMENT.limits)).toEqual(DOCUMENT.limits);
+    expect(limitsList([' One limit. ', 'One limit.', '', null])).toEqual(['One limit.']);
+  });
+
+  it('is never empty: without a list from the API the page names the limits itself', () => {
+    for (const absent of [undefined, null, [], ['', '  ']]) {
+      expect(limitsList(absent)).toBe(DEFAULT_LIMITS);
+    }
+    expect(DEFAULT_LIMITS.length).toBeGreaterThanOrEqual(3);
+    expect(DEFAULT_LIMITS.join(' ')).toContain('Deny statements, conditions, permissions boundaries and organization policies were not evaluated.');
+    expect(DEFAULT_LIMITS.join(' ')).toContain('reached with the tool’s identity and is not listed');
+  });
+
+  it('masks an account id in a limit the API sends', () => {
+    expect(limitsList([`Stores in account ${ACCOUNT} were not read.`])).toEqual(['Stores in account ••••1111 were not read.']);
+  });
+
+  it('is on the page whatever the findings are: the list is rendered outside every condition', () => {
+    const card = tabSrc.slice(tabSrc.indexOf('{/* Always shown, with or without findings'));
+    expect(card).toContain('<h3 className={H3}>Not covered by this comparison</h3>');
+    expect(card).toContain('{limitsList(data.limits).map((limit) => (');
+    // The card opens straight after the comment: no `&&` and no ternary stands in front of it.
+    expect(card).toMatch(/^\{\/\* Always shown[^\n]*\*\/\}\n\s*<div className=\{`\$\{CARD\} p-4`\}>\n\s*<h3 className=\{H3\}>Not covered by this comparison<\/h3>/);
+    expect(tabSrc.match(/limitsList\(/g)).toHaveLength(1);
+    // It comes after the findings, and the findings' own empty state does not replace it.
+    expect(tabSrc.indexOf('{findings.length === 0 ? (')).toBeLessThan(tabSrc.indexOf('limitsList(data.limits)'));
+  });
+});
+
+describe('what is declared', () => {
+  it('shows the classification and the Memory the registration declares', () => {
+    expect(declaredView({ data_classification: 'confidential', memory_id: 'trips-AbCd', registered: true })).toEqual({
+      note: null,
+      rows: [
+        { label: 'Data classification', value: 'Confidential', missing: false },
+        { label: 'Memory', value: 'trips-AbCd', missing: false },
+      ],
+    });
+  });
+
+  it('says "None declared" for what the registration leaves out, never a guess', () => {
+    expect(declaredView({ data_classification: null, memory_id: null, registered: true }).rows).toEqual([
+      { label: 'Data classification', value: NONE_DECLARED, missing: true },
+      { label: 'Memory', value: NONE_DECLARED, missing: true },
+    ]);
+  });
+
+  it('says once that an agent with no registration declares nothing', () => {
+    expect(declaredView({ data_classification: null, memory_id: null, registered: false })).toEqual({ note: NO_REGISTRATION_NOTE, rows: [] });
+    expect(NO_REGISTRATION_NOTE).toContain('Only what its role can reach is shown.');
+    // The twin: a registered agent has its rows and no such note.
+    expect(declaredView(DOCUMENT.declared).note).toBeNull();
+  });
+
+  it('says so when the API sent nothing about what is declared', () => {
+    expect(declaredView(null)).toEqual({ note: 'The API sent nothing about what is declared.', rows: [] });
+    expect(declaredView(undefined).rows).toEqual([]);
+  });
+
+  it('words the four classifications, and shows another value as recorded', () => {
+    expect(['public', 'Internal', 'CONFIDENTIAL', 'restricted'].map(classificationLabel)).toEqual(['Public', 'Internal', 'Confidential', 'Restricted']);
+    expect(classificationLabel('secret-ish')).toBe('secret-ish');
+    expect(classificationLabel('constructor')).toBe('constructor');
+    expect(classificationLabel('')).toBeNull();
+    expect(classificationLabel(null)).toBeNull();
+  });
+});
+
+describe('what was observed', () => {
+  it('says what it rests on and that it is an upper bound', () => {
+    expect(basisText(DOCUMENT.observed)).toBe(`Observed is taken from identity policies of the Runtime’s execution role. ${UPPER_BOUND_NOTE}`);
+    expect(basisText(null)).toBe(`Observed is taken from the identity policies of the role the Runtime runs as. ${UPPER_BOUND_NOTE}`);
+    expect(UPPER_BOUND_NOTE).toBe('It is an upper bound: what the policies allow, not what the agent did.');
+  });
+
+  it('counts the policies that were read, and says when the role carries more', () => {
+    expect(policiesReadText({ policies_read: 1 })).toBe('1 policy read');
+    expect(policiesReadText({ policies_read: 4 })).toBe('4 policies read');
+    expect(policiesReadText({ policies_read: 20, policies_truncated: true })).toBe(
+      '20 policies read. The role carries more policies than were read, so what is listed can be incomplete.',
+    );
+    expect(policiesReadText({ policies_read: 0 })).toBe('0 policies read');
+    expect(policiesReadText(null)).toBe(NOT_KNOWN);
+    expect(policiesReadText({})).toBe(NOT_KNOWN);
+  });
+
+  it('names the kinds of store and what the policies allow on them', () => {
+    expect(['s3_bucket', 'knowledge_base', 'memory', 'dynamodb_table', 'secret'].map((k) => kindLabel(k))).toEqual([
+      'S3 bucket',
+      'Knowledge base',
+      'AgentCore Memory',
+      'DynamoDB table',
+      'Secret',
+    ]);
+    expect(kindLabel('s3_bucket', true)).toBe('S3 buckets');
+    expect(kindLabel('vector_index')).toBe('Vector index');
+    expect(kindLabel('constructor')).toBe('Constructor');
+    expect(kindLabel('')).toBe('Store of an unnamed kind');
+    expect(accessLabel('read')).toBe('Read');
+    expect(accessLabel('WRITE')).toBe('Write');
+    expect(accessLabel('read_write')).toBe('Read and write');
+    expect(accessLabel('list_only')).toBe('List only');
+    expect(accessLabel(null)).toBe('Not said');
+  });
+});
+
+describe('the stores by kind', () => {
+  it('uses the API’s own counts, and leaves out a kind with none', () => {
+    const counts = kindCounts({ counts: { knowledge_base: 2, s3_bucket: 1, memory: 0 } }, false);
+    expect(counts?.map((c) => [c.key, c.count])).toEqual([['s3_bucket', 1], ['knowledge_base', 2]]);
+    expect(kindCountsText(counts)).toBe('1 S3 bucket, 2 knowledge bases');
+  });
+
+  it('counts the stores it was sent when the API sends no counts', () => {
+    expect(kindCountsText(kindCounts(DOCUMENT.observed, true))).toBe('1 S3 bucket, 1 knowledge base');
+  });
+
+  it('keeps the names of the services as they are written, and names a kind it does not know after its count', () => {
+    expect(kindCountsText(kindCounts({ counts: { memory: 1, dynamodb_table: 2, secret: 1, vector_index: 3 } }, false))).toBe(
+      '1 AgentCore Memory, 2 DynamoDB tables, 1 secret, 3 of the kind “vector index”',
+    );
+  });
+
+  it('says that the policies name no store only when that is known', () => {
+    expect(kindCountsText(kindCounts({ stores: [] }, true))).toBe(NO_STORE_NAMED);
+    expect(kindCountsText(kindCounts({ counts: {} }, false))).toBe(NO_STORE_NAMED);
+    expect(kindCountsText(kindCounts({ counts: { s3_bucket: 0 } }, false))).toBe(NO_STORE_NAMED);
+  });
+
+  it('says "Not known" to a role that was sent neither the stores nor their counts: never "none"', () => {
+    expect(kindCounts({ stores: [] }, false)).toBeNull();
+    expect(kindCounts({}, false)).toBeNull();
+    expect(kindCounts(null, true)).toBeNull();
+    expect(kindCountsText(null)).toBe(NOT_KNOWN);
+  });
+});
+
+describe('a reach the policies do not bound', () => {
+  it('names the kinds, whether the API sends words or objects', () => {
+    expect(unboundedKinds(['s3', 'knowledge_base', 'memory'])).toEqual(['S3 buckets', 'knowledge bases', 'AgentCore Memory resources']);
+    expect(unboundedKinds([{ kind: 's3_bucket', reason: 'wildcard_resource' }, { service: 'bedrock' }, 's3'])).toEqual(['S3 buckets', 'knowledge bases']);
+    expect(unboundedKinds(['dynamodb_table', 'vector_index'])).toEqual(['DynamoDB tables', 'vector index']);
+  });
+
+  it('says that the listed stores are then not the whole reach', () => {
+    expect(unboundedText(['s3'])).toBe(
+      'Not bounded by the role’s policies: S3 buckets. The policies allow every one of them, so the stores listed here are not the whole reach.',
+    );
+  });
+
+  it('says nothing when nothing is unbounded', () => {
+    for (const none of [[], null, undefined, [null, '', {}, 3]]) {
+      expect(unboundedText(none)).toBeNull();
+    }
+    expect(unboundedText('s3' as unknown as unknown[])).toBeNull();
+  });
+});
+
+describe('the guardrail', () => {
+  it('states that a sensitive-information policy is present, with its counts, and does not judge it', () => {
+    expect(guardrailLines(DOCUMENT.observed?.guardrail)).toEqual([
+      'The role’s policies name 1 guardrail.',
+      'A sensitive-information policy is present: 8 types of personal data (5 blocked, 3 anonymized) and 3 regular expressions.',
+      NOT_JUDGED_NOTE,
+    ]);
+    const text = guardrailLines(DOCUMENT.observed?.guardrail).join(' ');
+    expect(text).not.toMatch(/adequate|sufficient|compliant|protected|safe/i);
+    expect(NOT_JUDGED_NOTE).toBe('Whether that policy is enough for the declared classification is not judged here.');
+  });
+
+  it('states that none is present when the named guardrails hold none', () => {
+    expect(guardrailLines({ state: 'named', count: 1, sensitive_information: null })).toEqual(['The role’s policies name 1 guardrail.', 'It holds no sensitive-information policy.']);
+    expect(guardrailLines({ state: 'named', count: 2, sensitive_information: null })).toEqual([
+      'The role’s policies name 2 guardrails.',
+      'None of them holds a sensitive-information policy.',
+    ]);
+  });
+
+  it('says nothing about a policy the API said nothing about', () => {
+    expect(guardrailLines({ state: 'named', count: 1 })).toEqual(['The role’s policies name 1 guardrail.']);
+    expect(guardrailLines({ state: 'named' })).toEqual(['The role’s policies name one or more guardrails.']);
+    expect(guardrailLines({ state: 'named', count: 1, sensitive_information: {} })).toEqual([
+      'The role’s policies name 1 guardrail.',
+      'A sensitive-information policy is present.',
+      NOT_JUDGED_NOTE,
+    ]);
+  });
+
+  it('says that the policies name no guardrail', () => {
+    expect(guardrailLines({ state: 'none' })).toEqual(['The role’s policies name no guardrail.']);
+  });
+
+  it('shows the API’s sentence for a guardrail that cannot be attributed from the cell, and raises nothing of its own', () => {
+    expect(guardrailLines({ state: 'not_attributable', detail: 'Applied at the inference gateway, not attributable from the cell.' })).toEqual([
+      'Applied at the inference gateway, not attributable from the cell.',
+    ]);
+    expect(guardrailLines({ state: 'not_attributable' })).toEqual([GUARDRAIL_NOT_KNOWN]);
+    expect(guardrailLines({ state: '' })).toEqual([GUARDRAIL_NOT_KNOWN]);
+  });
+
+  it('is "Not known" on the page when the API sent nothing about guardrails', () => {
+    expect(guardrailLines(null)).toEqual([]);
+    expect(guardrailLines(undefined)).toEqual([]);
+    expect(tabSrc).toContain('<span className="text-slate-600">{NOT_KNOWN}</span>');
+  });
+});
+
+describe('the stores the policies name', () => {
+  it('lists them to a role the API says is shown them, with the ARN kept whole for the copy button', () => {
+    const rows = storeRows(DOCUMENT.observed, true);
+    expect(rows.map((r) => [r.kind, r.resource, r.access, r.classification])).toEqual([
+      ['S3 bucket', ASSETS_BUCKET, 'Read', NOT_COMPARED],
+      ['Knowledge base', KB_ARN, 'Read', 'Restricted'],
+    ]);
+  });
+
+  it('lists nothing to a role that is not shown them, even if rows were sent', () => {
+    expect(storeRows(DOCUMENT.observed, false)).toEqual([]);
+    expect(showsDetail({ details_shown: true })).toBe(true);
+    for (const flag of [false, undefined, null, 'true', 1]) {
+      expect(showsDetail({ details_shown: flag })).toBe(false);
+    }
+  });
+
+  it('marks the bucket of the Runtime’s own code, which takes part in no finding', () => {
+    const [code] = storeRows(DOCUMENT.observed, true);
+    expect(code.notes).toEqual([CODE_ARTIFACT_NOTE]);
+    expect(code.classification).toBe(NOT_COMPARED);
+    expect(CODE_ARTIFACT_NOTE).toContain('It takes part in no finding.');
+  });
+
+  it('says that a condition was not evaluated, and whether the registration names the store', () => {
+    const [, kb] = storeRows(DOCUMENT.observed, true);
+    expect(kb.notes).toEqual([CONDITIONAL_NOTE]);
+    const rows = storeRows({ stores: [{ kind: 'memory', resource: MEMORY_ARN, access: 'write', declared: false }, { kind: 'memory', declared: true }] }, true);
+    expect(rows[0].notes).toEqual(['Not named by the registration.']);
+    expect(rows[1].notes).toEqual(['Named by the registration.']);
+    expect(rows[1].resource).toBeNull();
+  });
+
+  it('does not word a store with no tag read as unclassified by decision', () => {
+    const rows = storeRows({ stores: [{ kind: 's3_bucket', resource: 'arn:aws:s3:::reports', access: 'read', classification: null }] }, true);
+    expect(rows[0].classification).toBe(NO_TAG_READ);
+    expect(NO_TAG_READ).toBe('No classification tag read');
+  });
+
+  it('masks the account id on screen, also the one inside a bucket’s name', () => {
+    expect(tabSrc).toContain('<MaskedCode value={store.resource} copyLabel={`ARN ${maskAccountIds(store.resource)}`} />');
+    expect(tabSrc).toContain('<MaskedCode value={role} copyLabel="role ARN" />');
+    expect(tabSrc).not.toContain('<CodeValue');
+  });
+});
+
+describe('AgentCore Memory', () => {
+  it('states what was read of its settings', () => {
+    const rows = memoryRows({
+      memory: [{ memory_id: 'trips-AbCd', resource: MEMORY_ARN, declared: false, granted: true, customer_managed_key: false, event_expiry_days: 30, strategies: 2, classification: 'internal' }],
+    });
+    expect(rows[0].name).toBe('trips-AbCd');
+    expect(rows[0].facts).toEqual([
+      'Not named by the registration.',
+      'Granted by the role’s policies.',
+      'Not encrypted with a customer managed key.',
+      'Events expire after 30 days.',
+      '2 strategies.',
+      'Classification tag: Internal.',
+    ]);
+  });
+
+  it('tells encryption that was not read from encryption that is off, and assumes nothing the API left out', () => {
+    expect(memoryRows({ memory: [{ memory_id: 'm1', customer_managed_key: null }] })[0].facts).toEqual(['Its encryption was not read.']);
+    expect(memoryRows({ memory: [{ memory_id: 'm1', customer_managed_key: true }] })[0].facts).toEqual(['Encrypted with a customer managed key.']);
+    expect(memoryRows({ memory: [{ memory_id: 'm1' }] })[0].facts).toEqual(['Nothing was read of its settings.']);
+  });
+
+  it('names a Memory by its ARN with the account id masked when it has no id, and by nothing when neither was sent', () => {
+    expect(memoryRows({ memory: [{ resource: MEMORY_ARN }] })[0].name).toBe('arn:aws:bedrock-agentcore:eu-west-1:••••1111:memory/trips-AbCd');
+    expect(memoryRows({ memory: [{ declared: true }] })[0].name).toBeNull();
+    expect(memoryRows({ memory: [] })).toEqual([]);
+    expect(memoryRows(null)).toEqual([]);
+  });
+});
+
+describe('the findings', () => {
+  it('shows each with its severity, the API’s sentence and its code', () => {
+    const rows = findingRows([
+      { code: 'DATA_CLASSIFICATION_EXCEEDED', severity: 'high', detail: 'A named store carries a classification tag above the declared classification.' },
+      { code: 'DATA_STORE_UNCLASSIFIED', severity: 'low', detail: '1 named store carries no classification tag, so it could not be compared.' },
+    ]);
+    expect(rows.map((r) => [r.severity, r.code])).toEqual([['High', 'DATA_CLASSIFICATION_EXCEEDED'], ['Low', 'DATA_STORE_UNCLASSIFIED']]);
+    expect(rows[0].text).toBe('A named store carries a classification tag above the declared classification.');
+  });
+
+  it('spells out the code of a finding that has no sentence, and masks an account id', () => {
+    expect(findingRows([{ code: 'MEMORY_NOT_DECLARED', severity: 'medium' }])[0].text).toBe('Memory not declared');
+    expect(findingRows([{ code: 'X', severity: 'low', detail: `The role of account ${ACCOUNT} reaches it.` }])[0].text).toBe('The role of account ••••1111 reaches it.');
+  });
+
+  it('says that nothing was found only when something was compared', () => {
+    expect(noFindingText({ readable: true })).toBe(NO_FINDING_NOTE);
+    expect(noFindingText({ readable: false })).toBe(NOT_COMPARED_NOTE);
+    expect(NOT_COMPARED_NOTE).toContain('Nothing was compared');
+    expect(tabSrc).toContain('<p className="text-sm text-slate-600 mt-1">{noFindingText(data)}</p>');
+    expect(findingRows(null)).toEqual([]);
+    expect(findingRows([])).toEqual([]);
+  });
+
+  it('says that the findings are not part of the risk level', () => {
+    expect(DATA_ACCESS_RISK_NOTE).toContain('They are not part of the agent’s risk level.');
+    expect(tabSrc).toContain('{DATA_ACCESS_RISK_NOTE}');
+  });
+});
+
+describe('an agent whose reach could not be read', () => {
+  it('gives the API’s reason, masked, or says that it gave none', () => {
+    expect(notReadableText({ readable: false, detail: 'The agent’s cell has not granted the data-access reads.' })).toBe('The agent’s cell has not granted the data-access reads.');
+    expect(notReadableText({ readable: false, detail: `The reader in account ${ACCOUNT} could not be used.` })).toBe('The reader in account ••••1111 could not be used.');
+    expect(notReadableText({ readable: false })).toBe(DATA_ACCESS_NOT_READABLE_FALLBACK);
+    expect(notReadableText(DOCUMENT)).toBeNull();
+  });
+
+  it('shows nothing of the observed side then, and words it as not read', () => {
+    expect(tabSrc).toContain('const observed = unreadable ? null : data.observed ?? null;');
+    expect(tabSrc).toContain("{unreadable ? 'Not read.' : 'The API sent nothing about what was observed.'}");
+  });
+});
+
+describe('an answer in a shape the page does not expect', () => {
+  it('shows less, and never fails the tab', () => {
+    const odd = { stores: 'none', memory: { m1: {} }, counts: [1, 2] } as unknown as NonNullable<AgentDataAccess['observed']>;
+    expect(storeRows(odd, true)).toEqual([]);
+    expect(memoryRows(odd)).toEqual([]);
+    expect(kindCounts(odd, true)).toBeNull();
+    expect(findingRows('none' as unknown as [])).toEqual([]);
+    expect(findingRows([null, 'x'] as unknown as [])).toEqual([]);
+    expect(limitsList('everything' as unknown as string[])).toBe(DEFAULT_LIMITS);
+    expect(guardrailLines('named' as unknown as null)).toEqual([]);
+  });
+});
+
+describe('the Data access tab', () => {
+  it('says that the view is not available against an API that does not serve it, and shows any other failure with Retry', () => {
+    expect(tabSrc).toContain('<EmptyCard title="Data access is not available here" body="The API of this deployment does not serve this view." />');
+    expect(tabSrc.indexOf('if (isNotFound(cause)) {')).toBeLessThan(tabSrc.indexOf('if (error || !data) {'));
+    expect(tabSrc).toContain('<ErrorCard title="Couldn’t load the data access" message={error ?? \'No data was returned.\'} onRetry={reload} />');
+  });
+
+  it('only reads: one request, and no control of its own', () => {
+    expect([...tabSrc.matchAll(/(\w+Api)\.(\w+)\(/g)].map((m) => `${m[1]}.${m[2]}`)).toEqual(['agentsApi.dataAccess']);
+    expect(tabSrc.match(/<(a|button|input|select|textarea|form|Link)\b/g)).toBeNull();
+    expect(tabSrc).not.toMatch(/href=|onClick=|window\.open|navigate\(/);
+    expect(`${tabSrc}${viewSrc}`).not.toMatch(/https?:\/\//);
+  });
+
+  it('says what the portal reads and what it never reads', () => {
+    expect(DATA_ACCESS_SCOPE_NOTE).toContain('It never reads an object, a document, a memory event or a secret.');
+    expect(tabSrc).toContain('{DATA_ACCESS_SCOPE_NOTE}');
+  });
+
+  it('puts what is declared beside what is observed', () => {
+    const declared = tabSrc.indexOf('<h3 className={H3}>Declared</h3>');
+    const observed = tabSrc.indexOf('<h3 className={H3}>Observed</h3>');
+    expect(declared).toBeGreaterThan(tabSrc.indexOf('<div className="grid grid-cols-1 lg:grid-cols-2 gap-4">'));
+    expect(observed).toBeGreaterThan(declared);
+  });
+
+  it('tells a role that is not shown the names who is, and words a name it was not sent accordingly', () => {
+    expect(DATA_ACCESS_DETAIL_NOTE).toContain('shown to the security, platform, SRE and approver roles');
+    expect(tabSrc).toContain('{!detailsShown && <p className="text-sm text-slate-600 mt-2">{DATA_ACCESS_DETAIL_NOTE}</p>}');
+    expect(withheldText(false)).toBe('Not shown to your role');
+    expect(withheldText(true)).toBe(NOT_KNOWN);
+  });
+});

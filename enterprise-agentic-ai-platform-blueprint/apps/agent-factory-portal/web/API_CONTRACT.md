@@ -12,19 +12,48 @@ every request the front end makes. The source of truth for the types is
   the code that could is never downloaded. With it on, the front end additionally calls the
   registration endpoints in the last section, and writes only to `/registrations...`.
 - **Base path.** Paths below are relative to `apiBaseUrl` from `/config.json`, which already ends
-  in `/api/v1` (for example `GET {apiBaseUrl}/agents` is `GET /api/v1/agents`).
+  in `/api/v1` (for example `GET {apiBaseUrl}/agents` is `GET /api/v1/agents`). The portal
+  serves the API on the site's own origin, so `apiBaseUrl` is the path `/api/v1`. An API on
+  another origin (a deployment made before the API moved behind the site's distribution) is
+  still supported with an absolute `https` URL.
 - **Authentication.** Each request carries `Authorization: Bearer <token>` and
-  `Accept: application/json`. No other custom header is sent (no `x-user-email`, no
-  `Content-Type` on a `GET`), so a CORS configuration for the read API only has to allow the
-  `authorization` request header. A write with a body also sends
-  `Content-Type: application/json`.
+  `Accept: application/json`. A write with a body also sends `Content-Type: application/json`.
+  No identity header such as `x-user-email` is sent, and no `Content-Type` on a `GET`.
   - `authProvider: "cognito"`: the token is the Cognito **ID token** (`token_use: "id"`), whose
     `aud` is the app client id. The access token is never sent.
   - `authProvider: "entra"`: the token is the Entra **access token** for `entra.apiScope`.
+- **Caller header.** To a same-origin API, each request that carries a token also carries
+  `X-Portal-Caller`, whose value is the subject claim of that same token: `sub` for
+  `authProvider: "cognito"`, `oid` for `authProvider: "entra"`. The retry after a 401 sends
+  the subject of the refreshed token. The firewall in front of the API counts requests per
+  caller by this header, and the API's gateway refuses a request whose header differs from the
+  verified token (403) or is missing (401), so the header is a label and not a credential.
+  The front end only copies the claim; it verifies nothing. The header is left out when
+  - the API is on another origin (`apiBaseUrl` is an absolute URL whose origin is not the
+    page's): such an API does not look at the header and its CORS configuration allows only
+    `authorization` and `content-type`, so the header would fail the preflight;
+  - there is no token, or its subject cannot be read (not a three-part token, no such claim, a
+    value that is not visible ASCII without spaces, or longer than 256 characters). A gateway
+    that requires the header then answers 401, which follows the 401 rule below.
 - **401.** On a 401 the front end obtains a fresh token and retries the request once. If the retry
   is also refused it reloads the page once; a further 401 is reported to the user as a sign-in
   configuration problem. An API must therefore answer 401 only for a missing, expired or
-  invalid token, and 403 for a valid token that lacks permission.
+  invalid token (or a missing caller header), and 403 for a valid token that lacks permission.
+  The body of a 401 is not read, so the gateway's `{"message":"Unauthorized"}` and an API
+  body with a `detail` are handled alike.
+- **Refusals in front of the API.** The layers in front of the API answer without a `detail`,
+  and the front end words them itself. None of them is retried.
+
+  | Answer | From | Shown |
+  |---|---|---|
+  | 403, body `{"message":"Forbidden"}` | the API's gateway (the caller header names somebody else, or the request did not come through the site's distribution) | "The portal's gateway refused the request before it reached the API. Reload the page and try again. If it is refused again, ask an administrator to check the portal deployment." |
+  | 403, body that is not a JSON object (a page, or empty) | the firewall, when a rule blocks the request | "The request was blocked by the portal's firewall." |
+  | 429, body `{"detail": "..."}` | the firewall's rate limit | the sentence of `detail`, as for any API error |
+  | 429 without a `detail`, for example `{"message":"Too Many Requests"}` | the gateway's request budget | "Too many requests. Wait a moment and try again." |
+
+  A 403 with a `detail` is the API's own answer and is shown as before. A 403 with any other
+  JSON body, and a 5xx without a `detail` (the gateway's `{"message":"Internal Server Error"}`
+  included), name the status as before. `Retry-After` is not read.
 - **503 when the caller cannot be verified.** The API verifies the caller's token in its
   functions as well as at its gateway. When the identity provider's signing keys cannot be
   fetched, any endpoint answers 503 with a sentence in `detail` and nothing was read or done.
@@ -49,12 +78,13 @@ every request the front end makes. The source of truth for the types is
   front end never narrows anything for that itself; it only says what it is told:
   - `read_scope` on `/users/me` (endpoint 1) decides the notice above every page, the wording
     of the lists and whether the "My tenants" switch is offered.
-  - `read_scope` on an aggregate document (endpoints 15, 18, 21, 36 and 38) describes that
-    answer and wins over the profile for the wording next to it. Lists are bare arrays and
-    carry none; their wording follows the profile.
+  - `read_scope` on an aggregate document (endpoints 15, 18, 21, 36, 38, 42 and 48) describes
+    that answer and wins over the profile for the wording next to it. Lists are bare arrays
+    and carry none; their wording follows the profile.
   - The response header `X-Portal-Read-Scope: fleet | tenants` is read on the two downloads
-    only (endpoints 37 and 41). Cross-origin, that needs `x-portal-read-scope` in
-    `Access-Control-Expose-Headers`; when the header cannot be read the profile stands in.
+    only (endpoints 37 and 41). Same-origin it is readable as it is. Cross-origin, that needs
+    `x-portal-read-scope` in `Access-Control-Expose-Headers`; when the header cannot be read
+    the profile stands in.
   - Only the words `fleet` and `tenants` are understood. A missing `read_scope`, or another
     word, is "not said": no notice, the wording of a fleet reader, the switch offered as
     before. An API that does not scope reads therefore needs no change.
@@ -63,6 +93,33 @@ every request the front end makes. The source of truth for the types is
 - **404.** The detail pages show a "not found" state for a 404 on `GET /agents/{id}`,
   `GET /mcp-servers/{id}` and `GET /registrations/{id}`. A 404 on `GET /agents/{id}/evals/runs` is shown as "No release
   evidence" and a 404 on `GET /agents/{id}/runtime` as "No runtime is recorded".
+- **A read an older API does not serve.** Endpoints 42 to 49 are newer than the rest, and the
+  front end must keep working against an API that does not have them. Such an API answers 404,
+  and that is the only signal read: no version is compared and nothing is probed at start.
+  - 42 (`/catalog/golden-paths`): the Golden paths page says that the catalog is not available
+    here; the onboarding intake and the registration form take the golden path as free text;
+    an agent's page shows the declared golden path without a support chip.
+  - 43 (`/me/agents`): the My agents page says that the list is not available here and points
+    to the Agents page.
+  - 44 (`/agents/{id}/tool-access`): the Tool subscriptions tab shows no "Effective access per
+    tool" section at all, and reads as it did before.
+  - 45 (`/mcp-servers/{id}/promotion-check`): the Policies tab shows no promotion check.
+  - 46 (`/agents/{id}/posture`) and 47 (`/agents/{id}/data-access`): the agent's Security
+    posture and Data access tabs are listed all the same, and each says "... is not available
+    here. The API of this deployment does not serve this view." The agent itself was found,
+    so a 404 on these two is read as a missing route and never as a missing agent.
+  - 48 (`/fleet/posture`) and 49 (`/fleet/shared-accounts`): the fleet page shows no "Posture
+    sources" and no "Shared accounts" section.
+  - The fields that came with them are optional: without `Agent.posture_sources` the agent's
+    Overview says nothing about security services, and without
+    `ContainmentView.shared_account` the Containment tab shows no line about a shared account.
+
+  Any other failure of these reads (a 403, a 5xx, no response) is never taken for a missing
+  feature. The two pages, the tool-access section, the promotion card, the two tabs and the
+  two fleet sections show it as an error with Retry, as for every read. A failed read of
+  endpoint 49 says that the state of the tenant-tag guard is not known; nothing is ever shown
+  as verified from it. The intake and the registration form, which only use the catalog to
+  fill two selects, fall back to free text and say that the catalog could not be read.
 - **Unknown fields are ignored.** The API may return more fields than are listed here.
   Optional fields (`?`) may be absent or `null`.
 - **Identifiers in paths** are sent through `encodeURIComponent`.
@@ -99,28 +156,42 @@ every request the front end makes. The source of truth for the types is
 | 37 | GET | `/agents/export` | `format` | a file (`text/csv` or `application/json`) |
 | 38 | GET | `/omni/observed-services` | `hours` | `ObservedServices` |
 | 41 | GET | `/agents/{id}/evidence` | none | a file (`application/json`) |
+| 42 | GET | `/catalog/golden-paths` | none | `GoldenPathCatalog` |
+| 43 | GET | `/me/agents` | none | `MyAgents` |
+| 44 | GET | `/agents/{id}/tool-access` | none | `AgentToolAccess` |
+| 45 | GET | `/mcp-servers/{id}/promotion-check` | `days` | `PromotionCheck` |
+| 46 | GET | `/agents/{id}/posture` | none | `AgentPosture` |
+| 47 | GET | `/agents/{id}/data-access` | none | `AgentDataAccess` |
+| 48 | GET | `/fleet/posture` | none | `FleetPosture` |
+| 49 | GET | `/fleet/shared-accounts` | none | `SharedAccount[]` |
 
 Endpoints 1 to 20 keep the wire shapes of the upstream console the portal is derived from.
-Endpoints 21 to 23, 36 to 38 and 41 are new in the portal. Endpoints 24 to 35 belong to the governed
-actions feature and are listed in their own sections.
+Endpoints 21 to 23, 36 to 38 and 41 to 49 are new in the portal. Endpoints 24 to 35 belong to the governed
+actions feature and are listed in their own sections. Endpoints 42 to 49 are reads like the
+rest and are called with the feature flag on or off.
 
 Which screen calls what:
 
 | Screen | Endpoints |
 |--------|-----------|
 | Every screen (profile in the sidebar) | 1 |
-| Fleet | 2, 10, 21, 36, 38 |
+| My agents | 43 |
+| Golden paths | 42 |
+| Onboard an agent | 42, and nothing else: the result is built in the browser |
+| Fleet | 2, 10, 21, 36, 38, 48, 49 |
 | Agents (list) | 2; 37 when Export is used |
 | Agent detail: Overview | 3 |
-| Agent detail: Tool subscriptions | 9 |
+| Agent detail: Tool subscriptions | 9, 44 |
 | Agent detail: Deployment | 4, 5 |
 | Agent detail: Traces | 6 |
 | Agent detail: Cost | 7 |
 | Agent detail: Release evidence | 8 |
+| Agent detail: Security posture | 46 (not for an agent in an account with no reader role) |
+| Agent detail: Data access | 47 (not for an agent in an account with no reader role) |
 | Agent detail: "Download evidence" (every tab) | 41 when the button is used |
 | Tool gateways (list) | 10 |
 | Tool gateway detail: Overview, Tools | 11 |
-| Tool gateway detail: Policies | 12, 13 (not for a gateway no reader read) |
+| Tool gateway detail: Policies | 12, 13 (not for a gateway no reader read); 45 only while the mode is `log_only`, and again when the window is changed |
 | Tool gateway detail: Connected agents | 14, 2 (not for a gateway no reader read) |
 | Access graph | 15, 16 (a user or group node is selected), 12 (a policy edge is selected) |
 | Observability | 17, 18, 2 |
@@ -274,6 +345,8 @@ interface Agent {
   inbound_authorizer?: string | null;  // 'AWS_IAM' | 'CUSTOM_JWT' | 'NONE'; shown instead of auth_type when present
   last_invoked_on?: string | null;
   omni_url?: string | null;            // https only; opened in a new tab
+  golden_path_support?: string | null; // 'supported' | 'deprecated' | 'unsupported' | 'not_in_catalog' | 'not_declared'; see below
+  posture_sources?: Record<string, string> | null; // source -> state, as in endpoint 46; see below
   created_at: string;
   updated_at: string;
   created_by?: string | null;
@@ -297,10 +370,39 @@ interface AgentGovernance {            // the fields the read screens show
   review_by?: string | null;           // YYYY-MM-DD
   risk_class?: string | null;          // not displayed
   cost_centre?: string | null;         // not displayed
+  golden_path?: { name?: string; version?: string } | null;   // what the registration declares; shown on the Overview
 }
 ```
 
 How the inventory fields are displayed:
+
+- **`golden_path_support`** is the support class of the golden-path version the registration
+  declares, from the catalog of endpoint 42. On the agent's Overview the field "Golden path"
+  shows `governance.golden_path` as declared, with a chip: `supported` "Supported version",
+  `deprecated` "Deprecated version", `unsupported` "Unsupported version", `not_in_catalog`
+  "Not in the catalog", `not_declared` "No golden path declared". Another word reads "Support
+  not known", never "Supported". With a chip the field links to the Golden paths page. When
+  the field is absent or null (an API without the catalog, a catalog that could not be read,
+  or `obligations_closed`), the declared value is shown without a chip and without the link,
+  and nothing at all when nothing is declared. In the agents list and the agent's header only
+  `deprecated` ("Deprecated golden path") and `unsupported` ("Unsupported golden path") add a
+  chip, after the flag chips; it is not a flag, has no filter and changes no risk level.
+
+- **`posture_sources`** is the state of each security service the risk level could draw on
+  for this agent (the sources and states of endpoint 46). A source that is not `enabled`
+  contributed nothing to the level, so under the risk reasons the Overview says "This level
+  rests only on what could be read. Not read for this agent: AWS Security Hub CSPM (not
+  enabled), ..." with a link to the Security posture tab. When every source is `not_granted`
+  (a cell that did not grant the reads) the line is one sentence instead: "This level draws
+  on no security service: the agent's cell has not granted the portal the posture reads."
+  `not_applicable` leaves no gap; a
+  word the front end does not know counts as a gap and reads "not known". Nothing is said
+  when the field is absent, null or empty, when every source was read, for an agent with no
+  `risk`, and for `obligations_closed`. The agents list does not show the field.
+- **Risk reasons that come from the posture reads** (`THREAT_FINDING_*`, `CONTROL_FAILED_*`,
+  `IMAGE_VULNERABILITY_*`, `RESOURCE_POLICY_PUBLIC`, `ROLE_EXTERNAL_ACCESS`) are listed like
+  every other reason, with one addition: a link "See Security posture" to that tab. No other
+  code gets the link.
 
 - **`inventory_state`**: `registered_and_detected` "Registered"; `detected_only` "Not
   registered"; `registered_only` "Registered, not running". Absent is "State unknown"; any other
@@ -348,8 +450,9 @@ How the inventory fields are displayed:
   optional: its absence reads "None recorded" and nothing more. An agent with no registration
   reads "None recorded (no registration)" for both. `business_unit` is not displayed.
 - **`reader_status: "none"`** on an agent that names a runtime: the Tool subscriptions (for an
-  agent with no registration), Deployment, Traces and Cost tabs show "No reader role in this
-  account" with one sentence, and endpoints 4 to 7 and 9 are not called for that agent. The
+  agent with no registration), Deployment, Traces, Cost, Security posture and Data access
+  tabs show "No reader role in this account" with one sentence, and endpoints 4 to 7, 9, 46
+  and 47 are not called for that agent. The
   Containment tab reads "Not readable" and endpoint 33 is not called. Release evidence still
   calls endpoint 8 and shows its `warnings` as plain sentences when there is no run.
 - **Account**: shown as `account_alias`, else as the account id masked to its last four digits
@@ -703,11 +806,17 @@ interface CedarPolicyRow {
   cedar_text: string;              // displayed verbatim on request
   kind?: 'contain' | null;         // not displayed
   agent_app_id?: string | null;    // not displayed
+  policy_mode?: string | null;     // the policy's own mode: 'ACTIVE' | 'LOG_ONLY'; see below
 }
 ```
 
 In the default profile a tool gateway authorises the calling workload with AWS IAM and there are
 no per-end-user grants, so `user_oid` and `user_label` are expected to be empty.
+
+`policy_mode` is the enforcement mode of one policy, which is separate from the mode of the
+gateway's engine. `LOG_ONLY` adds the chip "Logs only" next to the effect: the policy is
+evaluated and its decision is logged, but it is not enforced, whatever the mode of the
+gateway. `ACTIVE`, null or absent adds nothing. Another word reads "Policy mode not known".
 
 ## 13. `GET /mcp-servers/{id}/policy-enforcement` returns `CedarEnforcement`
 
@@ -1086,6 +1195,566 @@ bearer token and saved by the browser under the name in `Content-Disposition` (c
 the header must be exposed); without a readable name the file is saved as
 `agent-evidence.json`. The document is not parsed or previewed.
 
+## 42. `GET /catalog/golden-paths` returns `GoldenPathCatalog` (new)
+
+The golden paths the platform publishes, with a support status per version computed by the
+API, and how many agents declare each one.
+
+```ts
+interface GoldenPathCatalog {
+  generated_at?: string | null;        // not displayed
+  paths: GoldenPath[];
+  adoption?: GoldenPathAdoption | null;
+  basis?: string | null;               // 'declared'; see below
+  warnings?: string[];                 // short, safe notes; shown above the page
+  read_scope?: ReadScope | null;       // what the adoption counts cover
+}
+interface GoldenPath {
+  name: string;                        // the value a registration puts in golden_path.name
+  title?: string | null;               // the card's heading; the name when absent
+  framework?: string | null;
+  kind?: string | null;                // the --kind of `agenticai init`: task | chatbot | langgraph | crewai | multi-agent
+  best_fit?: string | null;
+  directory?: string | null;           // where the golden path lives in the repository
+  versions: GoldenPathVersion[];
+}
+interface GoldenPathVersion {
+  version: string;
+  released?: string | null;            // YYYY-MM-DD; absent reads "Not published"
+  supported_until?: string | null;     // YYYY-MM-DD; null reads "No end of support published"
+  status: string;                      // 'supported' | 'deprecated' | 'unsupported'
+  latest?: boolean;
+  days_left?: number | null;           // days until the end of support; shown only when it is a number of 0 or more
+  notes?: string | null;
+  agents?: number | null;              // agents that declare this version; absent reads "Not known"
+}
+interface GoldenPathAdoption {
+  agents_total: number;
+  by_class?: Record<string, number> | null;   // supported, deprecated, unsupported, not_in_catalog, not_declared
+  on_supported_version?: number | null;       // supported + deprecated
+  share_of_all_pct?: number | null;           // of agents_total; null when there is no agent
+  share_of_declared_pct?: number | null;      // of the agents that declare a golden path; null when none does
+  not_in_catalog?: { agent_id: string; name: string; declared?: { name?: string; version?: string } | null }[];
+}
+```
+
+- **Golden paths page.** One card per path: title, name, framework, best fit, kind and
+  directory, then one row per version with its status, release date, end of support and the
+  number of agents that declare it. `status`: `supported` "Supported", `deprecated`
+  "Deprecated", `unsupported` "Unsupported"; another word reads "Support not known". End of
+  support: null reads "No end of support published"; a date reads "Supported until <date>
+  (<n> days left)", or "Support ended on <date>" for an unsupported version. No date is ever
+  invented by the front end.
+- **Adoption.** Two figures, each with its denominator in words: on a supported version of
+  all agents (`share_of_all_pct`, "<on_supported_version> of <agents_total> agents in the
+  inventory. Deprecated versions count as supported."), and of the agents that declare a
+  golden path (`share_of_declared_pct`, the denominator being `agents_total` less
+  `by_class.not_declared`). A null percentage is never shown as 0%: with no agent the first
+  reads "No agents", with none declaring a path the second reads "None declared", and a
+  percentage the API did not send reads "Not available". Then the count per class, and the
+  agents of `not_in_catalog` with what they declare. The heading reads "Adoption in your
+  tenants" when the document (or, when it says nothing, the profile) is scoped to tenants.
+- **Basis.** Under the figures: "Counted from what each registration declares. It is not
+  verified against the image that is deployed." for `basis: "declared"` or no basis. Another
+  word is not explained away: the page then says the basis is not known to it.
+- **Who else reads it.** The onboarding intake (the golden path and version selects, the kind
+  and the framework) and the registration form (the two selects). Both fall back to free text
+  on a 404, on a failed read and on an empty `paths`.
+
+## 43. `GET /me/agents` returns `MyAgents` (new)
+
+The agents matched to the caller by owner group or by tenant, each with the latest execution
+of its Workload pipeline or the reason there is none to show.
+
+```ts
+interface MyAgents {
+  matched_by: { groups: string[]; tenants: string[] };   // what the caller was matched by
+  agents: MyAgent[];
+  truncated?: boolean;                 // true: more agents match than are listed
+  note?: string | null;                // what the list is and is not; shown as sent
+  read_scope?: ReadScope | null;       // not read: the list is a filter either way
+}
+interface MyAgent {
+  agent_id: string;                    // links to the agent's page
+  name: string;
+  tenant_id?: string | null;
+  environment?: string | null;
+  lifecycle_state: string;             // 'discovered' shows no lifecycle badge: the inventory state says it
+  inventory_state?: string | null;
+  risk_level?: string | null;
+  contained?: boolean | null;          // only true shows the "Contained" badge
+  golden_path?: { name: string; version: string } | null;
+  golden_path_support?: string | null; // as on Agent
+  pipeline: MyAgentPipeline;
+}
+interface MyAgentPipeline {
+  state: string;                       // 'ok' | 'no_cell' | 'no_pipeline_configured' | 'no_executions' | 'unreadable'
+  error_code?: string | null;          // with 'unreadable': the error code only
+  pipeline_name?: string | null;       // not displayed
+  execution_id?: string | null;        // not displayed
+  status?: string | null;              // the pipeline service's own word: Succeeded, Failed, InProgress, Stopped, Stopping, Superseded, Cancelled
+  evaluation_gate_status?: string | null;
+  started_at?: string | null;
+  source_revision?: string | null;     // a commit hash is cut to seven characters
+  source_summary?: string | null;      // the tooltip of the revision
+}
+```
+
+- **Pipeline cell.** `ok` shows the execution `status` (another word as recorded, none as
+  "Not known"), when it started, the revision and "Evaluation gate: <status>", or "Evaluation
+  gate: not run in this execution" when `evaluation_gate_status` is null. `no_cell`
+  reads "No cell configured", `no_pipeline_configured` "No pipeline configured",
+  `no_executions` "No executions yet", each with one sentence. `unreadable` reads "Not
+  readable" with the error code, and is never worded as "no executions". Another state reads
+  "Not known", and its `status` is not shown.
+- **Above the table:** `note` as sent, or the front end's own sentence when the API sends
+  none ("This list is a filter over the agents you are shown, not an access rule."), and then
+  what was looked for: "Looked for owner group <g> and tenant <t>." `matched_by.groups` are
+  the caller's groups, any of which may be an agent's owner group; with no tenant the
+  sentence adds "Your groups hold no tenant." With `truncated`: "More agents match than are
+  listed here. The Agents page lists them all."
+- **Empty list:** "No agent is matched to you", with "No agent you are shown has one of your
+  groups as its owner group or belongs to one of your tenants." and what was looked for; or,
+  with no group and no tenant, "Your sign-in carries no group and holds no tenant, so no
+  agent can be matched to you."
+
+## 44. `GET /agents/{id}/tool-access` returns `AgentToolAccess` (new)
+
+What the policy engine of each linked tool gateway decides for this agent, tool by tool. It
+is one layer, the policy engine, and not a full IAM evaluation; the page says so and always
+lists what was not evaluated.
+
+```ts
+interface AgentToolAccess {
+  agent_id: string;
+  evaluated_at?: string | null;
+  runtime_role_known: boolean;         // false: the role the agent runs as could not be read
+  gateways: GatewayToolAccess[];       // empty: "No tool gateway is linked to this agent"
+  not_evaluated?: string[];            // the layers not covered, as sentences; always shown
+}
+interface GatewayToolAccess {
+  mcp_id: string;                      // links to the gateway's page
+  mcp_name: string;
+  link_source?: string | null;         // 'registry' | 'runtime_env' | 'tags': how the agent is linked to the gateway
+  enforcement_mode: string;            // 'none' | 'log_only' | 'enforce' | 'unknown'
+  engine_id?: string | null;           // not displayed
+  tools: ToolAccess[];
+  declared_not_deployed?: string[];    // tool ids the registration declares that the gateway does not serve
+  warnings?: string[];
+}
+interface ToolAccess {
+  tool_name: string;
+  qualified_name?: string | null;      // the action name a policy uses: <target>___<tool>
+  tool_id?: string | null;             // the tools catalog id, shown under the catalog standing
+  target_name?: string | null;
+  target_status?: string | null;       // shown as recorded: "Target <name> (<status>)"
+  catalogue?: string | null;           // 'approved' | 'deprecated' | 'not_registered' | another record status, as recorded
+  declared?: boolean | null;           // in the registration's subscribed tools; null: no registration
+  policy: string;                      // 'permit' | 'no_permit' | 'conditional' | 'not_analysed' | 'not_evaluated'
+  policy_ids?: string[];
+  principal_match?: string | null;     // 'runtime_role' | 'any_oauth_user' | 'oauth_groups' | 'none' | 'unknown'
+  groups?: string[];                   // with 'oauth_groups'
+  effective: string;                   // 'allowed' | 'conditional' | 'allowed_unenforced' | 'denied' | 'unknown'
+  would_be?: string | null;            // 'allowed' | 'conditional' | 'denied' | 'unknown'; set while the engine only logs
+  reasons?: { code: string; text: string }[];   // `text` is shown; a reason without text shows its code
+}
+```
+
+- **Where.** On the agent's Tool subscriptions tab, below the subscriptions, as "Effective
+  access per tool". The tab is not mounted for an unregistered agent in an account with no
+  reader role, so the endpoint is not called for it.
+- **`effective`** (column "Policy engine today"): `allowed` "Allowed", `conditional` "Allowed
+  for some users", `allowed_unenforced` "Allowed, not enforced", `denied` "Denied". `unknown`,
+  a missing value and any other word read "Not known". Nothing but the word `denied` is ever
+  shown as "Denied", and nothing but `allowed` as "Allowed".
+- **`would_be`** (column "If enforced", shown while the gateway's mode is `log_only`, or when a
+  tool carries a value): "Would be allowed", "Would be allowed for some users", "Would be
+  denied"; `unknown`, null and any other word read "Not known".
+- **`policy`**: "Permit", "No permit", "Conditional permit", "Not analysed", "Not evaluated";
+  another word "Not known". Under it, who the permits name, only for `permit`, `conditional`
+  and `no_permit`: `runtime_role` "Names the role this agent runs as", `any_oauth_user` "Names
+  any authenticated user", `oauth_groups` "Names users in <groups>", `none` "No permit names
+  this agent", anything else "Who the permit names is not known". Then `policy_ids`.
+- **`catalogue`** and **`declared`**: "Approved", "Deprecated", "Not in the tools catalog",
+  another status as recorded, none "Not known"; "Declared", "Not declared", and "No
+  registration" for null.
+- **Per gateway:** the mode label of endpoint 13, one sentence on what that mode means for
+  every tool (an unknown mode: "The policy mode of this gateway is not known, so nothing is
+  said about its tools."), how the agent is linked to it, `declared_not_deployed`, and
+  `warnings`.
+- **Always shown:** "This is what the gateway's policy engine decides for this agent, tool by
+  tool. It is one layer, not a full IAM evaluation." and the list "Not evaluated here" from
+  `not_evaluated`. When the API sends no list the front end names five layers itself (the
+  identity policy of the role the agent runs as, the resource policy of the gateway, service
+  control policies, the resource policy of each tool's alias, the policy evaluated inside a
+  tool's own function). With `runtime_role_known: false` a note says that no permit can be
+  matched and that each tool that depends on it is shown as not known.
+- **Account ids.** A reason may name a role, and a role's ARN names an account. Any account
+  id in `reasons`, `warnings` and `not_evaluated` is masked to its last four digits, as on
+  every page. If the full id should not reach the browser, mask it in the API.
+
+## 45. `GET /mcp-servers/{id}/promotion-check` returns `PromotionCheck` (new)
+
+Query: `days` (1 to 14; the page offers 1, 7 and 14 and starts at 7).
+
+What the policy engine decided while it only logged, read from its decision metrics. The
+metrics name no caller, so no result is worded as "safe".
+
+```ts
+interface PromotionCheck {
+  gateway_id?: string | null;          // not displayed
+  engine_id?: string | null;           // not displayed
+  mode: string;                        // the gateway's mode when the check ran; not displayed
+  window?: { from?: string | null; to?: string | null; days?: number | null } | null;
+  verdict: string;                     // 'clean' | 'would_deny' | 'no_traffic' | 'not_applicable' | 'not_readable'
+  totals?: { allow?: number | null; deny?: number | null; no_determining_policy?: number | null; mismatch_errors?: number | null } | null;
+  tools?: { tool_name: string; operation?: string | null; allow?: number | null; deny?: number | null; listed?: boolean | null }[];
+  tools_not_exercised?: string[];      // listed tools with no decision in the window
+  sources?: { metrics?: string | null; spans?: string | null } | null;   // 'ok' | 'not_readable'; spans also 'none'
+  check_sha256?: string | null;        // the first twelve characters are shown as "Check reference"
+  warnings?: string[];
+  // `samples` (per-decision detail) is not read.
+}
+```
+
+- **Where and when.** A card on the gateway's Policies tab, "Before enforcing: promotion
+  check", rendered only while the mode the tab shows (endpoint 13, then 12, then the gateway)
+  is `log_only`. It is not rendered for `enforce`, `none` or an unknown mode, for a gateway no
+  reader read, or for a reference. Its one control chooses the window and reads again.
+- **`verdict`**: `clean` "No call would have been denied" (with the sentence that this covers
+  only the calls that were made); `would_deny` "Some calls would have been denied" (the counts
+  name no caller, a person has to decide); `no_traffic` "No tool call was decided in this
+  window"; `not_applicable` "Not applicable"; `not_readable` "The decisions could not be read"
+  (the reader role may need to be redeployed with the permission to list metrics). Another
+  word reads "Result not known". Only `clean` is marked green.
+- **Counts** are shown for `clean`, `would_deny` and `no_traffic`: "Allow decisions", "Deny
+  decisions", "Denied because no policy applies" and "Requests a policy could not evaluate",
+  with the note that a call that no policy applies to may be counted in both denial figures.
+  A missing count reads "Not known", never 0. Then one row per `tools` entry: the tool name
+  as the metrics give it, the `operation` as the policy engine names it (the column is left
+  out when no row has one), and its allow and deny counts. `listed: false` adds "Not a tool
+  this gateway lists". `tools_not_exercised` is listed with "The check says nothing about
+  these tools."
+- **Footer:** the window, where the counts came from ("Decision metrics: read. Per-decision
+  detail from traces: not available."), and the check reference. `warnings` are shown above
+  the counts, with any account id masked.
+- The check changes nothing and offers no action: the mode is defined as code and applied by
+  the pipeline.
+
+## 46. `GET /agents/{id}/posture` returns `AgentPosture` (new)
+
+What the security services of the agent's account hold about this agent, and whether each of
+them could be read at all. The portal only reads: nothing on the tab enables a service or
+changes a finding, and a finding is cleared in the service that raised it.
+
+```ts
+interface AgentPosture {
+  agent_id: string;
+  assessed_at?: string | null;         // "Assessed <time>." with the note that a cleared finding can stay listed for a few minutes
+  readable: boolean;                   // false: nothing could be read for this agent; `detail` says why
+  detail?: string | null;
+  details_shown?: boolean;             // true: the caller's role is sent `items`, `role_arn` and `container_image`
+  runtime?: PostureRuntime | null;
+  sources?: PostureSource[];
+}
+interface PostureRuntime {
+  role_arn?: string | null;            // the role the Runtime runs as; null for a role that is not shown detail
+  role_shared_with?: number | null;    // how many other Runtimes run as the same role; 0: not shared
+  artifact?: string | null;            // 'code' | 'container'
+  container_image?: string | null;     // shown only for 'container'
+  network_mode?: string | null;        // 'PUBLIC' | 'VPC'; another word as recorded
+  resource_policy_public?: boolean | null;   // true: a statement allows every principal without a condition; null: not read
+}
+interface PostureSource {
+  source: string;                      // 'guardduty' | 'security_hub' | 'inspector' | 'access_analyzer' | 'config'
+  state: string;                       // 'enabled' | 'not_enabled' | 'not_granted' | 'not_readable' | 'not_applicable'
+  detail?: string | null;              // a sentence to show; with 'not_readable' it can be an error code alone
+  features?: Record<string, string> | null;   // guardduty: { ai_protection: 'enabled' | 'not_enabled' }
+  counts?: Record<string, number> | null;     // findings about this agent per severity: critical, high, medium, low
+  truncated?: boolean;                 // true: more findings exist than were read
+  evaluated?: number | null;           // security_hub: how many controls have evaluated this Runtime
+  account_findings_not_attributed?: number | null;   // guardduty: unarchived findings of the account that do not name this agent's role
+  items?: PostureItem[];               // empty for a role that is not shown detail
+}
+interface PostureItem {
+  id?: string | null;                  // shown under the title when it adds to the title and the type
+  type?: string | null;                // the source's own type: a GuardDuty finding type, a control id
+  title?: string | null;
+  severity?: string | null;            // 'critical' | 'high' | 'medium' | 'low' in any case; another word as recorded; none "Not rated"
+  status?: string | null;              // the source's own status word, shown as recorded: FAILED, NON_COMPLIANT
+  updated_at?: string | null;
+  matched_on?: string | null;          // 'execution_role' | 'runtime' | 'container_image': what ties the finding to the agent
+}
+```
+
+- **Where.** The agent's "Security posture" tab, listed for every agent after "Release
+  evidence", with the feature flag on or off. For an agent in an account with no reader role
+  the tab says so and the endpoint is not called.
+- **The state of a source is kept apart from what it found.** `enabled` "Enabled",
+  `not_enabled` "Not enabled", `not_granted` "Not granted by the cell", `not_readable` "Not
+  readable", `not_applicable` "Not applicable". A missing state and any other word read "Not
+  known": never "Enabled" and never "Not enabled". "Enabled" is not coloured as a good
+  result, because it says that the service is on and was read, not what it holds.
+- **One card per source the API sends**, the five known ones in the order above whatever
+  order they arrive in, then any other source under its own word. A source the API does not
+  send gets no card. Each card says:
+  - `enabled`: what is read from that source for one agent (for GuardDuty: "Unarchived
+    findings of the last 30 days that name the role this agent's Runtime runs as."), then
+    `detail`, then the lines below.
+  - `not_enabled`: `detail`, or the front end's own sentence for that source ("AWS Config is
+    not recording in this account and Region."), and then who decides: "Turning it on is a
+    decision for the owner of the account. The portal enables no service, and a service
+    that is off raises no risk reason." No card carries a link, a button or an address.
+  - `not_granted`: `detail`, or "The agent's cell has not granted the portal the posture
+    reads, so this source was not read.", and "Granting them is a decision for the owner of
+    the cell."
+  - `not_readable`: "This source could not be read, so nothing is said about this agent from
+    it.", then `detail`: a single word is shown as "Error code: <word>.", a sentence as sent.
+  - `not_applicable`: `detail`, or "This source does not apply to this agent."
+  - an unknown state: "The API gave a state this portal does not know, so nothing is said
+    about this source."
+- **Counts** ("Findings about this agent") are shown only for an `enabled` source, and only
+  the severities the API sent, most severe first. A source in any other state shows no
+  count even when the API sends zeros, and so does Security Hub CSPM with `evaluated: 0`:
+  nothing was counted, and that is never drawn as zero findings. An `enabled` source should
+  therefore always send `counts`, zeros included: a role that is not shown `items` has no
+  other way to read "nothing". When it sends none, a role that is shown detail and was sent
+  an empty `items` reads "It lists nothing about this agent."
+- **Lines of a source that is on.** GuardDuty with `features.ai_protection`: `enabled` "AI
+  Protection is enabled: Amazon GuardDuty can raise its AI Protection findings (anomalous
+  model invocation, cost harvesting, direct prompt injection) in this account."; `not_enabled`
+  the opposite, and that turning it on is a decision for the owner of the account; another
+  word "Whether AI Protection is enabled is not known."; no line when the key is absent.
+  GuardDuty with `account_findings_not_attributed` above zero: "4 other unarchived findings
+  of this account do not name this agent's role and are not counted here." Security Hub CSPM
+  with `evaluated`: "3 controls have evaluated this Runtime.", or for zero "No control has
+  evaluated this Runtime, so nothing is known of its controls." (not said twice when `detail`
+  is sent). `truncated: true`: "More findings exist than were read. The most severe were read
+  first, so the counts and the list can be incomplete."
+- **Findings** are listed (severity, title with type and id, status when a row has one, when
+  it was updated, what ties it to the agent) only when `details_shown` is `true` and the
+  source is `enabled`. Otherwise nothing is listed even if `items` were sent, and the tab
+  says once: "The findings themselves, the role and the container image are shown to the
+  security, platform and SRE roles. You are shown the state of each source and its counts."
+  That sentence names the API's list of roles and must change with it.
+- **The Runtime**, above the cards, when `runtime` is sent: the role (a name that was not
+  sent reads "Not shown to your role" when `details_shown` is not true, and "Not known" when
+  it is); a note when `role_shared_with` is above zero ("1 other Runtime runs as this role. A
+  finding about the role says that its credentials were used, not which Runtime used
+  them."); what it is deployed from; the container image for `container`; the network mode,
+  as a fact with no warning; and the resource policy: `true` "A statement allows every
+  principal without a condition" (marked), `false` "No statement allows every principal
+  without a condition", null "Not read". `false` is worded as no more than the check knows.
+  Only the role and the image are names kept for the detail roles: `artifact`,
+  `network_mode`, `role_shared_with` and `resource_policy_public` are expected for every
+  role, so a null among them is read as "not known" or "not read", never as "not shown".
+- **`readable: false`** shows "The security posture of this agent could not be read" with
+  `detail`, and below it whatever else the answer carries (the Runtime, the cards).
+- **Account ids** in `detail`, in a finding's title, type and id, in the role's ARN and in
+  the address of the image (a registry address begins with an account id) are masked to
+  their last four digits. The copy button copies the full value.
+- **The GuardDuty window.** The front end states 30 days. If the API reads another window,
+  the constant `GUARDDUTY_WINDOW_DAYS` in `src/components/governance/agent-tabs/postureView.ts`
+  changes with it.
+
+## 47. `GET /agents/{id}/data-access` returns `AgentDataAccess` (new)
+
+What the agent's registration declares about data, beside what the identity policies of the
+role its Runtime runs as allow it to reach, and the differences as findings. The observed
+side is an upper bound read from Allow statements, so what was not evaluated is listed on
+every answer.
+
+```ts
+interface AgentDataAccess {
+  agent_id: string;
+  assessed_at?: string | null;
+  readable: boolean;                   // false: the role's policies could not be read; `detail` says why
+  detail?: string | null;
+  details_shown?: boolean;             // true: the caller's role is sent `role_arn` and `stores`
+  declared?: {
+    data_classification?: string | null;   // 'public' | 'internal' | 'confidential' | 'restricted', in any case
+    memory_id?: string | null;
+    registered?: boolean | null;       // false: the agent has no registration, so nothing is declared
+  } | null;
+  observed?: {
+    basis?: string | null;             // what "observed" rests on: "Observed is taken from <basis>."
+    role_arn?: string | null;
+    policies_read?: number | null;
+    policies_truncated?: boolean;      // true: the role carries more policies than were read
+    unbounded?: unknown[];             // the kinds the policies do not bound: a word ('s3', 'knowledge_base', 'memory'), or an object with `kind` or `service`
+    stores?: DataStore[];              // listed only to a role that is shown detail
+    counts?: Record<string, number> | null;   // stores per kind, for every role
+    memory?: ObservedMemory[];
+    guardrail?: ObservedGuardrail | null;
+  } | null;
+  findings?: { code: string; severity: string; detail?: string | null }[];
+  limits?: string[];                   // what the comparison does not cover; always shown
+}
+interface DataStore {
+  kind: string;                        // 's3_bucket' | 'knowledge_base' | 'memory' | 'dynamodb_table' | 'secret'; another word as recorded
+  resource?: string | null;            // the store's ARN
+  access?: string | null;              // 'read' | 'write'; none reads "Not said"
+  conditional?: boolean;               // true: granted under a condition, which was not evaluated
+  label?: string | null;               // 'code_artifact': the bucket of the Runtime's own code, part of no finding
+  classification?: string | null;      // the store's classification tag; null: "No classification tag read"
+  declared?: boolean | null;           // the registration names the store; null where it cannot name one
+}
+interface ObservedMemory {
+  memory_id?: string | null;
+  resource?: string | null;            // the ARN, used as the name when there is no id
+  declared?: boolean | null;           // named by the registration
+  granted?: boolean | null;            // granted by the role's policies
+  customer_managed_key?: boolean | null;   // null: "Its encryption was not read."
+  event_expiry_days?: number | null;
+  strategies?: number | null;
+  classification?: string | null;
+}
+interface ObservedGuardrail {
+  state: string;                       // 'named' | 'none'; another word is explained by `detail`
+  count?: number | null;
+  detail?: string | null;
+  sensitive_information?: { pii_entity_types?: number | null; blocked?: number | null; anonymized?: number | null; regexes?: number | null } | null;
+}
+```
+
+- **Where.** The agent's "Data access" tab, after "Security posture", for every agent. For
+  an agent in an account with no reader role the tab says so and the endpoint is not called.
+- **Declared**, on the left: the data classification ("Public", "Internal", "Confidential",
+  "Restricted"; another value as recorded) and the Memory; what the registration leaves out
+  reads "None declared". `registered: false` reads once "This agent has no registration, so
+  nothing is declared about its data. Only what its role can reach is shown."
+- **Observed**, on the right: "Observed is taken from <basis>. It is an upper bound: what
+  the policies allow, not what the agent did."; the role; "1 policy read" (with a note when
+  `policies_truncated`); the stores per kind in one sentence ("1 S3 bucket, 2 knowledge
+  bases"), from `counts`, else counted from `stores`; and the guardrail. A role that was sent
+  neither `counts` nor `stores` reads "Not known", never "none"; "The role's policies name
+  no data store." is said only when that is known.
+- **`unbounded`**, when not empty: "Not bounded by the role's policies: S3 buckets. The
+  policies allow every one of them, so the stores listed here are not the whole reach."
+- **Guardrail.** `named`: "The role's policies name 1 guardrail."; with
+  `sensitive_information`, "A sensitive-information policy is present: 8 types of personal
+  data (5 blocked, 3 anonymized) and 3 regular expressions." and "Whether that policy is
+  enough for the declared classification is not judged here."; with `sensitive_information:
+  null`, "It holds no sensitive-information policy." `none`: "The role's policies name no
+  guardrail." Any other state shows `detail` as sent (for example that the guardrail is
+  applied at the inference gateway and cannot be attributed from the cell), or "Which
+  guardrail applies to this agent could not be worked out from its role." No `guardrail` at
+  all reads "Not known".
+- **Findings**: severity, the `detail` sentence (the code spelled out when there is none)
+  and the code. An empty list reads "No difference was found between what the registration
+  declares and what the role's policies allow.", and with `readable: false` "Nothing was
+  compared, because what the role can reach could not be read." Under the list, always:
+  "These findings are worked out when this tab is opened and for the evidence document. They
+  are not part of the agent's risk level."
+- **Stores**, as a table (kind, ARN, access, classification tag), only when `details_shown`
+  is `true`. Under a store: that it holds the Runtime's own code and takes part in no finding
+  (`label: "code_artifact"`, whose classification reads "Not compared"), that a condition was
+  not evaluated, and whether the registration names it. Otherwise the tab says once: "The
+  names of the role and of the stores are shown to the security, platform, SRE and approver
+  roles. You are shown what is declared, the findings and how many stores of each kind the
+  role can reach." That sentence names the API's list of roles and must change with it.
+- **Memory**: one line per entry of `memory`, with what was read of its settings as
+  sentences. A setting the API does not send is left out, never assumed.
+- **Limits**, "Not covered by this comparison", are shown on every answer, with or without
+  findings and also with `readable: false`: the entries of `limits`, or three sentences of the
+  front end's own when the API sends none (Deny statements, conditions, permissions
+  boundaries and organization policies; resource policies of the stores and session
+  policies; data reached by a tool behind the Tool Gateway).
+- **`readable: false`** shows "What this agent's role can reach could not be read" with
+  `detail`; the Observed side then reads "Not read." and nothing of `observed` is shown.
+- **Account ids** are masked everywhere, including one inside a bucket's name. The copy
+  button copies the full ARN.
+
+## 48. `GET /fleet/posture` returns `FleetPosture` (new)
+
+For each account and Region the portal reads, which security services could be read there.
+
+```ts
+interface FleetPosture {               // the rows are also accepted as a bare array
+  generated_at?: string | null;        // not displayed
+  accounts: FleetPostureAccount[];
+  read_scope?: ReadScope | null;       // see endpoint 1
+}
+interface FleetPostureAccount {
+  account_alias?: string | null;
+  account_id?: string | null;          // only to derive a masked label when there is no alias
+  region?: string | null;
+  granted?: boolean | null;            // the cell granted the posture reads
+  sources?: Record<string, string> | { source: string; state: string }[] | null;   // the sources and states of endpoint 46
+  ai_protection?: string | null;       // 'enabled' | 'not_enabled'; null when GuardDuty was not read
+  findings_attributed?: number | null;       // unarchived GuardDuty findings that name the role of an agent's Runtime here
+  findings_not_attributed?: number | null;   // the account's other unarchived GuardDuty findings
+  account_findings_not_attributed?: number | null;   // the same count under the name endpoint 46 uses; read when the one above is absent
+}
+```
+
+- **Where.** The section "Posture sources" on the fleet page, after "Fleet health". The
+  section is absent while it loads, on a 404, and when the answer lists no account; any
+  other failure shows an error with Retry. The page asks for it for every role, so a caller
+  who is shown no account must get an empty answer (200), not a refusal: a 403 would stand
+  on that caller's fleet page as a failure.
+- **One card per account and Region**, by account and Region: the alias (else the id masked
+  to its last four digits), the five sources in the fixed order with their state as in
+  endpoint 46, and "GuardDuty AI Protection" under GuardDuty when `ai_protection` is sent. A
+  state the row does not carry, or a word the front end does not know, reads "Not known".
+- `granted: true` reads "The cell granted the portal the posture reads."; `false` "The cell
+  has not granted the portal the posture reads, so nothing was read here."; anything else
+  says nothing.
+- **Findings**: "Unarchived GuardDuty findings that name the role of an agent here: 0. Other
+  unarchived GuardDuty findings in this account: 4. They are counted against no agent." A
+  count that is missing is left out, never shown as zero.
+- Above the cards: "Which security services the portal could read in each account it reads
+  agents in." (for a scoped answer, or a bare list read by a scoped caller: "... in the
+  accounts of your tenants' cells."), then "A service that is off is not a finding about an
+  agent and raises no risk level. Turning one on is a decision for the owner of the account:
+  the portal enables nothing." The section holds no link and no button.
+
+## 49. `GET /fleet/shared-accounts` returns `SharedAccount[]` (new)
+
+The accounts in which the cells of several tenants run, and whether the tenant-tag guard was
+found on each. In such an account the `tenant-id` tag on a Runtime decides which tenant an
+agent belongs to; the guard is a service control policy that protects that tag.
+
+```ts
+interface SharedAccount {
+  account_id?: string | null;          // only to derive a masked label when there is no alias
+  account_alias?: string | null;
+  region?: string | null;
+  tenants: string[];                   // shown by name where the profile knows it
+  tenant_tag_guard?: TenantTagGuard | null;
+}
+interface TenantTagGuard {
+  state: string;                       // 'verified' | 'not_found' | 'unknown'
+  checked_at?: string | null;          // "Checked <time>."
+  policy_name?: string | null;         // with 'verified'
+  attached_to?: string | null;         // with 'verified': 'account' | 'ou' | 'root'
+  detail?: string | null;              // why it was not found, or why it could not be checked
+}
+```
+
+- **Where.** The section "Shared accounts" on the fleet page, after "Posture sources". The
+  section is absent while it loads, on a 404, and when no account is shared. The page asks
+  for it for every role, so a caller who is shown no shared account must get an empty list
+  (200), not a refusal.
+- **`state`**: `verified` "Verified" with "The tenant-tag guard was found: the service
+  control policy <policy_name>, attached to this account." (`ou`: "attached to an
+  organizational unit above this account", `root`: "attached to the root of the
+  organization"; a part that was not sent is left out). `not_found` "Not found" with "No
+  service control policy with the statements of the tenant-tag guard was found on this
+  account or above it.", then `detail`, then what to deploy: "To guard the tag, attach the
+  blueprint's tenant-tag guard to this account from the management account of the
+  organization." `unknown` "Not checked" with "Whether the tenant-tag guard is attached to
+  this account could not be checked." and `detail`, or "The API did not say why."
+- **Only the word `verified` reads as verified.** A missing guard, a missing state and any
+  other word read "Not checked".
+- **A failed read** (403, 5xx, no response) shows "Couldn't load the shared accounts" with
+  "The accounts that several tenants share could not be read, so whether the tenant-tag
+  guard is attached to them is not known.", the API's sentence and Retry. No account is
+  listed then, and nothing is shown as verified.
+- The state is reported only. It changes nothing about who is offered what, here or on the
+  Containment tab (see `shared_account` there). The section holds no link and no button.
+- **Account ids** in `detail` are masked to their last four digits.
+
 ## Governed registration and approval (only with `features.governedActions: true`)
 
 The endpoints, bodies, status codes and rules are defined by the back end in
@@ -1112,8 +1781,8 @@ Which screen calls what:
 | Screen | Endpoints |
 |--------|-----------|
 | Registrations (list) | 24 with `status` when a filter is chosen |
-| Register agent (new) | 23 (tools to choose from), 3 when opened from a discovered agent, then 27 |
-| Edit registration | 25, 23, then 28 |
+| Register agent (new) | 23 (tools to choose from), 42 (golden paths to choose from), 3 when opened from a discovered agent, then 27 |
+| Edit registration | 25, 23, 42, then 28 |
 | Registration (record page) | 25, 26; then 29, 30, 31, 32, 39 or 40 on the matching action |
 | Agent page of a registered agent (the Registration panel) | 25; then 39 or 40, and 25 again |
 | Approvals | 24 with `status=PENDING_APPROVAL`, then 25 once per pending record |
@@ -1182,6 +1851,20 @@ interface ActionResult {
   framework, golden path name and version, runtime ARN, tool gateway ARN, subscribed tool ids,
   record version. Other properties of an existing document (`memory_id`, `policy_engine_arn`,
   `policy_engine_mode`, `source_revision`, `evaluation`) are sent back unchanged on an update.
+- **Golden path.** With a catalog (endpoint 42 answered with at least one path) the name and
+  the version are two selects: "None declared", each path of the catalog, and "Other (not in
+  the catalog)", which keeps free text. A record that names a path or a version the catalog
+  does not list opens with "Other" and its value in the text input, so it stays editable and
+  is not rewritten. Every listed version can be chosen, also one whose support has ended: the
+  form records what is deployed. Without a catalog the two fields are text inputs, as before;
+  a read that failed for another reason than a 404 is said under the name. What is sent is
+  unchanged: `golden_path: { name, version }`, both or neither.
+- **Started from the onboarding intake.** "Start the registration" on the Onboard an agent
+  page opens the new-registration form with the intake's answers (tenant, agent id, owner
+  group, cost centre, business purpose, risk class, data classification, golden path name and
+  version, framework) carried in the router state, not in the address and not through the API.
+  Only those fields are read, only as text, and the form validates them like anything typed
+  by hand. Nothing is saved until the draft is saved.
 - **Request body** of 27 and 28: the flat `RegistrationInput`, snake_case, without
   `schema_version`. An empty optional field is omitted, never sent as an empty string. On an
   update `record_version` is omitted unless the user raised it.
@@ -1326,6 +2009,8 @@ interface ContainmentView {
   repeat_reason?: string | null;    // why containing again is worth it; set: "Stop remaining sessions" is offered. See below
   repeat_detail?: string | null;    // the reason as a sentence, shown as sent in the state card, to every role
   repeat_after_seconds?: number | null;   // with a reason: the button is disabled for this long. Ignored without a reason
+  shared_account?: boolean;         // true: several tenants share the agent's account and Region; see "Shared account"
+  tenant_tag_guard?: string | null; // with shared_account: 'verified' | 'not_found' | 'unknown'; null and any other word read as unknown
 }
 interface ContainmentResult {
   action: string; outcome: string;  // outcome 'unchanged': see below
@@ -1359,6 +2044,17 @@ interface ContainmentResult {
   anticipated (the tenant is decided by where the runtime runs): a caller who holds the role
   but not the agent's tenant is offered the action and shown the server's refusal (`CON-04-N`,
   `CON-05-N`).
+- **Shared account.** When `shared_account` is `true` (only the boolean counts), one line
+  under the state card says, to every role: "Several tenants share this agent's account, so
+  the tenant-id tag on its Runtime decides which tenant it belongs to, and with that who may
+  contain and release it." followed by what was found of the guard: `verified` "The
+  tenant-tag guard was found on this account."; `not_found` "No tenant-tag guard was found
+  on this account, so the portal saw nothing that keeps a principal of another tenant from
+  changing that tag."; `unknown`, null and any other word "Whether a tenant-tag guard
+  protects that tag on this account could not be checked." The line is information only:
+  what is offered, to whom, is decided exactly as without it, and the front end's rules for
+  the offers never read the two fields. It stays on screen while the card holds what an
+  action verified. Without the field (an older API) nothing is shown.
 - **No reader role** (`Agent.reader_status: "none"`): the tab reads "Not readable. The portal
   has no role in this agent's account, so it cannot read its state or contain it." and calls
   nothing.
@@ -1559,7 +2255,7 @@ The site must serve `/config.json` next to the bundle:
 
 ```json
 {
-  "apiBaseUrl": "https://<api-host>/api/v1",
+  "apiBaseUrl": "/api/v1",
   "authProvider": "cognito",
   "cognito": {
     "authority": "https://cognito-idp.<region>.amazonaws.com/<userPoolId>",
@@ -1573,12 +2269,20 @@ The site must serve `/config.json` next to the bundle:
     "apiScope": "api://<apiAppId>/access_as_user"
   },
   "environment": "nonprod",
-  "features": { "readOnly": true, "governedActions": false }
+  "features": { "readOnly": true, "governedActions": false },
+  "onboardingRepository": {
+    "provider": "github",
+    "webUrl": "https://<host>/<owner>/<repository>",
+    "branch": "main",
+    "pathTemplate": "onboarding/{tenantId}/{agentId}.json"
+  }
 }
 ```
 
-- `apiBaseUrl` is an `https` URL or a same-origin path such as `/api/v1` (`http` is accepted for
-  `localhost` only). A trailing slash is removed.
+- `apiBaseUrl` is the same-origin path `/api/v1` when the API is served behind the site's
+  distribution, which is what the portal stack writes. An absolute `https` URL is accepted
+  for an API on another origin (`http` for `localhost` only). A trailing slash is removed.
+  The value decides whether `X-Portal-Caller` is sent (see "Caller header" above).
 - Only the block named by `authProvider` is required and validated. A value that is empty,
   still contains `<` or `>`, or is an all-zero GUID is rejected and the portal shows a
   configuration error page instead of starting.
@@ -1588,8 +2292,24 @@ The site must serve `/config.json` next to the bundle:
 - `features.governedActions` defaults to `false`. Only the boolean `true` turns it on. Off, the
   registration screens, the Containment tab, their routes, navigation entries and code are
   absent and the site issues only `GET` requests. On, a Content Security Policy needs nothing new (`connect-src` already
-  covers the API), but CORS on the action endpoints must allow `POST`, `PUT`, `DELETE` and the
+  covers the API). With a same-origin API nothing else is needed. With an API on another
+  origin, CORS on the action endpoints must allow `POST`, `PUT`, `DELETE` and the
   `content-type` request header.
+- `onboardingRepository` is optional. Leave the whole block out when no repository receives
+  onboarding descriptors; the intake then offers the download only. With it, the intake
+  offers a link to the repository host's own new-file page with the path and the descriptor
+  filled in. The portal holds no credential for the repository and never calls it: the person
+  opens the link signed in to the host as themselves.
+  - `provider`: `"github"`, the only value known.
+  - `webUrl`: the address of the repository page, `https://<host>/<owner>/<repository>`:
+    `https` only, exactly an owner and a repository, no credentials, query, fragment or
+    `.git`. A trailing slash is removed.
+  - `branch`: optional, default `main`. Letters, digits, `.`, `_`, `-` and `/`.
+  - `pathTemplate`: optional, default `onboarding/{tenantId}/{agentId}.json`. A relative path
+    that contains `{agentId}` and may contain `{tenantId}`; no other placeholder is known.
+  - A block that is present and wrong does not stop the portal, unlike every other value of
+    the file: it only feeds a link. No link is offered, and the onboarding page names the
+    problem next to the download.
 - Serve `/config.json` with `Cache-Control: no-cache`; the front end also requests it with
   `cache: 'no-store'`.
 - The host must answer unknown paths with `index.html` (single-page application routing).
@@ -1607,5 +2327,18 @@ Identity provider registration:
 
 For Cognito, the user pool's OIDC discovery document
 (`<authority>/.well-known/openid-configuration`) and token endpoint are called from the browser,
-so a Content Security Policy must allow `connect-src` for the `cognito-idp` endpoint, the hosted
-UI domain and the API. The `cognito:groups` claim is read for display only.
+so a Content Security Policy must allow `connect-src` for the `cognito-idp` endpoint and the
+hosted UI domain, and for the API: `'self'` covers a same-origin API, an API on another origin
+needs its own entry. The `cognito:groups` claim is read for display only.
+
+What the front end expects of the path between the browser and a same-origin API:
+
+- `/api/*` reaches the API with the path unchanged. The rule that answers unknown paths with
+  `index.html` must not apply to it, and an error answer of the API must not be replaced by a
+  page or by another status: the front end reads the status and the JSON body.
+- The request headers `Authorization`, `X-Portal-Caller`, `Accept` and `Content-Type` and the
+  query string are forwarded, for `GET`, `POST`, `PUT` and `DELETE`.
+- The response headers `Content-Disposition` and `X-Portal-Read-Scope` come back unchanged.
+- No answer under `/api/` is cached, an error answer included: one caller's 403 or 404 must
+  not be served to the next.
+- No CORS configuration is needed, and no preflight is sent.

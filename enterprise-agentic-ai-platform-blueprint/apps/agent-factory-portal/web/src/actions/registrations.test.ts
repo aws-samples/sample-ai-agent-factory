@@ -3,6 +3,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import client, { ApiRequestError } from '../api/client';
 import detailSrc from './RegistrationDetail.tsx?raw';
+import formSrc from './RegistrationForm.tsx?raw';
 import { EMPTY_DRAFT, inputFromDraft } from './governanceSchema';
 import { CONFLICT_TITLE, FORBIDDEN_TITLE, classifyFailure, registrationsApi, type AuditEvent } from './registrationsClient';
 import {
@@ -306,5 +307,36 @@ describe('the record page', () => {
 
   it('uses no blocking browser dialog for the delete confirmation', () => {
     expect(detailSrc).not.toMatch(/window\.confirm|[^.]confirm\(/);
+  });
+});
+
+describe('the golden path on the registration form', () => {
+  it('offers two selects fed by the catalog, with "Other" keeping free text', () => {
+    expect(formSrc).toContain('const goldenPaths = useAsync(() => catalogApi.goldenPaths(), []');
+    expect(formSrc).toContain('<option value={OTHER_CHOICE}>{OTHER_LABEL}</option>');
+    expect(formSrc).toContain('useState(() => goldenPathChoice(draft.goldenPathName, draft.goldenPathVersion, catalog))');
+    // A listed version of any status can be chosen: the form records what is deployed.
+    expect(formSrc).not.toContain('isSelectableVersion');
+  });
+
+  it('stays free text, as it was, without a catalog: an API that does not serve one, a failed read or an empty catalog', () => {
+    expect(formSrc).toContain('const catalog = goldenPaths.data && goldenPaths.data.paths.length > 0 ? goldenPaths.data : null;');
+    const fallback = formSrc.slice(formSrc.indexOf(') : catalog ? ('));
+    expect(fallback).toContain("{text('goldenPathName', {");
+    expect(fallback).toContain("{text('goldenPathVersion', { maxLength: LENGTHS.goldenPathVersion.max })}");
+    // A failed read is said; a 404 is an older API and is not.
+    expect(formSrc).toContain('hint: goldenPaths.error && !isNotFound(goldenPaths.cause) ? CATALOG_UNREADABLE_HINT : undefined,');
+  });
+
+  it('takes the answers of the onboarding intake only for a new registration that does not start from an agent', () => {
+    expect(formSrc).toContain(
+      'recordId || fromAgentId ? null : draftFromIntake((location.state as Record<string, unknown> | null | undefined)?.[ONBOARDING_STATE_KEY]);',
+    );
+    expect(formSrc).toContain('Filled in from your onboarding request. Check each answer: nothing is saved until you save the draft.');
+  });
+
+  it('sends nothing new: the request body is built as before', () => {
+    expect(formSrc.match(/registrationsApi\.(create|update)\(/g)).toEqual(['registrationsApi.update(', 'registrationsApi.create(']);
+    expect(formSrc).toContain('const input = inputFromDraft(draft, record?.document, currentVersion);');
   });
 });

@@ -162,7 +162,8 @@ export interface TabDef {
 
 export function TabBar({ tabs, active, onSelect, label }: { tabs: TabDef[]; active: string; onSelect: (id: string) => void; label: string }) {
   return (
-    <div className="flex items-center gap-1 mb-6 p-1 bg-slate-100/80 rounded-xl w-fit overflow-x-auto" role="tablist" aria-label={label}>
+    // The tabs wrap onto a second row when they do not fit, so none is hidden off the side of a narrow window.
+    <div className="flex flex-wrap items-center gap-1 mb-6 p-1 bg-slate-100/80 rounded-xl w-fit max-w-full" role="tablist" aria-label={label}>
       {tabs.map((tab) => (
         <button
           key={tab.id}

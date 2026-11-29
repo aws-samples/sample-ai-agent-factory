@@ -17,6 +17,7 @@ import {
   compareVersions,
   documentDiff,
   draftFromDocument,
+  draftFromIntake,
   fieldForDocumentPath,
   fieldForMessage,
   inputFromDraft,
@@ -261,6 +262,64 @@ describe('inputFromDraft and draftFromDocument', () => {
   it('never throws on a malformed document', () => {
     for (const doc of [null, undefined, {}, { subscribed_tool_ids: 'x', golden_path: null, tenant_id: 7 }]) {
       expect(() => draftFromDocument(doc as never)).not.toThrow();
+    }
+  });
+});
+
+describe('draftFromIntake', () => {
+  const INTAKE = {
+    tenantId: 'retail',
+    agentId: 'returns-helper',
+    ownerGroup: 'retail-agents',
+    costCentre: 'CC-1042',
+    businessPurpose: 'Answers questions about returns.',
+    riskClass: 'limited',
+    dataClassification: 'internal',
+    goldenPathName: 'agenticai-task-agent',
+    goldenPathVersion: '1.0.0',
+    framework: 'strands',
+  };
+
+  it('starts a new registration from the answers of the intake, and leaves the rest as an empty form has it', () => {
+    const draft = draftFromIntake(INTAKE)!;
+    expect(draft).toEqual({ ...EMPTY_DRAFT, ...INTAKE });
+    expect(draft.environment).toBe('nonprod');
+    expect(draft.recordVersion).toBe('1.0.0');
+    expect(validateDraft(draft)).toEqual({});
+  });
+
+  it('takes only the fields an intake answers: nothing else that the router state carries reaches the form', () => {
+    const draft = draftFromIntake({
+      ...INTAKE,
+      runtimeArn: RUNTIME_ARN,
+      gatewayArn: GATEWAY_ARN,
+      subscribedToolIds: ['tool-echo'],
+      environment: 'prod',
+      recordVersion: '9.9.9',
+      sponsor: 'someone',
+      __proto__: { applicationId: 'injected' },
+    })!;
+    expect(draft.runtimeArn).toBe('');
+    expect(draft.gatewayArn).toBe('');
+    expect(draft.subscribedToolIds).toEqual([]);
+    expect(draft.environment).toBe('nonprod');
+    expect(draft.recordVersion).toBe('1.0.0');
+    expect(draft.sponsor).toBe('');
+    expect(draft.applicationId).toBe('');
+  });
+
+  it('keeps only text, trimmed, and validates like anything typed by hand', () => {
+    const draft = draftFromIntake({ ...INTAKE, tenantId: '  retail  ', agentId: 42, riskClass: 'extreme', costCentre: ['x'] })!;
+    expect(draft.tenantId).toBe('retail');
+    expect(draft.agentId).toBe('');
+    expect(draft.costCentre).toBe('');
+    // What was carried is not trusted: the form still refuses it.
+    expect(Object.keys(validateDraft(draft)).sort()).toEqual(['agentId', 'costCentre', 'riskClass']);
+  });
+
+  it('is null when the router carried nothing usable, so the form starts as it always did', () => {
+    for (const state of [undefined, null, 'text', 7, [], {}, { tenantId: '   ' }, { unknown: 'x' }, [INTAKE]]) {
+      expect(draftFromIntake(state)).toBeNull();
     }
   });
 });

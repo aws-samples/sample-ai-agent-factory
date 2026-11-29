@@ -2,17 +2,26 @@
 // SPDX-License-Identifier: MIT-0
 import { describe, expect, it } from 'vitest';
 import docsSrc from './Documentation.tsx?raw';
-import { operatingRules } from './operatingRules';
+import { ONBOARDING_RULE, operatingRules } from './operatingRules';
 
 describe('operatingRules', () => {
-  it('states four rules either way, and the same ones except for what the portal can do in a cell', () => {
+  it('states five rules either way, and the same ones except for what the portal can do in a cell', () => {
     const off = operatingRules(false);
     const on = operatingRules(true);
-    expect(off).toHaveLength(4);
-    expect(on).toHaveLength(4);
+    expect(off).toHaveLength(5);
+    expect(on).toHaveLength(5);
     expect(on.filter((rule, i) => rule !== off[i])).toHaveLength(1);
     expect(on[0]).toBe(off[0]);
     expect(on[1]).toBe('A Workstream cell is changed only by its own pipeline.');
+  });
+
+  it('says either way that the onboarding intake creates nothing and that the portal holds no repository credential', () => {
+    for (const governedActions of [false, true]) {
+      expect(operatingRules(governedActions)[4]).toBe(ONBOARDING_RULE);
+    }
+    expect(ONBOARDING_RULE).toContain('creates nothing');
+    expect(ONBOARDING_RULE).toContain('under their own identity');
+    expect(ONBOARDING_RULE).toContain('holds no repository credential');
   });
 
   it('says that the portal changes nothing while it is read-only', () => {
