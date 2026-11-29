@@ -18,8 +18,10 @@ import {
   PortalCell,
   PortalEntraIdentityProps,
   PortalEnvironment,
+  PortalReadScope,
   PortalRole,
   isPortalEnvironment,
+  isPortalReadScope,
   portalEdgeStackName,
   portalFleetReaderStackName,
   portalStackName,
@@ -91,7 +93,9 @@ function listContext(app: App, key: string): string[] {
 function keyArnContext(app: App, key: string, region: string): string | undefined {
   const value = context(app, key);
   if (value === undefined) return undefined;
-  if (typeof value !== "string" || !new RegExp(`^arn:aws[\\w-]*:kms:${region}:\\d{12}:key/[0-9a-f-]{36}$`).test(value)) {
+  // A key id is a UUID, or `mrk-` and 32 hexadecimal characters for a multi-Region key.
+  const keyId = "(?:mrk-[0-9a-f]{32}|[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})";
+  if (typeof value !== "string" || !new RegExp(`^arn:aws[\\w-]*:kms:${region}:\\d{12}:key/${keyId}$`).test(value)) {
     throw new Error(`Context ${key} must be a KMS key ARN in ${region}.`);
   }
   return value;
@@ -106,12 +110,25 @@ function topicArnContext(app: App, key: string, region: string): string | undefi
   return value;
 }
 
-function governedActionsContext(
-  app: App,
-): { groupTenantMap: Record<string, string[]> } | undefined {
+function governedActionsContext(app: App): Record<string, never> | undefined {
   const enabled = context(app, "agenticai/portalGovernedActions");
-  if (enabled !== true && enabled !== "true") return undefined;
-  const map = jsonContext<Record<string, unknown>>(app, "agenticai/portalGroupTenantMap") ?? {};
+  return enabled === true || enabled === "true" ? {} : undefined;
+}
+
+/**
+ * The tenant map, read whether or not governed actions are on: it decides what
+ * a product team reads as well as what it may act on. Undefined when the
+ * context value is absent, which the stack refuses while reads are scoped.
+ * Only the shape is checked here. The stack, which knows each group's role,
+ * applies the rules of the portal's functions (`assertPortalTenantMap`): what
+ * a tenant id looks like, and which groups may hold `*`.
+ */
+function tenantMapContext(app: App): Record<string, string[]> | undefined {
+  const map = jsonContext<Record<string, unknown>>(app, "agenticai/portalGroupTenantMap");
+  if (map === undefined) return undefined;
+  if (map === null || typeof map !== "object" || Array.isArray(map)) {
+    throw new Error("Context agenticai/portalGroupTenantMap must be a JSON object of group to tenant ids.");
+  }
   const groupTenantMap: Record<string, string[]> = {};
   for (const [group, tenants] of Object.entries(map)) {
     if (!Array.isArray(tenants) || tenants.some((t) => typeof t !== "string" || t.length === 0)) {
@@ -121,7 +138,15 @@ function governedActionsContext(
     }
     groupTenantMap[group] = tenants as string[];
   }
-  return { groupTenantMap };
+  return groupTenantMap;
+}
+
+function readScopeContext(app: App): PortalReadScope {
+  const value = context(app, "agenticai/portalReadScope") ?? "tenant";
+  if (!isPortalReadScope(value)) {
+    throw new Error("Context agenticai/portalReadScope must be 'tenant' or 'fleet'.");
+  }
+  return value;
 }
 
 function registryContext(
@@ -386,6 +411,8 @@ export function addAgentFactoryPortalStage(
         logsKeyArn: keyArnContext(app, "agenticai/portalLogsKeyArn", deploymentRegion),
         alarmTopicArn: topicArnContext(app, "agenticai/portalAlarmTopicArn", deploymentRegion),
         governedActions: governedActionsContext(app),
+        groupTenantMap: tenantMapContext(app),
+        readScope: readScopeContext(app),
         registry: registryContext(app, deploymentRegion),
         agentRegistry: registryContext(
           app,

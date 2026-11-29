@@ -69,6 +69,8 @@ function portal(governed: boolean): AgentFactoryPortalStack {
     webDistPath: webDist,
     registry: { id: REGISTRY_ID, arn: REGISTRY_ARN },
     governedActions: governed ? { groupTenantMap: { "product-teams": ["ws1"] } } : undefined,
+    // Without governed actions the map is still needed: reads are scoped by tenant by default.
+    groupTenantMap: governed ? undefined : { "product-teams": ["ws1"] },
     agentRegistry: governed ? { id: AGENT_REGISTRY_ID, arn: AGENT_REGISTRY_ARN } : undefined,
   });
 }

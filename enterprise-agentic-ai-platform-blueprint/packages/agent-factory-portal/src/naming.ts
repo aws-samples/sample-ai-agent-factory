@@ -36,6 +36,24 @@ export const PORTAL_COGNITO_GROUPS: Readonly<Record<string, PortalRole>> = {
   "portal-readonly": "readonly",
 };
 
+/**
+ * What a signed-in person reads.
+ *
+ *   tenant  the central personas (platform, security, sre, finops) read the
+ *           fleet; every other role reads only the tenants its groups hold in
+ *           the tenant map. The default.
+ *   fleet   every mapped role reads the whole fleet.
+ */
+export const PORTAL_READ_SCOPES = ["tenant", "fleet"] as const;
+export type PortalReadScope = (typeof PORTAL_READ_SCOPES)[number];
+
+export function isPortalReadScope(value: unknown): value is PortalReadScope {
+  return (PORTAL_READ_SCOPES as readonly unknown[]).includes(value);
+}
+
+/** Response header in which the read API says how the answer was scoped. Lower case, as CORS lists it. */
+export const PORTAL_READ_SCOPE_HEADER = "x-portal-read-scope";
+
 export function isPortalEnvironment(value: unknown): value is PortalEnvironment {
   return value === "nonprod" || value === "prod";
 }
@@ -86,6 +104,31 @@ export function portalContainmentRoleName(environment: PortalEnvironment): strin
 /** Role the containment function assumes in a Workstream cell account. */
 export function portalContainmentTargetRoleName(environment: PortalEnvironment): string {
   return `AgenticAI-PortalContainmentTarget-${environment}`;
+}
+
+/**
+ * Role of the portal's containment sweeper function (Platform account). The
+ * sweeper stops sessions in the background; it has a role of its own so that
+ * IAM, not its code, keeps it from changing a Runtime's resource policy.
+ *
+ * The name starts with the containment role's name and a hyphen on purpose:
+ * the scoped CloudFormation execution policy of the portal stage already
+ * covers `role/AgenticAI-PortalContainment-*`, so adding this role needs no
+ * change to that policy and no second bootstrap. The trust policies that name
+ * the containment role compare the whole ARN, so the shared prefix widens
+ * nothing.
+ */
+export function portalSweeperRoleName(environment: PortalEnvironment): string {
+  return `AgenticAI-PortalContainment-Sweeper-${environment}`;
+}
+
+/**
+ * Role the sweeper function assumes in a Workstream cell account. Named to
+ * fall under `role/AgenticAI-PortalContainmentTarget-*` of the cell's scoped
+ * execution policy, for the same reason as {@link portalSweeperRoleName}.
+ */
+export function portalSweepTargetRoleName(environment: PortalEnvironment): string {
+  return `AgenticAI-PortalContainmentTarget-Sweep-${environment}`;
 }
 
 /** Read-only role for an external governance or inventory tool. */

@@ -18,6 +18,7 @@ import {
   PortalEnvironment,
   PortalExternalReaderRole,
   PortalFleetReaderRole,
+  PortalSweepTargetRole,
 } from "@agenticai/agent-factory-portal";
 
 export interface AgentFactoryPortalFleetReaderStackProps extends StackProps {
@@ -60,6 +61,11 @@ export interface AgentFactoryPortalContainmentStackProps extends StackProps {
  * block and unblock invocation of this cell's Runtimes and stop their
  * sessions (see PortalContainmentTargetRole). A cell that does not deploy
  * this stack cannot be contained from the portal.
+ *
+ * It deploys two roles. The containment target is trusted only by the portal's
+ * containment function. The sweep target (see PortalSweepTargetRole) is
+ * trusted only by the portal's background sweeper and can stop sessions but
+ * cannot write or delete a resource policy.
  */
 export class AgentFactoryPortalContainmentStack extends Stack {
   constructor(scope: Construct, id: string, props: AgentFactoryPortalContainmentStackProps) {
@@ -74,6 +80,19 @@ export class AgentFactoryPortalContainmentStack extends Stack {
       spansLogGroupNames,
     });
     new CfnOutput(this, "PortalContainmentTargetRoleArn", { value: target.role.roleArn });
+    // The background sweeper's own role: it stops sessions and cannot change a resource policy.
+    // Deployed by the same stage, so a cell grants both with one deployment.
+    const sweep = new PortalSweepTargetRole(this, "SweepTarget", {
+      environment,
+      platformAccountId,
+      externalId,
+      spanSessionDiscovery,
+      spansLogGroupNames,
+    });
+    new CfnOutput(this, "PortalSweepTargetRoleArn", {
+      value: sweep.role.roleArn,
+      description: "Assumed only by the portal's sweeper function. Holds no resource policy write.",
+    });
   }
 }
 

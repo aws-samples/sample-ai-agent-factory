@@ -36,11 +36,14 @@ import { NagSuppressions } from "cdk-nag";
 import { Construct } from "constructs";
 import {
   PortalEnvironment,
+  PORTAL_READ_SCOPE_HEADER,
   PortalIdentityProvider,
+  PortalReadScope,
   PortalRole,
   portalApiRoleName,
   portalContainmentTargetRoleName,
   portalFleetReaderRoleName,
+  portalSweepTargetRoleName,
 } from "./naming";
 
 /** One Workstream cell the portal reads. */
@@ -129,6 +132,10 @@ export function portalCellsEnvironment(
     containmentRoleArn: c.containment
       ? `arn:${partition}:iam::${c.accountId}:role/${portalContainmentTargetRoleName(environment)}`
       : undefined,
+    // The sweeper function's own role in the cell: no resource policy write and no tag read.
+    sweepRoleArn: c.containment
+      ? `arn:${partition}:iam::${c.accountId}:role/${portalSweepTargetRoleName(environment)}`
+      : undefined,
     containmentSpans: c.containment && c.containmentSpans ? true : undefined,
     omniDomainUrl: c.omniDomainUrl,
     omniRegion: c.omniRegion,
@@ -209,11 +216,18 @@ export interface PortalApiProps {
    */
   readonly auditTable?: ITable;
   /**
-   * Group or app-role name to tenant ids, so `/users/me` can tell the web
-   * application which tenants the user may register for. The action functions
-   * enforce it themselves.
+   * Group or app-role name to tenant ids. The read API scopes what a person
+   * reads by it (see `readScope`), and `/users/me` tells the web application
+   * which tenants the user may register for. The action functions enforce it
+   * themselves.
    */
   readonly groupTenantMap?: Readonly<Record<string, readonly string[]>>;
+  /**
+   * What a signed-in person reads: `tenant` (the default) or `fleet`. Handed
+   * to the function as `PORTAL_READ_SCOPE`, always, so the deployed setting
+   * is never an absent variable.
+   */
+  readonly readScope?: PortalReadScope;
 }
 
 /**
@@ -435,6 +449,7 @@ export class PortalApi extends Construct {
         ...(props.groupTenantMap
           ? { PORTAL_GROUP_TENANT_MAP: JSON.stringify(props.groupTenantMap) }
           : {}),
+        PORTAL_READ_SCOPE: props.readScope ?? "tenant",
       },
     });
 
@@ -456,8 +471,9 @@ export class PortalApi extends Construct {
         allowHeaders: ["authorization", "content-type"],
         // With CORS configured on the API, API Gateway ignores CORS headers set by the
         // function. The web application reads the file name of a download (the inventory
-        // export, an agent's evidence) from Content-Disposition, so it is exposed here.
-        exposeHeaders: ["content-disposition"],
+        // export, an agent's evidence) from Content-Disposition, and how an answer was scoped
+        // from X-Portal-Read-Scope, so both are exposed here.
+        exposeHeaders: ["content-disposition", PORTAL_READ_SCOPE_HEADER],
         maxAge: Duration.minutes(10),
       },
     });

@@ -171,6 +171,12 @@ def test_every_key_description_the_code_emits_is_recognised():
         # The queue of background containment sweeps and its dead-letter queue (generated names).
         ("AgenticAI-AgentFactoryPortal-nonprod-ActionsSweepQueue1A2B3C4D-AbCdEfGhIjKl", True),
         ("AgenticAI-AgentFactoryPortal-nonprod-ActionsSweepDeadLetters9Z8Y7X6W-MnOpQrStUvWx", True),
+        # The containment roles, and the sweeper's own role in the Platform account and in a cell.
+        ("AgenticAI-PortalContainment-nonprod", True),
+        ("AgenticAI-PortalContainmentTarget-prod", True),
+        ("AgenticAI-PortalContainment-Sweeper-nonprod", True),
+        ("AgenticAI-PortalContainmentTarget-Sweep-prod", True),
+        ("PortalContainment-Sweeper-of-another-team", False),
         ("portal-of-another-team", False),
     ],
 )

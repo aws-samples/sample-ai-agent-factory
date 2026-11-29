@@ -1,0 +1,150 @@
+# Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
+# SPDX-License-Identifier: MIT-0
+#
+# Example: the Amazon SNS topic that the Agent Factory Portal's two sweep
+# alarms notify. The portal stack creates no topic and no subscription; an
+# administrator of the Platform account deploys this template (or provides a
+# topic of their own) and passes its ARN to the agent-factory-portal stage as
+# agenticai/portalAlarmTopicArn. It is not part of any stage and is not
+# deployed by the portal's scoped CloudFormation execution role.
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >-
+  Agent Factory Portal: operator-provisioned Amazon SNS topic for the
+  containment sweep alarms (example).
+
+Parameters:
+  Environment:
+    Type: String
+    AllowedValues:
+      - nonprod
+      - prod
+    Description: Portal environment whose alarms publish to the topic.
+  KmsKeyArn:
+    Type: String
+    Default: ""
+    AllowedPattern: "^$|^arn:aws[a-z-]*:kms:[a-z0-9-]+:[0-9]{12}:key/(mrk-[0-9a-f]{32}|[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12})$"
+    ConstraintDescription: >-
+      Leave empty, or give the ARN of a customer managed key (single-Region or
+      multi-Region).
+    Description: >-
+      Customer managed key for the topic (optional). Its key policy must allow
+      cloudwatch.amazonaws.com to use kms:GenerateDataKey* and kms:Decrypt.
+      The AWS managed key alias/aws/sns cannot be used: Amazon CloudWatch
+      alarms cannot publish to a topic encrypted with it.
+  ValidationInbox:
+    Type: String
+    Default: "false"
+    AllowedValues:
+      - "true"
+      - "false"
+    Description: >-
+      Also create a queue subscribed to the topic, so that a validation run
+      can read the notifications. Leave false for a topic people subscribe to.
+
+Conditions:
+  HasKey: !Not [!Equals [!Ref KmsKeyArn, ""]]
+  WithInbox: !Equals [!Ref ValidationInbox, "true"]
+
+Resources:
+  AlarmTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      TopicName: !Sub "agenticai-portal-alarms-${Environment}"
+      DisplayName: !Sub "Agent Factory Portal alarms (${Environment})"
+      KmsMasterKeyId: !If [HasKey, !Ref KmsKeyArn, !Ref "AWS::NoValue"]
+
+  AlarmTopicPolicy:
+    Type: AWS::SNS::TopicPolicy
+    Properties:
+      Topics:
+        - !Ref AlarmTopic
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          # Only alarms of this account that belong to the portal stack of
+          # this environment publish. The portal stack leaves its alarms
+          # unnamed, so CloudFormation names them after the stack.
+          - Sid: PortalAlarmsPublish
+            Effect: Allow
+            Principal:
+              Service: cloudwatch.amazonaws.com
+            Action: sns:Publish
+            Resource: !Ref AlarmTopic
+            Condition:
+              StringEquals:
+                "aws:SourceAccount": !Ref "AWS::AccountId"
+              ArnLike:
+                "aws:SourceArn": !Sub "arn:${AWS::Partition}:cloudwatch:${AWS::Region}:${AWS::AccountId}:alarm:AgenticAI-AgentFactoryPortal-${Environment}-*"
+          - Sid: PublishOverTlsOnly
+            Effect: Deny
+            Principal: "*"
+            Action: sns:Publish
+            Resource: !Ref AlarmTopic
+            Condition:
+              Bool:
+                "aws:SecureTransport": "false"
+
+  InboxQueue:
+    Type: AWS::SQS::Queue
+    Condition: WithInbox
+    Properties:
+      QueueName: !Sub "agenticai-portal-alarm-inbox-${Environment}"
+      SqsManagedSseEnabled: true
+      MessageRetentionPeriod: 86400
+
+  InboxQueuePolicy:
+    Type: AWS::SQS::QueuePolicy
+    Condition: WithInbox
+    Properties:
+      Queues:
+        - !Ref InboxQueue
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: ThisTopicSends
+            Effect: Allow
+            Principal:
+              Service: sns.amazonaws.com
+            Action: sqs:SendMessage
+            Resource: !GetAtt InboxQueue.Arn
+            Condition:
+              ArnEquals:
+                "aws:SourceArn": !Ref AlarmTopic
+          # Whatever a principal's own policy allows, nothing but a delivery
+          # from this topic puts a message in the inbox, so a validation run
+          # reads only real notifications.
+          - Sid: NothingElseSends
+            Effect: Deny
+            Principal: "*"
+            Action: sqs:SendMessage
+            Resource: !GetAtt InboxQueue.Arn
+            Condition:
+              ArnNotEquals:
+                "aws:SourceArn": !Ref AlarmTopic
+          - Sid: TlsOnly
+            Effect: Deny
+            Principal: "*"
+            Action: "sqs:*"
+            Resource: !GetAtt InboxQueue.Arn
+            Condition:
+              Bool:
+                "aws:SecureTransport": "false"
+
+  InboxSubscription:
+    Type: AWS::SNS::Subscription
+    Condition: WithInbox
+    DependsOn: InboxQueuePolicy
+    Properties:
+      TopicArn: !Ref AlarmTopic
+      Protocol: sqs
+      Endpoint: !GetAtt InboxQueue.Arn
+      RawMessageDelivery: false
+
+Outputs:
+  TopicArn:
+    Description: Pass to the agent-factory-portal stage as agenticai/portalAlarmTopicArn.
+    Value: !Ref AlarmTopic
+  InboxQueueUrl:
+    Condition: WithInbox
+    Description: Queue a validation run reads the alarm notifications from.
+    Value: !Ref InboxQueue

@@ -40,6 +40,7 @@ import {
   PortalEntraIdentityProps,
   PortalEnvironment,
   PortalIdentityProvider,
+  PortalReadScope,
   PortalRole,
   PortalWebHosting,
   registrySsmParameter,
@@ -111,9 +112,27 @@ export interface AgentFactoryPortalStackProps extends StackProps {
    * is then read-only and has no write route, role or table.
    */
   readonly governedActions?: {
-    /** Group or app-role name to the tenant ids its members may register for. */
-    readonly groupTenantMap: Readonly<Record<string, readonly string[]>>;
+    /**
+     * Group or app-role name to the tenant ids its members may register for.
+     * Kept for callers that pass the map here; `groupTenantMap` of the stack
+     * is the same map and is the place to pass it without governed actions.
+     */
+    readonly groupTenantMap?: Readonly<Record<string, readonly string[]>>;
   };
+  /**
+   * Group or app-role name to tenant ids. It decides what a product team
+   * reads (see `readScope`) and, with governed actions, which tenants a
+   * person may act for. Required while `readScope` is `tenant`.
+   */
+  readonly groupTenantMap?: Readonly<Record<string, readonly string[]>>;
+  /**
+   * What a signed-in person reads. `tenant` (the default): the central
+   * personas read the fleet and every other role reads only the tenants its
+   * groups hold in the tenant map. `fleet`: every mapped role reads the whole
+   * fleet. Synthesis fails when this is `tenant` and no tenant map is given,
+   * so a deployment is never silently wide or silently empty.
+   */
+  readonly readScope?: PortalReadScope;
   /**
    * Registry that holds agent governance records, deployed by operators with
    * the `agent-factory-portal-agent-registry` stage (manual approval).
@@ -133,6 +152,58 @@ export interface AgentFactoryPortalStackProps extends StackProps {
    * (`/agenticai/registry/v1/<env>/{id,arn}`).
    */
   readonly registry?: { readonly id: string; readonly arn: string };
+}
+
+/** Why synthesis stops when reads are scoped by tenant and nothing says which group holds which tenant. */
+export const PORTAL_TENANT_MAP_REQUIRED =
+  "agenticai/portalGroupTenantMap is required while reads are scoped by tenant; pass it, or set agenticai/portalReadScope=fleet";
+
+/** The marker for "every tenant" in the tenant map, and the roles whose group may hold it. */
+export const PORTAL_ALL_TENANTS = "*";
+export const PORTAL_ALL_TENANTS_ROLES: readonly PortalRole[] = ["platform", "readonly"];
+/** A tenant id, as the portal's functions accept one. */
+export const PORTAL_TENANT_ID_PATTERN = /^[a-z0-9][a-z0-9-]{0,62}$/;
+
+/**
+ * Refuses, at synthesis, a tenant map the portal's functions would refuse when
+ * they start. They parse it on every cold start and answer every request with
+ * a configuration error when it is malformed, so a map that only fails there
+ * deploys cleanly and leaves a portal nobody can use. The rules are those of
+ * `_parse_tenant_map` in the API's `portal_api/config.py`; keep the two alike.
+ *
+ * - A group is a non-empty name and maps to a list.
+ * - A tenant id is lowercase letters, digits and hyphens, starts with a letter
+ *   or digit, and is at most 63 characters long.
+ * - `*` (every tenant) is accepted only for a group whose role is `platform`
+ *   or `readonly`. A group the role map does not hold has no role.
+ */
+export function assertPortalTenantMap(
+  tenantMap: Readonly<Record<string, readonly string[]>>,
+  groupRoleMap: Readonly<Record<string, PortalRole>>,
+): void {
+  const name = "agenticai/portalGroupTenantMap";
+  for (const [group, tenants] of Object.entries(tenantMap)) {
+    if (group.length === 0 || !Array.isArray(tenants)) {
+      throw new Error(`${name}: '${group}' must be a group name that maps to a list of tenant ids.`);
+    }
+    for (const tenant of tenants as readonly unknown[]) {
+      if (tenant === PORTAL_ALL_TENANTS) {
+        // Own property only: a group named like a member of every object has no role.
+        const role = Object.prototype.hasOwnProperty.call(groupRoleMap, group) ? groupRoleMap[group] : undefined;
+        if (role === undefined || !PORTAL_ALL_TENANTS_ROLES.includes(role)) {
+          throw new Error(
+            `${name}: '${group}' maps to '*', which is accepted only for a group whose role is ` +
+              `${PORTAL_ALL_TENANTS_ROLES.join(" or ")} ('${group}' is ${role ?? "not in the role map"}). List the group's tenant ids.`,
+          );
+        }
+      } else if (typeof tenant !== "string" || !PORTAL_TENANT_ID_PATTERN.test(tenant)) {
+        throw new Error(
+          `${name}: '${group}' holds '${String(tenant)}', which is not a tenant id ` +
+            "(lowercase letters, digits and hyphens, starting with a letter or digit, at most 63 characters).",
+        );
+      }
+    }
+  }
 }
 
 export class AgentFactoryPortalStack extends Stack {
@@ -158,6 +229,8 @@ export class AgentFactoryPortalStack extends Stack {
       logsKeyArn,
       alarmTopicArn,
       governedActions,
+      groupTenantMap,
+      readScope = "tenant",
       registry,
       agentRegistry,
       discoveryRegistry,
@@ -201,6 +274,16 @@ export class AgentFactoryPortalStack extends Stack {
       };
       new CfnOutput(this, "PortalUserPoolId", { value: identity.userPool.userPoolId });
       new CfnOutput(this, "PortalUserPoolClientId", { value: identity.client.userPoolClientId });
+      // What a workforce SAML application is created with. They exist before the SAML option is
+      // turned on: deploy once without it, create the application, then pass its metadata URL.
+      new CfnOutput(this, "PortalSamlAcsUrl", {
+        value: identity.samlAcsUrl,
+        description: "Assertion consumer service (ACS) URL for the workforce SAML application.",
+      });
+      new CfnOutput(this, "PortalSamlAudience", {
+        value: identity.samlAudience,
+        description: "SAML audience (service provider entity id) for the workforce SAML application.",
+      });
     } else {
       if (!entra) {
         throw new Error("AgentFactoryPortalStack: identityProvider 'entra' requires the entra settings.");
@@ -238,6 +321,17 @@ export class AgentFactoryPortalStack extends Stack {
           "Containment decisions are recorded in the same audit trail, and the two-person rule is read from it.",
       );
     }
+    if (groupTenantMap !== undefined && governedActions?.groupTenantMap !== undefined) {
+      throw new Error(
+        "AgentFactoryPortalStack: the tenant map was passed twice (groupTenantMap and governedActions.groupTenantMap). Pass it once.",
+      );
+    }
+    const tenantMap = groupTenantMap ?? governedActions?.groupTenantMap;
+    if (readScope === "tenant" && tenantMap === undefined) {
+      throw new Error(PORTAL_TENANT_MAP_REQUIRED);
+    }
+    // Checked whatever the scope: the functions parse the map whenever they are given one.
+    if (tenantMap !== undefined) assertPortalTenantMap(tenantMap, groupRoleMap);
     const logsKey = logsKeyArn ? Key.fromKeyArn(this, "LogsKey", logsKeyArn) : undefined;
     const audit = governedActions
       ? new PortalAuditTrail(this, "Audit", { environment, retain: retainData })
@@ -259,7 +353,8 @@ export class AgentFactoryPortalStack extends Stack {
       guardrailTag,
       logsKey,
       auditTable: audit?.table,
-      groupTenantMap: governedActions?.groupTenantMap,
+      groupTenantMap: tenantMap,
+      readScope,
       agentRegistry,
       discoveryRegistry,
       ownerGroups,
@@ -280,7 +375,7 @@ export class AgentFactoryPortalStack extends Stack {
         jwtAudience,
         jwksUrl,
         groupRoleMap,
-        groupTenantMap: governedActions.groupTenantMap,
+        groupTenantMap: tenantMap ?? {},
         allowedOrigins: [web.origin],
         logsKey,
         cells,
@@ -290,6 +385,12 @@ export class AgentFactoryPortalStack extends Stack {
         new CfnOutput(this, "PortalContainmentRoleArn", {
           value: actions.containmentRole.roleArn,
           description: "The only principal each cell's containment target role trusts.",
+        });
+      }
+      if (actions.sweeperRole) {
+        new CfnOutput(this, "PortalSweeperRoleArn", {
+          value: actions.sweeperRole.roleArn,
+          description: "The only principal each cell's sweep target role trusts. It cannot change a Runtime resource policy.",
         });
       }
       new CfnOutput(this, "PortalRegistrarRoleArn", { value: actions.registrarRole.roleArn });
