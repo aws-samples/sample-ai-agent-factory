@@ -21,7 +21,8 @@ Every refusal has a positive twin in the same run:
     attests its review                -> 403   another approver              -> 200
   a second attestation the same day   -> 409   the first                     -> 200
   an approver of another tenant
-    decides or attests                -> 403, and nothing in the record's history
+    decides or attests                -> 404, as for a record that does not exist,
+                                         and nothing in the record's history
 
 Configuration: the variables of test_agent_factory_portal_actions.py, plus
 
@@ -77,6 +78,8 @@ RUN = uuid.uuid4().hex[:10]
 MARKER = f"portal-live-{RUN}"
 GROUPS = {"developer": "product-teams", "approver": "human-approvers", "platform": "platform-engineering"}
 TODAY = dt.datetime.now(dt.timezone.utc).date()
+# The shape of a record id, and no record's id (as test_agent_factory_portal_read_scope.py uses it).
+UNKNOWN_RECORD = "A" * 12
 
 
 def _password() -> str:
@@ -456,7 +459,10 @@ def test_an_approver_of_another_tenant_leaves_nothing_in_a_records_history(sessi
     for _ in range(3):
         for action, payload in attempts.items():
             status, body = _call("POST", f"/registrations/{record_id}/{action}", tokens["approver"], payload)
-            assert status == 403, (action, body)
+            # A record of a tenant the caller does not hold answers exactly as an unknown id does.
+            assert status == 404 and body == {"detail": "Registration not found"}, (action, body)
+    unknown = _call("POST", f"/registrations/{UNKNOWN_RECORD}/approve", tokens["approver"], attempts["approve"])
+    assert unknown[0] == 404 and unknown[1] == {"detail": "Registration not found"}, unknown
     assert _call("GET", f"/registrations/{record_id}", tokens["platform"])[1]["status"] == "PENDING_APPROVAL"
     history = _call("GET", f"/registrations/{record_id}/history", tokens["platform"])[1]["events"]
     strangers = [e for e in history if "-approver@" in (e.get("actor_label") or "")]
