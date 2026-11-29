@@ -15,6 +15,18 @@ export interface ApiError {
   error?: string;
 }
 
+/**
+ * What the caller is shown. `fleet` is everything the portal reads; `tenants` is only the
+ * agents, tool gateways, registrations and cells of the tenants named. Sent on `/users/me` and
+ * on the aggregate documents; an API that does not scope reads sends none.
+ */
+export interface ReadScope {
+  /** `fleet` or `tenants`. Another word is treated as not said. */
+  mode: 'fleet' | 'tenants' | (string & {});
+  /** The tenant ids held, sorted. Empty for `fleet`, and for a caller whose groups hold no tenant. */
+  tenants: string[];
+}
+
 /** `GET /observability/settings`. */
 export interface ObservabilitySettings {
   /** False when no metrics source is wired in; the dashboard then shows an empty state. */
@@ -41,6 +53,8 @@ export interface AgentMetrics {
 
 /** `GET /observability/metrics`. */
 export interface ScopeMetrics extends AgentMetrics {
+  /** What these totals cover. Absent from an API that does not scope reads. */
+  read_scope?: ReadScope | null;
   by_agent: {
     agent_id: string;
     agent_name: string;

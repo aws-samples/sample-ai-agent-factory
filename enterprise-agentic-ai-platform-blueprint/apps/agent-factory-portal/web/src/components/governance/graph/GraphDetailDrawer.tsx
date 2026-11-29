@@ -7,7 +7,7 @@ import type { FlowNode, FlowEdge } from './layout';
 import { governanceGraphApi, mcpServersApi } from '../../../api/client';
 import type { PrincipalDetail, CedarPolicySet, McpServerKind } from '../../../api/client';
 import { enforcementLabel } from '../cedarPosture';
-import { NOT_READABLE, gatewayNotRead, policyCell } from '../gatewayView';
+import { NOT_READABLE, gatewayNotRead, policyCell, policyPanelNotes, referenceNote } from '../gatewayView';
 import { identityStatusLabel, platformLabel } from '../platformLabels';
 import { useAsync } from '../../shared/useAsync';
 import { AgentAvatar, kindBadge, lifecycleBadge } from '../agentUi';
@@ -23,6 +23,8 @@ export type GraphSelection =
       targetLabel?: string;
 
       targetMcpRefId?: string;
+      /** Set when the target is a gateway of a tenant the caller does not hold: what is shown of it. */
+      targetReference?: string | null;
     };
 
 const SECTION_TITLE =
@@ -223,6 +225,9 @@ function McpNodeBody({ node }: { node: FlowNode }) {
   // A gateway that only the organization registry detected: nothing of it was read.
   const notRead = gatewayNotRead(gateway);
   const tools = meta(node, 'tool_count');
+  // A gateway of a tenant the caller does not hold, drawn because one of the caller's agents
+  // subscribes to it. Its policy mode and the subscribed tools are shown, nothing else.
+  const reference = referenceNote(node.data.metadata);
 
   return (
     <section>
@@ -231,10 +236,11 @@ function McpNodeBody({ node }: { node: FlowNode }) {
         <Row label="Kind" value={meta(node, 'kind')} />
         <Row label="Reader" value={notRead ? notRead.title : ''} />
         <Row label="Cedar enforcement" value={notRead || enforcementRaw ? policyCell(gateway) : ''} />
-        <Row label="Tools" value={notRead ? NOT_READABLE : tools} />
+        <Row label={reference ? 'Tools your agents subscribe to' : 'Tools'} value={notRead ? NOT_READABLE : tools} />
         <Row label="Workload identity" value={meta(node, 'identity_status') ? identityStatusLabel(meta(node, 'identity_status')) : ''} />
       </div>
       {notRead && <p className="text-xs text-slate-600 mt-2">{notRead.sentence} No connection to it is drawn, because who can call it is not known.</p>}
+      {reference && <p className="text-xs text-slate-600 mt-2">{reference}</p>}
     </section>
   );
 }
@@ -275,7 +281,7 @@ function PrincipalNodeBody({ node }: { node: FlowNode }) {
 }
 
 function EdgeBody({ selection }: { selection: Extract<GraphSelection, { kind: 'edge' }> }) {
-  const { edge, sourceLabel, targetLabel, targetMcpRefId } = selection;
+  const { edge, sourceLabel, targetLabel, targetMcpRefId, targetReference } = selection;
   const role = edge.data?.role ?? '';
   const edgeType = edge.data?.edgeType;
   const hasPolicy = edge.data?.hasPolicy ?? false;
@@ -293,7 +299,17 @@ function EdgeBody({ selection }: { selection: Extract<GraphSelection, { kind: 'e
           <Row label="Role" value={role} />
         </div>
       </section>
-      {showPolicy && <CedarPanel mcpRefId={targetMcpRefId!} />}
+      {showPolicy &&
+        (targetReference ? (
+          // The policies of a gateway in another tenant are not sent: the panel says so and asks nothing.
+          <section>
+            <h2 className={SECTION_TITLE}>Cedar policy</h2>
+            <p className="text-xs text-amber-800 bg-amber-50 border border-amber-200 rounded-lg px-3 py-2 leading-relaxed">{CEDAR_CAVEAT}</p>
+            <p className="text-sm text-slate-600 mt-3">{targetReference}</p>
+          </section>
+        ) : (
+          <CedarPanel mcpRefId={targetMcpRefId!} />
+        ))}
     </>
   );
 }
@@ -306,6 +322,7 @@ function CedarPanel({ mcpRefId }: { mcpRefId: string }) {
     [mcpRefId],
     'Could not load Cedar policies for this tool gateway.',
   );
+  const notes = policyPanelNotes(set);
   return (
     <section>
       <h2 className={SECTION_TITLE}>Cedar policy</h2>
@@ -320,8 +337,13 @@ function CedarPanel({ mcpRefId }: { mcpRefId: string }) {
             <span className={ROW_KEY}>Enforcement mode</span>
             <span className={ROW_VAL}>{enforcementLabel(set.enforcement_mode)}</span>
           </div>
+          {/* An empty set that comes with a note was not read, or is not shown: that is not "none". */}
           {set.policies.length === 0 ? (
-            <p className="text-sm text-slate-600">No policy is attached.</p>
+            notes.length > 0 ? (
+              notes.map((n) => <p key={n} className="text-sm text-slate-600">{n}</p>)
+            ) : (
+              <p className="text-sm text-slate-600">No policy is attached.</p>
+            )
           ) : (
             <div className="overflow-hidden rounded-lg border border-slate-200">
               <table className="w-full text-left text-xs">

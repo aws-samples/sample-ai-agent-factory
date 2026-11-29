@@ -4,21 +4,26 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import client from '../api/client';
 import tabSrc from './ContainmentTab.tsx?raw';
 import { containmentApi, type ContainmentResult, type ContainmentView } from './containmentClient';
+import viewSrc from './containmentView.ts?raw';
 import {
+  DIFFERS_NOTE,
   INCIDENT_RECORD_NOTE,
   NOT_ENABLED_NOTE,
   NOT_READABLE,
   NO_CONTAIN_AUTHORITY_NOTE,
   NO_RELEASE_AUTHORITY_NOTE,
-  REPEAT_AFTER_SECONDS,
-  REPEAT_TOO_SOON_CAVEAT,
+  PARTIAL_NOTE,
+  QUIET_BROKEN,
+  REPEAT_REASON_FALLBACK,
+  REPEAT_TICK_SECONDS,
+  REPEAT_UNKNOWN_NOTE,
   SAME_PERSON_NOTE,
-  SWEEPS_OVERDUE_LATER_NOTE,
-  SWEEPS_OVERDUE_NOTE,
-  SWEEP_FAILED_LATER_NOTE,
+  STILL_DENIED_NOTE,
   SWEEP_POLL_LIMIT,
   SWEEP_POLL_SECONDS,
   UNKNOWN_STATE_NOTE,
+  VERIFIED_REREAD_SECONDS,
+  VERIFIED_UNREAD_NOTE,
   containEffects,
   CONTAIN_DELAY_SECONDS,
   RELEASE_DELAY_SECONDS,
@@ -26,21 +31,24 @@ import {
   containmentState,
   eventActionLabel,
   hasNoRuntime,
+  hasRepeatSignal,
   incompleteWords,
   isPartial,
-  lastSweepFailed,
   offeredContainment,
+  quietReadTellsPage,
   releaseEffects,
   repeatEffects,
-  repeatMayComeTooSoon,
+  repeatReason,
+  repeatUnknown,
+  repeatWaitSeconds,
   resultHeadline,
   retryAfterSeconds,
   retryNote,
   sessionsMayRemain,
   sessionsStatus,
   sessionsText,
+  settledView,
   showsIncidentRecord,
-  SWEEPS_GIVEN_UP_SECONDS,
   splitReason,
   stateCard,
   stepStatusView,
@@ -49,8 +57,13 @@ import {
   sweepLines,
   sweepOutcomeLabel,
   sweepsNotScheduled,
-  sweepsOverdue,
   sweepsPending,
+  verificationSettled,
+  verifiedAction,
+  verifiedNote,
+  viewFromResult,
+  waitLeftSeconds,
+  type VerifiedAction,
 } from './containmentView';
 import type { AuditEvent } from './registrationsClient';
 import { HISTORY_TRUNCATED_NOTE, historyRows, outcomeView } from './registrationView';
@@ -72,6 +85,17 @@ describe('containmentApi', () => {
       ['/agents/agent-1/containment/contain', { reason: 'Leaking customer data.' }],
       ['/agents/agent-1/containment/release', { reason: 'Fixed and reviewed.' }],
     ]);
+  });
+
+  it('stamps a view with the browser’s clock when it arrives, and sends nothing more for it', async () => {
+    vi.spyOn(Date, 'now').mockReturnValue(1_764_000_000_000);
+    const get = vi.spyOn(client, 'get').mockResolvedValue({ data: { agent_id: 'a', state: 'contained', repeat_after_seconds: 600 } });
+    const view = await containmentApi.get('a');
+    expect(view).toEqual({ agent_id: 'a', state: 'contained', repeat_after_seconds: 600, received_at_ms: 1_764_000_000_000 });
+    // A stamp the API might send is not trusted: the browser's own clock is what is counted from.
+    get.mockResolvedValue({ data: { agent_id: 'a', state: 'contained', received_at_ms: 5 } });
+    expect((await containmentApi.get('a')).received_at_ms).toBe(1_764_000_000_000);
+    expect(get.mock.calls).toEqual([['/agents/a/containment'], ['/agents/a/containment']]);
   });
 
   it('names the runtime only when one is given, for an agent that has no registration', async () => {
@@ -158,13 +182,16 @@ describe('offeredContainment', () => {
   });
 
   describe('stopping the sessions that are left', () => {
-    const left = { state: 'contained', partial: true, sweeps: { scheduled: 0, done: 0 }, quiet_at: null };
+    // The API says why containing again is worth it; the page follows that and nothing else.
+    const left = { state: 'contained', partial: true, sweeps: { scheduled: 0, done: 0 }, quiet_at: null, repeat_reason: 'sessions_left' };
 
     it('offers the contain again to whoever may contain, beside the release', () => {
       expect(offeredContainment(left, both)).toEqual({ ...none, repeat: true, release: true, note: null });
       // The role that may contain but not release keeps its remedy.
       expect(offeredContainment(left, containOnly)).toEqual({ ...none, repeat: true, note: NO_RELEASE_AUTHORITY_NOTE });
       expect(offeredContainment(left, neither).repeat).toBe(false);
+      // The same view with no reason: nothing to offer.
+      expect(offeredContainment({ ...left, repeat_reason: null }, both)).toEqual({ ...none, release: true, note: null });
     });
 
     it('offers it to the person who contained the agent too: it does not change who holds the containment', () => {
@@ -176,186 +203,476 @@ describe('offeredContainment', () => {
       });
     });
 
-    it('does not hold it back while a sweep has yet to report: one that was lost never does', () => {
-      // If the contain comes too soon the API answers at once and says when one does its work
-      // again. The page does not guard against sending it.
-      expect(offeredContainment({ ...left, sweeps: { scheduled: 3, done: 1 } }, both)).toMatchObject({ repeat: true, release: true });
-      expect(offeredContainment({ ...left, sweeps: { scheduled: 3, done: 3 } }, both).repeat).toBe(true);
-      // Never offered to someone who may not contain, or once quiet is confirmed.
-      expect(offeredContainment({ ...left, sweeps: { scheduled: 3, done: 1 } }, neither).repeat).toBe(false);
-      expect(offeredContainment({ ...left, sweeps: { scheduled: 3, done: 1 }, quiet_at: '2026-11-28T01:30:00Z' }, both).repeat).toBe(false);
+    it('follows the API’s reason whatever the sweep counts and the quiet time say', () => {
+      for (const sweeps of [{ scheduled: 3, done: 1 }, { scheduled: 3, done: 3 }, { scheduled: 0, done: 0 }]) {
+        expect(offeredContainment({ ...left, sweeps }, both)).toMatchObject({ repeat: true, release: true });
+        expect(offeredContainment({ ...left, sweeps, repeat_reason: null }, both).repeat).toBe(false);
+        // Never offered to someone who may not contain.
+        expect(offeredContainment({ ...left, sweeps }, neither).repeat).toBe(false);
+      }
+      // A sweep failed after the quiet one: the reason stands although `quiet_at` is set.
+      const quiet = { ...left, partial: false, quiet_at: '2026-11-28T01:30:00Z' };
+      expect(offeredContainment({ ...quiet, repeat_reason: 'sweep_failed' }, both).repeat).toBe(true);
+      expect(offeredContainment({ ...quiet, repeat_reason: null }, both).repeat).toBe(false);
+      // A word this page does not know is still a reason; an empty one is none.
+      expect(offeredContainment({ ...quiet, repeat_reason: 'something_new' }, both).repeat).toBe(true);
+      expect(offeredContainment({ ...quiet, repeat_reason: '  ' }, both).repeat).toBe(false);
     });
 
-    it('offers it for a clean containment whose sweeps never reported, once they are given up', () => {
-      const began = '2026-11-28T01:00:00.000000Z';
-      const lost = { state: 'contained', partial: false, sweeps: { scheduled: 2, done: 0 }, quiet_at: null, contained_at: began };
-      const at = (minutes: number) => Date.parse(began) + minutes * 60_000;
-      expect(SWEEPS_GIVEN_UP_SECONDS).toBe(1800);
-      // Still within the half hour in which a sweep can be running: the sweeps are trusted.
-      expect(sweepsOverdue(lost, at(29))).toBe(false);
-      expect(offeredContainment(lost, both, at(29)).repeat).toBe(false);
-      // After it: the counts will stay "0 of 2 done" for good, and containing again is the way on.
-      expect(sweepsOverdue(lost, at(30))).toBe(true);
-      expect(offeredContainment(lost, both, at(31)).repeat).toBe(true);
-      // Not for sweeps that all reported, a containment by other means, or without a clock.
-      expect(sweepsOverdue({ ...lost, sweeps: { scheduled: 2, done: 2 } }, at(90))).toBe(false);
-      expect(sweepsOverdue({ ...lost, contained_at: null }, at(90))).toBe(false);
-      expect(sweepsOverdue(lost, 0)).toBe(false);
-      expect(offeredContainment(lost, both).repeat).toBe(false);
-      expect(sweepsOverdue(null, at(90))).toBe(false);
+    it('offers it for each of the API’s reasons, and for none of them to a role that may not contain', () => {
+      const words = ['result_missing', 'no_background_sweeps', 'sweeps_missing', 'sweep_failed', 'sweep_not_reported', 'sessions_left', 'not_confirmed_quiet'];
+      for (const word of words) {
+        const view = { state: 'contained', partial: false, sweeps: { scheduled: 2, done: 1 }, quiet_at: null, repeat_reason: word };
+        expect(sessionsMayRemain(view)).toBe(true);
+        expect(offeredContainment(view, containOnly).repeat).toBe(true);
+        expect(offeredContainment(view, neither).repeat).toBe(false);
+        expect(sessionsMayRemain({ ...view, repeat_reason: null })).toBe(false);
+      }
     });
 
-    it('counts the half hour from the newest contain that did its work, not from one answered at once', () => {
+    it('applies no clock and reads no event: the half hour and the 15 minutes are the API’s', () => {
+      // What the page used to work out for itself is gone from the rules and from the tab.
+      for (const name of ['sweepsOverdue', 'lastSweepFailed', 'lastWorkingContain', 'repeatMayComeTooSoon', 'SWEEPS_GIVEN_UP_SECONDS', 'REPEAT_AFTER_SECONDS', 'REPEAT_TOO_SOON_CAVEAT', 'SWEEPS_OVERDUE', 'SWEEP_FAILED_LATER_NOTE', 'SWEEPS_UNCONFIRMED_NOTE']) {
+        expect(viewSrc).not.toContain(name);
+        expect(tabSrc).not.toContain(name);
+      }
+      // Neither figure, as a number of its own (a colour class such as amber-900 is not one).
+      expect(viewSrc).not.toMatch(/(?<![-\w])(900|1800)\b/);
+      expect(tabSrc).not.toMatch(/(?<![-\w])(900|1800)\b/);
+      expect(offeredContainment.length).toBe(2);
+      expect(sessionsStatus.length).toBe(2);
+      expect(sessionsMayRemain.length).toBe(1);
+      // A containment whose sweeps never reported, with its events: without the API's word, no offer.
       const began = '2026-11-28T01:00:00.000000Z';
-      const event = (over: Partial<AuditEvent>): AuditEvent => ({
-        event_id: 'e', request_id: 'r', at: began, phase: 'result', action: 'contain', outcome: 'allowed', reason: '', actor_label: 'sam@example.com', ...over,
-      });
-      const view = (events: AuditEvent[]) => ({ state: 'contained', partial: false, sweeps: { scheduled: 4, done: 2 }, quiet_at: null, contained_at: began, events });
-      // A repeat at 01:20 did its work (it carries session counts) and scheduled sweeps of its own.
-      const worked = event({ event_id: 'c2', outcome: 'unchanged', at: '2026-11-28T01:20:00.000000Z', sessions_found: 0 });
-      // A repeat at 01:40 was answered at once: no session counts.
-      const atOnce = event({ event_id: 'c3', outcome: 'unchanged', at: '2026-11-28T01:40:00.000000Z', sessions_found: null });
-      const first = event({ event_id: 'c1', sessions_found: 2 });
-      const now = (iso: string) => Date.parse(iso);
-      expect(sweepsOverdue(view([atOnce, worked, first]), now('2026-11-28T01:49:00Z'))).toBe(false);
-      expect(sweepsOverdue(view([atOnce, worked, first]), now('2026-11-28T01:50:00Z'))).toBe(true);
-      // An intent, a release or a denied attempt is not a contain that did its work.
-      expect(sweepsOverdue(view([event({ event_id: 'i', phase: 'intent', at: '2026-11-28T01:45:00.000000Z', sessions_found: 1 }), first]), now('2026-11-28T01:31:00Z'))).toBe(true);
-    });
-
-    it('says in the state card that a sweep never reported, on the evidence of the contain’s own event', () => {
-      const began = '2026-11-28T01:00:00.000000Z';
-      const at = (minutes: number) => Date.parse(began) + minutes * 60_000;
       const contain: AuditEvent = {
         event_id: 'c1', request_id: 'r1', at: began, phase: 'result', action: 'contain', outcome: 'allowed', reason: '', actor_label: 'sam@example.com', sessions_found: 2,
       };
-      const lost = { state: 'contained', partial: false, sweeps: { scheduled: 2, done: 0 }, quiet_at: null, contained_at: began, events: [contain] };
-      const time = (iso: string) => iso;
-      expect(SWEEPS_OVERDUE_NOTE).toBe(
-        'A background sweep has still not reported 30 minutes after its contain, and none confirmed that no session is still running.',
-      );
-      expect(sessionsStatus(lost, time, at(29)).overdue).toBe(false);
-      expect(sessionsStatus(lost, time, at(30))).toMatchObject({ overdue: true, unconfirmed: false, partial: false, sweeps: 'Background sweeps: 0 of 2 done.' });
-      // Every sweep reported: that is the other note. Quiet: neither.
-      expect(sessionsStatus({ ...lost, sweeps: { scheduled: 2, done: 2 } }, time, at(90))).toMatchObject({ overdue: false, unconfirmed: true });
-      expect(sessionsStatus({ ...lost, quiet_at: '2026-11-28T01:03:00Z' }, time, at(90))).toMatchObject({ overdue: false, unconfirmed: false });
-      // A role that is not sent the events: the page would count from when the containment began,
-      // and a later contain's sweeps could still be due. It says nothing.
-      expect(sessionsStatus({ ...lost, events: [] }, time, at(90)).overdue).toBe(false);
-      expect(sessionsStatus({ state: 'contained', partial: false, sweeps: { scheduled: 2, done: 0 }, quiet_at: null, contained_at: began }, time, at(90)).overdue).toBe(false);
-      // Without a clock nothing is called overdue, and nothing is said about another state.
-      expect(sessionsStatus(lost, time).overdue).toBe(false);
-      expect(sessionsStatus({ ...lost, state: 'not_contained' }, time, at(90)).overdue).toBe(false);
-      expect(tabSrc).toContain('const sessions = sessionsStatus(view, (iso) => formatDate(iso), clock);');
-      expect(tabSrc).toContain('{sessions.overdue && <p className="mt-2 text-sm font-medium text-amber-900">{SWEEPS_OVERDUE_NOTE}</p>}');
+      const failedSweep: AuditEvent = { ...contain, event_id: 's3', action: 'sweep', outcome: 'failed', at: '2026-11-28T01:15:10.000000Z' };
+      const lost = { state: 'contained', partial: false, sweeps: { scheduled: 2, done: 0 }, quiet_at: null, contained_at: began, events: [failedSweep, contain], repeat_reason: null };
+      expect(offeredContainment(lost, both).repeat).toBe(false);
+      expect(offeredContainment({ ...lost, repeat_reason: 'sweep_not_reported' }, both).repeat).toBe(true);
     });
 
-    it('offers it after a sweep confirmed quiet, when a later sweep failed or never reported', () => {
-      // `quiet_at` is set by the first complete sweep, normally sweep 2, and stays set. Sweep 3 is
-      // there for a session that started late: if it fails or is lost, containing again is the way on.
-      const began = '2026-11-28T01:00:00.000000Z';
-      const at = (minutes: number) => Date.parse(began) + minutes * 60_000;
-      const event = (over: Partial<AuditEvent>): AuditEvent => ({
-        event_id: 'e', request_id: 'r1', at: began, phase: 'result', action: 'contain', outcome: 'allowed', reason: '', actor_label: 'sam@example.com', ...over,
-      });
-      const contain = event({ event_id: 'c1', sessions_found: 2 });
-      const sweep2 = event({ event_id: 's2', action: 'sweep', sweep: 2, at: '2026-11-28T01:02:05.000000Z', sessions_found: 0 });
-      const sweep3failed = event({ event_id: 's3', action: 'sweep', sweep: 3, outcome: 'failed', at: '2026-11-28T01:15:10.000000Z', sessions_found: 3, sessions_failed: 1 });
-      const quiet = { state: 'contained', partial: false, quiet_at: '2026-11-28T01:02:05.000000Z', contained_at: began };
+    it('keeps a remedy against an older API that sends no reason: partial and not quiet, with no clock', () => {
+      // An API rolled back on its own: none of the three repeat fields is in the view.
+      const old: Partial<ContainmentView> & { state: string } = { state: 'contained', partial: true, sweeps: { scheduled: 2, done: 2 }, quiet_at: null };
+      expect(hasRepeatSignal(old)).toBe(false);
+      expect(sessionsMayRemain(old)).toBe(true);
+      expect(offeredContainment(old, both)).toEqual({ ...none, repeat: true, release: true, note: null });
+      expect(offeredContainment(old, containOnly)).toEqual({ ...none, repeat: true, note: NO_RELEASE_AUTHORITY_NOTE });
+      // The person who contained it keeps the remedy too.
+      expect(offeredContainment({ ...old, contained_by_me: true }, both)).toMatchObject({ repeat: true, releaseBlocked: true });
+      // The card carries the partial warning beside it, and no sentence of the API's.
+      expect(sessionsStatus(old, (iso) => iso)).toMatchObject({ partial: true, why: null, quiet: null });
+      // A quiet time missing, or blank, is not quiet.
+      expect(sessionsMayRemain({ ...old, quiet_at: undefined })).toBe(true);
+      expect(sessionsMayRemain({ ...old, quiet_at: '  ' })).toBe(true);
+      // Never to a role that may not contain, and the note is not said beside the button.
+      expect(offeredContainment(old, neither).repeat).toBe(false);
+      expect(offeredContainment(old, { canContain: false, canRelease: true }).repeat).toBe(false);
+      expect(repeatUnknown(old, { canContain: true })).toBe(false);
+      expect(repeatUnknown(old, { canContain: false })).toBe(false);
+      // Not for another state, a cell that has not enabled containment, or no runtime.
+      expect(offeredContainment({ ...old, state: 'not_contained' }, both).repeat).toBe(false);
+      expect(offeredContainment({ ...old, state: 'unknown' }, both).repeat).toBe(false);
+      expect(offeredContainment({ ...old, enabled: false }, both).repeat).toBe(false);
+      expect(offeredContainment({ ...old, runtime_arn: null }, both).repeat).toBe(false);
+      // The fallback is for an API that sent no repeat field at all. One of the three, null
+      // included, is the API's word: with it `partial` and `quiet_at` decide nothing.
+      for (const sent of [{ repeat_reason: null }, { repeat_detail: null }, { repeat_after_seconds: null }, { repeat_after_seconds: 600 }]) {
+        expect(hasRepeatSignal({ ...old, ...sent })).toBe(true);
+        expect(sessionsMayRemain({ ...old, ...sent })).toBe(false);
+        expect(offeredContainment({ ...old, ...sent }, both).repeat).toBe(false);
+        expect(repeatUnknown({ ...old, ...sent }, { canContain: true })).toBe(false);
+      }
+      // The tab offers what the rules offer, and nothing of its own beside them.
+      expect(tabSrc).toContain('const offerRepeat = offered.repeat;');
+      expect(tabSrc).not.toContain('retrySweeps');
+    });
 
-      // Quiet, and the last sweep still to come or complete: nothing to offer.
-      expect(offeredContainment({ ...quiet, sweeps: { scheduled: 2, done: 1 }, events: [sweep2, contain] }, both, at(10)).repeat).toBe(false);
-      const sweep3 = event({ event_id: 's3', action: 'sweep', sweep: 3, at: '2026-11-28T01:15:10.000000Z', sessions_found: 0 });
-      expect(offeredContainment({ ...quiet, sweeps: { scheduled: 2, done: 2 }, events: [sweep3, sweep2, contain] }, both, at(40)).repeat).toBe(false);
+    it('offers nothing against an older API whose view gives no ground for it, and says that it cannot tell', () => {
+      const old: Partial<ContainmentView> & { state: string } = { state: 'contained', partial: false, sweeps: { scheduled: 2, done: 2 }, quiet_at: null };
+      expect(hasRepeatSignal(old)).toBe(false);
+      // Not partial: nothing says that a session was left.
+      expect(sessionsMayRemain(old)).toBe(false);
+      expect(offeredContainment(old, both)).toEqual({ ...none, release: true, note: null });
+      // Partial, and a sweep has since found the agent quiet: the stronger statement stands.
+      const quiet = { ...old, partial: true, quiet_at: '2026-11-28T01:02:05Z' };
+      expect(sessionsMayRemain(quiet)).toBe(false);
+      expect(offeredContainment(quiet, both).repeat).toBe(false);
+      // `partial` absent, or anything but the boolean true, is not partial.
+      expect(sessionsMayRemain({ state: 'contained' })).toBe(false);
+      expect(sessionsMayRemain({ state: 'contained', partial: 'true' as unknown as boolean })).toBe(false);
+      // The tab then says so to a caller who may contain, and to nobody else.
+      for (const view of [old, quiet]) {
+        expect(repeatUnknown(view, { canContain: true })).toBe(true);
+        expect(repeatUnknown(view, { canContain: false })).toBe(false);
+      }
+      // With the signal, null included, the page can tell: nothing is said.
+      expect(hasRepeatSignal({ repeat_reason: null })).toBe(true);
+      expect(hasRepeatSignal({ repeat_reason: 'sweep_failed' })).toBe(true);
+      expect(hasRepeatSignal({})).toBe(false);
+      expect(hasRepeatSignal(null)).toBe(false);
+      expect(repeatUnknown({ ...old, repeat_reason: null }, { canContain: true })).toBe(false);
+      expect(repeatUnknown({ ...old, repeat_reason: 'sessions_left' }, { canContain: true })).toBe(false);
+      // Not for a state that is not contained, a cell that has not enabled containment, or no runtime.
+      expect(repeatUnknown({ ...old, state: 'not_contained' }, { canContain: true })).toBe(false);
+      expect(repeatUnknown({ ...old, state: 'unknown' }, { canContain: true })).toBe(false);
+      expect(repeatUnknown({ ...old, enabled: false }, { canContain: true })).toBe(false);
+      expect(repeatUnknown({ ...old, runtime_arn: null }, { canContain: true })).toBe(false);
+      expect(repeatUnknown(null, { canContain: true })).toBe(false);
+      expect(REPEAT_UNKNOWN_NOTE).toBe(
+        'The API did not say whether sessions of this agent may still be running, so stopping the remaining sessions is not offered on this page.',
+      );
+      expect(tabSrc).toContain('const repeatNotKnown = repeatUnknown(view, who);');
+      expect(tabSrc).toContain('{repeatNotKnown && <p className="text-sm text-slate-700">{REPEAT_UNKNOWN_NOTE}</p>}');
+    });
 
-      // The newest sweep failed after it.
-      const failed = { ...quiet, sweeps: { scheduled: 2, done: 2 }, events: [sweep3failed, sweep2, contain] };
-      expect(sessionsMayRemain(failed, at(16))).toBe(true);
-      expect(offeredContainment(failed, both, at(16))).toMatchObject({ repeat: true, release: true });
-      expect(offeredContainment(failed, neither, at(16)).repeat).toBe(false);
+    it('reads the reason word as sent, trimmed, and nothing from a malformed one', () => {
+      expect(repeatReason({ repeat_reason: ' sweep_failed ' })).toBe('sweep_failed');
+      expect(repeatReason({ repeat_reason: '' })).toBeNull();
+      expect(repeatReason({ repeat_reason: null })).toBeNull();
+      expect(repeatReason({})).toBeNull();
+      expect(repeatReason({ repeat_reason: 7 as unknown as string })).toBeNull();
+      expect(repeatReason(null)).toBeNull();
+    });
 
-      // The last sweep never reported: given up half an hour after its contain.
-      const lost = { ...quiet, sweeps: { scheduled: 2, done: 1 }, events: [sweep2, contain] };
-      expect(offeredContainment(lost, both, at(29)).repeat).toBe(false);
-      expect(offeredContainment(lost, both, at(30)).repeat).toBe(true);
-
-      // What the state card then says: what the complete sweep found at the time, and what came later.
+    it('says in the state card why sessions may be left, in the API’s sentence, to every role', () => {
       const time = (iso: string) => `<${iso}>`;
-      expect(sessionsStatus(failed, time, at(16))).toEqual({
+      const view = { state: 'contained', partial: false, sweeps: { scheduled: 2, done: 0 }, quiet_at: null };
+      const detail = 'A background sweep of this containment never reported.';
+      expect(sessionsStatus({ ...view, repeat_reason: 'sweep_not_reported', repeat_detail: ` ${detail} ` }, time)).toEqual({
         quiet: null,
-        quietOnce: 'A background sweep at <2026-11-28T01:02:05.000000Z> left no session running.',
-        later: 'failed',
+        quietOnce: null,
         partial: false,
-        sweeps: 'Background sweeps: 2 of 2 done.',
-        unconfirmed: false,
-        overdue: false,
+        sweeps: 'Background sweeps: 0 of 2 done.',
+        why: detail,
       });
-      expect(sessionsStatus(lost, time, at(29))).toMatchObject({ quiet: 'No running session since <2026-11-28T01:02:05.000000Z>. Every session the portal could find has ended or was stopped.', quietOnce: null, later: null });
-      expect(sessionsStatus(lost, time, at(30))).toMatchObject({ quiet: null, quietOnce: 'A background sweep at <2026-11-28T01:02:05.000000Z> left no session running.', later: 'overdue', overdue: false, unconfirmed: false });
-      expect(SWEEP_FAILED_LATER_NOTE).toBe('The newest background sweep did not complete. A session that started later may still be running.');
-      expect(SWEEPS_OVERDUE_LATER_NOTE).toBe('A later background sweep has still not reported 30 minutes after its contain. A session that started later may still be running.');
-
-      // A failed sweep before the complete one is settled by it: sweep 1 failed, sweep 2 confirmed quiet.
-      const sweep1failed = event({ event_id: 's1', action: 'sweep', sweep: 1, outcome: 'failed', at: '2026-11-28T01:00:20.000000Z', sessions_found: 2, sessions_failed: 1 });
-      const settled = { ...quiet, partial: true, sweeps: { scheduled: 3, done: 2 }, events: [sweep2, sweep1failed, contain] };
-      expect(offeredContainment(settled, both, at(10)).repeat).toBe(false);
-      expect(sessionsStatus(settled, time, at(10))).toMatchObject({ quietOnce: null, later: null, partial: false });
-
-      // A role that is not sent the events reads what the API says and is offered nothing.
-      expect(sessionsStatus({ ...quiet, sweeps: { scheduled: 2, done: 1 } }, time, at(90))).toMatchObject({ quietOnce: null, later: null });
-      expect(tabSrc).toContain('{sessions.quietOnce && <p className="mt-2 text-sm text-slate-900">{sessions.quietOnce}</p>}');
-      expect(tabSrc).toContain("{sessions.later === 'failed' && <p className=\"mt-2 text-sm font-medium text-amber-900\">{SWEEP_FAILED_LATER_NOTE}</p>}");
-      expect(tabSrc).toContain("{sessions.later === 'overdue' && <p className=\"mt-2 text-sm font-medium text-amber-900\">{SWEEPS_OVERDUE_LATER_NOTE}</p>}");
+      // No reason: no sentence, whatever detail came with it.
+      expect(sessionsStatus({ ...view, repeat_reason: null, repeat_detail: detail }, time).why).toBeNull();
+      expect(sessionsStatus(view, time).why).toBeNull();
+      // A reason with no sentence, or a word this page does not know, still says something true.
+      expect(sessionsStatus({ ...view, repeat_reason: 'sweep_failed', repeat_detail: null }, time).why).toBe(REPEAT_REASON_FALLBACK);
+      expect(sessionsStatus({ ...view, repeat_reason: 'something_new', repeat_detail: '  ' }, time).why).toBe(REPEAT_REASON_FALLBACK);
+      expect(sessionsStatus({ ...view, repeat_reason: 'something_new', repeat_detail: 'A new sentence.' }, time).why).toBe('A new sentence.');
+      expect(REPEAT_REASON_FALLBACK).toBe('Sessions of this agent may still be running.');
+      // Nothing is said about another state.
+      expect(sessionsStatus({ ...view, state: 'not_contained', repeat_reason: 'sweep_failed', repeat_detail: detail }, time).why).toBeNull();
+      // One amber line for every role, with what the deny still does; not said twice beside the partial warning.
+      expect(tabSrc).toContain('const sessions = sessionsStatus(view, (iso) => formatDate(iso));');
+      expect(tabSrc).toContain('{sessions.why && (');
+      expect(tabSrc).toContain("{sessions.partial ? '' : ` ${STILL_DENIED_NOTE}`}");
+      expect(STILL_DENIED_NOTE).toBe('Invocations are denied all the same, including on a session that is still running.');
+      expect(PARTIAL_NOTE).toBe(
+        'Not every session that was running was stopped. Invocations are denied all the same, including on a session that is still running.',
+      );
+      // The line does not depend on the incident record or on the authority.
+      const card = tabSrc.slice(tabSrc.indexOf('{sessions.why && ('), tabSrc.indexOf("{state === 'contained' && incident && (view.contained_by_label"));
+      expect(card.length).toBeGreaterThan(50);
+      expect(card).not.toMatch(/incident|canContain/);
     });
 
-    it('says in the confirmation when the contain can come too soon, and only then', () => {
-      const began = '2026-11-28T01:00:00.000000Z';
-      const at = (minutes: number) => Date.parse(began) + minutes * 60_000;
-      const contained = { state: 'contained', partial: true, quiet_at: null, contained_at: began };
-      expect(REPEAT_AFTER_SECONDS).toBe(900);
-      expect(REPEAT_TOO_SOON_CAVEAT).toBe(
-        'If the last contain was less than about 15 minutes ago, or one of its background sweeps is still running, nothing more is done and the answer says when to ask again.',
-      );
-      // A sweep can still be running: the API would answer at once.
-      expect(repeatMayComeTooSoon({ ...contained, sweeps: { scheduled: 3, done: 1 } }, at(20))).toBe(true);
-      // Every sweep has reported, but the contain is less than the pause old.
-      expect(repeatMayComeTooSoon({ ...contained, sweeps: { scheduled: 3, done: 3 } }, at(14))).toBe(true);
-      // Every sweep has reported and the pause is over: the contain does its work.
-      expect(repeatMayComeTooSoon({ ...contained, sweeps: { scheduled: 3, done: 3 } }, at(15))).toBe(false);
-      // A sweep that never reported is given up after half an hour: the contain does its work.
-      expect(repeatMayComeTooSoon({ ...contained, sweeps: { scheduled: 3, done: 1 } }, at(29))).toBe(true);
-      expect(repeatMayComeTooSoon({ ...contained, sweeps: { scheduled: 3, done: 1 } }, at(30))).toBe(false);
-      // A containment without sweeps has no pause: containing again is the only way on.
-      expect(repeatMayComeTooSoon({ ...contained, sweeps: { scheduled: 0, done: 0 } }, at(1))).toBe(false);
-      expect(repeatMayComeTooSoon({ ...contained }, at(1))).toBe(false);
-      // The pause is counted from the newest contain that did its work.
-      const worked: AuditEvent = {
-        event_id: 'c2', request_id: 'r2', at: '2026-11-28T01:40:00.000000Z', phase: 'result', action: 'contain', outcome: 'unchanged', reason: '', actor_label: 'sam@example.com', sessions_found: 0,
-      };
-      expect(repeatMayComeTooSoon({ ...contained, sweeps: { scheduled: 5, done: 5 }, events: [worked] }, at(50))).toBe(true);
-      expect(repeatMayComeTooSoon({ ...contained, sweeps: { scheduled: 5, done: 5 }, events: [worked] }, at(55))).toBe(false);
-      // What the page cannot tell, it does not rule out: no clock, or no time to count from.
-      expect(repeatMayComeTooSoon({ ...contained, sweeps: { scheduled: 3, done: 3 } }, 0)).toBe(true);
-      expect(repeatMayComeTooSoon({ ...contained, contained_at: null, sweeps: { scheduled: 3, done: 3 } }, at(90))).toBe(true);
-      // Nothing to say about an agent that is not contained, or without a view.
-      expect(repeatMayComeTooSoon({ ...contained, state: 'not_contained', sweeps: { scheduled: 3, done: 1 } }, at(1))).toBe(false);
-      expect(repeatMayComeTooSoon(null, at(1))).toBe(false);
-      // The tab says it in the confirmation of the repeat only, and reads the clock when that opens.
-      expect(tabSrc).toContain("const tooSoonCaveat = confirming === 'repeat' && repeatMayComeTooSoon(view, clock);");
-      expect(tabSrc).toContain('{tooSoonCaveat && <p id="repeat-too-soon" className="text-sm text-slate-800 mt-2">{REPEAT_TOO_SOON_CAVEAT}</p>}');
-      expect(tabSrc).toContain("aria-describedby={tooSoonCaveat ? 'containment-reason-hint repeat-too-soon' : 'containment-reason-hint'}");
+    it('says what a complete sweep found at the time when a later sweep failed or never reported', () => {
+      // `quiet_at` is set by the first complete sweep, normally sweep 2, and stays set. Sweep 3 is
+      // there for a session that started late: if it fails or is lost, the API says so.
+      const time = (iso: string) => `<${iso}>`;
+      const quiet = { state: 'contained', partial: false, sweeps: { scheduled: 2, done: 2 }, quiet_at: '2026-11-28T01:02:05.000000Z' };
+      const since = 'No running session since <2026-11-28T01:02:05.000000Z>. Every session the portal could find has ended or was stopped.';
+      const once = 'A background sweep at <2026-11-28T01:02:05.000000Z> left no session running.';
+      expect([...QUIET_BROKEN].sort()).toEqual(['sweep_failed', 'sweep_not_reported']);
+      for (const word of ['sweep_failed', 'sweep_not_reported']) {
+        const status = sessionsStatus({ ...quiet, repeat_reason: word, repeat_detail: 'The latest background sweep did not complete.' }, time);
+        expect(status).toEqual({ quiet: null, quietOnce: once, partial: false, sweeps: 'Background sweeps: 2 of 2 done.', why: 'The latest background sweep did not complete.' });
+      }
+      // No reason: quiet, as before.
+      expect(sessionsStatus({ ...quiet, repeat_reason: null }, time)).toMatchObject({ quiet: since, quietOnce: null, why: null });
+      // A reason that does not take the quiet time away keeps it, with the reason under it.
+      expect(sessionsStatus({ ...quiet, repeat_reason: 'sweeps_missing', repeat_detail: 'Not every background sweep of this containment could be scheduled.' }, time)).toMatchObject({
+        quiet: since,
+        quietOnce: null,
+        why: 'Not every background sweep of this containment could be scheduled.',
+      });
+      // An older API: what `quiet_at` says.
+      expect(sessionsStatus(quiet, time)).toMatchObject({ quiet: since, quietOnce: null, why: null });
+      // Without a quiet time there is nothing to qualify.
+      expect(sessionsStatus({ ...quiet, quiet_at: null, repeat_reason: 'sweep_failed' }, time)).toMatchObject({ quiet: null, quietOnce: null });
+      expect(tabSrc).toContain('{sessions.quietOnce && <p className="mt-2 text-sm text-slate-900">{sessions.quietOnce}</p>}');
+    });
+
+    it('does not warn of a contain that can come too soon: the button is unavailable for as long as the API says', () => {
+      expect(tabSrc).not.toMatch(/tooSoonCaveat|repeat-too-soon/);
+      expect(tabSrc).toContain('aria-describedby="containment-reason-hint"');
       expect(tabSrc).toMatch(/const open = \(action: Confirming\) => \{[^}]*setClock\(Date\.now\(\)\);/);
     });
 
     it('does not offer it when nothing suggests that a session is left', () => {
-      expect(offeredContainment({ state: 'contained', partial: false }, both).repeat).toBe(false);
-      // A clean contain whose sweeps are still to run.
-      expect(offeredContainment({ state: 'contained', partial: false, sweeps: { scheduled: 2, done: 1 } }, both).repeat).toBe(false);
-      // Once a sweep has confirmed quiet, a partial contain is no longer a reason.
-      expect(offeredContainment({ ...left, quiet_at: '2026-11-28T01:30:00Z' }, both).repeat).toBe(false);
+      expect(offeredContainment({ state: 'contained', partial: false, repeat_reason: null }, both).repeat).toBe(false);
+      // A clean contain whose sweeps are still to run. The API can send a wait with no reason then; it offers nothing.
+      expect(offeredContainment({ state: 'contained', partial: false, sweeps: { scheduled: 2, done: 1 }, repeat_reason: null, repeat_after_seconds: 840 } as ContainmentView, both).repeat).toBe(false);
       expect(offeredContainment({ ...left, enabled: false }, both).repeat).toBe(false);
       expect(offeredContainment({ ...left, state: 'not_contained' }, both).repeat).toBe(false);
+      expect(offeredContainment({ ...left, state: 'unknown' }, both).repeat).toBe(false);
     });
+  });
+});
+
+describe('the wait before a contain does its work again', () => {
+  const arrived = 1_764_000_000_000;
+  const view = (after: number | null | undefined, at: number | undefined = arrived) => ({ repeat_after_seconds: after, received_at_ms: at });
+
+  it('counts the API’s figure down from when the view arrived, in whole seconds', () => {
+    expect(repeatWaitSeconds(view(600), arrived)).toBe(600);
+    expect(repeatWaitSeconds(view(600), arrived + 15_000)).toBe(585);
+    expect(repeatWaitSeconds(view(600), arrived + 599_100)).toBe(1);
+    expect(repeatWaitSeconds(view(600), arrived + 600_000)).toBe(0);
+    // Part of a second is rounded up: the button is not offered early.
+    expect(repeatWaitSeconds(view(0.2), arrived)).toBe(1);
+  });
+
+  it('never goes below zero, also when the browser’s clock was set back', () => {
+    expect(repeatWaitSeconds(view(600), arrived + 3_600_000)).toBe(0);
+    // A clock that went backwards counts nothing as elapsed; it never adds to the wait.
+    expect(repeatWaitSeconds(view(600), arrived - 60_000)).toBe(600);
+  });
+
+  it('gives the full figure without a stamp or a clock, and none without a figure', () => {
+    expect(repeatWaitSeconds({ repeat_after_seconds: 600 }, arrived + 60_000)).toBe(600);
+    expect(repeatWaitSeconds(view(600), 0)).toBe(600);
+    for (const after of [null, undefined, 0, -5, Number.NaN, Number.POSITIVE_INFINITY, '600' as unknown as number]) {
+      expect(repeatWaitSeconds(view(after), arrived)).toBe(0);
+    }
+    expect(repeatWaitSeconds(null, arrived)).toBe(0);
+    expect(repeatWaitSeconds(undefined, arrived)).toBe(0);
+  });
+
+  it('counts the answer of a contain that came too soon down the same way', () => {
+    expect(waitLeftSeconds(612, arrived, arrived + 12_000)).toBe(600);
+    expect(waitLeftSeconds(612, arrived, arrived + 700_000)).toBe(0);
+    expect(waitLeftSeconds(undefined, undefined, arrived)).toBe(0);
+    expect(waitLeftSeconds(612, Number.NaN, arrived)).toBe(612);
+  });
+
+  it('words the wait as the API does, also for the half minutes', () => {
+    // The API rounds a half minute up, as the page does: the two sentences agree.
+    const halves: [number, number][] = [[150, 3], [270, 5], [390, 7], [510, 9], [630, 11], [750, 13], [870, 15]];
+    for (const [seconds, minutes] of halves) {
+      expect(aboutDuration(seconds, 1)).toBe(`about ${minutes} minutes`);
+      expect(retryNote(seconds)).toBe(`Sessions can be swept again in about ${minutes} minutes.`);
+    }
+    for (let seconds = 120; seconds <= 3600; seconds += 1) {
+      expect(aboutDuration(seconds, 1)).toBe(`about ${Math.floor(seconds / 60 + 0.5)} minutes`);
+    }
+    expect(aboutDuration(119, 1)).toBe('about 119 seconds');
+    expect(aboutDuration(90, 1)).toBe('about 90 seconds');
+  });
+});
+
+describe('the state card after an action on this page', () => {
+  const result = (over: Partial<ContainmentResult> = {}): ContainmentResult => ({
+    action: 'contain', outcome: 'allowed', request_id: 'req-1', state: 'contained', runtime_arn: RUNTIME_ARN, sweeps_scheduled_in_seconds: [120, 900], ...over,
+  });
+  const before: ContainmentView = {
+    agent_id: 'a-1', state: 'not_contained', enabled: true, runtime_arn: RUNTIME_ARN, enforcement_delay_seconds: 90, release_delay_seconds: 300,
+    events: [{ event_id: 'old', request_id: 'r0', at: '2026-11-27T10:00:00Z', phase: 'result', action: 'release', outcome: 'allowed', reason: '', actor_label: 'kim@example.com' }],
+  };
+  const atMs = 1_764_000_000_000;
+  const contained = verifiedAction('a-1', result(), before, atMs) as VerifiedAction;
+  const released = verifiedAction('a-1', result({ action: 'release', state: 'not_contained', sweeps_scheduled_in_seconds: null }), { ...before, state: 'contained' }, atMs) as VerifiedAction;
+  const both = { canContain: true, canRelease: true };
+
+  it('keeps a result only when it verified one of the two known states', () => {
+    expect(contained).toEqual({ agentId: 'a-1', state: 'contained', result: result(), before, atMs });
+    expect(released.state).toBe('not_contained');
+    for (const state of ['unknown', '', 'partial']) expect(verifiedAction('a-1', result({ state }), before, atMs)).toBeNull();
+  });
+
+  it('shows the read when there is no verified action, or one of another agent', () => {
+    expect(settledView(before, null, 'a-1', false)).toEqual({ view: before, standing: 'read' });
+    expect(settledView(null, null, 'a-1', false)).toEqual({ view: null, standing: 'read' });
+    expect(settledView(before, contained, 'a-2', false)).toEqual({ view: before, standing: 'read' });
+    expect(settledView(null, contained, 'a-2', true)).toEqual({ view: null, standing: 'read' });
+  });
+
+  it('shows the read as soon as it says what the action verified', () => {
+    const fresh = { ...before, state: 'contained', contained_at: '2026-11-28T01:00:00Z', contained_by_label: 'sam@example.com' };
+    expect(settledView(fresh, contained, 'a-1', false)).toEqual({ view: fresh, standing: 'read' });
+    expect(settledView(fresh, contained, 'a-1', true)).toEqual({ view: fresh, standing: 'read' });
+    // Stop remaining sessions: the view before the action already says contained.
+    const repeat = verifiedAction('a-1', result({ outcome: 'unchanged' }), fresh, atMs) as VerifiedAction;
+    expect(settledView(fresh, repeat, 'a-1', false)).toEqual({ view: fresh, standing: 'read' });
+  });
+
+  it('shows what the action verified while the read is the one from before, is missing, or is unknown', () => {
+    // The reload is in flight: the previous view is still the read.
+    for (const holdOver of [false, true]) {
+      const slow = settledView(before, contained, 'a-1', holdOver);
+      expect(slow.standing).toBe('verified');
+      expect(slow.view?.state).toBe('contained');
+      // The read failed.
+      const failed = settledView(null, contained, 'a-1', holdOver);
+      expect(failed.standing).toBe('verified');
+      expect(failed.view).toEqual(viewFromResult(before, contained));
+      // A newer read that could not tell.
+      const unknown = settledView({ ...before, state: 'unknown', detail: 'The policy could not be read.' }, contained, 'a-1', holdOver);
+      expect(unknown.standing).toBe('verified');
+      expect(unknown.view?.state).toBe('contained');
+      expect(unknown.view?.detail).toBeNull();
+    }
+  });
+
+  it('prefers the action over a newer read that says the opposite only until the re-reads are over', () => {
+    // Another object than `before`: a read made after the action, still returning the old state.
+    const stale = { ...before };
+    const held = settledView(stale, contained, 'a-1', false);
+    expect(held.standing).toBe('verified');
+    expect(held.view?.state).toBe('contained');
+    // After the hold the read is believed, and the card says that it differs.
+    expect(settledView(stale, contained, 'a-1', true)).toEqual({ view: stale, standing: 'differs' });
+    // The same for a release that a later read contradicts.
+    const again = { ...before, state: 'contained' };
+    expect(settledView(again, released, 'a-1', false)).toMatchObject({ standing: 'verified', view: { state: 'not_contained' } });
+    expect(settledView(again, released, 'a-1', true)).toEqual({ view: again, standing: 'differs' });
+    // Positive twin: the same newer read, agreeing, is simply the read.
+    expect(settledView({ ...stale, state: 'contained' }, contained, 'a-1', true).standing).toBe('read');
+  });
+
+  it('builds the view of a contain from its result, and claims no more than the result says', () => {
+    const view = viewFromResult(before, contained);
+    expect(view).toEqual({
+      ...before,
+      state: 'contained',
+      enabled: true,
+      detail: null,
+      contained_at: null,
+      contained_by_label: null,
+      reason: null,
+      quiet_at: null,
+      repeat_after_seconds: null,
+      repeat_reason: null,
+      repeat_detail: null,
+      contained_by_me: true,
+      partial: false,
+      sweeps: { scheduled: 2, done: 0 },
+    });
+    // The person who contained it is shown Release as unavailable, and no remedy without the API's word.
+    expect(offeredContainment(view, both)).toEqual({ contain: false, release: false, repeat: false, releaseBlocked: true, note: SAME_PERSON_NOTE });
+    expect(repeatUnknown(view, both)).toBe(false);
+    // Its sweeps are watched from the start, and the card says nothing it does not know.
+    expect(sweepsPending(view)).toBe(true);
+    expect(sessionsStatus(view, (iso) => iso)).toEqual({ quiet: null, quietOnce: null, partial: false, sweeps: 'Background sweeps: 0 of 2 done.', why: null });
+    expect(sweepLines(view)).toEqual([]);
+  });
+
+  it('carries a partial contain over as partial, but not one whose sweeps could not be scheduled', () => {
+    const sessionsLeft = result({ partial: true, steps: [{ id: 'sessions', label: 'Stop', status: 'partial' }] });
+    expect(viewFromResult(before, verifiedAction('a-1', sessionsLeft, before, atMs) as VerifiedAction).partial).toBe(true);
+    const noSweeps = result({ partial: true, sweeps_scheduled_in_seconds: [], steps: [{ id: 'background', label: 'Sweeps', status: 'failed' }] });
+    const view = viewFromResult(before, verifiedAction('a-1', noSweeps, before, atMs) as VerifiedAction);
+    expect(view.partial).toBe(false);
+    expect(view.sweeps).toEqual({ scheduled: 0, done: 0 });
+    // A result without the list, and no view to build on.
+    const bare = viewFromResult(null, verifiedAction('a-1', result({ sweeps_scheduled_in_seconds: undefined, runtime_arn: undefined }), null, atMs) as VerifiedAction);
+    expect(bare).toMatchObject({ agent_id: 'a-1', state: 'contained', sweeps: { scheduled: 0, done: 0 }, events: [], contained_by_me: true });
+    expect(hasNoRuntime(bare)).toBe(false);
+  });
+
+  it('does not make the caller the holder after a contain of an agent that was already contained', () => {
+    // Another person contained the agent; this caller may contain and release.
+    const others: ContainmentView = {
+      ...before, state: 'contained', contained_by_me: false, partial: true, contained_at: '2026-11-28T01:00:00Z', contained_by_label: 'sam@example.com',
+      sweeps: { scheduled: 2, done: 2 }, repeat_reason: 'sweep_failed', repeat_detail: 'The latest background sweep did not complete.', repeat_after_seconds: null,
+    };
+    const swept = result({ outcome: 'unchanged', sessions: { discovery: 'ok', found: 1, stopped: 1 } });
+    const repeat = verifiedAction('a-1', swept, others, atMs) as VerifiedAction;
+    // While the view from before is still the read it agrees, and is shown as it is.
+    expect(settledView(others, repeat, 'a-1', false)).toEqual({ view: others, standing: 'read' });
+    // The read after "Stop remaining sessions" failed, or could not tell: the card shows what
+    // the action verified, for as long as that lasts.
+    const unread = [null, { ...others, state: 'unknown', detail: 'The policy could not be read.' }];
+    for (const read of unread) {
+      for (const holdOver of [false, true]) {
+        const { view, standing } = settledView(read, repeat, 'a-1', holdOver);
+        expect(standing).toBe('verified');
+        expect(view).toMatchObject({ state: 'contained', contained_by_me: false, partial: true });
+        // Release is offered, not shown as blocked with "You contained this agent."
+        expect(offeredContainment(view, both)).toEqual({ contain: false, release: true, repeat: false, releaseBlocked: false, note: null });
+      }
+    }
+    // Twin: the person who holds the containment sweeps again and stays the holder.
+    const mine = { ...others, contained_by_me: true, partial: false };
+    const own = verifiedAction('a-1', swept, mine, atMs) as VerifiedAction;
+    for (const read of [null, { ...mine, state: 'unknown' }]) {
+      const { view, standing } = settledView(read, own, 'a-1', true);
+      expect(standing).toBe('verified');
+      expect(view).toMatchObject({ state: 'contained', contained_by_me: true, partial: false });
+      expect(offeredContainment(view, both)).toMatchObject({ release: false, releaseBlocked: true, note: SAME_PERSON_NOTE });
+    }
+    // `partial` describes the contain that holds: a repeat that left a session does not change it, either way.
+    const leftOne = result({ outcome: 'unchanged', partial: true, steps: [{ id: 'sessions', label: 'Stop', status: 'partial' }] });
+    expect(viewFromResult(mine, verifiedAction('a-1', leftOne, mine, atMs) as VerifiedAction).partial).toBe(false);
+    expect(viewFromResult(others, verifiedAction('a-1', leftOne, others, atMs) as VerifiedAction).partial).toBe(true);
+    // An agent the page showed as not contained, that somebody else had contained meanwhile:
+    // the API answers `unchanged`, and no view says who holds it. The caller is not claimed to.
+    const late = verifiedAction('a-1', result({ outcome: 'unchanged' }), before, atMs) as VerifiedAction;
+    for (const read of [before, null, { ...before }]) {
+      const { view, standing } = settledView(read, late, 'a-1', false);
+      expect(standing).toBe('verified');
+      expect(view?.contained_by_me).toBe(false);
+      expect(offeredContainment(view, both)).toMatchObject({ release: true, releaseBlocked: false });
+    }
+    // Twin: the contain that began the containment makes the caller its holder, as before.
+    for (const read of [before, null, { ...before }]) {
+      const { view } = settledView(read, contained, 'a-1', false);
+      expect(view?.contained_by_me).toBe(true);
+      expect(offeredContainment(view, both)).toMatchObject({ release: false, releaseBlocked: true, note: SAME_PERSON_NOTE });
+    }
+    // A release claims no holder, whatever the view before said.
+    expect(viewFromResult(mine, released).contained_by_me).toBe(false);
+  });
+
+  it('builds the view of a release with everything of the containment cleared', () => {
+    const held: ContainmentView = {
+      ...before, state: 'contained', contained_by_me: true, partial: true, contained_at: '2026-11-28T01:00:00Z', contained_by_label: 'sam@example.com', reason: 'Leak.',
+      quiet_at: '2026-11-28T01:02:05Z', sweeps: { scheduled: 2, done: 2 }, repeat_reason: 'sweep_failed', repeat_detail: 'The latest background sweep did not complete.', repeat_after_seconds: 30,
+      detail: 'Who contained the agent could not be established.',
+    };
+    const view = viewFromResult(held, released);
+    expect(view).toMatchObject({
+      state: 'not_contained', contained_by_me: false, partial: false, contained_at: null, contained_by_label: null, reason: null, quiet_at: null,
+      sweeps: { scheduled: 0, done: 0 }, repeat_reason: null, repeat_detail: null, repeat_after_seconds: null, detail: null, enabled: true,
+    });
+    // The delays and the history on screen are kept until the read brings new ones.
+    expect(view.release_delay_seconds).toBe(300);
+    expect(view.events).toBe(held.events);
+    // Contain is offered again to who may contain.
+    expect(offeredContainment(view, both)).toEqual({ contain: true, release: false, repeat: false, releaseBlocked: false, note: null });
+    expect(offeredContainment(view, { canContain: false, canRelease: true }).note).toBe(NO_CONTAIN_AUTHORITY_NOTE);
+    expect(sessionsStatus(view, (iso) => iso)).toEqual({ quiet: null, quietOnce: null, partial: false, sweeps: null, why: null });
+    expect(repeatWaitSeconds(view, atMs)).toBe(0);
+  });
+
+  it('drops the verified action once a read made after it agrees, and not before', () => {
+    const fresh = { ...before, state: 'contained' };
+    expect(verificationSettled(fresh, contained, 'a-1')).toBe(true);
+    // The read from before the action, a failed read, a stale read and an unknown one settle nothing.
+    expect(verificationSettled(before, contained, 'a-1')).toBe(false);
+    expect(verificationSettled(null, contained, 'a-1')).toBe(false);
+    expect(verificationSettled({ ...before }, contained, 'a-1')).toBe(false);
+    expect(verificationSettled({ ...before, state: 'unknown' }, contained, 'a-1')).toBe(false);
+    // The view from before a repeated contain agrees but is not a read made after it.
+    const repeat = verifiedAction('a-1', result({ outcome: 'unchanged' }), fresh, atMs) as VerifiedAction;
+    expect(verificationSettled(fresh, repeat, 'a-1')).toBe(false);
+    expect(verificationSettled({ ...fresh }, repeat, 'a-1')).toBe(true);
+    // Another agent's action is dropped at once; nothing to drop without one.
+    expect(verificationSettled(null, contained, 'a-2')).toBe(true);
+    expect(verificationSettled(fresh, null, 'a-1')).toBe(false);
+  });
+
+  it('reads again after 2, 4, 8 and 16 seconds, and words the three notes', () => {
+    expect([...VERIFIED_REREAD_SECONDS]).toEqual([2, 4, 8, 16]);
+    expect(verifiedNote('28 Nov 2026, 01:00')).toBe('As verified by your action at 28 Nov 2026, 01:00. The state is being read again.');
+    expect(VERIFIED_UNREAD_NOTE).toBe('The state could not be read again since your action. What is shown is what the action verified.');
+    expect(DIFFERS_NOTE).toBe('This state was read after your action and differs from what the action verified. The history shows what was done since.');
   });
 });
 
@@ -393,11 +710,9 @@ describe('background sweeps', () => {
     expect(sessionsStatus(held({ sweeps: { scheduled: 2, done: 1 } }), at)).toEqual({
       quiet: null,
       quietOnce: null,
-      later: null,
       partial: false,
       sweeps: 'Background sweeps: 1 of 2 done.',
-      unconfirmed: false,
-      overdue: false,
+      why: null,
     });
     expect(sessionsStatus(held({ sweeps: { scheduled: 0, done: 0 } }), at).sweeps).toBeNull();
   });
@@ -406,43 +721,51 @@ describe('background sweeps', () => {
     const status = sessionsStatus(held({ partial: true, sweeps: { scheduled: 3, done: 2 }, quiet_at: '2026-11-28T01:32:10Z' }), at);
     expect(status.quiet).toBe('No running session since <2026-11-28T01:32:10Z>. Every session the portal could find has ended or was stopped.');
     expect(status.partial).toBe(false);
-    expect(status.unconfirmed).toBe(false);
+    expect(status.why).toBeNull();
     expect(status.sweeps).toBe('Background sweeps: 2 of 3 done.');
   });
 
   it('keeps the partial warning until a sweep has confirmed that no session is running', () => {
-    expect(sessionsStatus(held({ partial: true }), at)).toEqual({ quiet: null, quietOnce: null, later: null, partial: true, sweeps: null, unconfirmed: false, overdue: false });
+    expect(sessionsStatus(held({ partial: true }), at)).toEqual({ quiet: null, quietOnce: null, partial: true, sweeps: null, why: null });
     expect(sessionsStatus(held({ partial: true, sweeps: { scheduled: 3, done: 1 } }), at).partial).toBe(true);
     expect(sessionsStatus(held({ partial: true, quiet_at: '  ' }), at).partial).toBe(true);
   });
 
-  it('says so when every sweep has run and none confirmed that no session is running', () => {
-    expect(sessionsStatus(held({ sweeps: { scheduled: 2, done: 2 } }), at).unconfirmed).toBe(true);
-    expect(sessionsStatus(held({ sweeps: { scheduled: 2, done: 1 } }), at).unconfirmed).toBe(false);
-    expect(sessionsStatus(held({ sweeps: { scheduled: 2, done: 2 }, quiet_at: '2026-11-28T01:32:10Z' }), at).unconfirmed).toBe(false);
+  it('leaves the partial warning to the API’s sentence when that says the same, and keeps it beside any other reason', () => {
+    const detail = 'The contain left sessions running, and no background sweep has confirmed since that none is.';
+    expect(sessionsStatus(held({ partial: true, repeat_reason: 'sessions_left', repeat_detail: detail }), at)).toMatchObject({ partial: false, why: detail });
+    // While sweeps are still due the API gives no reason yet: the partial warning stands alone.
+    expect(sessionsStatus(held({ partial: true, sweeps: { scheduled: 3, done: 1 }, repeat_reason: null }), at)).toMatchObject({ partial: true, why: null });
+    for (const word of ['result_missing', 'no_background_sweeps', 'sweeps_missing', 'sweep_failed', 'sweep_not_reported', 'not_confirmed_quiet']) {
+      expect(sessionsStatus(held({ partial: true, repeat_reason: word }), at).partial).toBe(true);
+    }
+    // Every sweep ran and none confirmed quiet: the API's word, not a count on the page.
+    expect(sessionsStatus(held({ sweeps: { scheduled: 2, done: 2 } }), at).why).toBeNull();
+    expect(sessionsStatus(held({ sweeps: { scheduled: 2, done: 2 }, repeat_reason: 'not_confirmed_quiet', repeat_detail: 'Every background sweep has run, and none confirmed that no session is still running.' }), at).why).toBe(
+      'Every background sweep has run, and none confirmed that no session is still running.',
+    );
   });
 
   it('says nothing about sessions for an agent that is not contained', () => {
-    const nothing = { quiet: null, quietOnce: null, later: null, partial: false, sweeps: null, unconfirmed: false, overdue: false };
-    expect(sessionsStatus(held({ state: 'not_contained', partial: true, sweeps: { scheduled: 2, done: 2 }, quiet_at: 'x' }), at)).toEqual(nothing);
-    expect(sessionsStatus(held({ state: 'unknown', partial: true }), at)).toEqual(nothing);
+    const nothing = { quiet: null, quietOnce: null, partial: false, sweeps: null, why: null };
+    expect(sessionsStatus(held({ state: 'not_contained', partial: true, sweeps: { scheduled: 2, done: 2 }, quiet_at: 'x', repeat_reason: 'sweep_failed' }), at)).toEqual(nothing);
+    expect(sessionsStatus(held({ state: 'unknown', partial: true, repeat_reason: 'sessions_left' }), at)).toEqual(nothing);
     expect(sessionsStatus(null, at)).toEqual(nothing);
   });
 
-  it('knows when sessions may be left', () => {
-    // No queue: the request was partial and nothing follows it.
+  it('knows when sessions may be left: when the API gives a reason, and without its word only for partial and not quiet', () => {
+    expect(sessionsMayRemain(held({ repeat_reason: 'sessions_left' }))).toBe(true);
+    // Whatever the counts and the quiet time say.
+    expect(sessionsMayRemain(held({ partial: false, sweeps: { scheduled: 2, done: 1 }, quiet_at: '2026-11-28T01:32:10Z', repeat_reason: 'sweep_failed' }))).toBe(true);
+    expect(sessionsMayRemain(held({ partial: true, sweeps: { scheduled: 3, done: 3 }, repeat_reason: null }))).toBe(false);
+    expect(sessionsMayRemain(held({ partial: true, repeat_reason: null }))).toBe(false);
+    // An older API sends none of the repeat fields: partial and not quiet is the one ground left.
     expect(sessionsMayRemain(held({ partial: true }))).toBe(true);
-    // Every sweep ran without confirming quiet, whether or not the request itself was clean.
-    expect(sessionsMayRemain(held({ partial: false, sweeps: { scheduled: 2, done: 2 } }))).toBe(true);
-    expect(sessionsMayRemain(held({ partial: true, sweeps: { scheduled: 3, done: 3 } }))).toBe(true);
-    // A partial contain is a reason at once, also while a sweep is still to run.
-    expect(sessionsMayRemain(held({ partial: true, sweeps: { scheduled: 3, done: 2 } }))).toBe(true);
-    // A clean contain with a sweep still to run is not.
-    expect(sessionsMayRemain(held({ partial: false, sweeps: { scheduled: 2, done: 1 } }))).toBe(false);
-    // Confirmed quiet, a clean request with no sweeps, and an agent that is not contained.
-    expect(sessionsMayRemain(held({ partial: true, sweeps: { scheduled: 2, done: 2 }, quiet_at: '2026-11-28T01:32:10Z' }))).toBe(false);
-    expect(sessionsMayRemain(held({ partial: false }))).toBe(false);
-    expect(sessionsMayRemain(held({ state: 'not_contained', partial: true }))).toBe(false);
+    expect(sessionsMayRemain(held({ partial: true, quiet_at: '2026-11-28T01:32:10Z' }))).toBe(false);
+    expect(sessionsMayRemain(held({ partial: false, sweeps: { scheduled: 2, done: 2 } }))).toBe(false);
+    // An agent that is not contained has no sessions to stop, whatever came with it.
+    expect(sessionsMayRemain(held({ state: 'not_contained', repeat_reason: 'sessions_left' }))).toBe(false);
+    expect(sessionsMayRemain(held({ state: 'unknown', repeat_reason: 'sessions_left' }))).toBe(false);
     expect(sessionsMayRemain(null)).toBe(false);
   });
 
@@ -456,7 +779,7 @@ describe('background sweeps', () => {
     expect(repeatEffects(true)).toHaveLength(4);
   });
 
-  it('knows from a result that the sweeps could not be scheduled, which the view does not say afterwards', () => {
+  it('knows from a result that the sweeps could not be scheduled, for the headline', () => {
     const step = (status: string) => ({ id: 'background', label: 'Stop remaining sessions in the background', status });
     expect(sweepsNotScheduled({ steps: [step('failed')] })).toBe(true);
     expect(sweepsNotScheduled({ steps: [step('scheduled')] })).toBe(false);
@@ -464,10 +787,9 @@ describe('background sweeps', () => {
     expect(sweepsNotScheduled({ steps: [{ id: 'sessions', label: 'x', status: 'failed' }] })).toBe(false);
     expect(sweepsNotScheduled({})).toBe(false);
     expect(sweepsNotScheduled(null)).toBe(false);
-    // The page offers the contain again after such a result, to a caller who may contain.
-    expect(tabSrc).toContain(
-      "last?.action === 'contain' && state === 'contained' && who.canContain && view.enabled !== false && sweepsNotScheduled(last.result);",
-    );
+    // The remedy after such a result is offered on the API's word (`sweeps_missing` on the view),
+    // so it is also there after a reload and for another person. The tab keeps no rule of its own.
+    expect(tabSrc).not.toMatch(/retrySweeps|sweepsNotScheduled/);
   });
 });
 
@@ -529,21 +851,15 @@ describe('each sweep of the containment that holds', () => {
     expect(sweepOutcomeLabel('')).toBe('Unknown');
   });
 
-  it('knows that the newest sweep of this containment failed, which is a reason to sweep again', () => {
+  it('lists a failed sweep as incomplete and draws no conclusion from it: that is the API’s', () => {
     const failed = sweepEvent({ event_id: 's2', sweep: 2, outcome: 'failed' });
     const clean = sweepEvent({ event_id: 's1', sweep: 1, at: '2026-11-28T01:00:04.000000Z' });
-    expect(lastSweepFailed(view([failed, clean]))).toBe(true);
-    expect(lastSweepFailed(view([{ ...clean, at: '2026-11-28T01:03:00.000000Z' }, failed]))).toBe(false);
-    // A failed sweep of an earlier containment is not this one's.
-    expect(lastSweepFailed(view([{ ...failed, at: '2026-11-27T20:15:00.000000Z' }]))).toBe(false);
-    expect(lastSweepFailed(view([]))).toBe(false);
-    expect(lastSweepFailed(null)).toBe(false);
-    // With a clean contain, that failure alone is a reason for the remedy, whether or not another
-    // sweep is still to run.
     const cleanContain = { ...view([failed, clean]), partial: false, sweeps: { scheduled: 2, done: 1 }, quiet_at: null };
-    expect(sessionsMayRemain(cleanContain)).toBe(true);
-    expect(offeredContainment(cleanContain, { canContain: true, canRelease: false }).repeat).toBe(true);
-    expect(offeredContainment({ ...cleanContain, sweeps: { scheduled: 2, done: 2 } }, { canContain: true, canRelease: false }).repeat).toBe(true);
+    expect(sweepLines(cleanContain).map((line) => line.outcome)).toEqual(['Complete', 'Incomplete']);
+    // The events alone offer nothing; the API's reason does.
+    expect(sessionsMayRemain({ ...cleanContain, repeat_reason: null })).toBe(false);
+    expect(offeredContainment({ ...cleanContain, repeat_reason: null }, { canContain: true, canRelease: false }).repeat).toBe(false);
+    expect(offeredContainment({ ...cleanContain, repeat_reason: 'sweep_failed' }, { canContain: true, canRelease: false }).repeat).toBe(true);
   });
 });
 
@@ -975,7 +1291,9 @@ describe('the Containment tab', () => {
     expect(tabSrc).toContain('{offered.contain && (');
     expect(tabSrc).toContain('{offered.release && (');
     expect(tabSrc).toContain('{offerRepeat && !repeatWait && (');
-    expect(tabSrc).toContain('const offerRepeat = offered.repeat || retrySweeps;');
+    // The remedy is offered on the rules alone: the API's reason, or partial and not quiet for an older API.
+    expect(tabSrc).toContain('const offerRepeat = offered.repeat;');
+    expect(tabSrc).toContain('const offered = offeredContainment(shown, who);');
     expect(tabSrc).toContain("const who = { canContain: user?.can_contain === true, canRelease: user?.can_release === true };");
   });
 
@@ -1034,25 +1352,109 @@ describe('the Containment tab', () => {
 
   it('sends the contain again to stop the remaining sessions, with the same confirmation and reason', () => {
     expect(tabSrc).toContain("const action = confirming === 'release' ? 'release' : 'contain';");
-    expect(tabSrc).toContain('repeatEffects(sweepCounts(view).scheduled > 0 || retrySweeps)');
+    expect(tabSrc).toContain("repeatEffects(sweepCounts(view).scheduled > 0 || repeatReason(view) === 'sweeps_missing')");
     expect(tabSrc).toContain('`Stop the remaining sessions of ${named}?`');
   });
 
-  it('reads the state again only while a sweep is pending, and never fails the page on such a read', () => {
+  it('reads the state again quietly while a sweep is pending and once when a wait ends, and never fails the page on such a read', () => {
     const poll = tabSrc.slice(tabSrc.indexOf('const watching = '), tabSrc.indexOf('const [confirming, setConfirming]'));
     // Watching ends with the last sweep, with a release, and after a bounded number of reads.
-    expect(poll).toContain('const watching = sweepsPending(view) && polls < SWEEP_POLL_LIMIT;');
-    expect(poll).toContain('if (!watching || !loaded) return;');
+    expect(poll).toContain('const watching = sweepsPending(shown) && polls < SWEEP_POLL_LIMIT;');
+    // Every 20 seconds while watching; one second after a wait ends; the sooner of the two.
+    expect(poll).toContain('const quietReadIn = watching ? (waiting ? Math.min(SWEEP_POLL_SECONDS, wait + 1) : SWEEP_POLL_SECONDS) : waiting ? wait + 1 : 0;');
+    expect(poll).toContain('if (quietReadIn <= 0 || !loaded) return;');
+    expect(poll).toContain('}, quietReadIn * 1000);');
     // The page says that it reads again only while it does.
     expect(tabSrc).toContain('{watching ? ` This is read again every ${SWEEP_POLL_SECONDS} seconds.` : \'\'}');
-    expect(poll).toContain('SWEEP_POLL_SECONDS * 1000');
     expect(poll).toContain('window.clearTimeout(timer);');
     // A hidden page asks nothing, and a failed read only schedules the next one.
     expect(poll).toContain('if (document.hidden) {');
     expect(poll).not.toMatch(/setFailure|reload\(\)/);
-    // Only GET: the poll uses the read of the containment view.
+    // Only GET: the quiet read uses the read of the containment view.
     expect(poll).toContain('containmentApi.get(agent.id)');
     expect(poll).not.toMatch(/containmentApi\.(contain|release)/);
+  });
+
+  it('does not hand a quiet read to the page header while the card holds what an action verified', () => {
+    // The 20 second poll can land during the hold and return the state from before the action.
+    expect(quietReadTellsPage('verified', { state: 'not_contained' }, 'contained')).toBe(false);
+    expect(quietReadTellsPage('verified', { state: 'contained' }, 'not_contained')).toBe(false);
+    expect(quietReadTellsPage('verified', { state: 'unknown' }, 'contained')).toBe(false);
+    // Twin: with no action held, a read that found another state is handed over.
+    for (const standing of ['read', 'differs'] as const) {
+      expect(quietReadTellsPage(standing, { state: 'not_contained' }, 'contained')).toBe(true);
+      expect(quietReadTellsPage(standing, { state: 'contained' }, 'not_contained')).toBe(true);
+      expect(quietReadTellsPage(standing, { state: 'unknown' }, 'contained')).toBe(true);
+      // The same state is nothing to hand over.
+      expect(quietReadTellsPage(standing, { state: 'contained' }, 'contained')).toBe(false);
+      expect(quietReadTellsPage(standing, { state: ' CONTAINED ' }, 'contained')).toBe(false);
+    }
+    // The poll asks the rule, with the standing of the render that armed it, and tells the page nothing otherwise.
+    const poll = tabSrc.slice(tabSrc.indexOf('const watching = '), tabSrc.indexOf('const [confirming, setConfirming]'));
+    expect(poll).toContain('if (quietReadTellsPage(standing, next, shownState)) notify.current(next.state);');
+    expect(poll.match(/notify\.current\(/g)).toHaveLength(1);
+    expect(poll).toContain('}, [quietReadIn, loaded, read, shownState, standing, rearm, agent.id]);');
+    // Once the hold is over, the read that is kept and differs is handed over by its own effect.
+    expect(tabSrc).toContain('if (differingState) notify.current(differingState);');
+  });
+
+  it('follows what a successful action verified until a read made after it agrees', () => {
+    const run = tabSrc.slice(tabSrc.indexOf('const run = async'), tabSrc.indexOf('} finally {'));
+    const ok = run.slice(0, run.indexOf('} catch (err) {'));
+    const failed = run.slice(run.indexOf('} catch (err) {'));
+    // The verified action is set before the read that follows the action, and with the view on screen.
+    expect(ok).toContain('setVerified(verifiedAction(agent.id, result, read, answeredAt));');
+    expect(ok).toContain('setRereads(0);');
+    expect(ok.indexOf('setVerified(')).toBeGreaterThan(-1);
+    expect(ok.indexOf('setVerified(')).toBeLessThan(ok.indexOf('reload();'));
+    // A failed action verified nothing: the card shows what is read.
+    expect(failed).toContain('setVerified(null);');
+    expect(failed).not.toContain('verifiedAction(');
+    // The view on screen is the settled one, and the reads are over only after the fourth.
+    expect(tabSrc).toContain('const holdOver = rereads >= VERIFIED_REREAD_SECONDS.length && !loading;');
+    expect(tabSrc).toContain('const settled = settledView(read, verified, agent.id, holdOver);');
+    expect(tabSrc).toContain('const shown = settled.view;');
+    expect(tabSrc).toContain('if (verificationSettled(read, verified, agent.id)) setVerified(null);');
+  });
+
+  it('reads again after an action with reads only, one after the other, and stops after four', () => {
+    const effect = tabSrc.slice(tabSrc.indexOf("if (standing !== 'verified' || loading || rereads >= VERIFIED_REREAD_SECONDS.length) return;"), tabSrc.indexOf('}, [standing, loading, rereads, reload]);'));
+    expect(effect.length).toBeGreaterThan(50);
+    expect(effect).toContain('reload();');
+    expect(effect).toContain('setRereads((n) => n + 1);');
+    expect(effect).toContain('}, VERIFIED_REREAD_SECONDS[rereads] * 1000);');
+    expect(effect).toContain('window.clearTimeout(timer)');
+    // It only reads: no request of its own, and never a contain or a release.
+    expect(effect).not.toMatch(/containmentApi|client\.|run\(|setFailure|setLast|notify/);
+  });
+
+  it('keeps the card and the result of the action when the read after it failed', () => {
+    // The early returns look at the view that is shown, not at the read.
+    expect(tabSrc).toContain('if (loading && !shown) return <Loading label="Reading the containment state…" />;');
+    expect(tabSrc).toContain('if (isNotFound(cause) && !shown) {');
+    expect(tabSrc).toContain('if (!shown) {');
+    expect(tabSrc).not.toMatch(/if \((error \|\| )?!view\)/);
+    expect(tabSrc).not.toContain('if (loading && !view)');
+    // Everything below the early returns renders the shown view.
+    expect(tabSrc).toContain('const view = shown;');
+    expect(tabSrc.indexOf('const view = shown;')).toBeGreaterThan(tabSrc.indexOf('if (!shown) {'));
+    expect(tabSrc.match(/const view\b/g)).toHaveLength(1);
+  });
+
+  it('says in the card where the state comes from when it is not simply the latest read', () => {
+    const card = tabSrc.slice(tabSrc.indexOf('aria-labelledby="containment-state" className={`rounded-xl border p-5 ${stateView.cls}`}'), tabSrc.indexOf('{last && ('));
+    expect(card).toContain("{standing === 'verified' && verified && !holdOver && (");
+    expect(card).toContain('{verifiedNote(formatDate(new Date(verified.atMs).toISOString()))}');
+    // Every read failed or could not tell: the note, the read's own error, and a Retry that starts the reads over.
+    expect(card).toContain("{standing === 'verified' && holdOver && (");
+    expect(card).toContain('{VERIFIED_UNREAD_NOTE}');
+    expect(card).toContain("{error ? ` ${error}` : ''}");
+    expect(card).toContain('onClick={retryRead}');
+    expect(tabSrc).toMatch(/const retryRead = \(\) => \{\s*setRereads\(0\);\s*refresh\(\);\s*\};/);
+    // A read made after the action says the opposite: amber, and the page's badge follows the read.
+    expect(card).toContain("{standing === 'differs' && <p className=\"mt-2 text-sm font-medium text-amber-900\">{DIFFERS_NOTE}</p>}");
+    expect(tabSrc).toContain("const differingState = standing === 'differs' ? shown?.state : undefined;");
+    expect(tabSrc).toContain('if (differingState) notify.current(differingState);');
   });
 
   it('shows each sweep with its time and counts to the roles that are sent the events, and makes sweep rows quieter', () => {
@@ -1064,19 +1466,26 @@ describe('the Containment tab', () => {
     expect(tabSrc).toContain('{quiet ? sweepOutcomeLabel(row.outcome) : <Badge cls={`${outcome.cls} whitespace-nowrap`} label={outcome.label} />}');
   });
 
-  it('shows the remedy as a disabled button with the reason beside it only after the API said that a contain came too soon', () => {
-    expect(tabSrc).toContain('const repeatWait = tooSoon > 0 && offerRepeat ? retryNote(tooSoon) : null;');
-    // The button never depends on how many sweeps have reported.
+  it('shows the remedy as a disabled button with the reason beside it for as long as the API says a contain would do nothing', () => {
+    // The larger of what the view says and what the last answer said, both counted down on the browser's clock.
+    expect(tabSrc).toContain(
+      'const wait = offerRepeat ? Math.max(repeatWaitSeconds(shown, clock), waitLeftSeconds(tooSoon?.seconds, tooSoon?.atMs, clock)) : 0;',
+    );
+    expect(tabSrc).toContain('const repeatWait = waiting ? retryNote(wait) : null;');
+    // The button never depends on a count or a clock rule of the page's own.
     expect(tabSrc).not.toMatch(/repeatBlocked|REPEAT_PENDING_NOTE/);
-    // The clock that tells when unreported sweeps are given up is read at each re-read, not in the render.
-    expect(tabSrc).toContain('const offered = offeredContainment(view, who, clock);');
     expect(tabSrc).toContain('const [clock, setClock] = useState(() => Date.now());');
     const blocked = tabSrc.slice(tabSrc.indexOf("{repeatWait && confirming !== 'repeat' && ("));
     expect(blocked.slice(0, 400)).toContain('disabled aria-describedby="repeat-unavailable"');
     expect(blocked.slice(0, 600)).toContain('<p id="repeat-unavailable" className="text-sm text-slate-800">{repeatWait}</p>');
-    // What the API said about when a contain does its work again is kept only for that long.
-    expect(tabSrc).toContain("setTooSoon(action === 'contain' ? retryAfterSeconds(result) : 0);");
-    expect(tabSrc).toContain('const timer = window.setTimeout(() => setTooSoon(0), tooSoon * 1000);');
+    // The note is recounted every 15 seconds while a wait is shown, and is not a live region.
+    expect(REPEAT_TICK_SECONDS).toBe(15);
+    expect(tabSrc).toContain('const timer = window.setInterval(() => setClock(Date.now()), REPEAT_TICK_SECONDS * 1000);');
+    expect(tabSrc).toContain('return () => window.clearInterval(timer);');
+    expect(blocked.slice(0, 600)).not.toMatch(/aria-live|role="status"/);
+    // What the API answered about when a contain does its work again is kept with the time it arrived.
+    expect(tabSrc).toContain('const retryAfter = action === \'contain\' ? retryAfterSeconds(result) : 0;');
+    expect(tabSrc).toContain('setTooSoon(retryAfter > 0 ? { seconds: retryAfter, atMs: answeredAt } : null);');
   });
 
   it('labels the result of the contain sent again from what was confirmed', () => {
@@ -1101,12 +1510,13 @@ describe('the Containment tab', () => {
     expect(card).toContain('{sessions.quiet && ');
     expect(card).toContain('{sessions.partial && ');
     expect(card).toContain('{sessions.sweeps && (');
-    expect(card).toContain('{sessions.unconfirmed && ');
+    expect(card).toContain('{sessions.why && (');
   });
 
   it('shows the API’s note on a known state, and does not then guess that the agent was contained by other means', () => {
     expect(tabSrc).toContain('{stateView.note && <p className="mt-2 text-sm font-medium text-amber-900">{stateView.note}</p>}');
-    expect(tabSrc).toContain("{state === 'contained' && !view.contained_by_label && !view.contained_at && !stateView.note && (");
+    // Nor while the card shows what an action verified, which carries no time either.
+    expect(tabSrc).toContain("{state === 'contained' && standing !== 'verified' && !view.contained_by_label && !view.contained_at && !stateView.note && (");
   });
 
   it('says so when the history lists only its newest entries, to a role that is shown the history', () => {

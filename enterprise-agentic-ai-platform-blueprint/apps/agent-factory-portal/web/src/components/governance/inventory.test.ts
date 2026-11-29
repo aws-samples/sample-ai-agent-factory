@@ -339,6 +339,17 @@ describe('my tenants', () => {
     expect(ownTenants({ registration_tenants: ['ws1', 7, ' '] })).toEqual(['ws1']);
   });
 
+  it('is not offered to a caller whose reads are scoped: the API has already narrowed the list', () => {
+    const acts = { registration_tenants: ['ws1'] };
+    expect(ownTenants({ ...acts, read_scope: { mode: 'tenants', tenants: ['ws1'] } })).toBeNull();
+    expect(ownTenants({ ...acts, read_scope: { mode: 'tenants', tenants: [] } })).toBeNull();
+    // Twin: a fleet reader who holds some tenants keeps the switch.
+    expect(ownTenants({ ...acts, read_scope: { mode: 'fleet', tenants: [] } })).toEqual(['ws1']);
+    // Against an API that does not scope reads, the switch is offered as before.
+    expect(ownTenants({ ...acts, read_scope: null })).toEqual(['ws1']);
+    expect(ownTenants({ ...acts, read_scope: { mode: 'cell' } })).toEqual(['ws1']);
+  });
+
   it('keeps the agents of those tenants; an agent with no tenant belongs to none', () => {
     expect(inTenants({ tenant_id: 'ws1' }, ['ws1', 'ws2'])).toBe(true);
     expect(inTenants({ tenant_id: 'ws3' }, ['ws1', 'ws2'])).toBe(false);
@@ -637,6 +648,15 @@ describe('exportFilename', () => {
     expect(exportFilename(null, 'csv')).toBe('agents.csv');
     expect(exportFilename('attachment', 'json')).toBe('agents.json');
     expect(exportFilename('attachment; filename=""', 'csv')).toBe('agents.csv');
+  });
+
+  it('never saves a scoped file under the name of a whole inventory', () => {
+    expect(exportFilename(null, 'csv', true)).toBe('agents-scoped.csv');
+    expect(exportFilename('attachment', 'json', true)).toBe('agents-scoped.json');
+    // The server's name wins when it can be read, scoped or not.
+    expect(exportFilename('attachment; filename="agents-scoped-2026-11-28.csv"', 'csv', true)).toBe('agents-scoped-2026-11-28.csv');
+    expect(exportFilename('attachment; filename="agents-2026-11-28.csv"', 'csv', false)).toBe('agents-2026-11-28.csv');
+    expect(exportFilename(null, 'csv', false)).toBe('agents.csv');
   });
 
   it('keeps only a safe base name', () => {

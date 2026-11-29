@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // Derived from Agentic Governance Platform (Apache-2.0); modified for the Agent Factory Portal.
-import { lazy, Suspense } from 'react';
+import { lazy, Suspense, type ReactNode } from 'react';
 import { BrowserRouter as Router, Routes, Route, Navigate, Link } from 'react-router-dom';
 import { useAuth } from './auth/AuthContext';
 import { AUTH_CALLBACK_PATH } from './auth/authShape';
@@ -8,7 +8,7 @@ import type { AuthProviderComponent } from './auth/providerSelection';
 import SignInPage from './auth/SignInPage';
 import type { RuntimeConfig } from './config/runtimeConfig';
 import { FeaturesProvider } from './config/features';
-import { UserProvider } from './contexts/UserContext';
+import { UserProvider, useUser } from './contexts/UserContext';
 import Sidebar from './components/Sidebar';
 import Fleet from './components/Fleet';
 import Documentation from './components/Documentation';
@@ -17,7 +17,8 @@ import AgentsList from './components/governance/AgentsList';
 import ToolGateways from './components/governance/ToolGateways';
 import McpServerDetail from './components/governance/McpServerDetail';
 import GovernanceCatalog from './components/catalog/GovernanceCatalog';
-import { Loading, Page } from './components/shared/ui';
+import ScopeNotice from './components/shared/ScopeNotice';
+import { ErrorCard, Loading, Page } from './components/shared/ui';
 
 // The charting and graph libraries are large; screens that use them load on first visit.
 const Observability = lazy(() => import('./components/Observability'));
@@ -49,29 +50,63 @@ function NotFound() {
   );
 }
 
+const SECONDARY = 'mt-3 px-3.5 py-1.5 rounded-lg bg-white border border-slate-300 text-slate-700 text-sm font-medium hover:bg-slate-50';
+
+/** Shown while the session or the profile is being read. */
+function StartingUp() {
+  return (
+    <div className="min-h-screen flex items-center justify-center bg-slate-50">
+      <div className="text-slate-600 text-sm" role="status">Loading…</div>
+    </div>
+  );
+}
+
+/**
+ * Renders the portal only once `/users/me` has answered. The role decides what every page
+ * offers, so a page drawn without it would say an authority is not held when it is only not
+ * known. The provider has already read again twice before `error` is set.
+ */
+function ProfileGate({ children }: { children: ReactNode }) {
+  const { user, isLoading, error, reload } = useUser();
+  const { signOut } = useAuth();
+  if (user) return <>{children}</>;
+  if (isLoading) return <StartingUp />;
+  return (
+    <main className="min-h-screen flex items-center justify-center bg-slate-50 p-6">
+      <div className="max-w-lg w-full">
+        <ErrorCard
+          title="Your profile could not be read"
+          message={`${error ?? 'No data was returned.'} Your role decides what the portal offers you, so nothing is shown until it is known.`}
+          onRetry={reload}
+        />
+        <button type="button" className={SECONDARY} onClick={() => void signOut()}>Sign out</button>
+      </div>
+    </main>
+  );
+}
+
 function AuthGate({ config }: { config: RuntimeConfig }) {
   const { isAuthenticated, isLoading, postSignInPath } = useAuth();
 
-  if (isLoading) {
-    return (
-      <div className="min-h-screen flex items-center justify-center bg-slate-50">
-        <div className="text-slate-600 text-sm" role="status">Loading…</div>
-      </div>
-    );
-  }
+  if (isLoading) return <StartingUp />;
 
   if (!isAuthenticated) return <SignInPage environment={config.environment} />;
   const governedActions = config.features.governedActions;
 
   return (
     <UserProvider>
+      <ProfileGate>
       <FeaturesProvider value={{ governedActions }}>
       <a href="#main-content" className="skip-link">Skip to main content</a>
       <div className="h-screen flex overflow-hidden">
         <Sidebar environment={config.environment} />
         <main id="main-content" tabIndex={-1} className="flex-1 overflow-y-auto relative outline-none">
           <div className="portal-backdrop fixed inset-0 pointer-events-none z-0" aria-hidden="true" />
-          <div className="relative h-full">
+          {/* A column, so that the notice takes its own height and the page keeps the rest. */}
+          <div className="relative h-full flex flex-col">
+            {/* Shown only to a caller whose reads are scoped to some tenants. */}
+            <ScopeNotice />
+            <div className="relative flex-1 min-h-0">
             <Suspense fallback={<RouteFallback />}>
             <Routes>
               {/* Assurance and operations */}
@@ -96,10 +131,12 @@ function AuthGate({ config }: { config: RuntimeConfig }) {
               <Route path="*" element={<NotFound />} />
             </Routes>
             </Suspense>
+            </div>
           </div>
         </main>
       </div>
       </FeaturesProvider>
+      </ProfileGate>
     </UserProvider>
   );
 }

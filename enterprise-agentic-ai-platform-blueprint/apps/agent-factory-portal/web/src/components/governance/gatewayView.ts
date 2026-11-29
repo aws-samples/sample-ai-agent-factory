@@ -17,6 +17,35 @@ import { NO_READER_CHIP, NO_READER_TITLE, accountLabel, detectionSourceLabel, ty
 
 export type GatewayReader = 'ok' | 'none' | 'unreachable' | 'not_listed' | 'unread';
 
+/**
+ * A reference: a gateway of a tenant the caller does not hold, listed because an agent the
+ * caller is shown subscribes to it. The API sends its name, Region, ARN, policy mode, state,
+ * authorizer and protocol, and only the tools those agents subscribe to. Its description,
+ * endpoint, tenant, account, policy engine, policies and callers are not sent, and none of them
+ * is ever shown as "none". Only the boolean `true` makes a reference.
+ */
+export function gatewayReference(gateway: { reference?: unknown } | null | undefined): boolean {
+  return gateway?.reference === true;
+}
+
+export const REFERENCE_TITLE = 'Not in your tenants';
+
+/** What the page says of a reference when the API sent no sentence of its own. */
+export const REFERENCE_NOTE =
+  'This Tool Gateway is not in a tenant you hold. Its policy mode and the tools your agents subscribe to are shown; its targets, policies and callers are not.';
+
+/** What is and is not shown of a reference: the API's own sentence when it sent one. Null for any other gateway. */
+export function referenceNote(gateway: { reference?: unknown; detail?: unknown } | null | undefined): string | null {
+  if (!gatewayReference(gateway)) return null;
+  const said = typeof gateway?.detail === 'string' ? gateway.detail.trim() : '';
+  return said || REFERENCE_NOTE;
+}
+
+const REFERENCE_CLS = 'bg-sky-50 text-sky-800 ring-1 ring-inset ring-sky-200';
+
+/** What a reference says where a value of the gateway itself would stand. */
+export const NOT_SHOWN = 'Not shown';
+
 type ReaderFacts = Pick<McpServer, 'reader_status'> | null | undefined;
 
 /**
@@ -59,18 +88,50 @@ export function gatewayNotRead(gateway: Pick<McpServer, 'reader_status' | 'detai
   return { title: NOT_READ[reader].title, sentence: (gateway?.detail ?? '').trim() || NOT_READ[reader].sentence };
 }
 
-/** The chip that marks a gateway no reader read, in the same style as an agent's. Null when one did. */
-export function gatewayChip(gateway: Pick<McpServer, 'reader_status' | 'detail'> | null | undefined): Tag | null {
+/**
+ * The chip that marks a gateway shown in part: a reference, or one no reader read (in the same
+ * style as an agent's). Null for a gateway shown in full.
+ */
+export function gatewayChip(gateway: Pick<McpServer, 'reader_status' | 'detail' | 'reference'> | null | undefined): Tag | null {
+  const note = referenceNote(gateway);
+  if (note) return { label: REFERENCE_TITLE, cls: REFERENCE_CLS, hint: note };
   const not = gatewayNotRead(gateway);
   return not ? { label: not.title, cls: NO_READER_CHIP.cls, hint: not.sentence } : null;
 }
 
 export const NOT_READABLE = 'Not readable';
 
-/** The Tools cell of the list: how many, or that they cannot be read. Never "0" for a gateway no reader read. */
-export function toolsCell(gateway: Pick<McpServer, 'reader_status' | 'available_tools'>): string {
-  return gatewayRead(gateway) ? String(gateway.available_tools?.length ?? 0) : NOT_READABLE;
+/**
+ * The Tools cell of the list: how many, or that they cannot be read. Never "0" for a gateway no
+ * reader read. A reference lists only the tools the caller's agents subscribe to, and says so.
+ */
+export function toolsCell(gateway: Pick<McpServer, 'reader_status' | 'available_tools' | 'reference'>): string {
+  if (!gatewayRead(gateway)) return NOT_READABLE;
+  const count = gateway.available_tools?.length ?? 0;
+  return gatewayReference(gateway) ? `${count} subscribed` : String(count);
 }
+
+/** One sentence above the list when some gateways are references. Null when none is. */
+export function referencesNote(count: number): string | null {
+  if (!Number.isFinite(count) || count <= 0) return null;
+  return count === 1
+    ? '1 gateway is not in a tenant you hold. It is listed because one of your agents subscribes to it, with its policy mode and the subscribed tools only.'
+    : `${count} gateways are not in a tenant you hold. They are listed because your agents subscribe to them, with their policy mode and the subscribed tools only.`;
+}
+
+/**
+ * The notes of a policy set that came back empty, as sentences to show in place of "no policy
+ * is attached". An empty set with a note was not read or is not shown (the API answers a
+ * reference this way), and that must never read as "none". Empty when policies came, or no note did.
+ */
+export function policyPanelNotes(set: { policies?: readonly unknown[] | null; warnings?: readonly unknown[] | null } | null | undefined): string[] {
+  if (!set || (set.policies ?? []).length > 0) return [];
+  return (set.warnings ?? []).filter((w): w is string => typeof w === 'string' && w.trim() !== '').map((w) => w.trim());
+}
+
+/** What the Tools panel of a reference says above its list, and when the list is empty. */
+export const REFERENCE_TOOLS_NOTE = 'Only the tools your agents subscribe to are listed. The gateway may offer others.';
+export const REFERENCE_NO_TOOLS = 'None of your agents’ subscriptions names a tool of this gateway.';
 
 /** The policy cell of the list and the Overview. An unknown mode is never worded as "no policy engine". */
 export function policyCell(gateway: Pick<McpServer, 'reader_status' | 'cedar_enforcement_mode'>): string {

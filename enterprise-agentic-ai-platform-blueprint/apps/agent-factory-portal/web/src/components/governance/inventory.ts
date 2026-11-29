@@ -3,6 +3,7 @@
 import type { Agent, AgentFlags, RiskLevel } from '../../api/client';
 import { arnAccount, maskAccountId, maskAccountIds } from '../shared/arnDisplay';
 import { downloadFilename } from '../shared/download';
+import { isScoped } from '../shared/readScope';
 
 /**
  * Pure view rules for the inventory: how an agent's state, flags and risk are worded, and how
@@ -364,11 +365,15 @@ export function lastReviewedText(agent: Pick<Agent, 'last_reviewed_at' | 'last_r
 }
 
 /**
- * The tenants the caller acts for, when that is a real subset: the "My tenants" switch of the
- * agents list is offered only then. `["*"]` is every tenant (nothing to narrow to), and null or
- * an empty list means the caller has none or the API does not say.
+ * The tenants the caller acts for, when that is a real subset of what the caller is shown: the
+ * "My tenants" switch of the agents list is offered only then. `["*"]` is every tenant (nothing
+ * to narrow to), and null or an empty list means the caller has none or the API does not say.
+ *
+ * A caller whose reads are scoped to tenants (`read_scope.mode` is `tenants`) is offered no
+ * switch: the API has already narrowed the list, so there is nothing left to narrow.
  */
-export function ownTenants(user: { registration_tenants?: unknown } | null | undefined): string[] | null {
+export function ownTenants(user: { registration_tenants?: unknown; read_scope?: unknown } | null | undefined): string[] | null {
+  if (isScoped(user)) return null;
   const raw = user?.registration_tenants;
   if (!Array.isArray(raw)) return null;
   const tenants = raw.filter((t): t is string => typeof t === 'string' && t.trim() !== '');
@@ -552,10 +557,12 @@ export function accountOptions(agents: readonly Pick<Agent, 'account_alias' | 'a
 
 /**
  * The file name the server gave for the inventory export, reduced to a safe base name. Falls
- * back to `agents.<format>` when the header is absent, unreadable or names nothing usable.
+ * back to `agents.<format>` when the header is absent, unreadable or names nothing usable, and
+ * to `agents-scoped.<format>` for a file that holds only the caller's tenants, so that a scoped
+ * file is never saved under the name of a whole inventory.
  */
-export function exportFilename(contentDisposition: string | null | undefined, format: string): string {
-  return downloadFilename(contentDisposition, `agents.${format}`);
+export function exportFilename(contentDisposition: string | null | undefined, format: string, scoped = false): string {
+  return downloadFilename(contentDisposition, scoped ? `agents-scoped.${format}` : `agents.${format}`);
 }
 
 /** True for a link that may be opened: an absolute https URL. Anything else is not rendered. */

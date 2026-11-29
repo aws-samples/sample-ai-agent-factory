@@ -13,8 +13,13 @@ import {
   gatewayDetectedBy,
   gatewayLifecycle,
   gatewayNotRead,
+  gatewayReference,
   knownTime,
   policyCell,
+  REFERENCE_NO_TOOLS,
+  REFERENCE_TITLE,
+  REFERENCE_TOOLS_NOTE,
+  referenceNote,
 } from './gatewayView';
 import { mcpEndpoint, visibleMcpTabs } from './mcpServerDetailTabs';
 import { identityStatusLabel, inboundAuthorizerLabel } from './platformLabels';
@@ -63,7 +68,10 @@ export default function McpServerDetail() {
     );
   }
 
-  const tabs = visibleMcpTabs(mcp.kind);
+  // A gateway of a tenant the caller does not hold, shown because one of the caller's agents
+  // subscribes to it: the API sends no policy and no caller of it, so neither tab is offered.
+  const reference = gatewayReference(mcp);
+  const tabs = visibleMcpTabs(mcp.kind, { reference });
   const active = tabs.find((t) => t.id === searchParams.get('tab')) ?? tabs[0];
   const state = gatewayLifecycle(mcp);
   const kind = kindBadge(mcp.kind);
@@ -85,9 +93,9 @@ export default function McpServerDetail() {
           <div className="flex flex-wrap items-center gap-1.5 mt-1">
             <Badge cls={state.cls} label={state.label} />
             {chip ? <Badge cls={chip.cls} label={chip.label} title={chip.hint} /> : <Badge cls={kind.cls} label={kind.label} />}
-            {mcp.shared && <Badge cls="bg-violet-50 text-violet-700" label="Shared with all tenants" />}
-            {/* The version of a gateway no reader read is not known. */}
-            {!notRead && <span className="text-xs text-slate-600">v{mcp.version}</span>}
+            {mcp.shared && !reference && <Badge cls="bg-violet-50 text-violet-700" label="Shared with all tenants" />}
+            {/* The version of a gateway no reader read is not known, and that of a reference is not sent. */}
+            {!notRead && !reference && <span className="text-xs text-slate-600">v{mcp.version}</span>}
           </div>
         </div>
       </div>
@@ -105,6 +113,12 @@ export default function McpServerDetail() {
         ) : (
           // Tools, Policies and Connected agents: not empty, not readable. Nothing is asked of the API.
           <NoReaderCard title={notRead.title} body={notRead.sentence} more={active.id === 'connected-agents' ? CONNECTED_NOT_KNOWN : undefined} />
+        )
+      ) : reference ? (
+        active.id === 'tools' ? (
+          <ToolsTab mcp={mcp} reference />
+        ) : (
+          <ReferenceOverview mcp={mcp} sentence={referenceNote(mcp) ?? ''} />
         )
       ) : active.id === 'overview' ? (
         <OverviewTab mcp={mcp} tenantName={resolveTenantName(mcp.tenant_id, user?.tenants)} />
@@ -142,6 +156,30 @@ function DetectedOverview({ mcp, title, sentence }: { mcp: McpServer; title: str
           <Field label="Inbound authorizer"><Recorded value={mcp.authorizer_type ? inboundAuthorizerLabel(mcp.authorizer_type) : ''} /></Field>
           <Field label="Protocol"><Recorded value={mcp.protocol} /></Field>
           <Field label="Detected">{formatDate(knownTime(mcp.created_at), NOT_RECORDED)}</Field>
+          <Field label="Gateway id"><span className="font-mono text-xs break-all">{mcp.id}</span></Field>
+        </dl>
+      </div>
+    </div>
+  );
+}
+
+/**
+ * The Overview of a reference: what it is, and the few facts the API sends of it. No
+ * description, endpoint, tenant, account or policy engine is shown, because none is sent.
+ */
+function ReferenceOverview({ mcp, sentence }: { mcp: McpServer; sentence: string }) {
+  return (
+    <div className="space-y-5">
+      <NoReaderCard title={REFERENCE_TITLE} body={sentence} />
+      <div className={`${CARD} p-5`}>
+        <h2 className="text-sm font-semibold text-slate-800 mb-3">What is shown</h2>
+        <dl className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-x-8 gap-y-4">
+          <Field className="sm:col-span-2 lg:col-span-3" label="Gateway ARN"><CodeValue value={mcp.gateway_arn} copyLabel="gateway ARN" /></Field>
+          <Field label="Cedar enforcement">{policyCell(mcp)}</Field>
+          <Field label="Region"><Recorded value={mcp.region} /></Field>
+          <Field label="Inbound authorizer"><Recorded value={mcp.authorizer_type ? inboundAuthorizerLabel(mcp.authorizer_type) : ''} /></Field>
+          <Field label="Protocol"><Recorded value={mcp.protocol} /></Field>
+          <Field label="Detected by"><Recorded value={gatewayDetectedBy(mcp)} /></Field>
           <Field label="Gateway id"><span className="font-mono text-xs break-all">{mcp.id}</span></Field>
         </dl>
       </div>
@@ -224,15 +262,21 @@ function OverviewTab({ mcp, tenantName }: { mcp: McpServer; tenantName: string |
   );
 }
 
-function ToolsTab({ mcp }: { mcp: McpServer }) {
+function ToolsTab({ mcp, reference = false }: { mcp: McpServer; reference?: boolean }) {
   const tools = mcp.available_tools ?? [];
   if (tools.length === 0) {
-    return <div className={`${CARD} p-8 text-center text-slate-600 text-sm`}>No tools are recorded for this gateway.</div>;
+    return (
+      <div className={`${CARD} p-8 text-center text-slate-600 text-sm`}>
+        {reference ? REFERENCE_NO_TOOLS : 'No tools are recorded for this gateway.'}
+      </div>
+    );
   }
   return (
     <div className="space-y-3">
+      {/* A reference lists only what the caller's agents subscribe to: that is not all it offers. */}
+      {reference && <p className="text-sm text-slate-700">{REFERENCE_TOOLS_NOTE}</p>}
       <p className="text-[11px] uppercase tracking-wide text-slate-600 font-medium">
-        {tools.length} {tools.length === 1 ? 'tool' : 'tools'}
+        {tools.length} {reference ? (tools.length === 1 ? 'subscribed tool' : 'subscribed tools') : tools.length === 1 ? 'tool' : 'tools'}
       </p>
       {tools.map((tool, i) => (
         <div key={`${tool.name}-${i}`} className={`${CARD} p-5`}>

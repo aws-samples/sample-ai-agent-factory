@@ -23,6 +23,8 @@ import { toFlow, layout } from './graph/layout';
 import type { FlowNode, FlowEdge } from './graph/layout';
 import { nodeTypes } from './graph/graphNodes';
 import { edgeTypes } from './graph/PolicyEdge';
+import { referenceNote } from './gatewayView';
+import { documentScoped, scopeWording } from '../shared/readScope';
 import GraphDetailDrawer from './graph/GraphDetailDrawer';
 import AccessTable from './graph/AccessTable';
 import { enrichGraph } from './graph/enrich';
@@ -189,12 +191,15 @@ export default function GovernanceGraph() {
       const target = nodeById.get(edge.target);
       const targetMcpRefId =
         target?.data.nodeType === 'mcp' ? target.data.refId : undefined;
+      // A gateway of a tenant the caller does not hold: its policies are not sent, so none is asked for.
+      const targetReference = target?.data.nodeType === 'mcp' ? referenceNote(target.data.metadata) : null;
       return {
         kind: 'edge',
         edge,
         sourceLabel: nodeById.get(edge.source)?.data.label,
         targetLabel: target?.data.label,
         targetMcpRefId,
+        targetReference,
       };
     }
     return null;
@@ -225,6 +230,7 @@ export default function GovernanceGraph() {
     setTypeVisible((prev) => ({ ...prev, [t]: !prev[t] }));
 
   const [view, setView] = useState<'graph' | 'table'>('graph');
+  const scopedGraph = documentScoped(rawGraph, user);
   const totalNodes = graph?.nodes.length ?? 0;
   const noEdges = !loading && !error && totalNodes > 0 && (graph?.edges.length ?? 0) === 0;
   const isEmpty = !loading && !error && totalNodes === 0;
@@ -237,7 +243,7 @@ export default function GovernanceGraph() {
           Who can reach what: principals, the agents they may invoke, and the tool gateways those
           agents may call. Edges to a gateway with Cedar enforcement on carry a policy badge. In the
           default profile tool gateways authorise workloads with AWS IAM, so no per-user edges reach
-          a gateway.
+          a gateway.{scopedGraph ? ` ${scopeWording('graphScope', true)}` : ''}
         </p>
         <div className="mt-3 flex flex-wrap items-center gap-3">
           <div className="inline-flex bg-slate-100/80 rounded-lg p-0.5" role="group" aria-label="View">

@@ -11,31 +11,36 @@ import { useUser } from '../contexts/UserContext';
 import ActionFailurePanel from './ActionFailurePanel';
 import { containmentApi, type ContainmentResult, type ContainmentStep, type ContainmentView } from './containmentClient';
 import {
+  DIFFERS_NOTE,
   INCIDENT_RECORD_NOTE,
   NOT_READABLE,
   OTHER_MEANS_NOTE,
   PARTIAL_NOTE,
-  REPEAT_TOO_SOON_CAVEAT,
+  REPEAT_TICK_SECONDS,
+  REPEAT_UNKNOWN_NOTE,
   SAME_PERSON_NOTE,
-  SWEEPS_OVERDUE_LATER_NOTE,
-  SWEEPS_OVERDUE_NOTE,
-  SWEEPS_UNCONFIRMED_NOTE,
-  SWEEP_FAILED_LATER_NOTE,
+  STILL_DENIED_NOTE,
   SWEEP_POLL_LIMIT,
   SWEEP_POLL_SECONDS,
+  VERIFIED_REREAD_SECONDS,
+  VERIFIED_UNREAD_NOTE,
   containEffects,
   containmentState,
   eventActionLabel,
   isPartial,
   offeredContainment,
+  quietReadTellsPage,
   releaseEffects,
   repeatEffects,
-  repeatMayComeTooSoon,
+  repeatReason,
+  repeatUnknown,
+  repeatWaitSeconds,
   resultHeadline,
   retryAfterSeconds,
   retryNote,
   sessionsStatus,
   sessionsText,
+  settledView,
   showsIncidentRecord,
   splitReason,
   stateCard,
@@ -44,8 +49,12 @@ import {
   sweepCounts,
   sweepLines,
   sweepOutcomeLabel,
-  sweepsNotScheduled,
   sweepsPending,
+  verificationSettled,
+  verifiedAction,
+  verifiedNote,
+  waitLeftSeconds,
+  type VerifiedAction,
 } from './containmentView';
 import { classifyFailure, type ActionFailure } from './registrationsClient';
 import { AUDIT_INCOMPLETE_NOTE, HISTORY_TRUNCATED_NOTE, historyRows, outcomeView } from './registrationView';
@@ -122,15 +131,39 @@ export default function ContainmentTab({
     'Failed to read the containment state.',
     { keepPreviousOnReload: true },
   );
+  // The browser's clock, read when the tab opens, at every quiet read, every 15 seconds while a
+  // wait is shown, when a confirmation opens and after an action. It only counts a wait down as
+  // elapsed time; it is never compared with a time the server sent.
+  const [clock, setClock] = useState(() => Date.now());
   // The background sweeps of a containment run after the request, for up to 15 minutes. While one
   // is pending the state is read again quietly: a newer read replaces the one it was made after,
   // and a read that fails changes nothing on screen and is tried again.
-  // The clock, read when the tab opens and at every such read: a sweep that has not reported
-  // half an hour after its contain is given up, and only a clock can tell.
-  const [clock, setClock] = useState(() => Date.now());
   const [polled, setPolled] = useState<{ after: ContainmentView; view: ContainmentView } | null>(null);
-  const view = polled && polled.after === loaded ? polled.view : loaded;
-  // How many such reads were made since the last action on this page, and a counter that arms
+  // What was read last: the newest quiet read, or the read the tab made.
+  const read = polled && polled.after === loaded ? polled.view : loaded;
+  // What a successful action on this page verified. The state card follows it until a read made
+  // after the action agrees: the read that follows an action can be slow, can fail, or can still
+  // return the state from before. `rereads` counts the quiet reads made for that.
+  const [verified, setVerified] = useState<VerifiedAction | null>(null);
+  const [rereads, setRereads] = useState(0);
+  // Once those reads are over, a read that still says the opposite is believed.
+  const holdOver = rereads >= VERIFIED_REREAD_SECONDS.length && !loading;
+  const settled = settledView(read, verified, agent.id, holdOver);
+  const shown = settled.view;
+  const standing = settled.standing;
+  useEffect(() => {
+    if (standing !== 'verified' || loading || rereads >= VERIFIED_REREAD_SECONDS.length) return;
+    const timer = window.setTimeout(() => {
+      setRereads((n) => n + 1);
+      reload();
+    }, VERIFIED_REREAD_SECONDS[rereads] * 1000);
+    return () => window.clearTimeout(timer);
+  }, [standing, loading, rereads, reload]);
+  // A read made after the action agrees with it: from here on the card follows the reads alone,
+  // also when someone else reverses the action later. The state is dropped while rendering, as
+  // React allows for a component's own state, so no render shows the action against a later read.
+  if (verificationSettled(read, verified, agent.id)) setVerified(null);
+  // How many quiet reads were made since the last action on this page, and a counter that arms
   // the timer again after a read that was skipped or failed.
   const [polls, setPolls] = useState(0);
   const [rearm, setRearm] = useState(0);
@@ -138,14 +171,40 @@ export default function ContainmentTab({
   useEffect(() => {
     notify.current = onChanged;
   });
-  const watching = sweepsPending(view) && polls < SWEEP_POLL_LIMIT;
-  const shownState = containmentState(view);
+  // A read made after the action says the opposite and is kept to: the page's badge follows it.
+  const differingState = standing === 'differs' ? shown?.state : undefined;
   useEffect(() => {
-    if (!watching || !loaded) return;
+    if (differingState) notify.current(differingState);
+  }, [differingState]);
+  // The API answered that a contain came too soon after the last and did nothing: for how many
+  // seconds, and when that answer arrived on the browser's clock.
+  const [tooSoon, setTooSoon] = useState<{ seconds: number; atMs: number } | null>(null);
+  const offered = offeredContainment(shown, who);
+  // "Stop remaining sessions" is offered when the API gives a reason for it (`repeat_reason`),
+  // and against an older API that sends none when the view is partial and not quiet.
+  const offerRepeat = offered.repeat;
+  // For how long a contain would do nothing more: the larger of what the view says
+  // (`repeat_after_seconds`, counted down from when the view arrived) and what the last answer
+  // said (`retry_after_seconds`). The button is shown disabled for that long.
+  const wait = offerRepeat ? Math.max(repeatWaitSeconds(shown, clock), waitLeftSeconds(tooSoon?.seconds, tooSoon?.atMs, clock)) : 0;
+  const waiting = wait > 0;
+  useEffect(() => {
+    if (!waiting) return;
+    const timer = window.setInterval(() => setClock(Date.now()), REPEAT_TICK_SECONDS * 1000);
+    return () => window.clearInterval(timer);
+  }, [waiting]);
+  const watching = sweepsPending(shown) && polls < SWEEP_POLL_LIMIT;
+  const shownState = containmentState(shown);
+  // When the state is read again quietly: every 20 seconds while a sweep is pending, and once
+  // when a wait ends, so that the button comes back on the API's word and not only on the clock.
+  const quietReadIn = watching ? (waiting ? Math.min(SWEEP_POLL_SECONDS, wait + 1) : SWEEP_POLL_SECONDS) : waiting ? wait + 1 : 0;
+  useEffect(() => {
+    if (quietReadIn <= 0 || !loaded) return;
     let cancelled = false;
     const timer = window.setTimeout(() => {
       // A page that is not looked at asks nothing; it reads again once it is.
       if (document.hidden) {
+        setClock(Date.now());
         setRearm((n) => n + 1);
         return;
       }
@@ -156,7 +215,8 @@ export default function ContainmentTab({
           setClock(Date.now());
           setPolled({ after: loaded, view: next });
           // Somebody else released the agent meanwhile: the page's badge follows what was read.
-          if (containmentState(next) !== shownState) notify.current(next.state);
+          // Not while the card holds what an action verified: this read may be the stale one.
+          if (quietReadTellsPage(standing, next, shownState)) notify.current(next.state);
         },
         () => {
           if (cancelled) return;
@@ -165,12 +225,12 @@ export default function ContainmentTab({
           setRearm((n) => n + 1);
         },
       );
-    }, SWEEP_POLL_SECONDS * 1000);
+    }, quietReadIn * 1000);
     return () => {
       cancelled = true;
       window.clearTimeout(timer);
     };
-  }, [watching, loaded, view, shownState, rearm, agent.id]);
+  }, [quietReadIn, loaded, read, shownState, standing, rearm, agent.id]);
   const [confirming, setConfirming] = useState<Confirming | null>(null);
   const [reason, setReason] = useState('');
   const [busy, setBusy] = useState(false);
@@ -178,25 +238,23 @@ export default function ContainmentTab({
   // `repeat`: the contain sent again to sweep the sessions of an agent that is already contained.
   const [last, setLast] = useState<{ action: 'contain' | 'release'; repeat: boolean; result: ContainmentResult } | null>(null);
   const [failedSteps, setFailedSteps] = useState<ContainmentStep[]>([]);
-  // The API answered that a contain came too soon after the last and did nothing: for how many
-  // seconds, from that answer. "Stop remaining sessions" is unavailable until they have passed.
-  const [tooSoon, setTooSoon] = useState(0);
-  useEffect(() => {
-    if (tooSoon <= 0) return;
-    const timer = window.setTimeout(() => setTooSoon(0), tooSoon * 1000);
-    return () => window.clearTimeout(timer);
-  }, [tooSoon]);
 
   const refresh = () => {
     setFailure(null);
     reload();
   };
 
+  // Asked for in the state card when the reads after an action all failed: read again, and
+  // start the quiet reads over.
+  const retryRead = () => {
+    setRereads(0);
+    refresh();
+  };
+
   const open = (action: Confirming) => {
     setConfirming(action);
     setReason('');
     setFailure(null);
-    // What the confirmation says can depend on how long ago the last contain was.
     setClock(Date.now());
   };
 
@@ -215,12 +273,17 @@ export default function ContainmentTab({
         action === 'contain'
           ? await containmentApi.contain(agent.id, trimmed, runtimeArn)
           : await containmentApi.release(agent.id, trimmed, runtimeArn);
+      const answeredAt = Date.now();
       setLast({ action, repeat, result });
-      setClock(Date.now());
-      setTooSoon(action === 'contain' ? retryAfterSeconds(result) : 0);
+      setClock(answeredAt);
+      const retryAfter = action === 'contain' ? retryAfterSeconds(result) : 0;
+      setTooSoon(retryAfter > 0 ? { seconds: retryAfter, atMs: answeredAt } : null);
       setConfirming(null);
       // A contain schedules sweeps of its own: they are watched from the start.
       setPolls(0);
+      // The state card follows what this action verified until a read made after it agrees.
+      setVerified(verifiedAction(agent.id, result, read, answeredAt));
+      setRereads(0);
       reload();
       // The agent's badge and flags are read from the agent record, which can lag for a moment:
       // the state this action verified is handed over with it.
@@ -230,6 +293,8 @@ export default function ContainmentTab({
       // A request that failed part-way says which steps were and were not done.
       setFailedSteps(err instanceof ApiRequestError ? stepsFromFailure(err.body) : []);
       setLast(null);
+      // Nothing was verified: the card shows what is read.
+      setVerified(null);
       // The state is read again: a refusal is in the history, and after a failure the page
       // must show what state the agent is really in.
       reload();
@@ -247,20 +312,23 @@ export default function ContainmentTab({
       </section>
     );
   }
-  if (loading && !view) return <Loading label="Reading the containment state…" />;
-  if (isNotFound(cause)) {
+  // After an action that succeeded there is always a view to show: what the action verified.
+  // The tab then keeps its card and the result of the action when the read after it failed.
+  if (loading && !shown) return <Loading label="Reading the containment state…" />;
+  if (isNotFound(cause) && !shown) {
     return <div className={`${CARD} p-5 text-sm text-slate-700`}>No containment record exists for this agent.</div>;
   }
-  if (error || !view) {
+  if (!shown) {
     return <ErrorCard title="Couldn’t read the containment state" message={error ?? 'No data was returned.'} onRetry={reload} />;
   }
+  // From here on the view is the one shown: the read, or what the action verified.
+  const view = shown;
 
-  const state = containmentState(view);
+  const state = shownState;
   const stateView = stateCard(view);
-  const offered = offeredContainment(view, who, clock);
   // Who contained the agent, why, and the history are sent only to a role that can contain or release.
   const incident = showsIncidentRecord(view, who);
-  const sessions = sessionsStatus(view, (iso) => formatDate(iso), clock);
+  const sessions = sessionsStatus(view, (iso) => formatDate(iso));
   // Each sweep with its time and counts, for the roles that are sent the events.
   const sweeps = incident ? sweepLines(view) : [];
   const rows = historyRows(view.events);
@@ -269,24 +337,19 @@ export default function ContainmentTab({
   // when the session step carries none.
   const lastSteps = last?.result.steps ?? [];
   const lastSessions = lastSteps.some((step) => step.id === 'sessions' && !!step.detail) ? null : sessionsText(last?.result.sessions);
-  // A contain made on this page that could not schedule its sweeps. The view cannot tell this from
-  // a containment that has no sweeps; the result can, and its remedy is the contain again.
-  const retrySweeps =
-    last?.action === 'contain' && state === 'contained' && who.canContain && view.enabled !== false && sweepsNotScheduled(last.result);
-  const offerRepeat = offered.repeat || retrySweeps;
-  // Why the remedy is shown but cannot be used right now, or null when it can: the API has just
-  // answered that a contain came too soon, and said when one does its work again. The page does
-  // not hold the button back for sweeps that have yet to report: one that was lost never does.
-  const repeatWait = tooSoon > 0 && offerRepeat ? retryNote(tooSoon) : null;
+  // Why the remedy is shown but cannot be used right now, or null when it can: the API says
+  // when a contain does its work again, on the view and in its answer to one that came too soon.
+  const repeatWait = waiting ? retryNote(wait) : null;
+  // An older API sends no reason. Where the view gives no ground of its own either (partial and
+  // not quiet), the page says that it cannot tell.
+  const repeatNotKnown = repeatUnknown(view, who);
   const effects =
     confirming === 'contain'
       ? containEffects(view.enforcement_delay_seconds)
       : confirming === 'release'
         ? releaseEffects(view.release_delay_seconds)
-        : repeatEffects(sweepCounts(view).scheduled > 0 || retrySweeps);
-  // The API does nothing for a contain that comes too soon. The button is not held back for
-  // that, so the confirmation says it before a reason is asked for.
-  const tooSoonCaveat = confirming === 'repeat' && repeatMayComeTooSoon(view, clock);
+        : // Sweeps are scheduled again where this containment had some, or was meant to.
+          repeatEffects(sweepCounts(view).scheduled > 0 || repeatReason(view) === 'sweeps_missing');
   // Two agents can carry one name, so the confirmation also names the tenant and the account.
   const context = agentContext(agent, resolveTenantName(agent.tenant_id, user?.tenants));
   const named = context ? `${agent.name} (${context})` : agent.name;
@@ -299,7 +362,24 @@ export default function ContainmentTab({
         <p className="text-sm text-slate-800 mt-1">{stateView.body}</p>
         {/* What the API says about a state it knows, for example a statement with the portal's identifier that is not the one the portal writes. */}
         {stateView.note && <p className="mt-2 text-sm font-medium text-amber-900">{stateView.note}</p>}
-        {state === 'contained' && !view.contained_by_label && !view.contained_at && !stateView.note && (
+        {/* Where the state comes from, when it is not simply the latest read. */}
+        {standing === 'verified' && verified && !holdOver && (
+          <p className="mt-2 text-sm text-slate-800">{verifiedNote(formatDate(new Date(verified.atMs).toISOString()))}</p>
+        )}
+        {standing === 'verified' && holdOver && (
+          <div className="mt-2">
+            <p className="text-sm font-medium text-amber-900">
+              {VERIFIED_UNREAD_NOTE}
+              {error ? ` ${error}` : ''}
+            </p>
+            <button type="button" className={`${SECONDARY} mt-2`} onClick={retryRead}>
+              Retry
+            </button>
+          </div>
+        )}
+        {standing === 'differs' && <p className="mt-2 text-sm font-medium text-amber-900">{DIFFERS_NOTE}</p>}
+        {/* What an action verified carries no time: it is not read as contained by other means. */}
+        {state === 'contained' && standing !== 'verified' && !view.contained_by_label && !view.contained_at && !stateView.note && (
           <p className="mt-2 text-sm text-slate-800">{OTHER_MEANS_NOTE}</p>
         )}
         {state === 'contained' && !incident && view.contained_at && (
@@ -325,10 +405,13 @@ export default function ContainmentTab({
             ))}
           </ul>
         )}
-        {sessions.unconfirmed && <p className="mt-2 text-sm font-medium text-amber-900">{SWEEPS_UNCONFIRMED_NOTE}</p>}
-        {sessions.overdue && <p className="mt-2 text-sm font-medium text-amber-900">{SWEEPS_OVERDUE_NOTE}</p>}
-        {sessions.later === 'failed' && <p className="mt-2 text-sm font-medium text-amber-900">{SWEEP_FAILED_LATER_NOTE}</p>}
-        {sessions.later === 'overdue' && <p className="mt-2 text-sm font-medium text-amber-900">{SWEEPS_OVERDUE_LATER_NOTE}</p>}
+        {/* Why sessions may be left, in the API's sentence. Every role reads it; the remedy is offered below to who may contain. */}
+        {sessions.why && (
+          <p className="mt-2 text-sm font-medium text-amber-900">
+            {sessions.why}
+            {sessions.partial ? '' : ` ${STILL_DENIED_NOTE}`}
+          </p>
+        )}
         {state === 'contained' && incident && (view.contained_by_label || view.contained_at) && (
           <dl className="mt-3 grid grid-cols-1 sm:grid-cols-3 gap-x-8 gap-y-3 text-sm">
             <div>
@@ -392,7 +475,7 @@ export default function ContainmentTab({
               Release agent
             </button>
           )}
-          {/* Sessions may be left: the contain can be sent again. It is not held back for sweeps that have yet to report. */}
+          {/* The API gives a reason to think that sessions are left, and a contain would do its work now. */}
           {offerRepeat && !repeatWait && (
             <button type="button" className={SECONDARY} onClick={() => open('repeat')}>
               Stop remaining sessions
@@ -410,6 +493,8 @@ export default function ContainmentTab({
           <p id="repeat-unavailable" className="text-sm text-slate-800">{repeatWait}</p>
         </div>
       )}
+
+      {repeatNotKnown && <p className="text-sm text-slate-700">{REPEAT_UNKNOWN_NOTE}</p>}
 
       {/* The two-person rule: Release is shown, visibly unavailable, with the reason beside it. */}
       {offered.releaseBlocked && (
@@ -432,7 +517,6 @@ export default function ContainmentTab({
               <li key={effect}>{effect}</li>
             ))}
           </ul>
-          {tooSoonCaveat && <p id="repeat-too-soon" className="text-sm text-slate-800 mt-2">{REPEAT_TOO_SOON_CAVEAT}</p>}
           <label htmlFor="containment-reason" className="block text-sm font-medium text-slate-800 mt-4">
             Reason <span className="text-slate-600 font-normal">(required)</span>
           </label>
@@ -454,7 +538,7 @@ export default function ContainmentTab({
               type="button"
               className={CONFIRM[confirming].cls}
               disabled={busy || !hasReason}
-              aria-describedby={tooSoonCaveat ? 'containment-reason-hint repeat-too-soon' : 'containment-reason-hint'}
+              aria-describedby="containment-reason-hint"
               onClick={() => void run()}
             >
               {busy ? 'Working…' : CONFIRM[confirming].button}

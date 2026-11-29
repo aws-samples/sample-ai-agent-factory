@@ -20,7 +20,15 @@ Workstream cell: those change through code, descriptors and pipelines.
   again. It deletes nothing, and the person who contained an agent cannot release it. Sessions
   that are left are stopped by background sweeps, and the page says how many have run and
   since when no session is running. Who contained an agent and why is shown to the security,
-  platform and SRE roles only.
+  platform and SRE roles only. When the API gives a reason to think that sessions are left
+  (`repeat_reason`), every role reads its sentence and a caller who may contain is offered
+  "Stop remaining sessions", disabled for as long as the API says a contain would do nothing
+  more; the page keeps no clock rule of its own for this. Against an older API that sends no
+  such reason (a rollback of the API alone) the button is still offered when the contain that
+  holds left sessions and no sweep has found the agent quiet. After an action the state card
+  shows what the action verified until a read made after it agrees, reading again quietly
+  after 2, 4, 8 and 16 seconds. A contain of an agent that was already contained does not
+  make the caller its holder on that card, so Release stays available to a different person.
 
 Every write goes through one of two modules, `src/actions/registrationsClient.ts` (to
 `/registrations` only) and `src/actions/containmentClient.ts` (to an agent's `/containment`
@@ -44,6 +52,27 @@ anything outside `src/actions/` imports that folder other than through the dynam
 | Resources | Documentation | `/docs` |
 
 `/auth/callback` is the sign-in redirect target.
+
+## What a caller is shown
+
+The API may narrow every read to the tenants the caller's groups hold. The front end narrows
+nothing for that itself and only says what the API tells it (`read_scope` on `/users/me` and
+on the aggregate documents, `X-Portal-Read-Scope` on the two downloads):
+
+- A caller whose reads are scoped sees one notice above every page that names the tenants,
+  or says that no tenant is assigned to their groups. The fleet page heads its totals "Your
+  tenants", the lists and their empty states say "your tenants", and a scoped export says
+  what it holds. The "My tenants" switch is not offered, because the list is already narrowed.
+- A caller who reads the fleet sees no notice and the wording the portal always had.
+- A Tool Gateway of another tenant that one of the caller's agents subscribes to is shown as
+  a reference: its policy mode and the subscribed tools, with a note, and no Policies or
+  Connected agents tab. Nothing is asked of the API about its policies or callers.
+- An agent, Tool Gateway or registration outside the caller's tenants answers 404 and shows
+  the same "not found" state as an id that does not exist.
+- Against an API that sends no `read_scope` nothing of the above appears.
+
+The rules are in `src/components/shared/readScope.ts` and
+`src/components/governance/gatewayView.ts`; the wire shapes are in `API_CONTRACT.md`.
 
 ## Runtime configuration
 
@@ -92,6 +121,13 @@ The provider is chosen by `authProvider`, and only that provider's library is do
   `<domain>/logout?client_id=…&logout_uri=…`. Groups from the `cognito:groups` claim are shown in
   the profile menu for reference; the API decides the role.
 - **Microsoft Entra ID** (MSAL): the access token for `entra.apiScope` is sent to the API.
+
+After sign-in the portal reads the caller's profile (`GET /users/me`) and draws nothing until
+it has answered, because the role in that answer decides what each page offers. A failed read
+is repeated twice without a word (after 1 and 3 seconds, for no response, a 429 or a 5xx).
+If it still fails, the page says "Your profile could not be read" with the API's sentence, a
+Retry button and a Sign out button. No page is shown without a profile, so no page says an
+authority is not held when it is only not known.
 
 Register `https://<site>/auth/callback` as the redirect URL and `https://<site>/` as the sign-out
 URL. The session is kept in session storage and ends with the tab. No token is written to local
@@ -160,7 +196,9 @@ identity provider; it loads no font, script or image from a third party.
   "Download evidence" on an agent page does the same for one JSON document about that agent:
   its registration and decisions, reviews, containment, risk, tool gateway policy hashes, the
   latest release, and what could not be read. Every role that can read the agent can download
-  it, with the feature flag on or off.
+  it, with the feature flag on or off. When either download fails, the page shows the API's
+  sentence (for example that the caller could not be verified), as for any other request; an
+  error with no such sentence names the status.
 - "My tenants" on the agents list keeps the agents of the tenants the signed-in person holds.
   It is shown only to someone who holds some tenants and not all of them, is off by default,
   and is remembered for the browser session.
@@ -199,6 +237,7 @@ src/
     cognito/               Amazon Cognito provider (the only importer of oidc-client-ts)
     entra/                 Microsoft Entra ID provider (the only importer of MSAL)
   api/                     typed read-only client and 401 handling
+  contexts/                the caller's profile and the rule for reading it again
   actions/                 governed actions: registration, approval, review, retirement and
                            containment (loaded only when enabled)
   components/              screens, grouped as in the navigation

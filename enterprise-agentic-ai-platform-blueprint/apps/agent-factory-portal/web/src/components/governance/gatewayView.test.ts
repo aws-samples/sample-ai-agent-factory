@@ -1,10 +1,18 @@
 // Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 // SPDX-License-Identifier: MIT-0
 import { describe, expect, it } from 'vitest';
+import detailSource from './McpServerDetail.tsx?raw';
+import drawerSource from './graph/GraphDetailDrawer.tsx?raw';
 import {
   CONNECTED_NOT_KNOWN,
   NOT_READABLE,
   READER_FILTER_OPTIONS,
+  REFERENCE_NOTE,
+  REFERENCE_TITLE,
+  gatewayReference,
+  policyPanelNotes,
+  referenceNote,
+  referencesNote,
   gatewayAccount,
   gatewayChip,
   gatewayDetectedBy,
@@ -175,5 +183,88 @@ describe('connected agents of a gateway no reader read', () => {
   it('says that they are not shown, and where an agent’s own subscription is', () => {
     expect(CONNECTED_NOT_KNOWN).toMatch(/^Which agents are connected to it is therefore not shown here\./);
     expect(CONNECTED_NOT_KNOWN).toMatch(/Tool subscriptions\.$/);
+  });
+});
+
+describe('a reference: a gateway of a tenant the caller does not hold', () => {
+  const API_NOTE = 'This Tool Gateway is not in a tenant you hold. Its policy mode and the tools your agents subscribe to are shown; its targets, policies and callers are not.';
+  const reference = {
+    reference: true,
+    reader_status: 'ok',
+    detail: API_NOTE,
+    cedar_enforcement_mode: 'enforce',
+    available_tools: [{ name: 'lookup_order', description: '', input_schema: {} }],
+  };
+  const held = { ...reference, reference: false, detail: null };
+
+  it('is one only when the API says so with the boolean true', () => {
+    expect(gatewayReference(reference)).toBe(true);
+    for (const other of [held, {}, { reference: 'true' }, { reference: 1 }, { reference: null }, null, undefined]) {
+      expect(gatewayReference(other)).toBe(false);
+    }
+  });
+
+  it('gives the API’s sentence, or its own when none came, and nothing for a held gateway', () => {
+    expect(referenceNote(reference)).toBe(API_NOTE);
+    expect(referenceNote({ reference: true, detail: ' ' })).toBe(REFERENCE_NOTE);
+    expect(referenceNote({ reference: true })).toBe(REFERENCE_NOTE);
+    expect(REFERENCE_NOTE).not.toMatch(/[\u2013\u2014]/);
+    expect(referenceNote(held)).toBeNull();
+    expect(referenceNote({ detail: API_NOTE })).toBeNull();
+    // The graph hands over a node's metadata, where every value is unknown.
+    expect(referenceNote({ reference: true, detail: 7 } as Record<string, unknown>)).toBe(REFERENCE_NOTE);
+  });
+
+  it('marks it with a chip that carries the note; a held gateway has none', () => {
+    expect(gatewayChip(reference)).toMatchObject({ label: REFERENCE_TITLE, hint: API_NOTE });
+    expect(gatewayChip(held)).toBeNull();
+  });
+
+  it('shows its policy mode, and counts its tools as subscribed ones', () => {
+    expect(policyCell(reference)).toBe(policyCell(held));
+    expect(policyCell(reference)).not.toBe(NOT_READABLE);
+    expect(toolsCell(reference)).toBe('1 subscribed');
+    expect(toolsCell({ ...reference, available_tools: [] })).toBe('0 subscribed');
+    expect(toolsCell(held)).toBe('1');
+    // A reference no reader read is still not readable.
+    expect(toolsCell({ ...reference, reader_status: 'none' })).toBe(NOT_READABLE);
+  });
+
+  it('is still a gateway a reader read: it is not counted with the registry-only ones', () => {
+    expect(gatewayRead(reference)).toBe(true);
+    expect(gatewayNotRead(reference)).toBeNull();
+  });
+
+  it('says above the list how many there are, and nothing when there is none', () => {
+    expect(referencesNote(1)).toMatch(/^1 gateway is not in a tenant you hold\./);
+    expect(referencesNote(3)).toMatch(/^3 gateways are not in a tenant you hold\./);
+    expect(referencesNote(0)).toBeNull();
+    expect(referencesNote(Number.NaN)).toBeNull();
+  });
+
+  it('never asks the API for the policies or the callers of a reference', () => {
+    // The detail page: the reference branch stands before the Policies and Connected agents panels.
+    const branch = detailSource.indexOf(') : reference ? (');
+    expect(branch).toBeGreaterThan(-1);
+    expect(branch).toBeLessThan(detailSource.indexOf('<CedarPoliciesTab mcp={mcp} />'));
+    expect(branch).toBeLessThan(detailSource.indexOf('<McpConnectedAgentsTab mcp={mcp} />'));
+    expect(detailSource).toContain('const tabs = visibleMcpTabs(mcp.kind, { reference });');
+    // The graph's edge panel: the note stands in place of the policy read.
+    expect(drawerSource).toContain('(targetReference ? (');
+    expect(drawerSource.indexOf('(targetReference ? (')).toBeLessThan(drawerSource.indexOf('<CedarPanel mcpRefId={targetMcpRefId!} />'));
+  });
+});
+
+describe('policyPanelNotes', () => {
+  it('gives the notes of an empty policy set, so that "not shown" never reads as "none"', () => {
+    expect(policyPanelNotes({ policies: [], warnings: [' Not shown for a reference. ', '', 7] })).toEqual(['Not shown for a reference.']);
+  });
+
+  it('gives nothing when policies came, or when no note did', () => {
+    expect(policyPanelNotes({ policies: [{ policy_id: 'p1' }], warnings: ['One policy could not be parsed.'] })).toEqual([]);
+    expect(policyPanelNotes({ policies: [], warnings: [] })).toEqual([]);
+    expect(policyPanelNotes({ policies: [] })).toEqual([]);
+    expect(policyPanelNotes(null)).toEqual([]);
+    expect(policyPanelNotes(undefined)).toEqual([]);
   });
 });

@@ -25,6 +25,7 @@ import {
 import { resolveTenantName } from './governance/tenantUi';
 import OmniLink, { OMNI_NOTE } from './shared/OmniLink';
 import { Badge, CARD, ErrorCard, Loading, Page, PageHeader, TABLE_HEAD, TD, TH, formatDate } from './shared/ui';
+import { documentScoped, scopeWording } from './shared/readScope';
 import { useAsync } from './shared/useAsync';
 
 const ATTENTION_SHOWN = 8;
@@ -110,16 +111,20 @@ export default function Fleet() {
   const observedWindow = windowWords(observed.data?.window_hours ?? hours);
   const { skipped, notes: observedProblems } = observedNotes(observed.data?.warnings);
   const notRead = notReadLine(skipped);
+  // Each document says what it covers; the profile stands in for one that does not.
+  const summaryScoped = documentScoped(summary.data, user);
+  const healthScoped = documentScoped(health.data, user);
+  const observedScoped = documentScoped(observed.data, user);
 
   return (
     <Page>
       <PageHeader
         title="Fleet"
-        subtitle="Every agent the factory knows about, registered or only detected, and what needs attention first. Cells change only through their pipeline."
+        subtitle={scopeWording('fleetSubtitle', documentScoped(null, user))}
       />
 
       <section aria-labelledby="fleet-inventory" className="mb-8">
-        <h2 id="fleet-inventory" className="text-base font-semibold text-slate-900 mb-3">Inventory</h2>
+        <h2 id="fleet-inventory" className="text-base font-semibold text-slate-900 mb-3">{scopeWording('inventoryHeading', summaryScoped)}</h2>
         {summary.loading ? (
           <Loading label="Loading the fleet summary…" />
         ) : summary.error ? (
@@ -179,7 +184,7 @@ export default function Fleet() {
 
       <section aria-labelledby="fleet-health-heading" className="mb-8">
         <div className="flex flex-wrap items-baseline justify-between gap-2 mb-3">
-          <h2 id="fleet-health-heading" className="text-base font-semibold text-slate-900">Fleet health</h2>
+          <h2 id="fleet-health-heading" className="text-base font-semibold text-slate-900">{scopeWording('healthHeading', healthScoped)}</h2>
           {health.data && (
             <span className="text-xs text-slate-600">
               {healthTotals.healthy} healthy · {healthTotals.needs_attention} need attention · {healthTotals.critical} critical ·{' '}
@@ -192,7 +197,7 @@ export default function Fleet() {
         ) : health.error ? (
           <ErrorCard title="Couldn’t load fleet health" message={health.error} onRetry={health.reload} />
         ) : cells.length === 0 ? (
-          <div className={`${CARD} p-6 text-sm text-slate-600`}>No Workstream cells are reporting yet.</div>
+          <div className={`${CARD} p-6 text-sm text-slate-600`}>{scopeWording('noCells', healthScoped)}</div>
         ) : (
           <div className={`${CARD} overflow-x-auto`}>
             <table className="w-full text-sm">
@@ -274,7 +279,7 @@ export default function Fleet() {
           </div>
         </div>
         <p className="text-sm text-slate-600 mt-0.5 mb-3">
-          The agents CloudWatch Omni observes in telemetry over {observedWindow}. One that matches no registered agent is running
+          {scopeWording('observedIntro', observedScoped)} over {observedWindow}. One that matches no registered agent is running
           without a registration. {observedWhere ? `${observedWhere} ` : ''}{OMNI_NOTE}
         </p>
         {observed.loading ? (

@@ -12,7 +12,10 @@ import {
   gatewayChip,
   gatewayLifecycle,
   gatewayRead,
+  gatewayReference,
   matchesGateway,
+  NOT_SHOWN,
+  referencesNote,
   policyCell,
   toolsCell,
   unreadNote,
@@ -20,6 +23,7 @@ import {
 } from './gatewayView';
 import { mcpEndpoint } from './mcpServerDetailTabs';
 import { resolveTenantName } from './tenantUi';
+import { isScoped, scopeWording } from '../shared/readScope';
 import { Badge, CARD, ErrorCard, NOT_SET, Page, PageHeader, TABLE_HEAD, TD, TH } from '../shared/ui';
 import { useAsync } from '../shared/useAsync';
 
@@ -36,6 +40,9 @@ export default function ToolGateways() {
 
   const rows = useMemo(() => (data ?? []).filter((m) => matchesGateway(m, search, filterReader)), [data, search, filterReader]);
   const note = useMemo(() => unreadNote((data ?? []).filter((m) => !gatewayRead(m)).length), [data]);
+  // Gateways of another tenant that an agent the caller is shown subscribes to.
+  const references = useMemo(() => referencesNote((data ?? []).filter(gatewayReference).length), [data]);
+  const scoped = isScoped(user);
 
   const filtered = search.trim() !== '' || filterReader !== 'all';
 
@@ -43,10 +50,11 @@ export default function ToolGateways() {
     <Page>
       <PageHeader
         title="Tool gateways"
-        subtitle="The gateways agents call tools through. Each is governed once, with its own tools, Cedar policies and subscribed agents. The default gateway authorises callers with AWS IAM."
+        subtitle={scopeWording('gatewaysSubtitle', scoped)}
       />
 
       {note && <p className="text-sm text-slate-700 mb-3">{note}</p>}
+      {references && <p className="text-sm text-slate-700 mb-3">{references}</p>}
 
       <div className={`${CARD} p-2.5 mb-3`}>
         <div className="grid grid-cols-1 md:grid-cols-12 gap-2">
@@ -96,7 +104,9 @@ export default function ToolGateways() {
                 </tr>
               )}
               {!loading && rows.map((m) => {
-                const read = gatewayRead(m);
+                // A reference carries no endpoint and no tenant: each cell says so, never "none".
+                const reference = gatewayReference(m);
+                const read = gatewayRead(m) && !reference;
                 const chip = gatewayChip(m);
                 const state = gatewayLifecycle(m);
                 const account = gatewayAccount(m);
@@ -126,10 +136,14 @@ export default function ToolGateways() {
                     </td>
                     {/* The tenant of a gateway no reader read is not known: that is not "None". */}
                     <td className={`${TD} whitespace-nowrap`}>
-                      {read ? <Badge cls={tenant.cls} label={tenant.label} title={m.tenant_id ?? undefined} /> : <span className="text-slate-600">{NOT_READABLE}</span>}
+                      {read ? (
+                        <Badge cls={tenant.cls} label={tenant.label} title={m.tenant_id ?? undefined} />
+                      ) : (
+                        <span className="text-slate-600">{reference ? NOT_SHOWN : NOT_READABLE}</span>
+                      )}
                     </td>
                     <td className={`${TD} text-slate-700 whitespace-nowrap`}>
-                      {account || <span className="text-slate-600">{NOT_SET}</span>}
+                      {account || <span className="text-slate-600">{reference ? NOT_SHOWN : NOT_SET}</span>}
                       {m.region && <span className="block text-xs text-slate-600">{m.region}</span>}
                     </td>
                     <td className={`${TD} text-right tabular-nums text-slate-700 whitespace-nowrap`}>{toolsCell(m)}</td>
@@ -141,7 +155,7 @@ export default function ToolGateways() {
               {!loading && rows.length === 0 && (
                 <tr>
                   <td colSpan={6} className="px-4 py-8 text-center text-slate-600 text-sm">
-                    {filtered ? 'No tool gateways match the current filters.' : 'No tool gateway was read or detected.'}
+                    {filtered ? 'No tool gateways match the current filters.' : scopeWording('noGateways', scoped)}
                   </td>
                 </tr>
               )}

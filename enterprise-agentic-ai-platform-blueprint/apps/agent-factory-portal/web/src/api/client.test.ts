@@ -4,11 +4,13 @@ import { AxiosError, type AxiosAdapter, type InternalAxiosRequestConfig } from '
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import client, {
   ApiRequestError,
+  MAX_ERROR_BODY_BYTES,
   agentMcpGrantsApi,
   agentOpsApi,
   agentsApi,
   catalogApi,
   configureApiClient,
+  errorBodyOf,
   fleetApi,
   formatApiErrorDetail,
   governanceGraphApi,
@@ -196,5 +198,172 @@ describe('request and 401 handling', () => {
     expect(isNotFound(failure)).toBe(true);
     respondWith([500], { detail: 'boom' });
     expect(isNotFound(await agentsApi.list().catch((e: unknown) => e))).toBe(false);
+  });
+});
+
+describe('errorBodyOf', () => {
+  const json = (value: unknown) => new Blob([JSON.stringify(value)], { type: 'application/json' });
+
+  it('returns a body that is not a Blob as it is', async () => {
+    const body = { detail: 'Agent not found' };
+    expect(await errorBodyOf(body)).toBe(body);
+    expect(await errorBodyOf(undefined)).toBeUndefined();
+    expect(await errorBodyOf('plain text')).toBe('plain text');
+  });
+
+  it('parses a JSON Blob, whatever content type it was given', async () => {
+    expect(await errorBodyOf(json({ detail: 'The caller could not be verified.' }))).toEqual({
+      detail: 'The caller could not be verified.',
+    });
+    expect(await errorBodyOf(new Blob(['{"detail":"x"}']))).toEqual({ detail: 'x' });
+  });
+
+  it('gives undefined for a Blob that is empty or not JSON', async () => {
+    expect(await errorBodyOf(new Blob([]))).toBeUndefined();
+    expect(await errorBodyOf(new Blob(['<html><body>504 Gateway Timeout</body></html>'], { type: 'text/html' }))).toBeUndefined();
+  });
+
+  it('reads a Blob up to the size limit and not beyond it', async () => {
+    const wrap = (length: number) => `{"detail":"${'a'.repeat(length - 13)}"}`;
+    const atLimit = new Blob([wrap(MAX_ERROR_BODY_BYTES)]);
+    const over = new Blob([wrap(MAX_ERROR_BODY_BYTES + 1)]);
+    expect(atLimit.size).toBe(MAX_ERROR_BODY_BYTES);
+    expect(over.size).toBe(MAX_ERROR_BODY_BYTES + 1);
+    expect(((await errorBodyOf(atLimit)) as { detail: string }).detail).toHaveLength(MAX_ERROR_BODY_BYTES - 13);
+    expect(await errorBodyOf(over)).toBeUndefined();
+  });
+});
+
+describe('a failed download', () => {
+  const originalAdapter = client.defaults.adapter;
+  const SENTENCE = 'The caller could not be verified, so nothing was read. Try again shortly.';
+  let seen: InternalAxiosRequestConfig[];
+  let authHeaders: unknown[];
+
+  /** Answers each request in turn; a body is what a browser hands over for `responseType: 'blob'`. */
+  function respondWith(answers: { status: number; data: unknown; headers?: Record<string, string> }[]) {
+    const queue = [...answers];
+    const adapter: AxiosAdapter = async (config) => {
+      seen.push(config);
+      authHeaders.push(config.headers.Authorization);
+      const answer = queue.shift();
+      if (!answer) throw new Error('no answer left');
+      const response = { data: answer.data, status: answer.status, statusText: '', headers: answer.headers ?? {}, config };
+      if (answer.status >= 200 && answer.status < 300) return response;
+      throw new AxiosError(`Request failed with status code ${answer.status}`, 'ERR_BAD_RESPONSE', config, null, response);
+    };
+    client.defaults.adapter = adapter;
+  }
+  const jsonBlob = (value: unknown) => new Blob([JSON.stringify(value)], { type: 'application/json' });
+  const downloads: [string, () => Promise<unknown>][] = [
+    ['the evidence document', () => agentsApi.evidence('a1')],
+    ['the inventory export', () => agentsApi.exportInventory('csv')],
+  ];
+
+  beforeEach(() => {
+    seen = [];
+    authHeaders = [];
+    configureApiClient('https://api.example.com/api/v1');
+  });
+  afterEach(() => {
+    client.defaults.adapter = originalAdapter;
+    registerTokenSource(null);
+  });
+
+  it.each(downloads)('reports the sentence of the API for %s', async (_name, download) => {
+    respondWith([{ status: 503, data: jsonBlob({ detail: SENTENCE }) }]);
+    const failure = (await download().catch((e: unknown) => e)) as ApiRequestError;
+    expect(seen[0].responseType).toBe('blob');
+    expect(failure).toBeInstanceOf(ApiRequestError);
+    expect(failure.message).toBe(SENTENCE);
+    expect(failure.status).toBe(503);
+    expect(failure.detail).toBe(SENTENCE);
+    expect(failure.body).toEqual({ detail: SENTENCE });
+  });
+
+  it.each(downloads)('returns the file untouched when %s succeeds', async (_name, download) => {
+    // A file that happens to be JSON with a `detail` is still a file.
+    const file = jsonBlob({ detail: 'part of the document' });
+    respondWith([{ status: 200, data: file, headers: { 'content-disposition': 'attachment; filename="x.json"' } }]);
+    const saved = (await download()) as { blob: Blob; contentDisposition: string | null; readScope: string | null };
+    expect(saved.blob).toBe(file);
+    expect(saved.contentDisposition).toBe('attachment; filename="x.json"');
+    // An API that does not scope reads sends no scope header.
+    expect(saved.readScope).toBeNull();
+  });
+
+  it.each(downloads)('hands over the read scope header of %s', async (_name, download) => {
+    const file = jsonBlob([]);
+    respondWith([{ status: 200, data: file, headers: { 'x-portal-read-scope': 'tenants' } }]);
+    const scoped = (await download()) as { contentDisposition: string | null; readScope: string | null };
+    expect(scoped.readScope).toBe('tenants');
+    expect(scoped.contentDisposition).toBeNull();
+
+    respondWith([{ status: 200, data: file, headers: { 'x-portal-read-scope': 'fleet' } }]);
+    expect(((await download()) as { readScope: string | null }).readScope).toBe('fleet');
+  });
+
+  it('reports a 404 as not found and joins a validation list, as for any other read', async () => {
+    respondWith([{ status: 404, data: jsonBlob({ detail: 'Agent not found' }) }]);
+    const missing = await agentsApi.evidence('nope').catch((e: unknown) => e);
+    expect(isNotFound(missing)).toBe(true);
+    expect((missing as ApiRequestError).message).toBe('Agent not found');
+
+    respondWith([{ status: 422, data: jsonBlob({ detail: [{ loc: ['query', 'format'], msg: 'must be csv or json' }] }) }]);
+    const invalid = (await agentsApi.exportInventory('csv').catch((e: unknown) => e)) as ApiRequestError;
+    expect(invalid.message).toBe('format: must be csv or json');
+    expect(invalid.status).toBe(422);
+  });
+
+  it.each([
+    ['an HTML page', () => new Blob(['<html><body>504 Gateway Timeout</body></html>'], { type: 'text/html' })],
+    ['an empty body', () => new Blob([])],
+    ['a body over the size limit', () => new Blob([`{"detail":"${'a'.repeat(MAX_ERROR_BODY_BYTES)}"}`])],
+    ['JSON without a detail', () => jsonBlob({ message: 'Too Many Requests' })],
+  ])('keeps the status sentence for %s', async (_name, body) => {
+    respondWith([{ status: 504, data: body() }]);
+    const failure = (await agentsApi.evidence('a1').catch((e: unknown) => e)) as ApiRequestError;
+    expect(failure).toBeInstanceOf(ApiRequestError);
+    expect(failure.message).toBe('Request failed with status code 504');
+    expect(failure.status).toBe(504);
+    expect(failure.detail).toBeUndefined();
+  });
+
+  it('still retries a 401 once with a fresh token, and then saves the file', async () => {
+    registerTokenSource({ getToken: async (opts) => (opts?.forceRefresh ? 'fresh-token' : 'stale-token') });
+    const file = new Blob(['{}']);
+    respondWith([
+      { status: 401, data: jsonBlob({ detail: 'Token expired' }) },
+      { status: 200, data: file },
+    ]);
+    const saved = await agentsApi.evidence('a1');
+    expect(saved.blob).toBe(file);
+    expect(authHeaders).toEqual(['Bearer stale-token', 'Bearer fresh-token']);
+  });
+
+  it('reports a 401 that survives the retry with the sign-in sentence, not the body', async () => {
+    registerTokenSource({ getToken: async (opts) => (opts?.forceRefresh ? 'fresh-token' : 'stale-token') });
+    respondWith([
+      { status: 401, data: jsonBlob({ detail: 'Token expired' }) },
+      { status: 401, data: jsonBlob({ detail: 'Token expired' }) },
+    ]);
+    const failure = (await agentsApi.exportInventory('csv').catch((e: unknown) => e)) as ApiRequestError;
+    expect(authHeaders).toEqual(['Bearer stale-token', 'Bearer fresh-token']);
+    expect(failure.status).toBe(401);
+    expect(failure.message).toBe(AUTH_401_RELOAD_MESSAGE);
+  });
+
+  it('leaves a read that asked for JSON as it was', async () => {
+    respondWith([{ status: 503, data: { detail: SENTENCE } }]);
+    const failure = (await agentsApi.list().catch((e: unknown) => e)) as ApiRequestError;
+    expect(failure.message).toBe(SENTENCE);
+    expect(failure.body).toEqual({ detail: SENTENCE });
+    // No response at all: the transport's own message, no status.
+    client.defaults.adapter = async (config) => {
+      throw new AxiosError('Network Error', 'ERR_NETWORK', config);
+    };
+    const offline = (await agentsApi.evidence('a1').catch((e: unknown) => e)) as ApiRequestError;
+    expect(offline.message).toBe('Network Error');
+    expect(offline.status).toBeUndefined();
   });
 });

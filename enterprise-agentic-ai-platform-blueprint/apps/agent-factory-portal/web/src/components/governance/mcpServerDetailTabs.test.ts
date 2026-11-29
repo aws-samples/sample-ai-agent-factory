@@ -13,6 +13,14 @@ describe('tool gateway tabs', () => {
     expect(visibleMcpTabs('standard').map((t) => t.id)).not.toContain('policies');
     expect(visibleMcpTabs('runtime').map((t) => t.id)).not.toContain('policies');
   });
+
+  it('keeps Overview and Tools only for a gateway of a tenant the caller does not hold', () => {
+    expect(visibleMcpTabs('gateway', { reference: true }).map((t) => t.id)).toEqual(['overview', 'tools']);
+    expect(visibleMcpTabs('standard', { reference: true }).map((t) => t.id)).toEqual(['overview', 'tools']);
+    // Twin: a gateway the caller holds keeps all four.
+    expect(visibleMcpTabs('gateway', { reference: false }).map((t) => t.id)).toEqual(['overview', 'tools', 'policies', 'connected-agents']);
+    expect(visibleMcpTabs('gateway').map((t) => t.id)).toEqual(['overview', 'tools', 'policies', 'connected-agents']);
+  });
 });
 
 describe('mcpEndpoint', () => {

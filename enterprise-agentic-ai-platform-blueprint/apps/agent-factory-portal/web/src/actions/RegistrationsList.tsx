@@ -5,6 +5,7 @@ import { Link } from 'react-router-dom';
 import { BreakableName } from '../components/governance/agentUi';
 import { useUser } from '../contexts/UserContext';
 import { Badge, CARD, ErrorCard, Page, PageHeader, TABLE_HEAD, TD, TH, formatDate } from '../components/shared/ui';
+import { isScoped, scopeWording } from '../components/shared/readScope';
 import { useAsync } from '../components/shared/useAsync';
 import { registrationsApi, type RegistrationStatus } from './registrationsClient';
 import { PIPELINE_NOTE, STATUS_OPTIONS, authoritiesOf, statusView } from './registrationView';
@@ -89,7 +90,7 @@ export default function RegistrationsList() {
               {!loading && rows.length === 0 && (
                 <tr>
                   <td colSpan={6} className="px-4 py-8 text-center text-slate-600 text-sm">
-                    {status === 'all' ? 'No registrations yet.' : 'No registrations with this status.'}
+                    {status === 'all' ? scopeWording('noRegistrations', isScoped(user)) : 'No registrations with this status.'}
                   </td>
                 </tr>
               )}

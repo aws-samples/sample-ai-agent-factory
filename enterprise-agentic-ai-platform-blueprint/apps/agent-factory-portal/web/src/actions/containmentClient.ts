@@ -63,6 +63,25 @@ export interface ContainmentView {
   events?: AuditEvent[] | null;
   /** True when the history holds older events than the ones listed. */
   events_truncated?: boolean;
+  /**
+   * In how many seconds a contain would do its work again; null means now. It is the rule the
+   * containment function applies, so it can be set while `repeat_reason` is null (right after a
+   * clean contain); the page reads it only together with a reason. Absent from an older API.
+   */
+  repeat_after_seconds?: number | null;
+  /**
+   * Why containing again is worth it, as one word (for example `sweep_failed`), or null when
+   * nothing suggests that a session is left. Sent to every role. Absent from an older API.
+   */
+  repeat_reason?: string | null;
+  /** The reason as a sentence, shown as sent. Null when `repeat_reason` is. */
+  repeat_detail?: string | null;
+  /**
+   * Not sent by the API: the browser's clock when this view arrived, added by `containmentApi.get`.
+   * It is used only to count `repeat_after_seconds` down as elapsed browser time, and is never
+   * compared with a time the server sent.
+   */
+  received_at_ms?: number;
 }
 
 export interface ContainmentSweeps {
@@ -146,6 +165,8 @@ export interface ContainmentResult {
    * in how many seconds a contain does its work again.
    */
   retry_after_seconds?: number | null;
+  /** Contain only: how many background sweeps it meant to schedule; 0 without a sweep queue. Not displayed. */
+  sweeps_wanted?: number;
   audit_complete?: boolean;
 }
 
@@ -157,7 +178,11 @@ function body(reason: string, runtimeArn?: string | null): { reason: string; run
 }
 
 export const containmentApi = {
-  get: async (agentId: string): Promise<ContainmentView> => (await client.get<ContainmentView>(path(agentId))).data,
+  // Stamped with the browser's clock on arrival, so a wait the view carries can be counted down.
+  get: async (agentId: string): Promise<ContainmentView> => ({
+    ...(await client.get<ContainmentView>(path(agentId))).data,
+    received_at_ms: Date.now(),
+  }),
   contain: async (agentId: string, reason: string, runtimeArn?: string | null): Promise<ContainmentResult> =>
     (await client.post<ContainmentResult>(path(agentId, '/contain'), body(reason, runtimeArn))).data,
   release: async (agentId: string, reason: string, runtimeArn?: string | null): Promise<ContainmentResult> =>

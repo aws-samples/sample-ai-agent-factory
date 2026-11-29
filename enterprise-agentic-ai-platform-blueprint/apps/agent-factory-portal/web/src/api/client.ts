@@ -16,6 +16,7 @@ import type {
   ApiValidationErrorItem,
   GuardrailTemplate,
   ObservabilitySettings,
+  ReadScope,
   AgentMetrics,
   ScopeMetrics,
   TraceRow,
@@ -99,6 +100,24 @@ export function isNotFound(err: unknown): boolean {
   return err instanceof ApiRequestError && err.status === 404;
 }
 
+/** An error body larger than this is not read: the API's own error bodies are far smaller. */
+export const MAX_ERROR_BODY_BYTES = 65536;
+
+/**
+ * The error body as JSON, also when the request asked for a file. A body that is not a Blob
+ * is returned as it is. A Blob that is empty, too large or not JSON gives undefined, so the
+ * caller keeps the status sentence.
+ */
+export async function errorBodyOf(data: unknown): Promise<unknown> {
+  if (typeof Blob === 'undefined' || !(data instanceof Blob)) return data;
+  if (data.size === 0 || data.size > MAX_ERROR_BODY_BYTES) return undefined;
+  try {
+    return JSON.parse(await data.text());
+  } catch {
+    return undefined;
+  }
+}
+
 client.interceptors.response.use(
   (response) => {
     if (clearsAuth401Suspicion(response.config.headers?.Authorization)) {
@@ -130,10 +149,10 @@ client.interceptors.response.use(
       const message = latched401 === 'halt' ? AUTH_401_HALT_MESSAGE : AUTH_401_RELOAD_MESSAGE;
       return Promise.reject(new ApiRequestError(message, 401));
     }
-    const message = formatApiErrorDetail(error.response?.data?.detail, error.message);
-    return Promise.reject(
-      new ApiRequestError(message, error.response?.status, error.response?.data?.detail, error.response?.data),
-    );
+    // A request that asked for a file (`responseType: 'blob'`) gets its error body as a Blob.
+    const body = (await errorBodyOf(error.response?.data)) as ApiError | undefined;
+    const message = formatApiErrorDetail(body?.detail, error.message);
+    return Promise.reject(new ApiRequestError(message, error.response?.status, body?.detail, body));
   },
 );
 
@@ -170,7 +189,13 @@ export interface CurrentUser {
   can_approve?: boolean;
   /** Tenants the caller acts for: `["*"]` for every tenant, null when not known. */
   registration_tenants?: string[] | null;
+  /** For a caller whose reads are scoped, only the tenants held; otherwise every tenant of the fleet. */
   tenants: UserTenant[];
+  /**
+   * What the caller is shown: the fleet, or only the tenants named. Absent from an API that
+   * does not scope reads; the UI then says nothing about scope.
+   */
+  read_scope?: ReadScope | null;
 }
 
 export const userApi = {
@@ -320,6 +345,17 @@ export interface ExportedFile {
   blob: Blob;
   /** The `Content-Disposition` header as sent, or null when the browser may not read it. */
   contentDisposition: string | null;
+  /** The `X-Portal-Read-Scope` header as sent (`fleet` or `tenants`), or null when absent or not readable. */
+  readScope: string | null;
+}
+
+/** The two headers of a download the UI reads. Each is null when the browser may not read it. */
+function downloadHeaders(headers: unknown): Pick<ExportedFile, 'contentDisposition' | 'readScope'> {
+  const of = (name: string): string | null => {
+    const value = (headers as Record<string, unknown> | null | undefined)?.[name];
+    return typeof value === 'string' ? value : null;
+  };
+  return { contentDisposition: of('content-disposition'), readScope: of('x-portal-read-scope') };
 }
 
 export const agentsApi = {
@@ -331,8 +367,7 @@ export const agentsApi = {
    */
   exportInventory: async (format: ExportFormat): Promise<ExportedFile> => {
     const response = await client.get<Blob>('/agents/export', { params: { format }, responseType: 'blob' });
-    const header = response.headers?.['content-disposition'];
-    return { blob: response.data, contentDisposition: typeof header === 'string' ? header : null };
+    return { blob: response.data, ...downloadHeaders(response.headers) };
   },
   get: async (id: string): Promise<Agent> =>
     (await client.get<Agent>(`/agents/${encodeURIComponent(id)}`)).data,
@@ -342,8 +377,7 @@ export const agentsApi = {
    */
   evidence: async (id: string): Promise<ExportedFile> => {
     const response = await client.get<Blob>(`/agents/${encodeURIComponent(id)}/evidence`, { responseType: 'blob' });
-    const header = response.headers?.['content-disposition'];
-    return { blob: response.data, contentDisposition: typeof header === 'string' ? header : null };
+    return { blob: response.data, ...downloadHeaders(response.headers) };
   },
 };
 
@@ -573,8 +607,18 @@ export interface McpServer {
    * or `not_listed` (the reader works but did not list it).
    */
   reader_status?: string | null;
-  /** For a gateway no reader read: why its tools and policy are not shown, as a sentence. */
+  /**
+   * Why something of the gateway is not shown, as a sentence: for a gateway no reader read, why
+   * its tools and policy are missing; for a reference, what is and is not shown of it.
+   */
   detail?: string | null;
+  /**
+   * True for a gateway of a tenant the caller does not hold, listed because an agent the caller
+   * is shown subscribes to it. Only its name, Region, ARN, policy mode, state, authorizer and
+   * protocol are sent, and `available_tools` holds only the tools those agents subscribe to.
+   * Its description, endpoint, tenant, account and policy engine are not sent.
+   */
+  reference?: boolean;
 }
 
 /** One row of `GET /mcp-servers/{id}/grants`: an agent connected to the gateway. */
@@ -636,6 +680,8 @@ export interface GraphEdge {
 export interface GovernanceGraph {
   nodes: GraphNode[];
   edges: GraphEdge[];
+  /** What the graph covers. Absent from an API that does not scope reads. */
+  read_scope?: ReadScope | null;
 }
 
 /** `GET /principals/{id}`. */
@@ -733,6 +779,8 @@ export interface FleetHealth {
   checked_at: string;
   cells: FleetCell[];
   totals: FleetTotals;
+  /** What the cells and totals cover. Absent from an API that does not scope reads. */
+  read_scope?: ReadScope | null;
 }
 
 /**
@@ -768,6 +816,8 @@ export interface FleetSummary {
    */
   needs_attention?: unknown[] | null;
   warnings?: string[] | null;
+  /** What the counts cover: the fleet, or only the caller's tenants. Absent from an API that does not scope reads. */
+  read_scope?: ReadScope | null;
 }
 
 /** A CloudWatch Omni domain of a configured cell. */
@@ -822,6 +872,8 @@ export interface ObservedServices {
   /** The CloudWatch Omni domains that were read. */
   domains?: OmniDomain[] | null;
   warnings?: string[] | null;
+  /** What the list covers. Absent from an API that does not scope reads. */
+  read_scope?: ReadScope | null;
 }
 
 export const omniApi = {

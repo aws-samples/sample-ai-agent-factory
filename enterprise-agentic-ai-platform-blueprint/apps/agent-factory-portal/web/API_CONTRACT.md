@@ -29,16 +29,39 @@ every request the front end makes. The source of truth for the types is
   functions as well as at its gateway. When the identity provider's signing keys cannot be
   fetched, any endpoint answers 503 with a sentence in `detail` and nothing was read or done.
   A page shows that sentence in its error state with Retry, like any failed read, and an
-  action shows it under "Nothing was changed". Two limits: the export (endpoint 37) and the
-  evidence document (endpoint 41) ask for a file, so their error body is not read and the
-  page names the status only; and if the read of `/users/me` fails when the app starts, the
-  session has no roles until the page is loaded again.
+  action shows it under "Nothing was changed". The export (endpoint 37) and the evidence
+  document (endpoint 41) ask for a file; when they fail the front end reads the error body
+  all the same, so the page shows the sentence after "The export failed." or "The evidence
+  could not be downloaded.". An error body that is not JSON, is empty or is larger than
+  64 KB is not read, and the page then names the status, as it does for any other request
+  whose error carries no `detail`.
+- **The profile comes first.** Nothing of the portal is drawn until `/users/me` has answered,
+  because the role decides what every page offers. If the read fails with no response, a 429
+  or a 5xx, the front end reads again after 1 second and then after 3 seconds, saying
+  nothing. After that, or at once for any other status, it shows "Your profile could not be
+  read" with the sentence of `detail`, a Retry button (which starts over, quiet re-reads
+  included) and a Sign out button. A 401 follows the rule above and is not read again here.
 - **Errors.** A non-2xx response should carry `{ "detail": string }` (type `ApiError`). `detail`
   may also be a list of `{ loc: (string | number)[], msg: string, type?: string }`. The text is
   shown to the user as is, so it must not contain a token, an ARN with an account id, or a
   response body from another service.
-- **404.** The detail pages show a "not found" state for a 404 on `GET /agents/{id}` and
-  `GET /mcp-servers/{id}`. A 404 on `GET /agents/{id}/evals/runs` is shown as "No release
+- **Read scope.** The API may narrow every read to the tenants the caller's groups hold. The
+  front end never narrows anything for that itself; it only says what it is told:
+  - `read_scope` on `/users/me` (endpoint 1) decides the notice above every page, the wording
+    of the lists and whether the "My tenants" switch is offered.
+  - `read_scope` on an aggregate document (endpoints 15, 18, 21, 36 and 38) describes that
+    answer and wins over the profile for the wording next to it. Lists are bare arrays and
+    carry none; their wording follows the profile.
+  - The response header `X-Portal-Read-Scope: fleet | tenants` is read on the two downloads
+    only (endpoints 37 and 41). Cross-origin, that needs `x-portal-read-scope` in
+    `Access-Control-Expose-Headers`; when the header cannot be read the profile stands in.
+  - Only the words `fleet` and `tenants` are understood. A missing `read_scope`, or another
+    word, is "not said": no notice, the wording of a fleet reader, the switch offered as
+    before. An API that does not scope reads therefore needs no change.
+  - An item outside the caller's tenants must answer 404 with the body of an unknown id. The
+    pages show their one "not found" state and say nothing that hints the item may exist.
+- **404.** The detail pages show a "not found" state for a 404 on `GET /agents/{id}`,
+  `GET /mcp-servers/{id}` and `GET /registrations/{id}`. A 404 on `GET /agents/{id}/evals/runs` is shown as "No release
   evidence" and a 404 on `GET /agents/{id}/runtime` as "No runtime is recorded".
 - **Unknown fields are ignored.** The API may return more fields than are listed here.
   Optional fields (`?`) may be absent or `null`.
@@ -150,6 +173,11 @@ interface CurrentUser {
   can_contain?: boolean;   // governed actions only: may contain an agent
   can_release?: boolean;   // governed actions only: may release one, unless they contained it
   registration_tenants?: string[] | null;  // tenants the caller acts for; ["*"] or null means the UI does not restrict by tenant
+  read_scope?: ReadScope | null;           // what the caller is shown; absent from an API that does not scope reads
+}
+interface ReadScope {
+  mode: 'fleet' | 'tenants';   // another word is treated as not said
+  tenants: string[];           // tenant ids held, sorted; [] for fleet, and for a caller whose groups hold no tenant
 }
 interface UserTenant {
   id: string;
@@ -161,8 +189,8 @@ interface UserTenant {
 
 Used for: the profile in the sidebar; resolving `tenant_id` values to tenant names on every
 screen (an id that is not in `tenants` is shown as the raw id); and `role_level >= 2` offers the
-"Platform" scope on the Observability screen. If this request fails the portal still works and
-shows identity-provider claims in the profile.
+"Platform" scope on the Observability screen. The portal waits for this answer before it draws
+any page; see "The profile comes first" under "Rules that apply to every endpoint" for what a failure shows.
 
 The profile label is `name`, then `email`, then the identity provider's name or email claim.
 The token subject is never displayed; if nothing else is known the label is "Signed in".
@@ -176,7 +204,26 @@ agents list. The switch is shown only when the list is not empty and does not ho
 caller who holds every tenant, or for whom the API sends `null`, has nothing to narrow. It is
 off by default, is remembered for the browser session, and keeps the agents whose `tenant_id`
 is in the list. It works with the feature flag on or off. `tenants` is not used for this: it
-lists every tenant of the fleet, for showing names.
+is there for showing names, and lists every tenant of the fleet for a fleet reader and only
+the tenants held for a caller whose reads are scoped.
+
+`read_scope` says what the caller is shown.
+
+- `mode: "tenants"` with tenants: a notice is shown once above every page, inside the shell:
+  "You are shown the agents, Tool Gateways and registrations of: ws1, ws2. Totals count only
+  these." A tenant whose `name` in `tenants` differs from its id is written "Name (id)".
+- `mode: "tenants"` with an empty list: "No tenant is assigned to your groups, so nothing is
+  listed. Ask the platform team to add your group to the tenant map."
+- `mode: "tenants"` with a `tenants` value that is not a list: the caller is still told the
+  view is scoped, without names.
+- `mode: "fleet"`, a missing `read_scope` or an unknown word: no notice.
+
+For a scoped caller the "My tenants" switch is not offered (the API has already narrowed the
+list, and a value remembered from an earlier session is ignored), the agents list counts
+"N of M agents of your tenants shown", and the subtitles and empty states of the Fleet,
+Agents, Tool gateways, Observability, Access graph and Registrations screens say "your
+tenants" where they say "every" or "the fleet" for a fleet reader. A fleet reader who holds
+some tenants keeps the switch.
 
 ## 2. `GET /agents` returns `Agent[]`
 
@@ -522,6 +569,11 @@ Columns: Tool gateway, Tenant, Account (alias, else the id masked to its last fo
 with the Region under it), Tools, Policy, State. `kind` and `owner_email` are no longer shown:
 the API sends one kind and no owner.
 
+A **reference** (`reference: true`, see endpoint 11) is listed with a "Not in your tenants"
+chip under its name in place of the endpoint, "Not shown" as its tenant, "N subscribed" as
+its tools and its policy mode. One sentence above the list says how many references there
+are. A reference counts as read by a reader in the filter.
+
 ## 11. `GET /mcp-servers/{id}` returns `McpServer`
 
 ```ts
@@ -529,6 +581,16 @@ interface McpTool {
   name: string;
   description?: string;
   input_schema: Record<string, unknown>;   // displayed as formatted JSON
+  // Also sent, and not read by this build:
+  tool_id?: string | null;                 // the catalog tool id; a reference's tools are matched on it
+  target_name?: string | null;             // the gateway target that serves the tool; null on a reference
+  target_type?: string | null;             // null on a reference
+  target_status?: string | null;           // null on a reference
+  registered?: boolean;
+  owner?: string | null;
+  cost_centre?: string | null;
+  status?: string | null;
+  version?: string | null;
 }
 interface McpServer {
   id: string;
@@ -561,12 +623,14 @@ interface McpServer {
   created_by?: string | null;
   account_id?: string | null;              // shown masked, when account_alias is absent
   account_alias?: string | null;           // shown as "Account"
-  environment?: string | null;             // not displayed
+  environment?: string | null;             // not displayed; null on a reference
+  agent_id?: string | null;                // not displayed; null on a reference
   authorizer_type?: string | null;         // "Inbound authorizer": 'AWS_IAM' | 'CUSTOM_JWT' | 'NONE'; others as recorded
   protocol?: string | null;                // "Protocol", as recorded
   detection_sources?: string[] | null;     // "Detected by": 'cell_reader', 'organization_registry'
   reader_status?: string | null;           // 'ok' | 'none' | 'unreachable' | 'not_listed'; absent is read as 'ok'
-  detail?: string | null;                  // for a gateway no reader read: the reason, shown as sent
+  detail?: string | null;                  // for a gateway no reader read: the reason; for a reference: what is shown of it. Shown as sent
+  reference?: boolean;                     // always sent; true: a gateway of a tenant the caller does not hold; see below
 }
 ```
 
@@ -592,12 +656,39 @@ tenant, its policy engine or its policies is known. None of that is shown as "no
 For a gateway a reader read the Overview also shows the account, what detected it, the inbound
 authorizer and the protocol when they are sent.
 
+**A reference** (`reference: true`; only the boolean `true` counts). A gateway of a tenant the
+caller does not hold, sent because an agent the caller is shown subscribes to it. The API
+sends its name, Region, gateway id and ARN, policy mode, lifecycle state, authorizer, protocol,
+detection sources, `reader_status` as read, the two dates and `detail` (the reference
+sentence), and in `available_tools` only the tools those agents subscribe to, matched on the
+catalog tool id. Each of those tools carries its name, description, input schema and catalog
+fields, and null `target_name`, `target_type` and `target_status`: the targets of a reference
+are not sent. These fields of the gateway are null: `description`, `endpoint_url`,
+`gateway_url`, `tenant_id`, `environment`, `agent_id`, `account_id`, `account_alias`,
+`cedar_policy_engine_id` and `cedar_policy_engine_arn`. None of that is shown as "none":
+
+- **Gateway page.** The header shows the chip "Not in your tenants" and no version and no
+  "Shared with all tenants". Only the Overview and Tools tabs exist; a `tab=policies` or
+  `tab=connected-agents` in the address opens the Overview. The Overview shows `detail` as
+  sent (the page's own sentence when it is absent: "This Tool Gateway is not in a tenant you
+  hold. Its policy mode and the tools your agents subscribe to are shown; its targets,
+  policies and callers are not.") and "What is shown": the ARN (account masked), Cedar
+  enforcement, Region, inbound authorizer, protocol, what detected it and the gateway id.
+- **Tools** says that only the tools the caller's agents subscribe to are listed, and counts
+  them as "N subscribed tools".
+- **Endpoints 12, 13 and 14 are not called** for a reference, on the gateway page or from the
+  access graph. What the API answers if they are called: endpoint 12 is
+  `{ enforcement_mode, engine_id: null, policies: [], editable: false, warnings: [<the reference sentence>] }`
+  (`editable` is not read by this build; the policy engine of a reference is not named and its policies are never read for the
+  caller); endpoint 13 is the mode with `detail` set to the same sentence; endpoint 14 lists
+  only the caller's own agents.
+
 ## 12. `GET /mcp-servers/{id}/policies` returns `CedarPolicySet`
 
 ```ts
 interface CedarPolicySet {
   enforcement_mode: string;        // 'none' | 'log_only' | 'enforce' | 'unknown'
-  engine_id?: string | null;       // not displayed
+  engine_id?: string | null;       // not displayed; null for a reference (endpoint 11)
   policies: CedarPolicyRow[];
   warnings?: string[];             // short, safe notes; shown above the policy list
 }
@@ -656,6 +747,7 @@ interface Grant {
 interface GovernanceGraph {
   nodes: GraphNode[];
   edges: GraphEdge[];
+  read_scope?: ReadScope | null;   // see endpoint 1; when scoped, the page adds one sentence under its title
 }
 interface GraphNode {
   type: 'user' | 'group' | 'agent' | 'mcp';
@@ -679,6 +771,18 @@ interface GraphEdge {
 `cedar_enforcement_mode` is still read), `tool_count`, `reader_status`, `identity_status`. In
 the default profile no `user` or `group` node has an edge to an `mcp` node. An empty graph
 (`nodes: []`) renders an empty state.
+
+An `mcp` node with `metadata.reference: true` is a reference (endpoint 11); only the boolean
+`true` counts. The API sets `metadata.reference` and `metadata.detail` (the reference
+sentence, the same as `McpServer.detail`) on the node of a reference and on no other node,
+and sends `metadata.tenant_id` and `metadata.environment` as null on it; the edge to it keeps
+`has_policy`. The node is drawn with
+the marker "Other tenant"; its detail panel shows its Cedar enforcement, "Tools your agents
+subscribe to" and the reference sentence (`metadata.detail` when it is a string, else the
+page's own). Selecting an edge to it shows that sentence under "Cedar policy" and does not
+call endpoint 12. Without that key the node is drawn as a gateway the caller holds; the edge
+panel then calls endpoint 12 and, when the set is empty and carries `warnings`, shows those
+sentences in place of "No policy is attached".
 
 An `mcp` node whose `reader_status` is not `ok` is a gateway no reader read. It is drawn with a
 dashed outline and the marker "Not read", and its detail panel reads "Reader: No reader role
@@ -732,6 +836,7 @@ inclusive). `scope` is always sent. `tenant` means the caller's own tenants. The
 
 ```ts
 interface ScopeMetrics extends AgentMetrics {   // see endpoint 7
+  read_scope?: ReadScope | null;   // see endpoint 1; typed, not displayed: the screen's wording follows the profile
   by_agent: {
     agent_id: string;
     agent_name: string;
@@ -794,6 +899,7 @@ interface FleetHealth {
   checked_at: string;
   cells: FleetCell[];
   totals: FleetTotals;
+  read_scope?: ReadScope | null;   // see endpoint 1; when scoped, the section is headed "Health of your tenants’ cells"
 }
 interface FleetCell {
   tenant_id: string;
@@ -864,6 +970,7 @@ interface FleetSummary {
   needs_attention?: unknown[] | null;                   // not read; see below
   review_attestations?: string | null;                  // 'ok', 'disabled', or an error code; see below
   warnings?: string[] | null;
+  read_scope?: ReadScope | null;                        // see endpoint 1; when scoped, the tiles are headed "Your tenants" in place of "Inventory"
 }
 ```
 
@@ -918,6 +1025,15 @@ be put in a link) and saved by the browser. The file name is read from
 characters outside letters, digits, dot, underscore, hyphen and space are replaced. Without a
 readable name the file is saved as `agents.csv` or `agents.json`.
 
+A file that holds only the caller's tenants is expected under a name that says so
+(`agents-scoped-<date>.<ext>`); the front end uses the name as sent. Whether the file is
+scoped is read from its `X-Portal-Read-Scope` header (`tenants` or `fleet`), which needs
+`x-portal-read-scope` in `Access-Control-Expose-Headers` cross-origin; when the header is
+absent or not readable, `CurrentUser.read_scope` stands in. For a scoped file the page says
+"Saved <name>. It holds only the agents of your tenants.", and without a readable name it is
+saved as `agents-scoped.csv` or `agents-scoped.json`, never under the name of a whole
+inventory.
+
 ## 38. `GET /omni/observed-services` returns `ObservedServices` (new)
 
 ```ts
@@ -929,6 +1045,7 @@ interface ObservedServices {
   domains?: { account_alias: string; region?: string | null; url?: string | null }[] | null;
                                     // "Observed by CloudWatch Omni in <region> of <account_alias>."
   warnings?: string[] | null;       // shown above the table
+  read_scope?: ReadScope | null;    // see endpoint 1; when scoped, the section says "The agents of your tenants that CloudWatch Omni observes"
 }
 interface ObservedService {
   name: string;
@@ -1199,13 +1316,16 @@ interface ContainmentView {
   contained_at?: string | null;     // sent to every role
   reason?: string | null;           // incident record
   contained_by_me?: boolean;        // true: Release is not offered, with the reason
-  partial?: boolean;                // true: says not every session was stopped, until quiet_at is set
+  partial?: boolean;                // true: says not every session was stopped, until quiet_at is set or the reason is sessions_left
   enforcement_delay_seconds?: number | null;   // contain: "within about 90 seconds"; 90 when absent
   release_delay_seconds?: number | null;       // release: "for about 5 minutes"; 300 when absent
   sweeps?: { scheduled?: number | null; done?: number | null } | null;   // "Background sweeps: 1 of 2 done."
   quiet_at?: string | null;         // "No running session since <time>."
   events?: AuditEvent[] | null;     // incident record: one row per action and per background sweep
   events_truncated?: boolean;       // true: a line under the history says that older entries are not listed
+  repeat_reason?: string | null;    // why containing again is worth it; set: "Stop remaining sessions" is offered. See below
+  repeat_detail?: string | null;    // the reason as a sentence, shown as sent in the state card, to every role
+  repeat_after_seconds?: number | null;   // with a reason: the button is disabled for this long. Ignored without a reason
 }
 interface ContainmentResult {
   action: string; outcome: string;  // outcome 'unchanged': see below
@@ -1225,6 +1345,7 @@ interface ContainmentResult {
   enforcement_delay_seconds?: number | null;
   sweeps_scheduled_in_seconds?: number[] | null;   // not displayed: the 'background' step says it
   retry_after_seconds?: number | null;   // contain, 'unchanged': it came too soon and did nothing; see "Stop remaining sessions"
+  sweeps_wanted?: number;           // not displayed
   audit_complete?: boolean;         // false is shown as a warning with request_id
 }
 ```
@@ -1304,67 +1425,85 @@ interface ContainmentResult {
   the tab reads endpoint 33 again every 20 seconds (at most 120 times, and not while the page
   is hidden) and says so. Such a read uses GET only; one that fails changes nothing on screen
   and is tried again. If it finds a different `state` (someone released the agent), the tab
-  and the page header follow it. Without sweeps (`scheduled` 0) the card says nothing about
-  them and nothing is read again.
+  and the page header follow it. The header is not told while the card holds what an action
+  on this page verified (see "The state card follows what the action verified"): a read made
+  during that hold can still return the state from before, and the header would keep it. A
+  differing read is handed to the header once the hold is over and the card shows it as
+  differing. Without sweeps (`scheduled` 0) the card says nothing about them and nothing is
+  read again.
 - **Quiet.** Once `quiet_at` is set the card reads "No running session since <time>. Every
   session the portal could find has ended or was stopped." and the partial warning is no
-  longer shown, because `quiet_at` is the later and stronger statement. When every sweep has
-  run and `quiet_at` is still null the card reads "Every background sweep has run, and none
-  confirmed that no session is still running." When a sweep never reported (see "Stop
-  remaining sessions") and `quiet_at` is still null, a role that is sent the events reads "A
-  background sweep has still not reported 30 minutes after its contain, and none confirmed
-  that no session is still running." A role that is not sent them is not told: the page would
-  have to count from `contained_at`, and the sweeps of a later contain could still be due.
+  longer shown, because `quiet_at` is the later and stronger statement.
+- **Why sessions may be left: the API's reason.** The API works out, for every role and from
+  the history it reads, whether containing again is worth it, and sends one word in
+  `repeat_reason` with its sentence in `repeat_detail`: `result_missing`,
+  `no_background_sweeps`, `sweeps_missing`, `sweep_failed`, `sweep_not_reported`,
+  `sessions_left` or `not_confirmed_quiet`. The three fields `repeat_reason`, `repeat_detail`
+  and `repeat_after_seconds` are always sent, and are null when the agent is not contained by
+  the portal, when `enabled` is false, or when there is nothing to say. With the three fields
+  sent the page has no rule of its own any more: it applies no clock to the sweeps, reads no
+  event for this, and does not count on `partial`, `quiet_at` or the sweep counts to decide
+  (for an API that sends none of the three, see "An API that does not send the reason"). When
+  `repeat_reason` is
+  set the state card shows `repeat_detail` as sent, in amber, followed by "Invocations are
+  denied all the same, including on a session that is still running." (that sentence is not
+  repeated when the partial warning, which ends with it, is on the card). Every role reads
+  the line, also a role that is not sent the events. A reason with no sentence reads
+  "Sessions of this agent may still be running.". A word the page does not know is still a
+  reason. For `sessions_left` the page's own partial warning is left out, because the API's
+  sentence says the same.
 - **Quiet, and then a sweep that failed or never reported.** `quiet_at` is the first time the
   agent was known to be quiet (normally sweep 2) and the API keeps it for the whole
-  containment. The sweep after it is there for a session that started late. When the newest
-  sweep of the containment has outcome `failed`, or a sweep never reported, "No running
-  session since" would say more than is known, so a role that is sent the events reads
-  instead "A background sweep at <time> left no session running." and, under the sweeps,
-  "The newest background sweep did not complete. A session that started later may still be
-  running." or "A later background sweep has still not reported 30 minutes after its contain.
-  A session that started later may still be running." A role that is not sent the events
-  cannot tell and reads what `quiet_at` says.
+  containment. The sweep after it is there for a session that started late. When
+  `repeat_reason` is `sweep_failed` or `sweep_not_reported`, "No running session since"
+  would say more than is known, so the card reads instead "A background sweep at <time> left
+  no session running." with the API's sentence under the sweeps. Any other reason, or none,
+  leaves the quiet line as it is.
 - **Stop remaining sessions.** The API's remedy for sessions that may be left is to contain
   again. The tab shows "Stop remaining sessions" to a caller with `can_contain`, on a
-  contained agent with `enabled` not false, in four cases. Two hold whatever `quiet_at`
-  says: the newest sweep of this containment has outcome `failed`; or a sweep never reported
-  (`sweeps.done` is still below `sweeps.scheduled` 30 minutes after the newest contain of
-  this containment that did its work, which is when the API gives such a sweep up). Two hold
-  only while `quiet_at` is null: `partial` is true; or at least one sweep was scheduled and
-  every scheduled sweep has run. The contain that the 30 minutes are counted from is the
-  newest `contain` result at or after `contained_at` with outcome `allowed` or `unchanged`
-  and session counts; a contain that was answered at once carries no counts and does not
-  move the time. Without such an event the time is counted from `contained_at`. The page's
-  clock is read when the tab opens, at every re-read, when a confirmation opens and after an
-  action; it is the browser's clock, so a clock that is behind shows the button later. It is
-  also offered right after a contain on this page whose `background` step failed. The view
-  does not show that afterwards (`partial` is about sessions only, and `sweeps.scheduled` is
-  0 as in a portal without a sweep queue), so after a reload, or to another person, the
-  button is not offered for that reason. It sends endpoint 34 with a reason, through a
-  confirmation that says the agent stays contained, that its policy is not changed, and that
-  who may release it does not change. It is shown to the person who contained the agent as
-  well.
-- **The button does not wait for the sweeps.** Whether `sweeps.done` is below
-  `sweeps.scheduled` does not disable it: a sweep that was lost never reports, and the counts
-  then stay "1 of 2 done" for good. The page does not guard against a contain that comes too
-  soon either. The API answers that one at once and does nothing. The confirmation says so
-  before a reason is asked for, when it can apply: "If the last contain was less than about 15
-  minutes ago, or one of its background sweeps is still running, nothing more is done and the
-  answer says when to ask again." That line is shown for a containment with sweeps
-  (`sweeps.scheduled` above zero) while a sweep has yet to report and is not given up, or
-  while the newest contain that did its work is less than 900 seconds old, and also when the
-  page has no time to count from. The 900 seconds and the 30 minutes are the API's figures.
+  contained agent with `enabled` not false, when `repeat_reason` is set, and in no other
+  case when the API sends the three fields. That includes a contain whose sweeps could not be scheduled (`sweeps_missing`) and a
+  portal with no sweep queue (`no_background_sweeps`), also after a reload and for another
+  person. It sends endpoint 34 with a reason, through a confirmation that says the agent
+  stays contained, that its policy is not changed, and that who may release it does not
+  change; it adds "Background sweeps are scheduled again." when `sweeps.scheduled` is above
+  zero or the reason is `sweeps_missing`. It is shown to the person who contained the agent
+  as well.
+- **The button waits for as long as the API says.** With a reason set,
+  `repeat_after_seconds` is how long a contain would still do nothing more (the rule the
+  containment function applies). For that long the button is shown disabled with "Sessions
+  can be swept again in about N minutes." beside it (seconds below two minutes), not hidden
+  and not a button that fails on click. The front end stamps each view with the browser's
+  clock when it arrives (`received_at_ms`, a field the API does not send and that is
+  ignored if it does) and counts the wait down as elapsed browser time; it never compares
+  the browser's clock with a time the server sent. The note is recounted every 15 seconds
+  and is not a live region. One second after the wait ends the tab reads endpoint 33 again
+  quietly, so the button comes back on the API's word. `repeat_after_seconds` without a
+  reason (right after a clean contain) is ignored. The confirmation no longer warns of a
+  contain that can come too soon, because it cannot be opened while a wait holds.
 - **A contain that came too soon** (the answer carries `retry_after_seconds`): the headline
   reads "The agent was already contained. Nothing more was done.", the steps are listed with
   the API's sentence as sent (that the background sweeps are still running, or that they ran
   less than about 15 minutes ago, and when to ask again), and `sessions: null` is not read as
-  a failure. The button is then shown disabled for that many seconds with "Sessions can be
-  swept again in about N minutes." beside it (seconds below two minutes), not hidden and not
-  a button that fails on click. The time is never more than 900 seconds. That is kept in the
-  page only; after a reload the button is enabled again and a click gets the same answer with
-  a shorter time. The request leaves one `result` row in the history for each person who
-  asks ("Contain", "No change"), with no intent before it.
+  a failure. This can still happen when the view and the containment function read different
+  ranges of a long history. The button then waits for the larger of the view's
+  `repeat_after_seconds` and the answer's `retry_after_seconds`, each counted down from when
+  it arrived. The answer's figure is kept in the page only. The request leaves one `result`
+  row in the history for each person who asks ("Contain", "No change"), with no intent
+  before it.
+- **An API that does not send the reason** (none of `repeat_reason`, `repeat_detail` and
+  `repeat_after_seconds` is in the view, which only an older API does; one of them sent as
+  null counts as sent). The web and the API ship in one stage, so this is a deployment window
+  or a rollback of the API alone, and the page keeps one remedy for it, with no clock and no
+  event read: "Stop remaining sessions" is offered to a caller with `can_contain`, on a
+  contained agent with `enabled` not false, when `partial` is true and `quiet_at` is null.
+  The partial warning is then on the card, and the button is enabled; a contain that comes
+  too soon is answered with `retry_after_seconds` and the button waits for that. In every
+  other case of such an API the button is not offered, and the same caller reads: "The API
+  did not say whether sessions of this agent may still be running, so stopping the remaining
+  sessions is not offered on this page." That sentence is never shown beside the button. The
+  partial warning and the quiet line are shown from `partial` and `quiet_at` as before. A
+  role without `can_contain` is offered nothing and reads no such sentence.
 - **The incident record follows the caller's role.** The API sends `contained_by_label`,
   `reason` and `events` only to a role that can contain or release. A caller who holds neither
   `can_contain` nor `can_release`, and was sent none of them, sees "Contained since
@@ -1382,6 +1521,32 @@ interface ContainmentResult {
   part-way" with `detail`, the `steps` of the error body and `request_id`, and the state is
   read again.
 - After every action, successful or not, endpoint 33 and the agent (endpoint 3) are read again.
+- **The state card follows what the action verified.** The read that follows an action can be
+  slow, can fail, or can still return the state from before. After a contain or release that
+  succeeded with `state` `contained` or `not_contained`, the card, the offers and the watch
+  on the sweeps therefore follow that result until a read made after the action says the
+  same: "Contained" at once, never "Not contained" beside a result that says "Contained".
+  Meanwhile the card says "As verified by your action at <time>. The state is being read
+  again." and shows only what the result carries (the state, how many sweeps were scheduled
+  and, for a contain that began the containment, that the caller contained it and whether
+  sessions were left); who, when, why, `quiet_at` and the reason come with the read. A
+  contain of an agent that was already contained ("Stop remaining sessions", or an answer
+  with `outcome: "unchanged"`) began nothing, so it does not make the caller the holder:
+  `contained_by_me` and `partial` stay as they were on the view that already said contained,
+  and without such a view an `unchanged` contain claims no holder. Release is therefore not
+  shown as blocked ("You contained this agent. A different person must release it.") to a
+  different person who only swept the sessions again. While a read fails, is `unknown` or says the opposite,
+  the tab reads endpoint 33 again after 2, 4, 8 and 16 seconds, one read after the other
+  (GET only). The first read that agrees ends it, and from then on the card follows the
+  reads alone. If none returned a state the card keeps what the action verified and says
+  "The state could not be read again since your action. What is shown is what the action
+  verified.", with the read's error and a Retry button; the result of the action stays on
+  screen. If the last of them still says the opposite, the card follows the read and says
+  "This state was read after your action and differs from what the action verified. The
+  history shows what was done since.", and the page header follows it too. So for about 30
+  seconds the card prefers the action over a newer read that says the opposite, which is
+  also what it shows if another person reversed the action in that time. An action that
+  failed verifies nothing: the card shows what is read.
 - **The flag can lag.** `flags.contained` is served from the API's short cache, so the agent read
   right after an action can still carry the old value. On the agent page the "Contained" badge in
   the header therefore follows the `state` the action verified, until the page is left. The

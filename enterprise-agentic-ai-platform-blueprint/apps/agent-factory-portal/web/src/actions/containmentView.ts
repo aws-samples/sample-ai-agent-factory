@@ -130,19 +130,6 @@ export function retryNote(seconds: number): string {
   return `Sessions can be swept again in ${aboutDuration(seconds, seconds)}.`;
 }
 
-/**
- * The API's pause between two contains that do their work, when the earlier one scheduled
- * background sweeps. The figure is the API's; the page only uses it to say what can happen.
- */
-export const REPEAT_AFTER_SECONDS = 900;
-
-/**
- * Said in the confirmation of "Stop remaining sessions" when the contain can come too soon. The
- * API answers such a contain at once and does nothing, and the page does not hold the button
- * back for it, so the person is told before a reason is asked for.
- */
-export const REPEAT_TOO_SOON_CAVEAT = `If the last contain was less than ${aboutDuration(REPEAT_AFTER_SECONDS, REPEAT_AFTER_SECONDS)} ago, or one of its background sweeps is still running, nothing more is done and the answer says when to ask again.`;
-
 export const NOT_ENABLED_NOTE = 'Containment is not available for this agent. Its cell has not given the portal the authority to contain it.';
 export const SAME_PERSON_NOTE = 'You contained this agent. A different person must release it.';
 export const NO_CONTAIN_AUTHORITY_NOTE = 'Containing an agent needs the containment authority, which you do not hold.';
@@ -150,9 +137,9 @@ export const NO_RELEASE_AUTHORITY_NOTE = 'Releasing an agent needs the authority
 export const UNKNOWN_STATE_NOTE = 'No action is offered while the containment state cannot be read.';
 export const OTHER_MEANS_NOTE =
   'This agent was contained by other means than the portal, so who contained it, when and why are not recorded here.';
-export const PARTIAL_NOTE =
-  'Not every session that was running was stopped. Invocations are denied all the same, including on a session that is still running.';
-export const SWEEPS_UNCONFIRMED_NOTE = 'Every background sweep has run, and none confirmed that no session is still running.';
+/** Said with every reason to think that a session is left: the deny holds whatever the sessions do. */
+export const STILL_DENIED_NOTE = 'Invocations are denied all the same, including on a session that is still running.';
+export const PARTIAL_NOTE = 'Not every session that was running was stopped. ' + STILL_DENIED_NOTE;
 export const INCIDENT_RECORD_NOTE = 'Who contained this agent, why, and the history are shown to the security, platform and SRE roles.';
 
 /**
@@ -176,6 +163,66 @@ export function sweepsPending(view: Pick<ContainmentView, 'state' | 'sweeps'> | 
 export const SWEEP_POLL_SECONDS = 20;
 export const SWEEP_POLL_LIMIT = 120;
 
+type RepeatFields = Partial<Pick<ContainmentView, 'repeat_reason' | 'repeat_detail' | 'repeat_after_seconds'>>;
+type SessionFacts = Pick<ContainmentView, 'state' | 'partial' | 'sweeps' | 'quiet_at'> & RepeatFields;
+
+/**
+ * Whether the API sent its signal about sessions that may be left (`repeat_reason`, with
+ * `repeat_detail` and `repeat_after_seconds`). The API always sends the three, null when there
+ * is nothing to say, so a view that carries none of them can only come from an older API.
+ */
+export function hasRepeatSignal(view: RepeatFields | null | undefined): boolean {
+  return !!view && (view.repeat_reason !== undefined || view.repeat_detail !== undefined || view.repeat_after_seconds !== undefined);
+}
+
+/** The API's reason word, or null when it sent none. A word this page does not know is still a reason. */
+export function repeatReason(view: Pick<ContainmentView, 'repeat_reason'> | null | undefined): string | null {
+  const word = view?.repeat_reason;
+  return typeof word === 'string' && word.trim() !== '' ? word.trim() : null;
+}
+
+/**
+ * The reasons that take the certainty of `quiet_at` away: a sweep failed, or never reported,
+ * after the one that found the agent quiet. The API keeps `quiet_at` for the whole containment.
+ */
+export const QUIET_BROKEN: ReadonlySet<string> = new Set(['sweep_failed', 'sweep_not_reported']);
+
+/** Shown when the API gives a reason word and no sentence for it. */
+export const REPEAT_REASON_FALLBACK = 'Sessions of this agent may still be running.';
+
+/**
+ * Said to a caller who may contain when the API did not send the signal (an older API) and the
+ * view itself gives no ground to offer the remedy (see `sessionsMayRemain`): the page then
+ * offers nothing and says why.
+ */
+export const REPEAT_UNKNOWN_NOTE =
+  'The API did not say whether sessions of this agent may still be running, so stopping the remaining sessions is not offered on this page.';
+
+/**
+ * What is left of a wait of `seconds` that began at `atMs` on the browser's clock, in whole
+ * seconds, never below zero. Without a start or a clock (zero) nothing is counted as elapsed.
+ */
+export function waitLeftSeconds(seconds: number | null | undefined, atMs: number | null | undefined, nowMs: number): number {
+  const wait = typeof seconds === 'number' && Number.isFinite(seconds) && seconds > 0 ? seconds : 0;
+  const began = typeof atMs === 'number' && Number.isFinite(atMs) && atMs > 0 ? atMs : 0;
+  const elapsed = began && nowMs ? Math.max(0, (nowMs - began) / 1000) : 0;
+  return Math.max(0, Math.ceil(wait - elapsed));
+}
+
+/**
+ * Seconds until a contain does its work again, by the view: the API's figure, counted down from
+ * when the view arrived. Zero means now. The figure is the API's rule; the page has none of its own.
+ */
+export function repeatWaitSeconds(
+  view: Pick<ContainmentView, 'repeat_after_seconds' | 'received_at_ms'> | null | undefined,
+  nowMs: number,
+): number {
+  return waitLeftSeconds(view?.repeat_after_seconds, view?.received_at_ms, nowMs);
+}
+
+/** How often the wait beside "Stop remaining sessions" is counted down on screen. */
+export const REPEAT_TICK_SECONDS = 15;
+
 export interface SessionsStatus {
   /**
    * Set once a complete sweep has run and nothing later takes its certainty away. It is the later
@@ -183,52 +230,44 @@ export interface SessionsStatus {
    */
   quiet: string | null;
   /**
-   * Said in its place when a later sweep failed or never reported: what that complete sweep
-   * found at the time, and no more. The API keeps `quiet_at` for the whole containment.
+   * Said in its place when the API says that a later sweep failed or never reported: what that
+   * complete sweep found at the time, and no more.
    */
   quietOnce: string | null;
-  /** What came after that complete sweep: the newest sweep failed, or one never reported. Null otherwise. */
-  later: 'failed' | 'overdue' | null;
   /** The contain request did not stop every session it found, and no sweep has since confirmed that none is running. */
   partial: boolean;
   /** For example "Background sweeps: 1 of 2 done." Null when none was scheduled. */
   sweeps: string | null;
-  /** Every scheduled sweep has run and none confirmed that no session is running. */
-  unconfirmed: boolean;
-  /** A sweep never reported and none confirmed that no session is running. Only a role that is sent the events can tell. */
-  overdue: boolean;
+  /** Why sessions may be left, in the API's sentence as sent. Null when the API gives no reason. */
+  why: string | null;
 }
 
 /**
  * What is known about the running sessions of a contained agent. Every role is shown this: it
  * is part of the state, not of the incident record. An agent that is not contained has nothing
- * to say here.
+ * to say here. The page applies no clock and reads no event for it: the reason is the API's.
  */
-export function sessionsStatus(view: SessionFacts | null | undefined, formatTime: (iso: string) => string, nowMs = 0): SessionsStatus {
+export function sessionsStatus(view: SessionFacts | null | undefined, formatTime: (iso: string) => string): SessionsStatus {
   if (!view || containmentState(view) !== 'contained') {
-    return { quiet: null, quietOnce: null, later: null, partial: false, sweeps: null, unconfirmed: false, overdue: false };
+    return { quiet: null, quietOnce: null, partial: false, sweeps: null, why: null };
   }
   const { scheduled, done } = sweepCounts(view);
   const quietAt = (view.quiet_at ?? '').trim();
-  // Said only on the evidence of the contain's own event: without it the page counts from when
-  // the containment began, and a later contain's sweeps could still be due.
-  const overdue = !!lastWorkingContain(view) && sweepsOverdue(view, nowMs);
+  const reason = repeatReason(view);
   // `quiet_at` is the first time the agent was known to be quiet and stays set. A sweep that
   // failed after it, or one that never reported, was there to catch a session that started
-  // late: "no running session since" would then say more than is known. Only a role that is
-  // sent the events can tell.
-  const later = !quietAt ? null : lastSweepFailed(view) ? 'failed' : overdue ? 'overdue' : null;
+  // late: "no running session since" would then say more than is known.
+  const broken = reason !== null && QUIET_BROKEN.has(reason);
   return {
     quiet:
-      quietAt && !later
+      quietAt && !broken
         ? `No running session since ${formatTime(quietAt)}. Every session the portal could find has ended or was stopped.`
         : null,
-    quietOnce: quietAt && later ? `A background sweep at ${formatTime(quietAt)} left no session running.` : null,
-    later,
-    partial: !quietAt && view.partial === true,
+    quietOnce: quietAt && broken ? `A background sweep at ${formatTime(quietAt)} left no session running.` : null,
+    // The API's sentence for `sessions_left` says the same, so the page's own is not added to it.
+    partial: !quietAt && view.partial === true && reason !== 'sessions_left',
     sweeps: scheduled > 0 ? `Background sweeps: ${done} of ${scheduled} done.` : null,
-    unconfirmed: !quietAt && scheduled > 0 && done >= scheduled,
-    overdue: !quietAt && overdue,
+    why: reason ? (typeof view.repeat_detail === 'string' && view.repeat_detail.trim()) || REPEAT_REASON_FALLBACK : null,
   };
 }
 
@@ -241,94 +280,37 @@ function sweepsSince(view: Pick<ContainmentView, 'contained_at' | 'events'>): Au
 }
 
 /**
- * True when the newest background sweep of this containment did not complete. Only a role that
- * is sent the events can tell.
- */
-export function lastSweepFailed(view: Pick<ContainmentView, 'contained_at' | 'events'> | null | undefined): boolean {
-  return !!view && sweepsSince(view)[0]?.outcome === 'failed';
-}
-
-type SessionFacts = Pick<ContainmentView, 'state' | 'partial' | 'sweeps' | 'quiet_at'> & Partial<Pick<ContainmentView, 'contained_at' | 'events'>>;
-
-/**
- * How long after its contain a sweep that has not reported is given up. The API then lets a
- * contain do its work again; the figure is the API's (the last sweep starts 15 minutes after
- * the contain and runs for 15 at most).
- */
-export const SWEEPS_GIVEN_UP_SECONDS = 1800;
-
-/**
- * The newest contain of this containment that did its work, when the events hold it. Such a
- * contain's result carries session counts; one that was answered at once because it came too
- * soon does not. A role that is not sent the events has none.
- */
-function lastWorkingContain(view: Partial<Pick<ContainmentView, 'contained_at' | 'events'>>): AuditEvent | undefined {
-  const began = (view.contained_at ?? '').trim();
-  return (view.events ?? []).find(
-    (event) =>
-      event.action === 'contain' &&
-      event.phase === 'result' &&
-      (event.outcome === 'allowed' || event.outcome === 'unchanged') &&
-      typeof event.sessions_found === 'number' &&
-      (!began || event.at >= began),
-  );
-}
-
-/** When that contain was made. Without its event it is when the containment began. */
-function lastWorkingContainAt(view: Partial<Pick<ContainmentView, 'contained_at' | 'events'>>): string {
-  return lastWorkingContain(view)?.at ?? (view.contained_at ?? '').trim();
-}
-
-/** Said in the state card when a sweep never reported: why the remedy is offered for a containment that was not partial. */
-export const SWEEPS_OVERDUE_NOTE = `A background sweep has still not reported ${SWEEPS_GIVEN_UP_SECONDS / 60} minutes after its contain, and none confirmed that no session is still running.`;
-
-/** The same two facts when an earlier sweep did leave no session running: what came later, and what it can mean. */
-export const SWEEP_FAILED_LATER_NOTE = 'The newest background sweep did not complete. A session that started later may still be running.';
-export const SWEEPS_OVERDUE_LATER_NOTE = `A later background sweep has still not reported ${SWEEPS_GIVEN_UP_SECONDS / 60} minutes after its contain. A session that started later may still be running.`;
-
-/**
- * True when a sweep of this containment has not reported long after it was due: it was lost,
- * or its run was cut short, and it never will. The counts then stay "1 of 2 done" for good.
- * `nowMs` is the clock; without one (zero) nothing is called overdue.
- */
-export function sweepsOverdue(view: (Pick<ContainmentView, 'state' | 'sweeps'> & Partial<Pick<ContainmentView, 'contained_at' | 'events'>>) | null | undefined, nowMs: number): boolean {
-  if (!view || !nowMs || !sweepsPending(view)) return false;
-  const at = Date.parse(lastWorkingContainAt(view));
-  return Number.isFinite(at) && nowMs - at >= SWEEPS_GIVEN_UP_SECONDS * 1000;
-}
-
-/**
- * True when a contain sent again now can come too soon for the API, which then answers at once
- * and does nothing: a sweep of this containment can still be running, or the newest contain
- * that did its work is less than the API's pause old. Only a containment with sweeps has that
- * pause. When the page cannot tell (no clock, no time) it says that it can happen.
- */
-export function repeatMayComeTooSoon(
-  view: (Pick<ContainmentView, 'state' | 'sweeps'> & Partial<Pick<ContainmentView, 'contained_at' | 'events'>>) | null | undefined,
-  nowMs: number,
-): boolean {
-  if (!view || containmentState(view) !== 'contained' || sweepCounts(view).scheduled === 0) return false;
-  if (sweepsPending(view) && !sweepsOverdue(view, nowMs)) return true;
-  const at = Date.parse(lastWorkingContainAt(view));
-  return !nowMs || !Number.isFinite(at) || nowMs - at < REPEAT_AFTER_SECONDS * 1000;
-}
-
-/**
- * True when sessions of a contained agent may still be running. The API's remedy is to contain
- * the agent again, which leaves the policy alone and sweeps the sessions once more.
+ * True when the API says that sessions of a contained agent may still be running. Its remedy is
+ * to contain the agent again, which leaves the policy alone and sweeps the sessions once more.
  *
- * Two reasons hold whatever `quiet_at` says: the newest sweep failed, or a sweep never
- * reported. `quiet_at` is set by the first complete sweep and stays set; the sweep after it is
- * there for a session that started late, so its failure or its silence is news. The other two
- * reasons (the contain request was partial, every sweep ran) are settled once a sweep has
- * confirmed quiet.
+ * With the signal the page decides nothing: it follows `repeat_reason`, whatever `quiet_at` and
+ * the sweep counts say, and a word it does not know is still a reason. The API works the reason
+ * out for every role from the history, so a role that is not sent the events is told as well.
+ *
+ * Without the signal (an older API, for example after a rollback of the API alone) the page
+ * keeps one remedy, on what such an API does send and with no clock: the contain that holds
+ * left sessions (`partial`) and no sweep has since found the agent quiet (`quiet_at`). For
+ * every other view of an older API the page does not guess: see `repeatUnknown`.
  */
-export function sessionsMayRemain(view: SessionFacts | null | undefined, nowMs = 0): boolean {
+export function sessionsMayRemain(view: SessionFacts | null | undefined): boolean {
   if (!view || containmentState(view) !== 'contained') return false;
-  if (lastSweepFailed(view) || sweepsOverdue(view, nowMs)) return true;
-  if ((view.quiet_at ?? '').trim()) return false;
-  const { scheduled, done } = sweepCounts(view);
-  return view.partial === true || (scheduled > 0 && done >= scheduled);
+  if (hasRepeatSignal(view)) return repeatReason(view) !== null;
+  return view.partial === true && !(view.quiet_at ?? '').trim();
+}
+
+/**
+ * True when "Stop remaining sessions" cannot be decided because the API sent no signal: a
+ * contained agent that the caller could contain, read from an older API, whose view gives no
+ * ground of its own to offer the button. The tab then says so. When the fallback of
+ * `sessionsMayRemain` offers the button, nothing is said: the note would deny what is offered.
+ */
+export function repeatUnknown(
+  view: (Pick<ContainmentView, 'state' | 'enabled' | 'runtime_arn'> & Partial<Pick<ContainmentView, 'partial' | 'sweeps' | 'quiet_at'>> & RepeatFields) | null | undefined,
+  who: { canContain: boolean },
+): boolean {
+  if (!view || !who.canContain || containmentState(view) !== 'contained') return false;
+  if (view.enabled === false || hasNoRuntime(view)) return false;
+  return !hasRepeatSignal(view) && !sessionsMayRemain(view);
 }
 
 export interface SweepLine {
@@ -411,12 +393,10 @@ export interface OfferedContainment {
  */
 export function offeredContainment(
   view:
-    | (Pick<ContainmentView, 'state' | 'contained_by_me' | 'enabled' | 'runtime_arn' | 'partial' | 'sweeps' | 'quiet_at'> &
-        Partial<Pick<ContainmentView, 'contained_at' | 'events'>>)
+    | (Pick<ContainmentView, 'state' | 'contained_by_me' | 'enabled' | 'runtime_arn' | 'partial' | 'sweeps' | 'quiet_at'> & RepeatFields)
     | null
     | undefined,
   who: { canContain: boolean; canRelease: boolean },
-  nowMs = 0,
 ): OfferedContainment {
   const none = { contain: false, release: false, repeat: false, releaseBlocked: false };
   const state = containmentState(view);
@@ -433,10 +413,10 @@ export function offeredContainment(
   }
   if (state === 'contained') {
     // Containing again is open to whoever may contain, including the person who contained it:
-    // it does not change who holds the containment. It does not wait for the sweeps to report:
-    // one that was lost never does. A contain that comes too soon is answered at once by the
-    // API, which says when it does its work again.
-    const repeat = who.canContain && sessionsMayRemain(view, nowMs);
+    // it does not change who holds the containment. Whether it is worth it is the API's call
+    // (`repeat_reason`; for an older API, `partial` and not quiet); when it would come too soon
+    // the tab shows the button disabled for the API's `repeat_after_seconds`.
+    const repeat = who.canContain && sessionsMayRemain(view);
     if (!who.canRelease) return { ...none, repeat, note: NO_RELEASE_AUTHORITY_NOTE };
     // The two-person rule: the person who contained an agent cannot release it.
     if (view?.contained_by_me === true) return { ...none, repeat, releaseBlocked: true, note: SAME_PERSON_NOTE };
@@ -476,9 +456,9 @@ export function isPartial(result: Pick<ContainmentResult, 'partial' | 'steps' | 
 }
 
 /**
- * True when a contain could not leave its background sweeps on the queue. The view does not say
- * so afterwards (it looks like a containment without sweeps), so the result is asked. The API's
- * remedy is to contain again.
+ * True when a contain could not leave its background sweeps on the queue: its `background` step
+ * is not done. The headline names it, and the view says it afterwards as `repeat_reason`
+ * `sweeps_missing`.
  */
 export function sweepsNotScheduled(result: Pick<ContainmentResult, 'steps'> | null | undefined): boolean {
   return (result?.steps ?? []).some((step) => step.id === 'background' && !stepStatusView(step.status).ok);
@@ -612,3 +592,134 @@ const EVENT_ACTION: Record<string, string> = { contain: 'Contain', release: 'Rel
 export function eventActionLabel(action: string): string {
   return Object.prototype.hasOwnProperty.call(EVENT_ACTION, action) ? EVENT_ACTION[action] : action;
 }
+
+/** A contain or release made on this page that succeeded, with the state it verified. */
+export interface VerifiedAction {
+  agentId: string;
+  /** `result.state`, kept only when it is one of the two known states. */
+  state: 'contained' | 'not_contained';
+  result: ContainmentResult;
+  /** The view on screen when the action answered. A read is newer only when it is another object. */
+  before: ContainmentView | null;
+  /** The browser's clock when the action answered. */
+  atMs: number;
+}
+
+/** After how many seconds the state is read again, one read after the other, while the card shows what an action verified. */
+export const VERIFIED_REREAD_SECONDS = [2, 4, 8, 16] as const;
+
+/**
+ * Where the view on screen comes from: `read` is what the API returned; `verified` is what an
+ * action on this page verified, shown until a read made after it agrees; `differs` is a read
+ * made after the action that says the opposite and was kept to.
+ */
+export type Standing = 'read' | 'verified' | 'differs';
+
+/** The successful action as a `VerifiedAction`, or null when its state is not one of the two known ones. */
+export function verifiedAction(agentId: string, result: ContainmentResult, before: ContainmentView | null, atMs: number): VerifiedAction | null {
+  const state = containmentState(result);
+  return state === 'unknown' ? null : { agentId, state, result, before, atMs };
+}
+
+/**
+ * The view an action verified, for the state card and the offers until a read agrees. It claims
+ * only what the result says: the state, and for a contain that began the containment who made
+ * it, whether sessions were left and how many sweeps it scheduled. Who, when and why come with
+ * the next read, and so does the API's signal about remaining sessions.
+ *
+ * A contain of an agent that was already contained (a repeat, or one the API answered
+ * `unchanged`) began nothing: who holds the containment, and whether the contain that holds
+ * left sessions, stay as they were on the view that already said contained. The caller is not
+ * made the holder by it, so Release is not shown as blocked to a different person.
+ */
+export function viewFromResult(base: ContainmentView | null | undefined, verified: VerifiedAction): ContainmentView {
+  const { result } = verified;
+  const contained = verified.state === 'contained';
+  // The view that already showed the containment this contain found: the one given, else the
+  // one on screen when the action answered.
+  const held = contained ? ([base, verified.before].find((view) => !!view && containmentState(view) === 'contained') ?? null) : null;
+  return {
+    ...(base ?? {}),
+    agent_id: verified.agentId,
+    state: verified.state,
+    // The action succeeded, so the cell has given the portal the authority.
+    enabled: true,
+    detail: null,
+    runtime_arn: result.runtime_arn ?? base?.runtime_arn,
+    contained_at: null,
+    contained_by_label: null,
+    reason: null,
+    quiet_at: null,
+    repeat_after_seconds: null,
+    repeat_reason: null,
+    repeat_detail: null,
+    events: base?.events ?? [],
+    // Without such a view, an `unchanged` contain found a containment somebody else may hold.
+    contained_by_me: contained && (held ? held.contained_by_me === true : result.outcome !== 'unchanged'),
+    // `partial` on the view is about sessions only; a contain that could not schedule its sweeps
+    // is partial for another reason. It describes the contain that holds and does not change.
+    partial: contained && (held ? held.partial === true : isPartial(result) && !sweepsNotScheduled(result)),
+    sweeps: { scheduled: contained ? (result.sweeps_scheduled_in_seconds?.length ?? 0) : 0, done: 0 },
+  };
+}
+
+/**
+ * Which view the tab shows after an action on this page, and where it comes from.
+ *
+ * 1. No verified action, or one of another agent: the read.
+ * 2. The read says what the action verified: the read.
+ * 3. There is no read, the read is the one that was on screen before the action, the read's
+ *    state is unknown, or the re-reads are not over (`holdOver` false): what the action verified.
+ * 4. Otherwise a read made after the action says the opposite and the re-reads are over: the
+ *    read, marked as differing.
+ */
+export function settledView(
+  read: ContainmentView | null | undefined,
+  verified: VerifiedAction | null | undefined,
+  agentId: string,
+  holdOver: boolean,
+): { view: ContainmentView | null; standing: Standing } {
+  const current = read ?? null;
+  if (!verified || verified.agentId !== agentId) return { view: current, standing: 'read' };
+  const state = current ? containmentState(current) : 'unknown';
+  if (current && state === verified.state) return { view: current, standing: 'read' };
+  if (!current || current === verified.before || state === 'unknown' || !holdOver) {
+    return { view: viewFromResult(current ?? verified.before, verified), standing: 'verified' };
+  }
+  return { view: current, standing: 'differs' };
+}
+
+/**
+ * True once the verified action has nothing more to add and can be dropped: it is of another
+ * agent, or a read made after it (another object than the one on screen before) agrees with it.
+ * From then on the card follows the reads alone, also when someone else reverses the action later.
+ */
+export function verificationSettled(
+  read: ContainmentView | null | undefined,
+  verified: VerifiedAction | null | undefined,
+  agentId: string,
+): boolean {
+  if (!verified) return false;
+  if (verified.agentId !== agentId) return true;
+  return !!read && read !== verified.before && containmentState(read) === verified.state;
+}
+
+/**
+ * Whether a quiet read that found another state than the one shown is handed to the page, whose
+ * badge and flags then follow it (somebody else released the agent meanwhile). Not while the
+ * card shows what an action verified: a read made during that hold can still return the state
+ * from before, and the page would keep it. Once the hold is over a differing read is shown as
+ * such, and the tab hands it over then.
+ */
+export function quietReadTellsPage(standing: Standing, next: Pick<ContainmentView, 'state'>, shownState: ContainmentState): boolean {
+  return standing !== 'verified' && containmentState(next) !== shownState;
+}
+
+/** Said in the state card while it shows what the action verified and the state is read again. */
+export const verifiedNote = (time: string) => `As verified by your action at ${time}. The state is being read again.`;
+/** Said once the re-reads are over and none returned a state. */
+export const VERIFIED_UNREAD_NOTE =
+  'The state could not be read again since your action. What is shown is what the action verified.';
+/** Said when a read made after the action says the opposite. */
+export const DIFFERS_NOTE =
+  'This state was read after your action and differs from what the action verified. The history shows what was done since.';

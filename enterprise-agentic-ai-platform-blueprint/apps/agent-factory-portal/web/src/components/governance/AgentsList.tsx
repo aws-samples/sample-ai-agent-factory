@@ -30,6 +30,7 @@ import {
 import { resolveTenantName } from './tenantUi';
 import { platformLabelOr } from './platformLabels';
 import { saveFile } from '../shared/download';
+import { agentsShownLine, downloadScoped, exportSavedMessage, isScoped, scopeWording } from '../shared/readScope';
 import { Badge, CARD, ErrorCard, Page, PageHeader, TABLE_HEAD, errorMessage } from '../shared/ui';
 import { useAsync } from '../shared/useAsync';
 
@@ -47,6 +48,7 @@ const WIDE_ONLY = 'hidden xl:table-cell';
 
 /** Export of the whole inventory. The file is fetched with the bearer token, then saved. */
 function ExportControl() {
+  const { user } = useUser();
   const [busy, setBusy] = useState<ExportFormat | null>(null);
   const [message, setMessage] = useState<{ text: string; error: boolean } | null>(null);
 
@@ -55,9 +57,11 @@ function ExportControl() {
     setMessage(null);
     try {
       const file = await agentsApi.exportInventory(format);
-      const filename = exportFilename(file.contentDisposition, format);
+      // The file's own header says whether it is scoped; the profile stands in when it cannot be read.
+      const scoped = downloadScoped(file.readScope, user);
+      const filename = exportFilename(file.contentDisposition, format, scoped);
       saveFile(file.blob, filename);
-      setMessage({ text: `Saved ${filename}.`, error: false });
+      setMessage({ text: exportSavedMessage(filename, scoped), error: false });
     } catch (err) {
       setMessage({ text: `The export failed. ${errorMessage(err, '')}`.trim(), error: true });
     } finally {
@@ -91,8 +95,10 @@ export function AgentsTable({ linkBase = '/agents' }: { linkBase?: string }) {
   const [searchParams, setSearchParams] = useSearchParams();
   const filters = filtersFromSearch(searchParams);
   const [search, setSearch] = useState('');
-  // Offered only to a caller who acts for some tenants and not for all of them.
+  // Offered only to a caller who reads the fleet and acts for some tenants, not for all of them.
+  // For a caller whose reads are scoped the API has already narrowed the list.
   const mine = ownTenants(user);
+  const scoped = isScoped(user);
   const [onlyMine, setOnlyMine] = useState(() => safeStorage.read(MY_TENANTS_KEY) === '1');
   const narrowed = !!mine && onlyMine;
   // The list is rebuilt on every render; its content is what the rows depend on.
@@ -164,7 +170,7 @@ export function AgentsTable({ linkBase = '/agents' }: { linkBase?: string }) {
         </div>
         <div className="flex flex-wrap items-center justify-between gap-2 mt-2.5 px-1">
           <p className="text-xs text-slate-600" role="status">
-            {loading ? 'Loading…' : `${rows.length} of ${agents.length} agents shown`}
+            {loading ? 'Loading…' : agentsShownLine(rows.length, agents.length, scoped)}
             {filtered && !loading && (
               <>
                 {' · '}
@@ -272,7 +278,7 @@ export function AgentsTable({ linkBase = '/agents' }: { linkBase?: string }) {
               {!loading && rows.length === 0 && (
                 <tr>
                   <td colSpan={7} className="px-4 py-8 text-center text-slate-600 text-sm">
-                    {filtered ? 'No agents match the current filters.' : 'No agents in the inventory yet.'}
+                    {filtered ? 'No agents match the current filters.' : scopeWording('noAgents', scoped)}
                   </td>
                 </tr>
               )}
@@ -285,11 +291,12 @@ export function AgentsTable({ linkBase = '/agents' }: { linkBase?: string }) {
 }
 
 export default function AgentsList() {
+  const { user } = useUser();
   return (
     <Page>
       <PageHeader
         title="Agents"
-        subtitle="One inventory of every agent, registered or only detected running. Agents are created and changed through their descriptor and pipeline, not from this portal."
+        subtitle={scopeWording('agentsSubtitle', isScoped(user))}
       />
       <AgentsTable />
     </Page>
