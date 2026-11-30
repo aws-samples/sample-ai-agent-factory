@@ -1276,6 +1276,8 @@ def test_portal_cell_policy_manages_only_the_fleet_reader_role() -> None:
         f"arn:aws:iam::{WORKSTREAM}:role/AgenticAI-PortalFleetReader-*",
         f"arn:aws:iam::{WORKSTREAM}:role/AgenticAI-PortalContainmentTarget-*",
         f"arn:aws:iam::{WORKSTREAM}:role/AgenticAI-ExternalInventoryReader-*",
+        # Opt-in per account: the role the portal's cost collector assumes.
+        f"arn:aws:iam::{WORKSTREAM}:role/AgenticAI-PortalCostReader-*",
     ]
     actions = {
         action
@@ -1332,10 +1334,19 @@ def test_portal_cell_policy_covers_the_reads_a_cell_adds_to_its_reader_as_it_is(
     assert "iam:PassRole" not in all_actions(policy)
 
 
-def test_portal_extension_policy_holds_the_origin_secret_and_nothing_else() -> None:
+def test_portal_extension_policy_holds_the_origin_secret_the_cost_schedule_the_governance_roles_and_nothing_else() -> None:
     policy = _render_plain("portal-extension")
     statements = _by_sid(policy)
-    assert set(statements) == {"PortalOriginSecrets", "GenerateOriginSecret"}
+    # Three features, two statements each: the origin secret (here), the schedule of the cost
+    # collector, and the roles of the governed decisions (the tests below).
+    assert list(statements) == [
+        "PortalOriginSecrets",
+        "GenerateOriginSecret",
+        "PortalSchedule",
+        "PortalScheduleTargets",
+        "ManagePortalGovernanceRoles",
+        "PassPortalGovernanceRolesToLambda",
+    ]
 
     secrets = statements["PortalOriginSecrets"]
     assert secrets["Effect"] == "Allow" and "Condition" not in secrets
@@ -1369,10 +1380,383 @@ def test_portal_extension_policy_holds_the_origin_secret_and_nothing_else() -> N
     assert generate["Condition"] == {"StringEquals": {"aws:RequestedRegion": REGION}}
 
     every = all_actions(policy)
-    assert all(action.startswith("secretsmanager:") for action in every)
+    assert all(action.startswith(("secretsmanager:", "events:", "iam:")) for action in every)
+    assert {action for action in every if action.startswith("secretsmanager:")} == {
+        *secrets["Action"],
+        "secretsmanager:GetRandomPassword",
+    }
     assert not any("*" in action for action in every)
     # Every resource that can be named is named: the only "*" is the action with no resource type.
     assert [sid for sid, st in statements.items() if st["Resource"] == "*"] == ["GenerateOriginSecret"]
+
+
+# What the AWS::Events::Rule handlers call for a rule with a Lambda target and tags, from the
+# type's registry schema (read 2026-11-30): create, read, update and delete. iam:PassRole is in
+# every one of them and is not granted: the portal's rule has no role. events:ListRules is the
+# list handler, which no stack operation calls.
+EVENTS_RULE_HANDLER_PERMISSIONS = {
+    "create": {"events:DescribeRule", "events:PutRule", "events:PutTargets", "events:TagResource"},
+    "read": {"events:DescribeRule", "events:ListTargetsByRule", "events:ListTagsForResource"},
+    "update": {
+        "events:DescribeRule",
+        "events:PutRule",
+        "events:RemoveTargets",
+        "events:PutTargets",
+        "events:UntagResource",
+        "events:TagResource",
+    },
+    "delete": {"events:DescribeRule", "events:DeleteRule", "events:RemoveTargets", "events:ListTargetsByRule"},
+}
+
+
+def test_portal_extension_holds_the_schedule_of_the_cost_collector_and_no_other_rule() -> None:
+    statements = _by_sid(_render_plain("portal-extension"))
+    schedule = statements["PortalSchedule"]
+    targets = statements["PortalScheduleTargets"]
+    rule = f"arn:aws:events:{REGION}:{PLATFORM}:rule/AgenticAI-AgentFactoryPor*"
+
+    # One rule name pattern in the portal's Region and account, for both statements.
+    assert schedule["Resource"] == rule and targets["Resource"] == rule
+    assert schedule["Effect"] == "Allow" and "Condition" not in schedule
+    # Exactly what the handlers of AWS::Events::Rule call, and nothing else of Amazon EventBridge.
+    needed = set().union(*EVENTS_RULE_HANDLER_PERMISSIONS.values())
+    granted = {*schedule["Action"], targets["Action"]}
+    assert granted == needed
+    assert len(schedule["Action"]) == 8 and targets["Action"] == "events:PutTargets"
+    for operation, permissions in EVENTS_RULE_HANDLER_PERMISSIONS.items():
+        assert permissions <= granted, operation
+    # The role cannot pause or start a schedule, put an event on a bus, open the bus to another
+    # account, list every rule of the account, or hand a rule a role.
+    for forbidden in (
+        "events:EnableRule",
+        "events:DisableRule",
+        "events:PutEvents",
+        "events:PutPermission",
+        "events:RemovePermission",
+        "events:ListRules",
+        "events:CreateEventBus",
+        "events:*",
+    ):
+        assert forbidden not in granted
+    # The two statements of the schedule hold nothing of IAM: the rule has no role to be handed.
+    assert not any(action.startswith("iam:") for action in granted)
+    extension = _by_sid(_render_plain("portal-extension"))
+    extension_actions = all_actions(_render_plain("portal-extension"))
+    assert not any(action.startswith(("lambda:", "scheduler:")) for action in extension_actions)
+    # The one statement of the document that passes a role passes it to AWS Lambda only, so no
+    # role can be handed to Amazon EventBridge through it (the governance roles, tested below).
+    passing = [sid for sid, st in extension.items() if "iam:PassRole" in actions(st)]
+    assert passing == ["PassPortalGovernanceRolesToLambda"]
+    assert extension[passing[0]]["Condition"] == {"StringEquals": {"iam:PassedToService": "lambda.amazonaws.com"}}
+
+    # The name the stack gives the rule (packages/agent-factory-portal, portalCostScheduleName).
+    naming = (ROOT / "packages" / "agent-factory-portal" / "src" / "naming.ts").read_text()
+    assert (
+        "export function portalCostScheduleName(environment: PortalEnvironment): string {\n"
+        "  return `AgenticAI-AgentFactoryPortalCost-${environment}`;\n"
+        "}"
+    ) in naming
+    cost = (ROOT / "packages" / "agent-factory-portal" / "src" / "portal-cost-construct.ts").read_text()
+    assert "ruleName: portalCostScheduleName(props.environment)," in cost
+    prefix = rule.removesuffix("*")
+    for environment in ("nonprod", "prod"):
+        assert f"arn:aws:events:{REGION}:{PLATFORM}:rule/AgenticAI-AgentFactoryPortalCost-{environment}".startswith(prefix)
+    # Twins: the chargeback rule of the blueprint, a rule of another team, and the portal's own
+    # rule name in another Region, in another account, and on a custom event bus of any name.
+    for other in (
+        f"arn:aws:events:{REGION}:{PLATFORM}:rule/agenticai-chargeback-nonprod",
+        f"arn:aws:events:{REGION}:{PLATFORM}:rule/nightly-report",
+        f"arn:aws:events:us-east-1:{PLATFORM}:rule/AgenticAI-AgentFactoryPortalCost-nonprod",
+        f"arn:aws:events:{REGION}:{WORKSTREAM}:rule/AgenticAI-AgentFactoryPortalCost-nonprod",
+        f"arn:aws:events:{REGION}:{PLATFORM}:rule/orders-bus/AgenticAI-AgentFactoryPortalCost-nonprod",
+    ):
+        assert not other.startswith(prefix)
+
+
+def test_portal_extension_lets_the_schedule_invoke_only_functions_of_the_portal_stack() -> None:
+    targets = _by_sid(_render_plain("portal-extension"))["PortalScheduleTargets"]
+    # Documented (Amazon EventBridge User Guide, "Using IAM policy conditions"): a principal that
+    # may put targets on a rule may name any target of the account, unless events:TargetArn says
+    # otherwise. Every target must be a function of the portal stack, and a request must name one.
+    function = f"arn:aws:lambda:{REGION}:{PLATFORM}:function:AgenticAI-AgentFactoryPor*"
+    assert targets["Condition"] == {
+        "ForAllValues:ArnLike": {"events:TargetArn": function},
+        "Null": {"events:TargetArn": "false"},
+    }
+    # The same function pattern as the `portal` document manages functions under.
+    portal = _by_sid(_render_plain("portal"))
+    assert function in portal["PortalFunctionsAndLayers"]["Resource"]
+    # The collector function has no name of its own, so CloudFormation names it after the stack.
+    cost = (ROOT / "packages" / "agent-factory-portal" / "src" / "portal-cost-construct.ts").read_text()
+    collector = cost[cost.index('new LambdaFunction(this, "CollectorFunction", {') :]
+    assert "functionName" not in collector[: collector.index("});")]
+    prefix = function.removesuffix("*")
+    assert f"arn:aws:lambda:{REGION}:{PLATFORM}:function:AgenticAI-AgentFactoryPor-CostCollectorFunction1A2-AbCdEfGhIjKl".startswith(prefix)
+    # Twins: a function of another stack, and the portal's own function name in another Region.
+    for other in (
+        f"arn:aws:lambda:{REGION}:{PLATFORM}:function:agenticai-chargeback-nonprod",
+        f"arn:aws:lambda:us-east-1:{PLATFORM}:function:AgenticAI-AgentFactoryPor-CostCollectorFunction1A2-AbCdEfGhIjKl",
+        f"arn:aws:sqs:{REGION}:{PLATFORM}:AgenticAI-AgentFactoryPortal-nonprod-ActionsSweepQueue1A2B3C4D-AbCdEfGhIjKl",
+    ):
+        assert not other.startswith(prefix)
+
+
+def test_portal_document_already_covers_everything_else_the_cost_feature_creates() -> None:
+    # The collector's role is named under the stack prefix on purpose, and the function, its log
+    # group, the alarm and the snapshot table are named by CloudFormation after the stack. So the
+    # `portal` document, which has no room left, needs no change for them.
+    statements = _by_sid(_render_plain("portal"))
+    naming = (ROOT / "packages" / "agent-factory-portal" / "src" / "naming.ts").read_text()
+    assert (
+        "export function portalCostCollectorRoleName(environment: PortalEnvironment): string {\n"
+        "  return `AgenticAI-AgentFactoryPortalCost-${environment}`;\n"
+        "}"
+    ) in naming
+
+    def covered(sid: str, resource: str) -> bool:
+        patterns = statements[sid]["Resource"]
+        patterns = patterns if isinstance(patterns, list) else [patterns]
+        return any(resource.startswith(pattern.removesuffix("*")) for pattern in patterns if pattern.endswith("*"))
+
+    stack = "AgenticAI-AgentFactoryPortal-nonprod"
+    for environment in ("nonprod", "prod"):
+        role = f"arn:aws:iam::{PLATFORM}:role/AgenticAI-AgentFactoryPortalCost-{environment}"
+        assert covered("ManagePortalRoles", role)
+        assert covered("PassPortalRolesToLambda", role)
+    assert covered("ManagePortalPolicies", f"arn:aws:iam::{PLATFORM}:policy/{stack}-CostCollectorPolicy0A1B2C3D-1A2B3C4D5E6F7")
+    assert covered("PortalFunctionsAndLayers", f"arn:aws:lambda:{REGION}:{PLATFORM}:function:AgenticAI-AgentFactoryPor-CostCollectorFunction1A2-AbCdEfGhIjKl")
+    assert covered("PortalLogGroups", f"arn:aws:logs:{REGION}:{PLATFORM}:log-group:{stack}-CostCollectorLogs0A1B2C3D-AbCdEfGhIjKl")
+    assert covered("PortalAuditTable", f"arn:aws:dynamodb:{REGION}:{PLATFORM}:table/{stack}-CostSnapshots0A1B2C3D-1A2B3C4D5E6F7")
+    assert covered("PortalSweepQueuesAndAlarm", f"arn:aws:cloudwatch:{REGION}:{PLATFORM}:alarm:{stack}-CostCollectorErrorsAlarm0A1B2C3D-1A2B3C4D5E6F7")
+    # The role manages the table and never its data: the snapshot is the collector's to write.
+    assert not any(
+        action.split(":")[1] in {"PutItem", "UpdateItem", "DeleteItem", "Query", "Scan", "GetItem"}
+        for action in statements["PortalAuditTable"]["Action"]
+    )
+    # Twins: the roles a cost reader account and the management account create are not the
+    # Platform account's to manage, and neither document of the Platform account names them.
+    for other in (
+        f"arn:aws:iam::{PLATFORM}:role/AgenticAI-PortalCostReader-nonprod",
+        f"arn:aws:iam::{PLATFORM}:role/AgenticAI-PortalBillingTagReader-nonprod",
+    ):
+        assert not covered("ManagePortalRoles", other)
+    assert "Cost" not in json.dumps(_render_plain("portal"))
+    # Nothing for the rule in the first document, so the stage needs both.
+    assert "events:" not in json.dumps(_render_plain("portal"))
+
+
+def test_portal_cell_policy_covers_the_cost_reader_stage() -> None:
+    policy = _render_plain("portal-cell", WORKSTREAM)
+    statements = _by_sid(policy)
+    roles = statements["ManagePortalRoles"]["Resource"]
+    naming = (ROOT / "packages" / "agent-factory-portal" / "src" / "naming.ts").read_text()
+    assert "return `AgenticAI-PortalCostReader-${environment}`;" in naming
+    assert "return `AgenticAI-AgentFactoryPortal-CostReader-${environment}`;" in naming
+    reader = (ROOT / "packages" / "agent-factory-portal" / "src" / "portal-cost-reader-role-construct.ts").read_text()
+    assert 'new ManagedPolicy(this, "CostReadOnly", {' in reader
+    # Neither the policy nor anything else in the construct is given a name the pattern misses.
+    assert "managedPolicyName" not in reader
+
+    def covers(patterns: list[str], resource: str) -> bool:
+        return any(resource.startswith(pattern.removesuffix("*")) for pattern in patterns)
+
+    for environment in ("nonprod", "prod"):
+        assert covers(roles, f"arn:aws:iam::{WORKSTREAM}:role/AgenticAI-PortalCostReader-{environment}")
+        generated = f"AgenticAI-AgentFactoryPortal-CostReader-{environment}-CostReaderCostReadOnly0A1B2C3D-1A2B3C4D5E6F7"
+        assert covers([statements["ManagePortalPolicies"]["Resource"]], f"arn:aws:iam::{WORKSTREAM}:policy/{generated}")
+    # Twins: the collector's own role and the management account's reader are not a cell's to
+    # create, and a cost reader of another account is not this account's.
+    for other in (
+        f"arn:aws:iam::{WORKSTREAM}:role/AgenticAI-AgentFactoryPortalCost-nonprod",
+        f"arn:aws:iam::{WORKSTREAM}:role/AgenticAI-PortalBillingTagReader-nonprod",
+        f"arn:aws:iam::{WORKSTREAM}:role/AgenticAI-PortalCost-nonprod",
+        f"arn:aws:iam::{PLATFORM}:role/AgenticAI-PortalCostReader-nonprod",
+    ):
+        assert not covers(roles, other)
+    # The role manages IAM for the reader. It holds nothing of the services the reader reads.
+    assert all(action.startswith(("iam:", "ssm:Get")) for action in all_actions(policy))
+    assert not any(action.startswith(("ce:", "budgets:", "cur:", "billing:")) for action in all_actions(policy))
+    assert "iam:PassRole" not in all_actions(policy)
+
+
+def test_portal_billing_policy_manages_the_billing_tag_reader_and_nothing_else() -> None:
+    policy = _render_plain("portal-billing", MANAGEMENT)
+    statements = _by_sid(policy)
+    assert list(statements) == ["ManagePortalRoles", "ManagePortalPolicies", "ReadBootstrapVersion", "ReadIamMetadata"]
+    # One role name pattern: the management account is not handed the cell document's list.
+    assert statements["ManagePortalRoles"]["Resource"] == [
+        f"arn:aws:iam::{MANAGEMENT}:role/AgenticAI-PortalBillingTagReader-*"
+    ]
+    assert statements["ManagePortalPolicies"]["Resource"] == f"arn:aws:iam::{MANAGEMENT}:policy/AgenticAI-AgentFactoryPor*"
+    assert statements["ReadBootstrapVersion"]["Resource"] == [
+        f"arn:aws:ssm:{REGION}:{MANAGEMENT}:parameter/cdk-bootstrap/*/version"
+    ]
+    naming = (ROOT / "packages" / "agent-factory-portal" / "src" / "naming.ts").read_text()
+    assert "return `AgenticAI-PortalBillingTagReader-${environment}`;" in naming
+    assert "return `AgenticAI-AgentFactoryPortal-BillingReader-${environment}`;" in naming
+    reader = (ROOT / "packages" / "agent-factory-portal" / "src" / "portal-billing-tag-reader-role-construct.ts").read_text()
+    assert 'new ManagedPolicy(this, "TagStatusReadOnly", {' in reader
+    assert "managedPolicyName" not in reader
+    role_prefix = statements["ManagePortalRoles"]["Resource"][0].removesuffix("*")
+    policy_prefix = statements["ManagePortalPolicies"]["Resource"].removesuffix("*")
+    for environment in ("nonprod", "prod"):
+        assert f"arn:aws:iam::{MANAGEMENT}:role/AgenticAI-PortalBillingTagReader-{environment}".startswith(role_prefix)
+        generated = f"AgenticAI-AgentFactoryPortal-BillingReader-{environment}-BillingTagReaderTagStatusReadOnly0A1B2C3D-1A2B3C4D5E6F7"
+        assert f"arn:aws:iam::{MANAGEMENT}:policy/{generated}".startswith(policy_prefix)
+    # Twins: no role of a cell or of the Platform account can be created in the management
+    # account through this document, and the reader of another account is not in reach.
+    for other in (
+        f"arn:aws:iam::{MANAGEMENT}:role/AgenticAI-PortalFleetReader-nonprod",
+        f"arn:aws:iam::{MANAGEMENT}:role/AgenticAI-PortalContainmentTarget-nonprod",
+        f"arn:aws:iam::{MANAGEMENT}:role/AgenticAI-PortalCostReader-nonprod",
+        f"arn:aws:iam::{MANAGEMENT}:role/AgenticAI-AgentFactoryPortalCost-nonprod",
+        f"arn:aws:iam::{MANAGEMENT}:role/OrganizationAccountAccessRole",
+        f"arn:aws:iam::{WORKSTREAM}:role/AgenticAI-PortalBillingTagReader-nonprod",
+    ):
+        assert not other.startswith(role_prefix)
+    # IAM for one role, and the bootstrap version: nothing of billing, and nothing of AWS Organizations.
+    every = all_actions(policy)
+    assert all(action.startswith(("iam:", "ssm:Get")) for action in every)
+    assert not any(action.startswith(("ce:", "budgets:", "organizations:", "billing:")) for action in every)
+    assert "iam:PassRole" not in every
+    # The cell document does not hold this role, and this document does not hold a cell's.
+    cell = _by_sid(_render_plain("portal-cell", MANAGEMENT))
+    assert not any("BillingTagReader" in resource for resource in cell["ManagePortalRoles"]["Resource"])
+    # The same statements as the cell document, with one role name in place of four.
+    assert {sid: st["Action"] for sid, st in statements.items()} == {sid: st["Action"] for sid, st in cell.items()}
+
+
+def test_portal_billing_is_refused_for_arguments_of_other_documents() -> None:
+    for extra in (["--organization-id", ORGANIZATION], ["--target-account-id", WORKSTREAM], ["--scp-account-id", WORKSTREAM]):
+        rejected = subprocess.run(
+            [sys.executable, str(SCRIPT), "portal-billing", "--account-id", MANAGEMENT, "--region", REGION, *extra],
+            capture_output=True,
+            text=True,
+        )
+        assert rejected.returncode != 0, extra
+        assert rejected.stdout == ""
+    unknown = subprocess.run(
+        [sys.executable, str(SCRIPT), "portal-cost", "--account-id", MANAGEMENT, "--region", REGION],
+        capture_output=True,
+        text=True,
+    )
+    assert unknown.returncode != 0 and "invalid choice" in unknown.stderr
+    # Twin: the plain invocation renders.
+    assert _render_plain("portal-billing", MANAGEMENT)["Version"] == "2012-10-17"
+
+
+# The roles of the governed decisions (release approval, change proposals): the names the
+# stack gives them, as packages/agent-factory-portal/src/naming.ts spells them.
+PORTAL_GOVERNANCE_ROLE_FUNCTIONS = {
+    "portalReleaseApproverRoleName": "AgenticAI-PortalReleaseApprover",
+    "portalProposerRoleName": "AgenticAI-PortalProposer",
+    "portalChangeApproverRoleName": "AgenticAI-PortalChangeApprover",
+}
+
+
+def test_portal_extension_names_the_roles_of_the_governed_decisions_and_no_other_role() -> None:
+    policy = _render_plain("portal-extension")
+    statements = _by_sid(policy)
+    manage = statements["ManagePortalGovernanceRoles"]
+    passed = statements["PassPortalGovernanceRolesToLambda"]
+    roles = [f"arn:aws:iam::{PLATFORM}:role/{name}-*" for name in PORTAL_GOVERNANCE_ROLE_FUNCTIONS.values()]
+    assert manage["Resource"] == roles
+    assert passed["Resource"] == roles
+    assert manage["Effect"] == "Allow" and "Condition" not in manage
+
+    # The same lifecycle as the first document holds for the roles it names, and the same
+    # condition on handing a role over: to AWS Lambda and to no other service.
+    portal = _by_sid(_render_plain("portal"))
+    assert manage["Action"] == portal["ManagePortalRoles"]["Action"]
+    assert passed["Action"] == "iam:PassRole"
+    assert passed["Condition"] == {"StringEquals": {"iam:PassedToService": "lambda.amazonaws.com"}}
+    assert passed["Condition"] == portal["PassPortalRolesToLambda"]["Condition"]
+    # Managing a role does not include handing it over, creating a policy, or anything wider.
+    assert "iam:PassRole" not in manage["Action"]
+    assert not any("*" in action for action in manage["Action"])
+    for forbidden in (
+        "iam:CreatePolicy",
+        "iam:CreatePolicyVersion",
+        "iam:PutRolePermissionsBoundary",
+        "iam:DeleteRolePermissionsBoundary",
+        "iam:CreateServiceLinkedRole",
+        "iam:CreateInstanceProfile",
+        "iam:CreateAccessKey",
+        "sts:AssumeRole",
+    ):
+        assert forbidden not in all_actions(policy)
+
+    # The names the stack gives the three roles.
+    naming = (ROOT / "packages" / "agent-factory-portal" / "src" / "naming.ts").read_text()
+    for function, name in PORTAL_GOVERNANCE_ROLE_FUNCTIONS.items():
+        assert (
+            f"export function {function}(environment: PortalEnvironment): string {{\n"
+            f"  return `{name}-${{environment}}`;\n"
+            "}"
+        ) in naming
+
+    def covered(resource: str) -> bool:
+        return any(resource.startswith(pattern.removesuffix("*")) for pattern in roles)
+
+    for name in PORTAL_GOVERNANCE_ROLE_FUNCTIONS.values():
+        for environment in ("nonprod", "prod"):
+            assert covered(f"arn:aws:iam::{PLATFORM}:role/{name}-{environment}")
+    # Twins: a role of a near name, the name without an environment, the roles the first document
+    # names, a role of the Platform pipeline, and the same name in another account.
+    for other in (
+        f"arn:aws:iam::{PLATFORM}:role/AgenticAI-PortalRelease-nonprod",
+        f"arn:aws:iam::{PLATFORM}:role/AgenticAI-PortalReleaseApprover",
+        f"arn:aws:iam::{PLATFORM}:role/AgenticAI-PortalReleaseApproverAdmin-nonprod",
+        f"arn:aws:iam::{PLATFORM}:role/AgenticAI-PortalProposerAdmin-nonprod",
+        f"arn:aws:iam::{PLATFORM}:role/AgenticAI-PortalApprover-nonprod",
+        f"arn:aws:iam::{PLATFORM}:role/AgenticAI-PortalApi-nonprod",
+        f"arn:aws:iam::{PLATFORM}:role/AgenticAI-RegistryApprover-nonprod",
+        f"arn:aws:iam::{PLATFORM}:role/AgenticAI-PortalContainment-nonprod",
+        f"arn:aws:iam::{PLATFORM}:role/AgenticAI-Platform-PipelineDeploy",
+        f"arn:aws:iam::{PLATFORM}:role/ops/AgenticAI-PortalReleaseApprover-nonprod",
+        f"arn:aws:iam::{WORKSTREAM}:role/AgenticAI-PortalReleaseApprover-nonprod",
+    ):
+        assert not covered(other), other
+
+
+def test_portal_document_does_not_hold_the_governance_roles_so_the_stage_needs_both() -> None:
+    # The first document has no room for a role name. A deployment of release approval or of
+    # change proposals through the first document alone stops at the creation of the role, which
+    # is the sign that the second document is not attached, or is an older rendering of it.
+    portal = _by_sid(_render_plain("portal"))
+
+    def covered(sid: str, resource: str) -> bool:
+        patterns = portal[sid]["Resource"]
+        patterns = patterns if isinstance(patterns, list) else [patterns]
+        return any(resource.startswith(pattern.removesuffix("*")) for pattern in patterns if pattern.endswith("*"))
+
+    for name in PORTAL_GOVERNANCE_ROLE_FUNCTIONS.values():
+        for environment in ("nonprod", "prod"):
+            role = f"arn:aws:iam::{PLATFORM}:role/{name}-{environment}"
+            assert not covered("ManagePortalRoles", role)
+            assert not covered("PassPortalRolesToLambda", role)
+        assert name.removeprefix("AgenticAI-") not in json.dumps(_render_plain("portal"))
+    # Everything else those functions need is held by the first document under the stack's
+    # prefix: the policy CloudFormation names after the stack, the function, its log group, and
+    # the routes and integrations of the HTTP API.
+    stack = "AgenticAI-AgentFactoryPortal-nonprod"
+    for construct in ("ReleaseApprover", "Proposer", "ChangeApprover"):
+        assert covered("ManagePortalPolicies", f"arn:aws:iam::{PLATFORM}:policy/{stack}-Actions{construct}Policy0A1B2C3D-1A2B3C4D5E6F7")
+        assert covered(
+            "PortalFunctionsAndLayers",
+            f"arn:aws:lambda:{REGION}:{PLATFORM}:function:AgenticAI-AgentFactoryPor-{f'Actions{construct}Function'[:24]}-AbCdEfGhIjKl",
+        )
+        assert covered("PortalLogGroups", f"arn:aws:logs:{REGION}:{PLATFORM}:log-group:{stack}-Actions{construct}Logs0A1B2C3D-AbCdEfGhIjKl")
+    assert "apigateway:*" in portal["PortalRegionalServices"]["Action"]
+    # Neither document lets the execution role touch a pipeline, the data of the audit table or
+    # a Registry: what the functions may do is in their own policies.
+    for document in ("portal", "portal-extension"):
+        every = all_actions(_render_plain(document))
+        assert not any(action.startswith(("codepipeline:", "agent-registry:", "bedrock-agentcore:")) for action in every)
+        assert not any(
+            action in {"dynamodb:PutItem", "dynamodb:UpdateItem", "dynamodb:DeleteItem", "dynamodb:Query", "dynamodb:Scan", "dynamodb:GetItem"}
+            for action in every
+        )
 
 
 def test_portal_extension_names_the_secrets_the_portal_stack_creates() -> None:
@@ -1452,7 +1836,7 @@ def test_portal_extension_is_refused_for_arguments_of_other_documents() -> None:
 
 
 def test_portal_policies_fit_one_iam_managed_policy() -> None:
-    for role in ("portal", "portal-extension", "portal-cell"):
+    for role in ("portal", "portal-extension", "portal-cell", "portal-billing"):
         policy = _render_plain(role)
         size = len(json.dumps(policy, separators=(",", ":"), sort_keys=True))
         assert size <= IAM_MANAGED_POLICY_MAX_CHARS, f"{role} is {size} characters"

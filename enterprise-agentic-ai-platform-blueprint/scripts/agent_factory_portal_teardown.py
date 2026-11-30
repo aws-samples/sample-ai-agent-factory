@@ -37,7 +37,13 @@ import time
 from dataclasses import dataclass, field
 from typing import Any, Callable
 
-PORTAL_STACK = re.compile(r"^AgenticAI-AgentFactoryPortal-(Edge-|FleetReader-|Containment-|ExternalReader-)?(nonprod|prod)$")
+# The portal stack, its edge stack, and the stacks an account deploys to grant the portal a
+# role: the fleet reader, containment, the external reader, the cost reader, and the billing
+# tag reader of the management account. The two Registry stacks are not here on purpose.
+PORTAL_STACK = re.compile(
+    r"^AgenticAI-AgentFactoryPortal-"
+    r"(Edge-|FleetReader-|Containment-|ExternalReader-|CostReader-|BillingReader-)?(nonprod|prod)$"
+)
 ACCOUNT = re.compile(r"^\d{12}$")
 
 

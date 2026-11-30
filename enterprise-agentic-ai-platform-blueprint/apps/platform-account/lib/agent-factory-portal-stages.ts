@@ -3,11 +3,24 @@
  * `bin/agentic-ai-platform.ts` so the entry point only names the stages.
  *
  *   agent-factory-portal-edge          us-east-1 web ACL (Platform account)
- *   agent-factory-portal               sign-in, API and hosting (Platform account)
+ *   agent-factory-portal               sign-in, API and hosting (Platform account),
+ *                                      with two opt-ins of the governed actions:
+ *                                      release approval
+ *                                      (agenticai/portalReleaseApproval) and
+ *                                      change proposals
+ *                                      (agenticai/portalChangeProposals)
  *   agent-factory-portal-fleet-reader  read-only role (each Workstream cell account),
  *                                      with the cell's two opt-in sets of reads
  *                                      (agenticai/portalPostureReads,
- *                                      agenticai/portalDataAccessReads)
+ *                                      agenticai/portalDataAccessReads) and its
+ *                                      opt-in trust of the portal's two proposal
+ *                                      functions (agenticai/portalProposalChecks)
+ *   agent-factory-portal-cost-reader   billing read role for the portal's
+ *                                      scheduled cost collector (each account
+ *                                      that grants it; opt-in)
+ *   agent-factory-portal-billing-reader  role that reads which cost allocation
+ *                                      tags are active (management account;
+ *                                      optional)
  *
  * Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
  * SPDX-License-Identifier: MIT-0
@@ -18,7 +31,14 @@ import { App, Tags } from "aws-cdk-lib";
 
 import {
   PORTAL_API_GUARD_STATEMENTS_FILE,
+  PORTAL_COST_COLLECTOR_FILE,
+  PORTAL_COST_REFRESH_HOURS_MAX,
+  PORTAL_CHANGE_APPROVER_FILE,
+  PORTAL_COST_REFRESH_HOURS_MIN,
+  PORTAL_PROPOSER_FILE,
+  PORTAL_RELEASE_APPROVER_FILE,
   PORTAL_ROLES,
+  PortalBillingReader,
   PortalCell,
   PortalEntraIdentityProps,
   PortalEnvironment,
@@ -28,6 +48,8 @@ import {
   assertPortalDataClassificationTag,
   isPortalEnvironment,
   isPortalReadScope,
+  portalBillingReaderStackName,
+  portalCostReaderStackName,
   portalEdgeStackName,
   portalFleetReaderStackName,
   portalSharedAccounts,
@@ -41,7 +63,9 @@ import {
   AgentFactoryPortalStack,
 } from "./agent-factory-portal-stack";
 import {
+  AgentFactoryPortalBillingReaderStack,
   AgentFactoryPortalContainmentStack,
+  AgentFactoryPortalCostReaderStack,
   AgentFactoryPortalExternalReaderStack,
   AgentFactoryPortalFleetReaderStack,
 } from "../../workload-account/lib/agent-factory-portal-fleet-reader-stack";
@@ -54,6 +78,8 @@ export const AGENT_FACTORY_PORTAL_STAGES = [
   "agent-factory-portal-fleet-reader",
   "agent-factory-portal-containment",
   "agent-factory-portal-external-reader",
+  "agent-factory-portal-cost-reader",
+  "agent-factory-portal-billing-reader",
 ] as const;
 
 const BLUEPRINT_ROOT = path.resolve(__dirname, "..", "..", "..");
@@ -285,6 +311,77 @@ function onboardingRepositoryContext(app: App): PortalOnboardingRepository | und
   }
 }
 
+/** An external id, as the roles another account deploys for the portal's cost collector accept one. */
+const EXTERNAL_ID = /^[\w+=,.@:/-]{16,128}$/;
+
+/**
+ * The cost feature of the portal stage, from context. Undefined when it is
+ * off, which is the default.
+ *
+ *   agenticai/portalCost               true or false
+ *   agenticai/portalCostRefreshHours   whole hours between two collections,
+ *                                      6 to 24 (default 12)
+ *   agenticai/portalBillingAccountId   the management (payer) account that
+ *                                      deployed the billing reader stage
+ *   agenticai/portalBillingExternalId  the external id that stage was
+ *                                      deployed with
+ *
+ * The last three do nothing without the first, so they are refused without
+ * it: a value that is given is a value that is used.
+ */
+function costContext(app: App): { refreshHours?: number; billingReader?: PortalBillingReader } | undefined {
+  const hoursKey = "agenticai/portalCostRefreshHours";
+  const accountKey = "agenticai/portalBillingAccountId";
+  const externalIdKey = "agenticai/portalBillingExternalId";
+  const hours = context(app, hoursKey);
+  const account = context(app, accountKey);
+  const externalId = context(app, externalIdKey);
+  if (!switchContext(app, "agenticai/portalCost")) {
+    for (const [key, value] of [
+      [hoursKey, hours],
+      [accountKey, account],
+      [externalIdKey, externalId],
+    ] as const) {
+      if (value !== undefined) {
+        throw new Error(`Context '${key}' belongs to the cost feature and needs 'agenticai/portalCost=true'.`);
+      }
+    }
+    return undefined;
+  }
+  let refreshHours: number | undefined;
+  if (hours !== undefined) {
+    // A number (from cdk.json) or its digits as text (from the command line), and nothing else:
+    // a list or a boolean is not turned into text and read as a number.
+    refreshHours =
+      typeof hours === "number" ? hours : typeof hours === "string" && /^\d{1,2}$/.test(hours) ? Number(hours) : NaN;
+    if (
+      !Number.isInteger(refreshHours) ||
+      refreshHours < PORTAL_COST_REFRESH_HOURS_MIN ||
+      refreshHours > PORTAL_COST_REFRESH_HOURS_MAX
+    ) {
+      throw new Error(
+        `Context ${hoursKey} must be a whole number of hours from ${PORTAL_COST_REFRESH_HOURS_MIN} to ${PORTAL_COST_REFRESH_HOURS_MAX}.`,
+      );
+    }
+  }
+  let billingReader: PortalBillingReader | undefined;
+  if (account !== undefined || externalId !== undefined) {
+    // The two name one role: the account it is in and the external id it asks for.
+    if (typeof account !== "string" || !/^\d{12}$/.test(account)) {
+      throw new Error(
+        `Context ${accountKey} must be the 12-digit id of the management account that deployed the agent-factory-portal-billing-reader stage; it is given together with ${externalIdKey}.`,
+      );
+    }
+    if (typeof externalId !== "string" || !EXTERNAL_ID.test(externalId)) {
+      throw new Error(
+        `Context ${externalIdKey} must be the external id the agent-factory-portal-billing-reader stage was deployed with (16 to 128 characters); it is given together with ${accountKey}.`,
+      );
+    }
+    billingReader = { accountId: account, externalId };
+  }
+  return { refreshHours, billingReader };
+}
+
 function portalTags(environment: PortalEnvironment): Record<string, string> {
   return {
     "application-id": "agent-factory-portal",
@@ -336,9 +433,11 @@ function cellsContext(app: App, environment: PortalEnvironment): PortalCell[] {
     if (flag(cell.containmentSpans) && !flag(cell.containment)) {
       throw new Error(`agenticai/portalCells[${index}].containmentSpans needs containment: true.`);
     }
-    // What a cell granted on its fleet reader. True or false and nothing else: the portal would
-    // show "not granted" for a value that only looks like true, and nobody would see why.
-    const grant = (field: "posture" | "dataAccess"): boolean => {
+    // What a cell granted on its fleet reader (the two sets of reads, and its trust of the two
+    // proposal functions), and whether its account deployed a cost reader.
+    // True or false and nothing else: the portal would show "not granted" for a value that only
+    // looks like true, and nobody would see why.
+    const grant = (field: "posture" | "dataAccess" | "cost" | "proposalChecks"): boolean => {
       const value = cell[field];
       if (value === undefined || value === null || value === false || value === "false") return false;
       if (value === true || value === "true") return true;
@@ -361,6 +460,8 @@ function cellsContext(app: App, environment: PortalEnvironment): PortalCell[] {
       omniRegion: text("omniRegion", false),
       posture: grant("posture"),
       dataAccess: grant("dataAccess"),
+      cost: grant("cost"),
+      proposalChecks: grant("proposalChecks"),
     };
   });
 }
@@ -507,6 +608,13 @@ export function addAgentFactoryPortalStage(
       const samlGroupsAttribute = context(app, "agenticai/portalSamlGroupsAttribute");
       const retain = context(app, "agenticai/portalRetainData");
       const cells = cellsContext(app, environment);
+      const cost = costContext(app);
+      // Off unless the deployment says true: the stack then has no role that can answer a
+      // pipeline's approval.
+      const releaseApproval = switchContext(app, "agenticai/portalReleaseApproval");
+      // Off unless the deployment says true: the stack then has no function that records a
+      // proposal or a decision on one.
+      const changeProposals = switchContext(app, "agenticai/portalChangeProposals");
       const stack = new AgentFactoryPortalStack(app, portalStackName(environment), {
         env: { account, region: deploymentRegion },
         environment,
@@ -537,6 +645,17 @@ export function addAgentFactoryPortalStage(
             // bundle built before they were packaged would deploy cleanly and report every such
             // account as unknown. Not asked for otherwise: nothing reads the file then.
             ...(portalSharedAccounts(cells).length > 0 ? [PORTAL_API_GUARD_STATEMENTS_FILE] : []),
+            // The cost collector's entry point, with the cost feature. A bundle built before the
+            // collector existed would deploy cleanly and leave a schedule that fails at every run
+            // and a cost page that never has a snapshot. Not asked for otherwise.
+            ...(cost ? [PORTAL_COST_COLLECTOR_FILE] : []),
+            // The release approval function's entry point, with release approval. A bundle built
+            // before it existed would deploy cleanly and leave two routes that answer every
+            // decision with an error. Not asked for otherwise.
+            ...(releaseApproval ? [PORTAL_RELEASE_APPROVER_FILE] : []),
+            // The entry points of the two proposal functions, with change proposals: the same
+            // reason, for four routes.
+            ...(changeProposals ? [PORTAL_PROPOSER_FILE, PORTAL_CHANGE_APPROVER_FILE] : []),
           ],
         ),
         webDistPath: builtAsset(
@@ -572,6 +691,9 @@ export function addAgentFactoryPortalStage(
         originSecretGeneration,
         dataClassificationTag: dataClassificationTagContext(app),
         onboardingRepository: onboardingRepositoryContext(app),
+        cost,
+        releaseApproval,
+        changeProposals,
         description: `Agent Factory Portal (${environment}): sign-in, read-only API and web hosting.`,
       });
       applyTags(stack, environment);
@@ -592,6 +714,9 @@ export function addAgentFactoryPortalStage(
       // the cell says true: the portal then asks this account for neither.
       const postureReads = switchContext(app, "agenticai/portalPostureReads");
       const dataAccessReads = switchContext(app, "agenticai/portalDataAccessReads");
+      // A third opt-in of the cell, which adds principals and no read: the portal's two
+      // proposal functions may then assume the reader.
+      const proposalChecks = switchContext(app, "agenticai/portalProposalChecks");
       const roleNamePatterns = optionalList(app, "agenticai/portalRuntimeRoleNamePatterns");
       if (roleNamePatterns !== undefined && !dataAccessReads) {
         throw new Error(
@@ -610,6 +735,7 @@ export function addAgentFactoryPortalStage(
           postureReads,
           dataAccessReads,
           runtimeRoleNamePatterns: roleNamePatterns,
+          proposalChecks,
           description: `Agent Factory Portal (${environment}) read-only fleet reader role.`,
         },
       );
@@ -669,6 +795,47 @@ export function addAgentFactoryPortalStage(
           description: `Agent Factory Portal (${environment}) read-only inventory role for an external governance tool.`,
         },
       );
+      for (const [key, value] of Object.entries(portalTags(environment))) Tags.of(stack).add(key, value);
+      return true;
+    }
+    case "agent-factory-portal-cost-reader": {
+      // An account grants the portal's cost collector its billing reads. The same four values
+      // as the fleet reader stage: the account, the Platform account and the cell's external id.
+      const environment = requireEnvironment(app, stage);
+      const cellAccount = requireAccount(app, "agenticai/portalCellAccountId", stage);
+      const platformAccount = requireAccount(app, "agenticai/portalAccountId", stage);
+      const externalId = context(app, "agenticai/portalExternalId");
+      if (typeof externalId !== "string") {
+        throw new Error("agent-factory-portal-cost-reader stage requires context 'agenticai/portalExternalId'.");
+      }
+      const stack = new AgentFactoryPortalCostReaderStack(app, portalCostReaderStackName(environment), {
+        env: { account: cellAccount, region: deploymentRegion },
+        environment,
+        platformAccountId: platformAccount,
+        externalId,
+        description: `Agent Factory Portal (${environment}) cost reader role for the portal's scheduled cost collector.`,
+      });
+      for (const [key, value] of Object.entries(portalTags(environment))) Tags.of(stack).add(key, value);
+      return true;
+    }
+    case "agent-factory-portal-billing-reader": {
+      // Optional, in the management (payer) account: which cost allocation tags are active.
+      const environment = requireEnvironment(app, stage);
+      const billingAccount = requireAccount(app, "agenticai/portalBillingAccountId", stage);
+      const platformAccount = requireAccount(app, "agenticai/portalAccountId", stage);
+      const externalId = context(app, "agenticai/portalBillingExternalId");
+      if (typeof externalId !== "string") {
+        throw new Error(
+          "agent-factory-portal-billing-reader stage requires context 'agenticai/portalBillingExternalId'.",
+        );
+      }
+      const stack = new AgentFactoryPortalBillingReaderStack(app, portalBillingReaderStackName(environment), {
+        env: { account: billingAccount, region: deploymentRegion },
+        environment,
+        platformAccountId: platformAccount,
+        externalId,
+        description: `Agent Factory Portal (${environment}) billing tag reader role: which cost allocation tags are active.`,
+      });
       for (const [key, value] of Object.entries(portalTags(environment))) Tags.of(stack).add(key, value);
       return true;
     }

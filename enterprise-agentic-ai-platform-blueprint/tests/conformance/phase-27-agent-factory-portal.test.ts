@@ -846,8 +846,19 @@ describe("Phase 27 — stage routing is opt-in", () => {
       "agent-factory-portal-fleet-reader",
       "agent-factory-portal-containment",
       "agent-factory-portal-external-reader",
+      // Billed cost (phase 33): the role an account deploys for the portal's cost collector,
+      // and the optional role of the management account.
+      "agent-factory-portal-cost-reader",
+      "agent-factory-portal-billing-reader",
     ]);
     expect(addAgentFactoryPortalStage(new App(), "platform", REGION)).toBe(false);
+    // The entry point names every one of them, and its two messages list them.
+    const entry = fs.readFileSync(path.join(__dirname, "..", "..", "bin", "agentic-ai-platform.ts"), "utf8");
+    for (const stage of AGENT_FACTORY_PORTAL_STAGES) {
+      expect(entry).toContain(`case "${stage}":`);
+      expect(entry).toContain(`|${stage}`);
+      expect(entry).toContain(`| ${stage}`);
+    }
   });
 
   it("requires an allow list unless exposure is explicitly public", () => {
@@ -2582,7 +2593,11 @@ describe("Phase 27 — the API behind the distribution", () => {
     expect(covers(arnOf(names[0], "us-east-1"))).toBe(false);
     expect(covers(arnOf(names[0], REGION, CELL))).toBe(false);
     // What the role may do with them is to create, read, tag and delete: the template's own needs.
-    const actions = extension.Statement.flatMap((s) => (Array.isArray(s.Action) ? s.Action : [s.Action]));
+    // The document also holds the schedule of the cost collector (phase 33) and the roles of
+    // the governed decisions (phase 34), which are no secret's.
+    const every = extension.Statement.flatMap((s) => (Array.isArray(s.Action) ? s.Action : [s.Action]));
+    expect(every.filter((action) => !action.startsWith("secretsmanager:")).every((action) => /^(events|iam):/.test(action))).toBe(true);
+    const actions = every.filter((action) => action.startsWith("secretsmanager:"));
     expect(actions.sort()).toEqual([
       "secretsmanager:CreateSecret",
       "secretsmanager:DeleteSecret",

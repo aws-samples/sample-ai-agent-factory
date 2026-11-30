@@ -34,10 +34,20 @@ Examples:
   python3 pipelines/bootstrap/render-cfn-execution-policy.py portal-extension \
     --account-id 111111111111 --region eu-west-1
 
+  python3 pipelines/bootstrap/render-cfn-execution-policy.py portal-billing \
+    --account-id 333333333333 --region eu-west-1
+
 The Agent Factory Portal's execution role in the Platform account takes two
 documents, `portal` and `portal-extension`: the first is within a few
 characters of the managed-policy limit, so what the portal stack has needed
 since is rendered as a second managed policy for the same role. Attach both.
+
+`portal-cell` is the document of an account that deploys a role for the
+portal: the fleet reader, the containment roles, the external reader and the
+cost reader. `portal-billing` is the document of the management (payer)
+account for the one optional stage there, `agent-factory-portal-billing-reader`:
+it manages the billing tag reader role and nothing else, so the management
+account is not handed the cell document's wider list of role names.
 
 Each rendered document must fit one IAM managed policy (6,144 characters
 without whitespace); the script exits non-zero instead of emitting a document
@@ -95,6 +105,7 @@ ROLES = (
     "portal",
     "portal-extension",
     "portal-cell",
+    "portal-billing",
 )
 # IAM counts a managed policy's characters without whitespace. Each rendered
 # role becomes one CDK CloudFormation execution policy, so it must fit.
@@ -1376,8 +1387,11 @@ def management_policy(
 # opt-in and separate from the Platform pipeline, so they get their own
 # documents instead of widening the `platform` one: `portal` for the Platform
 # account (the us-east-1 edge stack and the portal stack share it; IAM is
-# global and every regional ARN names its Region), `portal-cell` for the
-# read-only fleet reader role in a Workstream cell account.
+# global and every regional ARN names its Region), `portal-extension` for what
+# that stack has needed since (`portal` is full), `portal-cell` for the roles
+# an account deploys for the portal (the read-only fleet reader, and by
+# opt-in the containment roles, the external reader and the cost reader), and
+# `portal-billing` for the one optional role in the management account.
 # CloudFormation truncates the stack name when it generates physical names for
 # roles, functions and log groups, so the prefix stops where the shortest
 # generated name does.
@@ -1617,6 +1631,35 @@ def portal_policy(account: str, region: str) -> dict[str, Any]:
 # (`agenticai-portal-<env>/origin-verify/g<generation>`).
 PORTAL_SECRET_NAME_PREFIX = "agenticai-portal-"
 
+# What the AWS::Events::Rule handlers call for a rule with a Lambda target and
+# tags (create, read, update and delete in the type's registry schema), apart
+# from events:PutTargets, which has a statement of its own, and iam:PassRole,
+# which a rule without a role never needs. events:ListRules is the type's list
+# handler and is not called for a stack operation.
+PORTAL_SCHEDULE_ACTIONS = [
+    "events:DeleteRule",
+    "events:DescribeRule",
+    "events:ListTagsForResource",
+    "events:ListTargetsByRule",
+    "events:PutRule",
+    "events:RemoveTargets",
+    "events:TagResource",
+    "events:UntagResource",
+]
+
+
+# The roles of the governed decisions the portal stack gained after `portal`
+# was full: release approval and change proposals (both opt-in). Each is the
+# role of one AWS Lambda function of the portal stack, named as
+# packages/agent-factory-portal/src/naming.ts names it, with the environment
+# in place of the `*`. The `portal` document names every other role of the
+# stack; these three are named here and nowhere else.
+PORTAL_GOVERNANCE_ROLE_NAMES = (
+    "AgenticAI-PortalReleaseApprover-*",
+    "AgenticAI-PortalProposer-*",
+    "AgenticAI-PortalChangeApprover-*",
+)
+
 
 def portal_extension_policy(account: str, region: str) -> dict[str, Any]:
     """Second execution policy for the `agent-factory-portal` stage.
@@ -1626,12 +1669,39 @@ def portal_extension_policy(account: str, region: str) -> dict[str, Any]:
     execution role as a second managed policy. Statements for later portal
     features belong in this document too.
 
-    Today it holds the origin secret: the value Amazon CloudFront adds to
-    every request it sends to the portal API, kept as generations of AWS
-    Secrets Manager secrets. Everything else that feature creates (the
-    authorizer function and its role, the API Gateway authorizers, the
-    distribution's API behaviour, the web ACL rules) is covered by `portal`.
+    It holds three things.
+
+    The origin secret: the value Amazon CloudFront adds to every request it
+    sends to the portal API, kept as generations of AWS Secrets Manager
+    secrets. Everything else that feature creates (the authorizer function
+    and its role, the API Gateway authorizers, the distribution's API
+    behaviour, the web ACL rules) is covered by `portal`.
+
+    The schedule of the cost collector (opt-in, `agenticai/portalCost=true`):
+    one Amazon EventBridge rule of the default event bus, which the stack
+    names `AgenticAI-AgentFactoryPortalCost-<environment>`. The actions are
+    the ones the AWS::Events::Rule handlers call (its registry schema, read
+    2026-11-30), without `iam:PassRole`: the rule invokes the collector
+    through the function's resource policy and has no role. The rule may
+    target the portal's own functions and nothing else. Everything else the
+    cost feature creates is covered by `portal`: the collector's role
+    (`AgenticAI-AgentFactoryPortalCost-<environment>`, under the stack
+    prefix), its function, log group and alarm, and the snapshot table.
+
+    The roles of the governed decisions (opt-in,
+    `agenticai/portalReleaseApproval=true` and
+    `agenticai/portalChangeProposals=true`): the role of the release approval
+    function and the roles of the two proposal functions, by name
+    (`PORTAL_GOVERNANCE_ROLE_NAMES`). The role may create, change and delete
+    those roles and pass them to AWS Lambda, and to no other service: the
+    same two statements `portal` holds for the roles it names. It gains no
+    action on a pipeline, on the audit table's data or on a Registry: what
+    those functions may do is in the managed policies of the stack, which
+    `portal` holds by the stack's prefix, like their functions, log groups
+    and routes.
     """
+    rule = arn("events", region, account, f"rule/{PORTAL_STACK_PREFIX}*")
+    governance_roles = [iam_arn(account, f"role/{name}") for name in PORTAL_GOVERNANCE_ROLE_NAMES]
     return {
         "Version": "2012-10-17",
         "Statement": [
@@ -1663,6 +1733,53 @@ def portal_extension_policy(account: str, region: str) -> dict[str, Any]:
                 "Resource": "*",
                 "Condition": {"StringEquals": {"aws:RequestedRegion": region}},
             },
+            {
+                # Create, change, tag and delete the portal's schedule, and
+                # read it back. Nothing here starts, stops or reads a rule of
+                # another name, or puts an event on a bus.
+                "Sid": "PortalSchedule",
+                "Effect": "Allow",
+                "Action": PORTAL_SCHEDULE_ACTIONS,
+                "Resource": rule,
+            },
+            {
+                # What the schedule invokes. Without the condition a role that
+                # may put targets on a rule may name any target of the account
+                # (documented). Every target must be a function of the portal
+                # stack, and the request must name one: ForAllValues alone
+                # would also be true for a request that names none.
+                "Sid": "PortalScheduleTargets",
+                "Effect": "Allow",
+                "Action": "events:PutTargets",
+                "Resource": rule,
+                "Condition": {
+                    "ForAllValues:ArnLike": {
+                        "events:TargetArn": arn(
+                            "lambda", region, account, f"function:{PORTAL_STACK_PREFIX}*"
+                        )
+                    },
+                    "Null": {"events:TargetArn": "false"},
+                },
+            },
+            {
+                # The roles of the release approval function and of the two
+                # proposal functions: the lifecycle `portal` holds for the
+                # roles it names, for three more names.
+                "Sid": "ManagePortalGovernanceRoles",
+                "Effect": "Allow",
+                "Action": named_role_statement(account)["Action"],
+                "Resource": governance_roles,
+            },
+            {
+                # Handed to the functions of the stack and to nothing else:
+                # the schedule above has no role, and no other service is
+                # passed one.
+                "Sid": "PassPortalGovernanceRolesToLambda",
+                "Effect": "Allow",
+                "Action": "iam:PassRole",
+                "Resource": governance_roles,
+                "Condition": {"StringEquals": {"iam:PassedToService": "lambda.amazonaws.com"}},
+            },
         ],
     }
 
@@ -1678,6 +1795,13 @@ def portal_cell_policy(account: str, region: str) -> dict[str, Any]:
     deleting it, and `ManagePortalRoles` holds attaching it to the role and
     detaching it. Give one of those policies a name of its own and this
     document no longer covers it.
+
+    It also covers the `agent-factory-portal-cost-reader` stage, with which an
+    account lets the portal's scheduled cost collector read its cost: one more
+    role, `AgenticAI-PortalCostReader-<environment>`, and its one managed
+    policy, named after the stack like the others. An account that had this
+    document attached before the cost reader existed attaches it again before
+    it deploys that stage.
     """
     return {
         "Version": "2012-10-17",
@@ -1690,7 +1814,33 @@ def portal_cell_policy(account: str, region: str) -> dict[str, Any]:
                     # inventory reader.
                     iam_arn(account, "role/AgenticAI-PortalContainmentTarget-*"),
                     iam_arn(account, "role/AgenticAI-ExternalInventoryReader-*"),
+                    # Opt-in per account: billed cost for the portal's collector.
+                    iam_arn(account, "role/AgenticAI-PortalCostReader-*"),
                 ],
+            ),
+            bootstrap_version_statement(account, [region]),
+            read_iam_metadata_statement(),
+        ],
+    }
+
+
+def portal_billing_policy(account: str, region: str) -> dict[str, Any]:
+    """Execution policy for the `agent-factory-portal-billing-reader` stage.
+
+    That stage is deployed in the management (payer) account and creates one
+    role, `AgenticAI-PortalBillingTagReader-<environment>`, with one managed
+    policy named after the stack. The document manages that role and those
+    policies and nothing else: it is the cell document with one role name, so
+    the management account's execution role cannot create a fleet reader, a
+    containment target or a cost reader there. It holds no billing action and
+    no Organizations action.
+    """
+    return {
+        "Version": "2012-10-17",
+        "Statement": [
+            *portal_iam_statements(
+                account,
+                [iam_arn(account, "role/AgenticAI-PortalBillingTagReader-*")],
             ),
             bootstrap_version_statement(account, [region]),
             read_iam_metadata_statement(),
@@ -1839,6 +1989,8 @@ def render(args: argparse.Namespace) -> dict[str, Any]:
         return portal_extension_policy(args.account_id, args.region)
     if args.account_role == "portal-cell":
         return portal_cell_policy(args.account_id, args.region)
+    if args.account_role == "portal-billing":
+        return portal_billing_policy(args.account_id, args.region)
     return platform_policy(
         args.account_id,
         args.region,

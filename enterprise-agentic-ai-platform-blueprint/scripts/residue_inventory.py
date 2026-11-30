@@ -219,6 +219,10 @@ class Inventory:
         names = [url.rsplit("/", 1)[-1] for url in paged(self.client("sqs"), "list_queues", "QueueUrls")]
         return [name for name in names if is_project_name(name)]
 
+    def rules(self) -> list[str]:
+        """Amazon EventBridge rules of the default event bus, by name."""
+        return [r["Name"] for r in paged(self.client("events"), "list_rules", "Rules") if is_project_name(r["Name"])]
+
     def user_pools(self) -> list[str]:
         items = paged(self.client("cognito-idp"), "list_user_pools", "UserPools", MaxResults=60)
         return [p["Name"] for p in items if is_project_name(p["Name"])]
@@ -313,6 +317,7 @@ class Inventory:
         s("ssm parameters /agenticai/", self.ssm_parameters)
         s("dynamodb tables", self.tables)
         s("sqs queues", self.queues)
+        s("eventbridge rules", self.rules)
         s("cognito user pools", self.user_pools)
         s("bedrock guardrails", self.guardrails)
         s("cloudwatch alarms", self.alarms)

@@ -20,12 +20,24 @@ import { Construct } from "constructs";
 import {
   PortalEnvironment,
   PortalRole,
+  portalChangeApproverRoleName,
   portalContainmentRoleName,
   portalContainmentTargetRoleName,
+  portalFleetReaderRoleName,
+  portalProposerRoleName,
+  portalReleaseApproverRoleName,
   portalSweeperRoleName,
   portalSweepTargetRoleName,
 } from "./naming";
-import { PortalCell, PortalRouteThrottle, portalCellsEnvironment, throttlePortalRoute } from "./portal-api-construct";
+import {
+  PORTAL_DEFAULT_ROUTE_THROTTLE,
+  PortalCell,
+  PortalRouteThrottle,
+  portalCellsEnvironment,
+  portalPipelineNames,
+  portalProposalCheckAccountIds,
+  throttlePortalRoute,
+} from "./portal-api-construct";
 
 /**
  * Registry actions of the registrar function. It can create, change, submit
@@ -141,6 +153,178 @@ export const PORTAL_SWEEPER_QUEUE_ACTIONS: readonly string[] = [
 export const PORTAL_SWEEPER_TIMEOUT = Duration.seconds(900);
 export const PORTAL_AUDIT_READER_ACTIONS: readonly string[] = ["dynamodb:Query"];
 
+/**
+ * Release approval (opt-in, `agenticai/portalReleaseApproval=true`).
+ *
+ * A Workload pipeline stops before production at a manual approval. With
+ * this opt-in a function of the portal, with a role of its own, hands the
+ * pipeline a person's decision on it. The stage and the two names below are
+ * the ones `pipelines/workload-pipeline-stack.ts` gives that approval: stage
+ * `Prod`, action `ProdGatewayApproval` (a Workstream with a Tool Gateway) or
+ * `ProdApproval` (without one). A pipeline has one of the two.
+ *
+ * The role can answer those two actions of the pipelines the cells name and
+ * no other: not `GatewayPermissionReady` of the same pipeline, not the
+ * `SecurityReview` of the Platform pipeline, and no approval of a pipeline
+ * no cell names. AWS CodePipeline authorizes `PutApprovalResult` against the
+ * action, `<pipeline>/<stage>/<action>` (Service Authorization Reference,
+ * read 2026-11-30), so each statement resource is one action of one pipeline.
+ */
+export const PORTAL_RELEASE_APPROVAL_STAGE = "Prod";
+export const PORTAL_RELEASE_APPROVAL_ACTIONS: readonly string[] = ["ProdGatewayApproval", "ProdApproval"];
+/** The one write of the release approval function: the answer to a manual approval. */
+export const PORTAL_RELEASE_APPROVER_DECISION_ACTIONS: readonly string[] = ["codepipeline:PutApprovalResult"];
+/**
+ * What the release approval function reads of a pipeline before it answers:
+ * the state of its stages (which approval waits, for which execution, and the
+ * token AWS CodePipeline asks for with the answer), and the actions of that
+ * execution (whether its evaluation gate succeeded). Both are authorized
+ * against the pipeline.
+ */
+export const PORTAL_RELEASE_APPROVER_PIPELINE_READ_ACTIONS: readonly string[] = [
+  "codepipeline:GetPipelineState",
+  "codepipeline:ListActionExecutions",
+];
+/**
+ * The release approval function writes a release decision under
+ * `RELEASE#...` and nowhere else: it cannot write a registration's history, a
+ * containment, a proposal or a decision on one.
+ *
+ * It reads the decisions on a Workstream's proposals (`PROPOSALS#...`),
+ * because the proposer of a change that was approved may not approve the
+ * release that carries it: an approval names who proposed. It reads nothing
+ * else of the trail. Not its own partition either: every entry it writes is
+ * a conditional put, the one it records a refusal once with included, and
+ * the read API is what shows a Workstream's release decisions.
+ */
+export const PORTAL_RELEASE_APPROVER_AUDIT_KEYS: readonly string[] = ["RELEASE#*"];
+export const PORTAL_RELEASE_APPROVER_AUDIT_READ_KEYS: readonly string[] = ["PROPOSALS#*"];
+/**
+ * A release decision is rare and is not an emergency: the approval waits in
+ * the pipeline until somebody answers it. Each of the two routes has a
+ * budget of its own, which no other route can use up.
+ *
+ * The budget is the size of the one the reads share, and not smaller. A
+ * route's budget is one bucket for every caller, and a request is counted
+ * before the function decides who may act. The edge web ACL lets one
+ * signed-in person send 5 requests a second and one source address 15, and
+ * synthesis holds that source limit below the read budget
+ * (`assertPortalApiRateLimits`), so that one address cannot use it all up.
+ * A decision route with a smaller budget than that could be used up by one
+ * signed-in person of any role, and nobody could decide a release for as
+ * long as that person kept sending.
+ *
+ * What a flood can ask of the function is held by its two execution
+ * environments, not by the budget: a refusal costs the function a few
+ * milliseconds and no call to another service.
+ */
+export const PORTAL_RELEASE_ROUTE_THROTTLE: PortalRouteThrottle = PORTAL_DEFAULT_ROUTE_THROTTLE;
+export const PORTAL_RELEASE_APPROVER_CONCURRENCY = 2;
+/** Entry point of the release approval function in the API bundle, the file the bundle must hold, and its part. */
+export const PORTAL_RELEASE_APPROVER_HANDLER = "release_approver_handler.handler";
+export const PORTAL_RELEASE_APPROVER_FILE = "release_approver_handler.py";
+export const PORTAL_RELEASE_APPROVER_ACTION_ROLE = "release-approver";
+
+/**
+ * The production approvals the release approval function may answer: for
+ * each pipeline the cells name, the two actions of
+ * {@link PORTAL_RELEASE_APPROVAL_ACTIONS} in {@link PORTAL_RELEASE_APPROVAL_STAGE},
+ * as `<pipeline>/<stage>/<action>`. Exact names, in order.
+ */
+export function portalReleaseApprovalTargets(cells: readonly PortalCell[]): string[] {
+  return portalPipelineNames(cells).flatMap((pipeline) =>
+    PORTAL_RELEASE_APPROVAL_ACTIONS.map((action) => `${pipeline}/${PORTAL_RELEASE_APPROVAL_STAGE}/${action}`),
+  );
+}
+
+/**
+ * Change proposals (opt-in, `agenticai/portalChangeProposals=true`).
+ *
+ * One person proposes a change to what a Workstream's pipeline deploys (the
+ * mode of a Tool Gateway's policy engine, or the tools a Workstream
+ * subscribes to), and a second person approves or rejects it. An approval
+ * yields a change descriptor: a JSON document that says what to change and
+ * where. The portal holds no credential of any repository and changes
+ * nothing itself. A descriptor takes effect only when a person has merged
+ * it and the Workstream's pipeline has run. Today that pipeline takes both
+ * values from CDK context pinned into its Synth step when the pipeline stack
+ * is deployed (`agenticai/gatewayPolicyEngineMode`,
+ * `agenticai/gaRegistryExpectedToolIds`), so a merged descriptor changes a
+ * cell only once an operator has deployed the pipeline with the new values.
+ *
+ * Two functions with two roles, so that the two-person rule holds in IAM as
+ * well as in the functions' rules:
+ *
+ *   proposer         `proposer_handler.handler`, part `proposer`
+ *                    POST /api/v1/proposals
+ *                    POST /api/v1/proposals/{proposal_id}/withdraw
+ *                    writes under `PROPOSAL-REQUESTS#<tenant>/<agent id>`
+ *   change approver  `change_approver_handler.handler`, part `change-approver`
+ *                    POST /api/v1/proposals/{proposal_id}/approve
+ *                    POST /api/v1/proposals/{proposal_id}/reject
+ *                    writes under `PROPOSALS#<tenant>/<agent id>`
+ *
+ * A decision on a proposal is nothing but an entry of the audit trail, and
+ * IAM can condition a write on the partition key only. So what a person
+ * proposed and what a second person decided are two partitions: the proposer
+ * function cannot write an approval, and the change approver function
+ * cannot write a proposal. Both read both partitions (who proposed, and what
+ * was decided), and neither can write a registration's history, a
+ * containment or a release decision.
+ *
+ * The decisions are the partition named `PROPOSALS#`, because it is the one
+ * release approval reads: the approval of a proposal (`proposal_approve`,
+ * which names who proposed) is found there by the release approval function
+ * and by the read API. A proposal as it was made, and its withdrawal, are
+ * under `PROPOSAL-REQUESTS#`.
+ *
+ * To check a proposal against what is deployed, both read the tool records
+ * of the Platform Registry and assume the fleet reader of an account, where
+ * the account deployed its reader with `agenticai/portalProposalChecks=true`
+ * and its cells say so in `agenticai/portalCells` (`"proposalChecks": true`).
+ * For an account that did not, they are handed no role and ask for nothing.
+ * They hold no write in a cell, in a Registry or on a pipeline.
+ */
+export const PORTAL_PROPOSER_HANDLER = "proposer_handler.handler";
+export const PORTAL_PROPOSER_FILE = "proposer_handler.py";
+export const PORTAL_PROPOSER_ACTION_ROLE = "proposer";
+export const PORTAL_CHANGE_APPROVER_HANDLER = "change_approver_handler.handler";
+export const PORTAL_CHANGE_APPROVER_FILE = "change_approver_handler.py";
+export const PORTAL_CHANGE_APPROVER_ACTION_ROLE = "change-approver";
+/** Where each of the two functions writes, and what both read. */
+export const PORTAL_PROPOSER_AUDIT_KEYS: readonly string[] = ["PROPOSAL-REQUESTS#*"];
+export const PORTAL_CHANGE_APPROVER_AUDIT_KEYS: readonly string[] = ["PROPOSALS#*"];
+export const PORTAL_PROPOSAL_AUDIT_READ_KEYS: readonly string[] = ["PROPOSAL-REQUESTS#*", "PROPOSALS#*"];
+/**
+ * The two reads of the Platform Registry with which a proposal is checked: a
+ * tool that is asked for must be an approved tool record. Neither function
+ * can create, change, submit, approve or delete a record, and neither holds
+ * an action on the agent Registry. The Platform Registry is the Registry the
+ * two functions are told of (`PORTAL_REGISTRY_ID`), as the agent Registry is
+ * the one the registration functions are told of.
+ */
+export const PORTAL_PROPOSAL_REGISTRY_ACTIONS: readonly string[] = [
+  "agent-registry:ListRegistryRecords",
+  "agent-registry:GetRegistryRecord",
+];
+/**
+ * A proposal and a decision on one are rare and are not emergencies. Each of
+ * the four routes has a budget of its own, of the size the release routes
+ * have and for the same reason ({@link PORTAL_RELEASE_ROUTE_THROTTLE}), and
+ * each function two execution environments.
+ */
+export const PORTAL_PROPOSAL_ROUTE_THROTTLE: PortalRouteThrottle = PORTAL_DEFAULT_ROUTE_THROTTLE;
+export const PORTAL_PROPOSAL_FUNCTION_CONCURRENCY = 2;
+/** The routes of the two proposal functions, by the function that serves each. */
+export const PORTAL_PROPOSER_ROUTES: readonly string[] = [
+  "/api/v1/proposals",
+  "/api/v1/proposals/{proposal_id}/withdraw",
+];
+export const PORTAL_CHANGE_APPROVER_ROUTES: readonly string[] = [
+  "/api/v1/proposals/{proposal_id}/approve",
+  "/api/v1/proposals/{proposal_id}/reject",
+];
+
 export function portalRegistrarRoleName(environment: PortalEnvironment): string {
   return `AgenticAI-RegistryRegistrar-${environment}`;
 }
@@ -225,15 +409,48 @@ export interface PortalActionsProps {
    * notifies nobody.
    */
   readonly alarmTopicArn?: string;
+  /**
+   * Release approval (opt-in). Adds one function with a role of its own that
+   * answers the production approval of the pipelines the cells name, and its
+   * two routes. Needs at least one cell with `pipelineName`. Off by default:
+   * the stack then has no role that can answer an approval.
+   */
+  readonly releaseApproval?: boolean;
+  /**
+   * Change proposals (opt-in). Adds two functions, each with a role of its
+   * own, and their four routes: one records a proposal, the other a decision
+   * on it. Off by default.
+   */
+  readonly changeProposals?: PortalChangeProposalsProps;
+}
+
+export interface PortalChangeProposalsProps {
+  /**
+   * The Platform Registry, which holds the tool records a proposed tool
+   * subscription is checked against. The two proposal functions read it and
+   * no other Registry.
+   */
+  readonly toolRegistry: { readonly id: string; readonly arn: string };
 }
 
 interface ActionFunctionSpec {
   readonly id: string;
-  readonly actionRole: "registrar" | "approver" | "containment";
+  readonly actionRole:
+    | "registrar"
+    | "approver"
+    | "containment"
+    | typeof PORTAL_RELEASE_APPROVER_ACTION_ROLE
+    | typeof PORTAL_PROPOSER_ACTION_ROLE
+    | typeof PORTAL_CHANGE_APPROVER_ACTION_ROLE;
   readonly roleName: string;
   readonly handler: string;
-  /** Registry actions on the agent Registry, when the function writes records. */
+  /** Registry actions on the function's Registry, when the function reads or writes records. */
   readonly registryActions?: readonly string[];
+  /**
+   * The Registry the function is told of (`PORTAL_REGISTRY_ID`) and, with
+   * `registryActions`, may act on. Defaults to the agent Registry.
+   */
+  readonly registry?: { readonly id: string; readonly arn: string };
   readonly auditActions: readonly string[];
   /** Leading-key patterns of the audit table partitions this function may read or write. */
   readonly auditKeys: readonly string[];
@@ -248,6 +465,13 @@ interface ActionFunctionSpec {
   /** Reserved concurrency. Defaults to 5. */
   readonly reservedConcurrency?: number;
   readonly description: string;
+  /**
+   * Why the function's policy holds a wildcard, when the reason of the
+   * registration functions (which names Registry records) does not describe it.
+   */
+  readonly wildcardReason?: string;
+  /** The AWS services the function calls, for the reason it runs outside a VPC. Defaults to the Registry and DynamoDB. */
+  readonly endpoints?: string;
 }
 
 /**
@@ -294,16 +518,21 @@ export class PortalActions extends Construct {
   readonly sweeperRole?: Role;
   /** The queue of background containment sweeps; present with `containmentRole`. */
   readonly sweepQueue?: Queue;
+  /** Role of the release approval function; present with `releaseApproval`. */
+  readonly releaseApproverRole?: Role;
+  /** Roles of the two proposal functions; present with `changeProposals`. */
+  readonly proposerRole?: Role;
+  readonly changeApproverRole?: Role;
 
   constructor(scope: Construct, id: string, props: PortalActionsProps) {
     super(scope, id);
     const stack = Stack.of(this);
-    const recordsArn = `${props.registryArn}/record/*`;
     const cellsEnvironment = stack.toJsonString(
       portalCellsEnvironment(props.cells ?? [], props.environment, Aws.PARTITION),
     );
 
     const build = (spec: ActionFunctionSpec): { role: Role; fn: LambdaFunction; policy: ManagedPolicy } => {
+      const registry = spec.registry ?? { id: props.registryId, arn: props.registryArn };
       const logs = new LogGroup(this, `${spec.id}Logs`, {
         retention: props.logRetention ?? RetentionDays.ONE_YEAR,
         removalPolicy: RemovalPolicy.DESTROY,
@@ -336,7 +565,7 @@ export class PortalActions extends Construct {
                   sid: "RegistryRecords",
                   effect: Effect.ALLOW,
                   actions: [...spec.registryActions],
-                  resources: [props.registryArn, recordsArn],
+                  resources: [registry.arn, `${registry.arn}/record/*`],
                 }),
               ]
             : []),
@@ -359,7 +588,7 @@ export class PortalActions extends Construct {
         environment: {
           PORTAL_ENV: props.environment,
           PORTAL_ACTION_ROLE: spec.actionRole,
-          PORTAL_REGISTRY_ID: props.registryId,
+          PORTAL_REGISTRY_ID: registry.id,
           PORTAL_REGISTRY_REGION: stack.region,
           PORTAL_AUDIT_TABLE: props.auditTable.tableName,
           PORTAL_IDENTITY_PROVIDER: props.identityProvider,
@@ -382,6 +611,7 @@ export class PortalActions extends Construct {
           {
             id: "AwsSolutions-IAM5",
             reason:
+              spec.wildcardReason ??
               "SEC-049: X-Ray segment writes have no resource type; Registry records are created at run time, so the statement is scoped to the records of the one Registry; log writes are scoped to the function's own log group streams.",
           },
         ],
@@ -400,7 +630,7 @@ export class PortalActions extends Construct {
           },
           {
             id: "NIST.800.53.R5-LambdaInsideVPC",
-            reason: "SEC-009: calls AWS service endpoints only (Registry, DynamoDB) and reaches no VPC resource.",
+            reason: `SEC-009: calls AWS service endpoints only (${spec.endpoints ?? "Registry, DynamoDB"}) and reaches no VPC resource.`,
           },
         ],
         true,
@@ -772,5 +1002,147 @@ export class PortalActions extends Construct {
     // trail only. The registrar function cannot do either.
     route("/api/v1/registrations/{record_id}/retire", [HttpMethod.POST], approverIntegration);
     route("/api/v1/registrations/{record_id}/review", [HttpMethod.POST], approverIntegration);
+
+    // Release approval: its own function and role. The role can read the state of the pipelines
+    // the cells name, answer the production approval of each, append to its own partition of
+    // the audit trail, and read the decisions on a Workstream's proposals. It holds no Registry
+    // action, assumes no role in a cell, and cannot start, stop, retry or change a pipeline.
+    if (props.releaseApproval) {
+      // Each name is checked before it is written into an ARN: a pattern in its place would be
+      // the production approval of more pipelines than the cells name.
+      const pipelines = portalPipelineNames(props.cells ?? []);
+      if (pipelines.length === 0) {
+        throw new Error(
+          "Portal actions: release approval needs at least one cell with pipelineName. " +
+            "The release approval function may answer the production approval of the pipelines the cells name, and of no other.",
+        );
+      }
+      const codepipeline = `arn:${Aws.PARTITION}:codepipeline:${stack.region}:${stack.account}`;
+      const releaseApprover = build({
+        id: "ReleaseApprover",
+        actionRole: PORTAL_RELEASE_APPROVER_ACTION_ROLE,
+        roleName: portalReleaseApproverRoleName(props.environment),
+        handler: PORTAL_RELEASE_APPROVER_HANDLER,
+        reservedConcurrency: PORTAL_RELEASE_APPROVER_CONCURRENCY,
+        auditActions: PORTAL_APPROVER_AUDIT_ACTIONS,
+        auditKeys: PORTAL_RELEASE_APPROVER_AUDIT_KEYS,
+        auditReadKeys: PORTAL_RELEASE_APPROVER_AUDIT_READ_KEYS,
+        statements: [
+          new PolicyStatement({
+            sid: "ReadReleasePipelines",
+            effect: Effect.ALLOW,
+            actions: [...PORTAL_RELEASE_APPROVER_PIPELINE_READ_ACTIONS],
+            resources: pipelines.map((name) => `${codepipeline}:${name}`),
+          }),
+          // One resource for each approval action: `<pipeline>/<stage>/<action>`. No pattern, so
+          // an approval this list does not name is not the function's to answer.
+          new PolicyStatement({
+            sid: "AnswerProductionApproval",
+            effect: Effect.ALLOW,
+            actions: [...PORTAL_RELEASE_APPROVER_DECISION_ACTIONS],
+            resources: portalReleaseApprovalTargets(props.cells ?? []).map((target) => `${codepipeline}:${target}`),
+          }),
+        ],
+        wildcardReason:
+          "SEC-049: X-Ray segment writes have no resource type; log writes are scoped to the function's own log group streams. Every other statement names its resources: the pipelines the cells name, the production approval actions of each by exact name, and the audit table under leading-key conditions.",
+        endpoints: "AWS CodePipeline, DynamoDB",
+        description:
+          "Agent Factory Portal release approver: answers the production approval of the Workload pipelines the cells name, with a person's decision and reason. Cannot start, stop, retry or change a pipeline, and cannot answer any other approval.",
+      });
+      this.releaseApproverRole = releaseApprover.role;
+      const releaseIntegration = new HttpLambdaIntegration("PortalReleaseApprover", releaseApprover.fn);
+      for (const decision of ["approve", "reject"]) {
+        const routes = props.httpApi.addRoutes({
+          path: `/api/v1/agents/{agent_id}/release/${decision}`,
+          methods: [HttpMethod.POST],
+          integration: releaseIntegration,
+          authorizer: props.authorizer,
+        });
+        // A budget of its own for each: traffic on the other routes cannot use it up.
+        throttlePortalRoute(props.httpApi, routes, PORTAL_RELEASE_ROUTE_THROTTLE);
+      }
+    }
+
+    // Change proposals: two functions and two roles. Each role reads the tool records of the
+    // Platform Registry, may assume the fleet reader of the accounts whose reader trusts it, and
+    // reads both partitions of a Workstream's proposals. They differ in the one thing each may
+    // write: a proposal, or a decision on one.
+    if (props.changeProposals) {
+      const { toolRegistry } = props.changeProposals;
+      // The fleet reader of each account that said its reader trusts the two functions, by exact
+      // ARN and of no other account: a reader that does not trust them would refuse them, and
+      // the refusal would be an entry in an account that granted nothing.
+      const readers = portalProposalCheckAccountIds(props.cells ?? []).map(
+        (accountId) => `arn:${Aws.PARTITION}:iam::${accountId}:role/${portalFleetReaderRoleName(props.environment)}`,
+      );
+      // The two functions are told which cells those are (`proposalChecks`); no other action
+      // function is.
+      const proposalCells = stack.toJsonString(
+        portalCellsEnvironment(props.cells ?? [], props.environment, Aws.PARTITION, { proposalGrants: true }),
+      );
+      // A statement belongs to one policy, so each function gets its own.
+      const cellReads = (): PolicyStatement[] =>
+        readers.length > 0
+          ? [
+              new PolicyStatement({
+                sid: "AssumeCellFleetReader",
+                effect: Effect.ALLOW,
+                actions: ["sts:AssumeRole"],
+                resources: readers,
+              }),
+            ]
+          : [];
+      const proposalFunction = (
+        spec: Pick<ActionFunctionSpec, "id" | "actionRole" | "roleName" | "handler" | "auditKeys" | "description">,
+      ): { role: Role; fn: LambdaFunction; policy: ManagedPolicy } =>
+        build({
+          ...spec,
+          reservedConcurrency: PORTAL_PROPOSAL_FUNCTION_CONCURRENCY,
+          registry: toolRegistry,
+          registryActions: PORTAL_PROPOSAL_REGISTRY_ACTIONS,
+          auditActions: PORTAL_APPROVER_AUDIT_ACTIONS,
+          auditReadKeys: PORTAL_PROPOSAL_AUDIT_READ_KEYS,
+          statements: cellReads(),
+          environment: { PORTAL_CELLS: proposalCells },
+          wildcardReason:
+            "SEC-049: X-Ray segment writes have no resource type; tool records are created by the Platform pipeline after synthesis, so the two Registry reads are scoped to the records of the Platform Registry; log writes are scoped to the function's own log group streams. Every other statement names its resources: the fleet reader role of each cell, and the audit table under leading-key conditions.",
+          endpoints: "Registry, STS, AgentCore, CloudWatch, DynamoDB",
+        });
+      const proposer = proposalFunction({
+        id: "Proposer",
+        actionRole: PORTAL_PROPOSER_ACTION_ROLE,
+        roleName: portalProposerRoleName(props.environment),
+        handler: PORTAL_PROPOSER_HANDLER,
+        auditKeys: PORTAL_PROPOSER_AUDIT_KEYS,
+        description:
+          "Agent Factory Portal proposer: records a proposed change to what a Workstream's pipeline deploys, or its withdrawal by the person who proposed it. Cannot record a decision on a proposal and changes nothing in a cell, a Registry or a pipeline.",
+      });
+      const changeApprover = proposalFunction({
+        id: "ChangeApprover",
+        actionRole: PORTAL_CHANGE_APPROVER_ACTION_ROLE,
+        roleName: portalChangeApproverRoleName(props.environment),
+        handler: PORTAL_CHANGE_APPROVER_HANDLER,
+        auditKeys: PORTAL_CHANGE_APPROVER_AUDIT_KEYS,
+        description:
+          "Agent Factory Portal change approver: records a second person's approval or rejection of a proposed change, and the change descriptor of an approval. Cannot record a proposal and changes nothing in a cell, a Registry or a pipeline.",
+      });
+      this.proposerRole = proposer.role;
+      this.changeApproverRole = changeApprover.role;
+      const serve = (paths: readonly string[], name: string, fn: LambdaFunction): void => {
+        const integration = new HttpLambdaIntegration(name, fn);
+        for (const path of paths) {
+          const routes = props.httpApi.addRoutes({
+            path,
+            methods: [HttpMethod.POST],
+            integration,
+            authorizer: props.authorizer,
+          });
+          // A budget of its own for each: traffic on the other routes cannot use it up.
+          throttlePortalRoute(props.httpApi, routes, PORTAL_PROPOSAL_ROUTE_THROTTLE);
+        }
+      };
+      serve(PORTAL_PROPOSER_ROUTES, "PortalProposer", proposer.fn);
+      serve(PORTAL_CHANGE_APPROVER_ROUTES, "PortalChangeApprover", changeApprover.fn);
+    }
   }
 }

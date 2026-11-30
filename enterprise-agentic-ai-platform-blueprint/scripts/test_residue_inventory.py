@@ -181,6 +181,27 @@ def test_every_key_description_the_code_emits_is_recognised():
         ("AgenticAI-PortalContainmentTarget-Sweep-prod", True),
         ("PortalContainment-Sweeper-of-another-team", False),
         ("portal-of-another-team", False),
+        # Billed cost: the collector's role and its schedule (one name), the role an account
+        # deploys for it, the role of the management account, their stacks, and the snapshot
+        # table and the alarm (generated names).
+        ("AgenticAI-AgentFactoryPortalCost-nonprod", True),
+        ("AgenticAI-PortalCostReader-prod", True),
+        ("AgenticAI-PortalBillingTagReader-nonprod", True),
+        ("AgenticAI-AgentFactoryPortal-CostReader-nonprod", True),
+        ("AgenticAI-AgentFactoryPortal-BillingReader-prod", True),
+        ("AgenticAI-AgentFactoryPortal-nonprod-CostSnapshots0A1B2C3D-1A2B3C4D5E6F7", True),
+        ("AgenticAI-AgentFactoryPortal-nonprod-CostCollectorErrorsAlarm0A1B2C3D-1A2B3C4D5E6F7", True),
+        ("PortalCostReader-of-another-team", False),
+        ("cost-collector-nightly", False),
+        # Release approval and change proposals: the three roles (named), and their functions and
+        # log groups (generated names).
+        ("AgenticAI-PortalReleaseApprover-nonprod", True),
+        ("AgenticAI-PortalProposer-prod", True),
+        ("AgenticAI-PortalChangeApprover-nonprod", True),
+        ("AgenticAI-AgentFactoryPor-ActionsReleaseApproverFunc-AbCdEfGhIjKl", True),
+        ("AgenticAI-AgentFactoryPortal-nonprod-ActionsChangeApproverLogs0A1B2C3D-AbCdEfGhIjKl", True),
+        ("PortalReleaseApprover-of-another-team", False),
+        ("release-approver", False),
     ],
 )
 def test_agent_factory_portal_resources_are_recognised(name, expected):
@@ -203,6 +224,48 @@ def test_queues_are_listed_by_name_and_only_this_projects():
     inventory = inv.Inventory.__new__(inv.Inventory)
     inventory.client = lambda _service: Sqs()
     assert inventory.queues() == ["AgenticAI-AgentFactoryPortal-nonprod-ActionsSweepQueue1A2B3C4D-AbCdEfGhIjKl"]
+
+
+def test_rules_are_listed_by_name_and_only_this_projects():
+    # The schedule of the portal's cost collector is an Amazon EventBridge rule. A teardown that
+    # left it behind would leave a schedule with nothing to invoke, and nothing else lists rules.
+    class Events:
+        def __init__(self):
+            self.calls = []
+
+        def can_paginate(self, operation):
+            return False
+
+        def list_rules(self, **kwargs):
+            self.calls.append(kwargs)
+            return {
+                "Rules": [
+                    {"Name": "AgenticAI-AgentFactoryPortalCost-nonprod"},
+                    {"Name": "agenticai-chargeback-nonprod"},
+                    {"Name": "nightly-report-of-another-team"},
+                    {"Name": "AutoScalingManagedRule"},
+                ]
+            }
+
+    events = Events()
+    inventory = inv.Inventory.__new__(inv.Inventory)
+    inventory.client = lambda service: events if service == "events" else None
+    assert inventory.rules() == ["AgenticAI-AgentFactoryPortalCost-nonprod", "agenticai-chargeback-nonprod"]
+    # The default event bus only: no bus is named.
+    assert events.calls == [{}]
+    # The name the portal gives its schedule is the one the constructs' naming module holds.
+    naming = (REPO / "packages" / "agent-factory-portal" / "src" / "naming.ts").read_text(encoding="utf-8")
+    assert "return `AgenticAI-AgentFactoryPortalCost-${environment}`;" in naming
+
+
+def test_the_inventory_lists_rules_as_a_surface_of_its_own():
+    inventory = inv.Inventory.__new__(inv.Inventory)
+    inventory.rows = {}
+    seen = []
+    inventory.surface = lambda label, fn: seen.append(label)
+    inventory.collect(include_global=False)
+    assert "eventbridge rules" in seen
+    assert seen.index("eventbridge rules") == seen.index("sqs queues") + 1
 
 
 @pytest.mark.parametrize(

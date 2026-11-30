@@ -245,6 +245,25 @@ export interface PortalCell {
    * tags of the stores they name.
    */
   readonly dataAccess?: boolean;
+  /**
+   * The cell's account deployed the cost reader role (the
+   * `agent-factory-portal-cost-reader` stage), so the portal's scheduled cost
+   * collector may read the account's cost and its budgets. The role is one
+   * per account: an account has it once one of its cells says so. Used only
+   * while the portal's cost feature is on.
+   */
+  readonly cost?: boolean;
+  /**
+   * The cell's account deployed its fleet reader with the proposal checks
+   * (`agenticai/portalProposalChecks=true` on the fleet reader stage), so the
+   * portal's two proposal functions may assume that reader to check a
+   * proposed change against what the cell runs. The reader is one role of an
+   * account: an account has it once one of its cells says so. Used only
+   * while change proposals are on. Without it the two functions are handed
+   * no role for the account, ask it for nothing, and refuse a proposal that
+   * needs such a check with the reason.
+   */
+  readonly proposalChecks?: boolean;
 }
 
 /** What {@link portalCellsEnvironment} leaves out unless it is asked for. */
@@ -256,6 +275,41 @@ export interface PortalCellsEnvironmentOptions {
    * and their configuration does not change when a cell grants a read.
    */
   readonly readGrants?: boolean;
+  /**
+   * Also say which cells are in an account that deployed the cost reader
+   * role (`cost: true`). Only the read function is told, and only while the
+   * cost feature is on. It assumes nothing in a cell for cost: it reads the
+   * snapshot, and uses the flag to say which accounts have no cost reader.
+   * The role's ARN goes to the cost collector alone
+   * (`portalCostCellsEnvironment`).
+   */
+  readonly costGrants?: boolean;
+  /**
+   * Also say which cells are in an account whose fleet reader trusts the two
+   * proposal functions (`proposalChecks: true`). Only those two functions and
+   * the read function are told, and only while change proposals are on: the
+   * two functions to know which readers they may assume, the read function
+   * to say where a proposal can be checked.
+   */
+  readonly proposalGrants?: boolean;
+}
+
+/**
+ * The accounts whose fleet reader trusts the two proposal functions: every
+ * account for which a cell says `proposalChecks`. The reader is one role of
+ * an account, so one cell speaks for every cell of its account. In order.
+ */
+export function portalProposalCheckAccountIds(cells: readonly PortalCell[]): string[] {
+  return [...new Set(cells.filter((cell) => cell.proposalChecks).map((cell) => cell.accountId))].sort();
+}
+
+/**
+ * The accounts that deployed the cost reader role: every account for which a
+ * cell says `cost`. The role is one per account (IAM roles and billing are
+ * not regional), so one cell speaks for every cell of its account. In order.
+ */
+export function portalCostAccountIds(cells: readonly PortalCell[]): string[] {
+  return [...new Set(cells.filter((cell) => cell.cost).map((cell) => cell.accountId))].sort();
 }
 
 /** Cell configuration as the portal functions read it (PORTAL_CELLS). */
@@ -265,6 +319,8 @@ export function portalCellsEnvironment(
   partition: string,
   options: PortalCellsEnvironmentOptions = {},
 ): Record<string, unknown>[] {
+  const costAccounts = new Set(options.costGrants ? portalCostAccountIds(cells) : []);
+  const proposalAccounts = new Set(options.proposalGrants ? portalProposalCheckAccountIds(cells) : []);
   return cells.map((c) => ({
     tenantId: c.tenantId,
     agentId: c.agentId,
@@ -291,8 +347,30 @@ export function portalCellsEnvironment(
     // what the read function takes as "not granted".
     posture: options.readGrants && c.posture ? true : undefined,
     dataAccess: options.readGrants && c.dataAccess ? true : undefined,
+    // The account's cost reader, as a flag and never as a role: whoever is told this assumes
+    // nothing with it. Written for every cell of an account that has the role.
+    cost: costAccounts.has(c.accountId) ? true : undefined,
+    // The account's fleet reader trusts the two proposal functions. A flag, as above: written
+    // for every cell of such an account, and only for the functions that are told.
+    proposalChecks: proposalAccounts.has(c.accountId) ? true : undefined,
   }));
 }
+
+/**
+ * The partition of the snapshot table that holds billed cost, as a
+ * leading-key pattern: one item per account (`COST#ACCOUNT#<account id>`)
+ * and one for the last run (`COST#RUN`). The cost collector writes under it
+ * and the read API reads under it; the table holds nothing else.
+ */
+export const PORTAL_COST_SNAPSHOT_KEYS: readonly string[] = ["COST#*"];
+
+/**
+ * What the read API does with the cost snapshot: it reads it. It cannot
+ * write an item, so nothing a request does changes what the collector
+ * stored, and it holds no AWS Cost Explorer or AWS Budgets action, so no
+ * request can cause a billed call.
+ */
+export const PORTAL_API_COST_SNAPSHOT_ACTIONS: readonly string[] = ["dynamodb:Query"];
 
 /**
  * A tag key, as the read function accepts one for a data store's
@@ -338,6 +416,68 @@ export const PORTAL_API_PIPELINE_ACTIONS: readonly string[] = [
   "codepipeline:ListPipelineExecutions",
   "codepipeline:ListActionExecutions",
 ];
+
+/**
+ * The one more read of those pipelines the read API holds while release
+ * approval is on: the state of a pipeline's stages, which says whether a
+ * production approval waits, for which execution and since when.
+ *
+ * The answer to `GetPipelineState` also holds the token of an approval that
+ * waits. The token is not a credential: AWS CodePipeline asks for it together
+ * with `codepipeline:PutApprovalResult` on the approval action, which the
+ * read role never holds, and the read function hands the token to nobody.
+ * The read is still granted only with the opt-in: without release approval
+ * the read role is what it was, and holds no action that returns a token.
+ */
+export const PORTAL_API_RELEASE_STATE_ACTIONS: readonly string[] = ["codepipeline:GetPipelineState"];
+
+/**
+ * A pipeline name as AWS CodePipeline accepts one, which is also what the
+ * portal's functions accept (`_PIPELINE_NAME` in the API's
+ * `portal_api/config.py`; keep the two alike).
+ */
+export const PORTAL_PIPELINE_NAME_PATTERN = /^[A-Za-z0-9.@_-]{1,100}$/;
+
+/**
+ * Refuses, at synthesis, a cell's pipeline name that could not be one. The
+ * name is written into the ARN of an IAM statement, where `*` and `?` are
+ * wildcards: a cell whose pipeline were named `*` would hand the read role
+ * the executions of every pipeline of the account and, with release
+ * approval, the release approval function the production approval of every
+ * one of them. The portal's functions refuse such a name when they start, so
+ * a name that only fails there deploys cleanly and leaves a portal that
+ * answers every request with a configuration error.
+ */
+export function assertPortalPipelineName(name: string, what: string): void {
+  if (typeof name !== "string" || !PORTAL_PIPELINE_NAME_PATTERN.test(name)) {
+    throw new Error(
+      `${what}: '${String(name)}' is not a pipeline name. ` +
+        "Use the name of one AWS CodePipeline pipeline: 1 to 100 letters, digits and . @ _ - and no wildcard.",
+    );
+  }
+}
+
+/** The pipelines the cells name, each once, in order, and each checked ({@link assertPortalPipelineName}). */
+export function portalPipelineNames(cells: readonly PortalCell[]): string[] {
+  const names = [...new Set(cells.map((cell) => cell.pipelineName).filter((name): name is string => !!name))].sort();
+  for (const name of names) {
+    const cell = cells.find((candidate) => candidate.pipelineName === name)!;
+    assertPortalPipelineName(name, `Portal API: cell ${cell.tenantId}/${cell.agentId} pipelineName`);
+  }
+  return names;
+}
+
+/**
+ * What a function is told while an opt-in of the governed actions is on: the
+ * variable holds this word, and is absent otherwise. An absent variable is
+ * how the read function knows that a feature is off, and says so instead of
+ * offering an action no route serves.
+ */
+export const PORTAL_FEATURE_ON = "true";
+/** Read function: release approval is on (the release approval function and its routes exist). */
+export const PORTAL_RELEASE_APPROVAL_VARIABLE = "PORTAL_RELEASE_APPROVAL";
+/** Read function: change proposals are on (the proposal functions and their routes exist). */
+export const PORTAL_CHANGE_PROPOSALS_VARIABLE = "PORTAL_CHANGE_PROPOSALS";
 
 /** Read-only Guardrail catalogue actions. */
 export const PORTAL_API_GUARDRAIL_ACTIONS: readonly string[] = [
@@ -489,6 +629,32 @@ export interface PortalApiProps {
    * only for another key.
    */
   readonly dataClassificationTag?: string;
+  /**
+   * The snapshot of billed cost the cost collector writes (`PortalCost.table`),
+   * when the cost feature is on. The read API may then query it, under the
+   * cost partition only, and is told its name (`PORTAL_COST_TABLE`) and which
+   * cells are in an account with a cost reader. It never writes the table and
+   * never calls AWS Cost Explorer or AWS Budgets: its role holds neither.
+   * Without it the read function has no such variable, and says that cost is
+   * not switched on.
+   */
+  readonly costTable?: ITable;
+  /**
+   * Release approval is on (`PortalActions.releaseApproval`). The read
+   * function is told (`PORTAL_RELEASE_APPROVAL`), so that it shows a waiting
+   * production approval, and offers a decision on it, only where a function
+   * can take one. Its role gains one read, the state of the pipelines the
+   * cells name ({@link PORTAL_API_RELEASE_STATE_ACTIONS}), and no write.
+   */
+  readonly releaseApproval?: boolean;
+  /**
+   * Change proposals are on (`PortalActions.changeProposals`). The read
+   * function is told (`PORTAL_CHANGE_PROPOSALS`), so that it offers a
+   * proposal only where a function can record one, and which cells let a
+   * proposal be checked (`proposalChecks` in `PORTAL_CELLS`). Its role gains
+   * nothing: it reads the proposals from the audit trail it already reads.
+   */
+  readonly changeProposals?: boolean;
 }
 
 /**
@@ -557,6 +723,10 @@ export class PortalApi extends Construct {
     for (const cell of props.cells) {
       if (!/^\d{12}$/.test(cell.accountId)) {
         throw new Error(`Portal API: cell ${cell.tenantId}/${cell.agentId} accountId must be 12 digits.`);
+      }
+      // Written into the ARN of an IAM statement below, so it must be a name and not a pattern.
+      if (cell.pipelineName) {
+        assertPortalPipelineName(cell.pipelineName, `Portal API: cell ${cell.tenantId}/${cell.agentId} pipelineName`);
       }
     }
     if (props.dataClassificationTag !== undefined) assertPortalDataClassificationTag(props.dataClassificationTag);
@@ -644,6 +814,21 @@ export class PortalApi extends Construct {
         }),
       );
     }
+    if (props.costTable) {
+      // Billed cost is served from what the scheduled collector stored. The
+      // role reads that one table, under the cost partition, and holds no
+      // AWS Cost Explorer or AWS Budgets action: a flood of requests reads
+      // DynamoDB and can never cause a billed Cost Explorer call.
+      policy.addStatements(
+        new PolicyStatement({
+          sid: "PortalReadCostSnapshot",
+          effect: Effect.ALLOW,
+          actions: [...PORTAL_API_COST_SNAPSHOT_ACTIONS],
+          resources: [props.costTable.tableArn],
+          conditions: { "ForAllValues:StringLike": { "dynamodb:LeadingKeys": [...PORTAL_COST_SNAPSHOT_KEYS] } },
+        }),
+      );
+    }
     const pipelineNames = [
       ...new Set(props.cells.map((c) => c.pipelineName).filter((n): n is string => !!n)),
     ];
@@ -659,6 +844,21 @@ export class PortalApi extends Construct {
           ),
         }),
       );
+      if (props.releaseApproval) {
+        // With release approval: whether a production approval waits. A statement of its own,
+        // so that the statement above is what it was, with or without the opt-in.
+        policy.addStatements(
+          new PolicyStatement({
+            sid: "PortalReadReleaseApprovalState",
+            effect: Effect.ALLOW,
+            actions: [...PORTAL_API_RELEASE_STATE_ACTIONS],
+            resources: pipelineNames.map(
+              (name) =>
+                `arn:${Aws.PARTITION}:codepipeline:${stack.region}:${stack.account}:${name}`,
+            ),
+          }),
+        );
+      }
     }
     const readerRoleArns = [
       ...new Set(
@@ -680,8 +880,14 @@ export class PortalApi extends Construct {
     }
 
     // The read function is the one that assumes a cell's fleet reader, so it is the one that is
-    // told which optional reads the cell granted on that role.
-    const cellsEnv = portalCellsEnvironment(props.cells, props.environment, Aws.PARTITION, { readGrants: true });
+    // told which optional reads the cell granted on that role. With the cost feature on it is
+    // also told which cells are in an account with a cost reader, as a flag: the role there is
+    // the collector's to assume, not this function's.
+    const cellsEnv = portalCellsEnvironment(props.cells, props.environment, Aws.PARTITION, {
+      readGrants: true,
+      costGrants: props.costTable !== undefined,
+      proposalGrants: props.changeProposals === true,
+    });
 
     // Omni Context Graph of the portal's own account (the space's READ access
     // grant for this role is created by operators). Other accounts' spaces
@@ -794,6 +1000,12 @@ export class PortalApi extends Construct {
         ...(props.dataClassificationTag !== undefined
           ? { PORTAL_DATA_CLASSIFICATION_TAG: props.dataClassificationTag }
           : {}),
+        // Only with the cost feature: an absent variable is how the function knows it is off.
+        ...(props.costTable ? { PORTAL_COST_TABLE: props.costTable.tableName } : {}),
+        // Only with release approval: absent, the function says that no decision can be taken here.
+        ...(props.releaseApproval ? { [PORTAL_RELEASE_APPROVAL_VARIABLE]: PORTAL_FEATURE_ON } : {}),
+        // Only with change proposals: absent, the function says that nothing can be proposed here.
+        ...(props.changeProposals ? { [PORTAL_CHANGE_PROPOSALS_VARIABLE]: PORTAL_FEATURE_ON } : {}),
       },
     });
 

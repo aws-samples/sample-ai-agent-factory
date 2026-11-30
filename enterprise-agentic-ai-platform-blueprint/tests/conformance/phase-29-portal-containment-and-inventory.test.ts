@@ -1323,6 +1323,8 @@ describe("Phase 29 — the sweeper's role names and the scoped CloudFormation ex
       cellRole("AgenticAI-PortalFleetReader-*"),
       cellRole("AgenticAI-PortalContainmentTarget-*"),
       cellRole("AgenticAI-ExternalInventoryReader-*"),
+      // Added for billed cost (phase 33): a role of its own, which no containment role is under.
+      cellRole("AgenticAI-PortalCostReader-*"),
     ]);
     expect(JSON.stringify(cellDocument)).not.toContain("Sweep");
     // A cell's execution role still passes no role to anything.

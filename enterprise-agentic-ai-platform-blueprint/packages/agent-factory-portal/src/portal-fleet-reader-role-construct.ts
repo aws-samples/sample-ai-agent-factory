@@ -15,7 +15,9 @@ import { Construct } from "constructs";
 import {
   PortalEnvironment,
   portalApiRoleArn,
+  portalChangeApproverRoleName,
   portalFleetReaderRoleName,
+  portalProposerRoleName,
 } from "./naming";
 
 /**
@@ -274,6 +276,39 @@ export interface PortalFleetReaderRoleProps {
    * account. Only with `dataAccessReads`.
    */
   readonly runtimeRoleNamePatterns?: readonly string[];
+  /**
+   * Opt-in, per cell: also trust the two proposal functions of the portal
+   * (the proposer and the change approver, by exact role ARN and with the
+   * same external id), so that a proposed change is checked against what
+   * this cell runs: the tools on its Tool Gateway, the mode of its policy
+   * engine and the policy decision metrics. Off by default: the portal API
+   * role is then the only principal that can assume the role.
+   *
+   * It adds principals, and no read. IAM cannot hold a trusted principal to
+   * a part of a role's policies, so the two functions can use every read of
+   * this role, the posture and data-access reads included where the cell
+   * granted them. They are read-only roles of the Platform account, like the
+   * portal API role, and they hold no write in this account.
+   */
+  readonly proposalChecks?: boolean;
+}
+
+/**
+ * The principals of the Platform account that may assume a cell's fleet
+ * reader: the portal API role and, where the cell opted in, the two proposal
+ * functions. Exact role ARNs, the portal API role first.
+ */
+export function portalFleetReaderCallerArns(
+  partition: string,
+  platformAccountId: string,
+  environment: PortalEnvironment,
+  proposalChecks: boolean,
+): string[] {
+  const role = (name: string): string => `arn:${partition}:iam::${platformAccountId}:role/${name}`;
+  return [
+    portalApiRoleArn(partition, platformAccountId, environment),
+    ...(proposalChecks ? [role(portalProposerRoleName(environment)), role(portalChangeApproverRoleName(environment))] : []),
+  ];
 }
 
 /**
@@ -284,6 +319,9 @@ export interface PortalFleetReaderRoleProps {
  * A cell can grant two more sets of reads on the same role, each as a managed
  * policy of its own: the security services of the account, and the data
  * access of its agents. Neither adds a role, a principal or a trust.
+ *
+ * A cell can also let the portal's two proposal functions assume the role
+ * (`proposalChecks`). That adds two principals to the trust and no read.
  */
 export class PortalFleetReaderRole extends Construct {
   readonly role: Role;
@@ -331,20 +369,23 @@ export class PortalFleetReaderRole extends Construct {
     all.forEach(assertPortalReadOnlyAction);
 
     const stack = Stack.of(this);
-    const callerArn = portalApiRoleArn(
+    const callerArns = portalFleetReaderCallerArns(
       Aws.PARTITION,
       props.platformAccountId,
       props.environment,
+      props.proposalChecks === true,
     );
     // The account principal plus an exact aws:PrincipalArn condition keeps the
     // trust policy valid whether or not the portal role exists yet, so the
-    // cell and the Platform account can be deployed in either order.
+    // cell and the Platform account can be deployed in either order. Without
+    // the proposal checks the condition holds the one ARN it always held.
     this.role = new Role(this, "Role", {
       roleName: portalFleetReaderRoleName(props.environment),
-      description:
-        "Agent Factory Portal fleet reader. Read-only; assumed only by the portal API role of the Platform account.",
+      description: props.proposalChecks
+        ? "Agent Factory Portal fleet reader. Read-only; assumed only by the portal API role and the two proposal functions of the Platform account."
+        : "Agent Factory Portal fleet reader. Read-only; assumed only by the portal API role of the Platform account.",
       assumedBy: new AccountPrincipal(props.platformAccountId).withConditions({
-        ArnEquals: { "aws:PrincipalArn": callerArn },
+        ArnEquals: { "aws:PrincipalArn": callerArns.length === 1 ? callerArns[0] : callerArns },
         StringEquals: { "sts:ExternalId": props.externalId },
       }),
     });

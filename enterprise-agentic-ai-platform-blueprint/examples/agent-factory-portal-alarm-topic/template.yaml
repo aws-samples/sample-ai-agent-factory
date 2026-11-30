@@ -1,8 +1,9 @@
 # Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 # SPDX-License-Identifier: MIT-0
 #
-# Example: the Amazon SNS topic that the Agent Factory Portal's two sweep
-# alarms notify. The portal stack creates no topic and no subscription; an
+# Example: the Amazon SNS topic that the Agent Factory Portal's alarms notify
+# (the two containment sweep alarms and, with billed cost switched on, the
+# cost collector's). The portal stack creates no topic and no subscription; an
 # administrator of the Platform account deploys this template (or provides a
 # topic of their own) and passes its ARN to the agent-factory-portal stage as
 # agenticai/portalAlarmTopicArn. It is not part of any stage and is not
@@ -10,7 +11,7 @@
 AWSTemplateFormatVersion: "2010-09-09"
 Description: >-
   Agent Factory Portal: operator-provisioned Amazon SNS topic for the
-  containment sweep alarms (example).
+  portal stack's alarms (example).
 
 Parameters:
   Environment:

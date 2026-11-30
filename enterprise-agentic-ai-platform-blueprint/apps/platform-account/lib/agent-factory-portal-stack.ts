@@ -23,6 +23,31 @@
  *   - "Pipeline-only Workstream mutation": the stack creates no resource in a
  *     Workstream account and grants no mutation there.
  *
+ * Billed cost is a further opt-in (`agenticai/portalCost=true`): a scheduled
+ * collector with a role of its own reads AWS Cost Explorer and AWS Budgets
+ * through the cost reader role of each account that deployed one, and the
+ * read API serves the snapshot it stores. No request to the portal reaches
+ * AWS Cost Explorer. Without the opt-in the stack has none of it.
+ *
+ * Release approval is a further opt-in of the governed actions
+ * (`agenticai/portalReleaseApproval=true`): a function with a role of its own
+ * hands a person's decision to the production approval of the Workload
+ * pipelines the cells name. The role can answer those approvals and no
+ * other, and cannot start, stop or change a pipeline. The pipeline stays the
+ * only thing that changes a cell: an approval lets a release the pipeline
+ * already built go on, and nothing else.
+ *
+ * Change proposals are another (`agenticai/portalChangeProposals=true`): one
+ * function records a proposed change to a policy engine's mode or to a
+ * Workstream's tool subscriptions, a second records a second person's
+ * decision, and an approval yields a change descriptor. The portal holds no
+ * repository credential: a descriptor takes effect only when a person has
+ * merged it and the Workstream's pipeline has run. Today that pipeline takes
+ * both values from CDK context pinned into its Synth step when the pipeline
+ * stack is deployed (`agenticai/gatewayPolicyEngineMode`,
+ * `agenticai/gaRegistryExpectedToolIds`), so a merged descriptor changes a
+ * cell only once an operator has deployed the pipeline with the new values.
+ *
  * Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
  * SPDX-License-Identifier: MIT-0
  */
@@ -36,9 +61,11 @@ import {
   PortalAgentRegistry,
   PortalApi,
   PortalAuditTrail,
+  PortalBillingReader,
   PortalDiscoveryRegistry,
   PortalCell,
   PortalCognitoIdentity,
+  PortalCost,
   PortalEdgeWebAcl,
   PortalEntraIdentityProps,
   PortalEnvironment,
@@ -196,7 +223,67 @@ export interface AgentFactoryPortalStackProps extends StackProps {
    * calls it. Without it the page offers the descriptor as a download only.
    */
   readonly onboardingRepository?: PortalOnboardingRepository;
+  /**
+   * Billed cost (opt-in). Off by default: the stack then has no collector, no
+   * schedule, no snapshot table and no cost statement, and the portal says
+   * that cost is not switched on. With it, a scheduled collector reads the
+   * cost of each account whose cells say `cost`, and nothing a request does
+   * can reach AWS Cost Explorer.
+   */
+  readonly cost?: {
+    /** Hours between two collections, 6 to 24. Defaults to 12. */
+    readonly refreshHours?: number;
+    /**
+     * The role of the `agent-factory-portal-billing-reader` stage in the
+     * management (payer) account, which reads which cost allocation tags are
+     * active. Without it the portal says the status is unknown.
+     */
+    readonly billingReader?: PortalBillingReader;
+  };
+  /**
+   * Release approval (opt-in). Off by default: no role of the stack can then
+   * answer a pipeline's approval. With it, a function with a role of its own
+   * hands a person's decision to the production approval of the Workload
+   * pipelines the cells name (`pipelineName`), and to no other approval.
+   * Needs governed actions (the decision is recorded in the same audit trail)
+   * and at least one cell with a pipeline.
+   */
+  readonly releaseApproval?: boolean;
+  /**
+   * Change proposals (opt-in). Off by default. With it, one function records
+   * a person's proposal to change the mode of a Tool Gateway's policy engine
+   * or a Workstream's tool subscriptions, and a second function records a
+   * second person's decision on it. An approval yields a change descriptor
+   * and nothing else: the portal holds no repository credential and changes
+   * nothing in a cell, a Registry or a pipeline. Needs governed actions.
+   */
+  readonly changeProposals?: boolean;
 }
+
+/** Why synthesis stops when release approval is asked for without governed actions. */
+export const PORTAL_RELEASE_APPROVAL_NEEDS_ACTIONS =
+  "release approval (agenticai/portalReleaseApproval=true) needs governed actions (agenticai/portalGovernedActions=true). " +
+  "A release decision is recorded in the same audit trail, and who may take it is read from the same tenant map";
+
+/** Why synthesis stops when release approval is asked for and no cell names a pipeline. */
+export const PORTAL_RELEASE_APPROVAL_NEEDS_PIPELINE =
+  "release approval (agenticai/portalReleaseApproval=true) needs at least one cell with pipelineName in agenticai/portalCells. " +
+  "The release approval function answers the production approval of the pipelines the cells name, and of no other";
+
+/** Why synthesis stops when change proposals are asked for without governed actions. */
+export const PORTAL_CHANGE_PROPOSALS_NEED_ACTIONS =
+  "change proposals (agenticai/portalChangeProposals=true) need governed actions (agenticai/portalGovernedActions=true). " +
+  "A proposal and the decision on it are recorded in the same audit trail, and who may take part is read from the same tenant map";
+
+/** Why synthesis stops when a cell says its reader trusts the proposal functions and change proposals are off. */
+export const PORTAL_CHANGE_PROPOSALS_REQUIRED =
+  "a cell sets proposalChecks, which needs change proposals (agenticai/portalChangeProposals=true). " +
+  "Without them no function checks a proposal, and the cell's grant would go unused without a word";
+
+/** Why synthesis stops when a cell names a cost reader and the portal's cost feature is off. */
+export const PORTAL_COST_REQUIRED =
+  "a cell sets cost, which needs the cost feature (agenticai/portalCost=true). " +
+  "Without it nothing collects cost, and the cell's cost reader would go unused without a word";
 
 /** Why synthesis stops when reads are scoped by tenant and nothing says which group holds which tenant. */
 export const PORTAL_TENANT_MAP_REQUIRED =
@@ -283,6 +370,9 @@ export class AgentFactoryPortalStack extends Stack {
       originSecretGeneration,
       dataClassificationTag,
       onboardingRepository,
+      cost,
+      releaseApproval = false,
+      changeProposals = false,
       ...stackProps
     } = props;
     super(scope, id, stackProps);
@@ -368,6 +458,21 @@ export class AgentFactoryPortalStack extends Stack {
           "Containment decisions are recorded in the same audit trail, and the two-person rule is read from it.",
       );
     }
+    if (!cost && cells.some((cell) => cell.cost)) {
+      throw new Error(`AgentFactoryPortalStack: ${PORTAL_COST_REQUIRED}.`);
+    }
+    if (releaseApproval && !governedActions) {
+      throw new Error(`AgentFactoryPortalStack: ${PORTAL_RELEASE_APPROVAL_NEEDS_ACTIONS}.`);
+    }
+    if (releaseApproval && !cells.some((cell) => cell.pipelineName)) {
+      throw new Error(`AgentFactoryPortalStack: ${PORTAL_RELEASE_APPROVAL_NEEDS_PIPELINE}.`);
+    }
+    if (changeProposals && !governedActions) {
+      throw new Error(`AgentFactoryPortalStack: ${PORTAL_CHANGE_PROPOSALS_NEED_ACTIONS}.`);
+    }
+    if (!changeProposals && cells.some((cell) => cell.proposalChecks)) {
+      throw new Error(`AgentFactoryPortalStack: ${PORTAL_CHANGE_PROPOSALS_REQUIRED}.`);
+    }
     if (groupTenantMap !== undefined && governedActions?.groupTenantMap !== undefined) {
       throw new Error(
         "AgentFactoryPortalStack: the tenant map was passed twice (groupTenantMap and governedActions.groupTenantMap). Pass it once.",
@@ -388,6 +493,20 @@ export class AgentFactoryPortalStack extends Stack {
       environment,
       generation: originSecretGeneration,
     });
+
+    // Billed cost: the scheduled collector and its snapshot table. Built before the API, which
+    // is handed the table to read. The collector has no route, so it takes no authorizer.
+    const billedCost = cost
+      ? new PortalCost(this, "Cost", {
+          environment,
+          codePath: apiCodePath,
+          cells,
+          refreshHours: cost.refreshHours,
+          billingReader: cost.billingReader,
+          logsKey,
+          alarmTopicArn,
+        })
+      : undefined;
 
     const api = new PortalApi(this, "Api", {
       environment,
@@ -413,10 +532,29 @@ export class AgentFactoryPortalStack extends Stack {
       inactiveDays,
       originSecrets: originSecrets.accepted,
       dataClassificationTag,
+      costTable: billedCost?.table,
+      releaseApproval,
+      changeProposals,
     });
     // The API is reached through the distribution only: the edge web ACL
     // stands in front of it, and the web application calls it on its own origin.
     web.attachApi({ apiDomainName: api.originDomainName, originSecret: originSecrets.current });
+
+    if (billedCost) {
+      new CfnOutput(this, "PortalCostCollectorRoleArn", {
+        value: billedCost.collectorRole.roleArn,
+        description: "The only principal the cost reader role of an account, and the billing tag reader, trust.",
+      });
+      new CfnOutput(this, "PortalCostCollectorFunctionName", {
+        value: billedCost.collector.functionName,
+        description:
+          "The scheduled cost collector. Invoke it once after a first deployment to store a snapshot without waiting for the schedule; every run is billed by AWS Cost Explorer per request.",
+      });
+      new CfnOutput(this, "PortalCostTableName", {
+        value: billedCost.table.tableName,
+        description: "The cost snapshot the read API serves: one item per account and one for the last run.",
+      });
+    }
 
     if (governedActions && audit) {
       const actions = new PortalActions(this, "Actions", {
@@ -437,7 +575,35 @@ export class AgentFactoryPortalStack extends Stack {
         logsKey,
         cells,
         alarmTopicArn,
+        releaseApproval,
+        // The tool records a proposed subscription is checked against are in the Platform
+        // Registry, not in the agent Registry the registration functions write to.
+        changeProposals: changeProposals ? { toolRegistry: { id: registryId, arn: registryArn } } : undefined,
       });
+      if (actions.releaseApproverRole) {
+        new CfnOutput(this, "PortalReleaseApproverRoleArn", {
+          value: actions.releaseApproverRole.roleArn,
+          description:
+            "The only role of the portal that can answer a pipeline's production approval. Treat it as a protected authority: " +
+            "where the protected authority manifest is used, list this role and its function there, and let nobody else pass, assume or change it.",
+        });
+      }
+      if (actions.proposerRole && actions.changeApproverRole) {
+        new CfnOutput(this, "PortalProposerRoleArn", {
+          value: actions.proposerRole.roleArn,
+          description:
+            "Records a proposed change and who proposed it. Treat it as a protected authority: where the protected authority manifest is used, list this role and its function there, " +
+            "because whoever can act as it can record a proposal in another person's name and then approve it as the second person. " +
+            "One of the two principals a cell's fleet reader also trusts when the cell deploys it with agenticai/portalProposalChecks=true; " +
+            'set "proposalChecks": true on such a cell in agenticai/portalCells.',
+        });
+        new CfnOutput(this, "PortalChangeApproverRoleArn", {
+          value: actions.changeApproverRole.roleArn,
+          description:
+            "Records the decision on a proposed change. The other principal a cell's fleet reader also trusts with agenticai/portalProposalChecks=true. " +
+            "Treat it as a protected authority: where the protected authority manifest is used, list this role and its function there.",
+        });
+      }
       if (actions.containmentRole) {
         new CfnOutput(this, "PortalContainmentRoleArn", {
           value: actions.containmentRole.roleArn,
@@ -462,7 +628,16 @@ export class AgentFactoryPortalStack extends Stack {
       // Same origin as the web application: the distribution forwards /api/* to the API.
       apiBaseUrl: PORTAL_API_BASE_PATH,
       environment,
-      features: { readOnly: !governedActions, governedActions: !!governedActions },
+      // `cost` is written only when the cost feature is on: an absent key is how the web
+      // application knows there is no cost page to show. The same for release approval and for
+      // change proposals: an absent key is how it knows that no route takes such a decision.
+      features: {
+        readOnly: !governedActions,
+        governedActions: !!governedActions,
+        ...(billedCost ? { cost: true } : {}),
+        ...(releaseApproval ? { releaseApproval: true } : {}),
+        ...(changeProposals ? { changeProposals: true } : {}),
+      },
       ...webAuthConfig,
       // Only with a repository: an absent block is how the web application knows there is none.
       // Checked here for every caller, with the web application's own rules.
@@ -492,7 +667,11 @@ export class AgentFactoryPortalStack extends Stack {
     });
     new CfnOutput(this, "PortalApiRoleArn", {
       value: api.role.roleArn,
-      description: "The only principal each cell's fleet reader role trusts.",
+      // The sentence stays true where a cell says its reader also trusts the two proposal
+      // functions. Without such a cell it is the sentence it always was.
+      description: cells.some((cell) => cell.proposalChecks)
+        ? "The principal each cell's fleet reader role trusts. A cell deployed with agenticai/portalProposalChecks=true also trusts the two proposal roles (PortalProposerRoleArn, PortalChangeApproverRoleArn)."
+        : "The only principal each cell's fleet reader role trusts.",
     });
     new CfnOutput(this, "PortalDistributionId", { value: web.distribution.distributionId });
   }

@@ -1,13 +1,16 @@
 # Alarm topic for the Agent Factory Portal (example)
 
-The portal stack creates two Amazon CloudWatch alarms when a cell enables containment:
+The portal stack creates two Amazon CloudWatch alarms when a cell enables containment, and one when billed cost is switched on (`agenticai/portalCost=true`):
 
-| Alarm                   | Goes to ALARM when                                                                      |
-| ----------------------- | --------------------------------------------------------------------------------------- |
-| `SweepDeadLettersAlarm` | A background containment sweep failed twice and was set aside in the dead-letter queue. |
-| `SweepBacklogAlarm`     | The oldest waiting sweep has waited for an hour or more.                                |
+| Alarm                      | Created with | Goes to ALARM when                                                                                  |
+| -------------------------- | ------------ | --------------------------------------------------------------------------------------------------- |
+| `SweepDeadLettersAlarm`    | Containment  | A background containment sweep failed twice and was set aside in the dead-letter queue.             |
+| `SweepBacklogAlarm`        | Containment  | The oldest waiting sweep has waited for an hour or more.                                            |
+| `CostCollectorErrorsAlarm` | Billed cost  | A run of the scheduled cost collector failed. The portal keeps showing the last snapshot it stored. |
 
-The stack creates no Amazon SNS topic and no subscription. The topic is provided by an operator, like the log keys, and its ARN is passed to the `agent-factory-portal` stage as `agenticai/portalAlarmTopicArn`. Without it both alarms exist and record their state, and nobody is told.
+The stack creates no Amazon SNS topic and no subscription. The topic is provided by an operator, like the log keys, and its ARN is passed to the `agent-factory-portal` stage as `agenticai/portalAlarmTopicArn`. Without it the alarms exist and record their state, and nobody is told.
+
+The cost alarm reports a failed run and returns to OK some minutes later, so a notification means that one collection did not finish. The next scheduled run tries again, and the cost page of the portal says how old its snapshot is.
 
 `template.yaml` is one way to provide that topic. It is an example: it is not part of any stage, and it is deployed by an administrator of the Platform account, not by the portal's scoped CloudFormation execution role.
 
@@ -59,7 +62,7 @@ Read the `TopicArn` output, then deploy the portal stage again with:
 --context agenticai/portalAlarmTopicArn=<TopicArn>
 ```
 
-Both alarms then carry the topic as their alarm action. No action is configured for the return to OK, so a notification means that someone must look.
+Every alarm of the stack then carries the topic as its alarm action. No action is configured for the return to OK, so a notification means that someone must look.
 
 ## Remove
 

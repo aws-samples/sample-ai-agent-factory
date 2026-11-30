@@ -124,6 +124,11 @@ def test_capture_records_only_what_the_stack_owns():
         # The Registries hold the system of record: removing one is a deliberate operator act, not a teardown step.
         "AgenticAI-AgentFactoryPortal-AgentRegistry-nonprod",
         "AgenticAI-AgentFactoryPortal-DiscoveryRegistry",
+        # A cost stack is named for an environment the portal knows, and for nothing else.
+        "AgenticAI-AgentFactoryPortal-CostReader-staging",
+        "AgenticAI-AgentFactoryPortal-CostReader",
+        "AgenticAI-AgentFactoryPortal-Cost-nonprod",
+        "AgenticAI-AgentFactoryPortal-BillingReader-nonprod-copy",
         "anything",
     ],
 )
@@ -141,6 +146,11 @@ def test_it_refuses_a_stack_that_is_not_a_portal_stack(name):
         "AgenticAI-AgentFactoryPortal-FleetReader-prod",
         "AgenticAI-AgentFactoryPortal-Containment-nonprod",
         "AgenticAI-AgentFactoryPortal-ExternalReader-prod",
+        # The two stacks of the cost feature that are not the portal's own: an account's cost
+        # reader, and the billing tag reader of the management account.
+        "AgenticAI-AgentFactoryPortal-CostReader-nonprod",
+        "AgenticAI-AgentFactoryPortal-CostReader-prod",
+        "AgenticAI-AgentFactoryPortal-BillingReader-nonprod",
     ],
 )
 def test_portal_stage_stacks_are_accepted(name):
@@ -283,3 +293,18 @@ def test_without_a_lambda_client_nothing_is_ever_left_out():
     with pytest.raises(teardown.TeardownError):
         teardown.execute(plan, cloudformation, FakeS3(), FakeLogs(), attempts=2, sleep=lambda _s: None, report=lambda _m: None)
     assert all("RetainResources" not in call for call in cloudformation.deletes)
+
+
+def test_it_accepts_the_names_the_stages_give_the_two_cost_stacks():
+    # The names come from the constructs' naming module; a stack renamed there would be one this
+    # script refuses, and its teardown would have to be done by hand.
+    naming = (Path(__file__).resolve().parents[1] / "packages" / "agent-factory-portal" / "src" / "naming.ts").read_text()
+    for template in (
+        "AgenticAI-AgentFactoryPortal-CostReader-${environment}",
+        "AgenticAI-AgentFactoryPortal-BillingReader-${environment}",
+    ):
+        assert f"return `{template}`;" in naming
+        for environment in ("nonprod", "prod"):
+            assert teardown.PORTAL_STACK.fullmatch(template.replace("${environment}", environment))
+    # Twin: the collector's role and schedule carry a name of that shape and are not stacks.
+    assert not teardown.PORTAL_STACK.fullmatch("AgenticAI-AgentFactoryPortalCost-nonprod")

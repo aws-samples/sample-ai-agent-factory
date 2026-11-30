@@ -1308,7 +1308,7 @@ describe("Phase 31 — the cell's scoped CloudFormation execution policy covers 
   const stage = readerStage({ "agenticai/portalPostureReads": "true", "agenticai/portalDataAccessReads": "true" });
   const resources = Template.fromStack(stage).toJSON().Resources as Record<string, Resource>;
 
-  it("renders the document it rendered before the grants existed", () => {
+  it("renders, for the grants, the document it rendered before they existed", () => {
     expect(rendered.status).toBe(0);
     expect(document.Statement.map((statement) => statement.Sid)).toEqual([
       "ManagePortalRoles",
@@ -1320,6 +1320,9 @@ describe("Phase 31 — the cell's scoped CloudFormation execution policy covers 
       `arn:aws:iam::${CELL}:role/AgenticAI-PortalFleetReader-*`,
       `arn:aws:iam::${CELL}:role/AgenticAI-PortalContainmentTarget-*`,
       `arn:aws:iam::${CELL}:role/AgenticAI-ExternalInventoryReader-*`,
+      // The one name added since is not a grant on the reader: it is the cost reader, a role
+      // of its own for the portal's cost collector (phase 33).
+      `arn:aws:iam::${CELL}:role/AgenticAI-PortalCostReader-*`,
     ]);
     expect(of("ManagePortalPolicies").resources).toEqual([`arn:aws:iam::${CELL}:policy/AgenticAI-AgentFactoryPor*`]);
     // Nothing was added for the grants, and the role still manages IAM in its own account only.

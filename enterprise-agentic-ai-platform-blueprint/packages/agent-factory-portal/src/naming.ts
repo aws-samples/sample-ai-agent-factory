@@ -135,3 +135,98 @@ export function portalSweepTargetRoleName(environment: PortalEnvironment): strin
 export function portalExternalReaderRoleName(environment: PortalEnvironment): string {
   return `AgenticAI-ExternalInventoryReader-${environment}`;
 }
+
+/**
+ * Role of the portal's release approval function (Platform account, opt-in).
+ * The only role of the portal that can answer a manual approval of a Workload
+ * pipeline, and it can answer only the production approvals of the pipelines
+ * the cells name.
+ *
+ * The name falls under none of the role patterns of the `portal` execution
+ * document, which has no room for another. The second document,
+ * `portal-extension`, names this role and the two below
+ * (`pipelines/bootstrap/render-cfn-execution-policy.py`).
+ */
+export function portalReleaseApproverRoleName(environment: PortalEnvironment): string {
+  return `AgenticAI-PortalReleaseApprover-${environment}`;
+}
+
+/**
+ * Role of the function with which a person proposes a change to what a
+ * Workstream's pipeline deploys, or withdraws their own proposal (Platform
+ * account, opt-in). It cannot record a decision on a proposal.
+ */
+export function portalProposerRoleName(environment: PortalEnvironment): string {
+  return `AgenticAI-PortalProposer-${environment}`;
+}
+
+/**
+ * Role of the function with which a second person approves or rejects a
+ * proposed change (Platform account, opt-in). It cannot record a proposal.
+ */
+export function portalChangeApproverRoleName(environment: PortalEnvironment): string {
+  return `AgenticAI-PortalChangeApprover-${environment}`;
+}
+
+/**
+ * Role of the portal's cost collector function (Platform account). The
+ * collector is the only part of the portal that asks AWS Cost Explorer and
+ * AWS Budgets for anything: it runs on a schedule, assumes the cost reader
+ * role of each cell that granted one, and writes what it read to the snapshot
+ * table. No request to the portal runs it.
+ *
+ * The name starts with the first 25 characters of the portal stack's name on
+ * purpose: the scoped CloudFormation execution policy of the portal stage
+ * already covers `role/AgenticAI-AgentFactoryPor*` (the pattern of the roles
+ * CloudFormation names after the stack), so adding this role needs no change
+ * to a role pattern. The trust policies that name this role compare the whole
+ * ARN, so the shared prefix widens nothing.
+ */
+export function portalCostCollectorRoleName(environment: PortalEnvironment): string {
+  return `AgenticAI-AgentFactoryPortalCost-${environment}`;
+}
+
+export function portalCostCollectorRoleArn(
+  partition: string,
+  platformAccountId: string,
+  environment: PortalEnvironment,
+): string {
+  return `arn:${partition}:iam::${platformAccountId}:role/${portalCostCollectorRoleName(environment)}`;
+}
+
+/**
+ * The schedule that runs the cost collector (an Amazon EventBridge rule of
+ * the default event bus). Named, and not left to CloudFormation, so that the
+ * second document of the portal's scoped execution policy can hold the rule
+ * by a name pattern, and an operator can find the rule to pause it.
+ */
+export function portalCostScheduleName(environment: PortalEnvironment): string {
+  return `AgenticAI-AgentFactoryPortalCost-${environment}`;
+}
+
+/** Billing read role the cost collector assumes in a cell account that granted it. */
+export function portalCostReaderRoleName(environment: PortalEnvironment): string {
+  return `AgenticAI-PortalCostReader-${environment}`;
+}
+
+/**
+ * Role the cost collector assumes in the management (payer) account, to read
+ * which cost allocation tags are active. Optional: a member account cannot
+ * read that, so without this role the portal says the status is unknown.
+ */
+export function portalBillingTagReaderRoleName(environment: PortalEnvironment): string {
+  return `AgenticAI-PortalBillingTagReader-${environment}`;
+}
+
+/**
+ * The two cost stacks carry the portal stack's prefix, like the fleet reader
+ * stack: CloudFormation names their managed policies after the stack, and the
+ * scoped execution policies hold policies by that prefix.
+ */
+export function portalCostReaderStackName(environment: PortalEnvironment): string {
+  return `AgenticAI-AgentFactoryPortal-CostReader-${environment}`;
+}
+
+export function portalBillingReaderStackName(environment: PortalEnvironment): string {
+  return `AgenticAI-AgentFactoryPortal-BillingReader-${environment}`;
+}
