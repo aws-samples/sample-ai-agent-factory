@@ -3119,26 +3119,30 @@ describe("Phase 27 — an address that is no file of the bundle is a page of the
 
   const PAGE_PATHS = path.join(PORTAL_APPS, "web", "src", "components", "shared", "pagePaths.ts");
   (fs.existsSync(PAGE_PATHS) ? it : it.skip)("means by a file name what the web application takes for one when it writes an id into an address", () => {
-    // The web application writes an id into the last segment of a page address. Where the id
-    // would end like a file name, it encodes every dot of it, and relies on two things of this
-    // function: what a file name is, and that the path is compared as it was sent.
+    // The web application writes an id into the last segment of a page address. It encodes no
+    // dot: a browser built on Chromium sends `%2E` in a path as a dot. Where the id holds a
+    // dot, it ends the address in a slash instead, so that the last segment of the path is
+    // empty. It relies on two things of this function: what a file name is, and that a path
+    // which ends in a slash is a page.
     const source = fs.readFileSync(PAGE_PATHS, "utf8");
     const written = /^const FILE_NAME = \/(.+)\/;$/m.exec(source);
     expect(written).not.toBeNull();
     const fileName = new RegExp(written![1]);
     for (const [name, extension] of NAMES) expect([name, fileName.test(name)]).toEqual([name, extension !== undefined]);
-    // It encodes the dots of such an id, which is what the rest of this test takes as given.
-    expect(source).toContain("%2E");
-    // An id that ends like a file of the bundle, as the web application writes it: a page,
-    // whichever kinds of file the function knows.
+    // The line with which it ends such an address in a slash, as the web application's own
+    // test pins it. `/proposals/<id>/` and `/agents/<id>/` are among the page addresses above.
+    expect(source).toContain("return segment.includes('.') ? `${segment}/` : segment;");
+    // Ids that end like a file of the bundle, with every dot encoded, as a link written by hand
+    // may hold them: a page, whichever kinds of file the function knows. The web application
+    // writes no such address.
     const everyKind = runsOn(portalShellRewriteCode(PORTAL_STATIC_FILE_EXTENSIONS_DEFAULT));
     for (const id of ["report.json", "bundle.min.js", "index.html", "a.b.css", "v1.2"]) {
       const segment = encodeURIComponent(id).replace(/\./g, "%2E");
       expect(fileName.test(segment)).toBe(false);
       for (const handsOn of [rule.handsOn, everyKind]) expect(handsOn(`/agents/${segment}`)).toBe(PORTAL_SHELL_PATH);
     }
-    // Twin: the same ids written with their dots are files to a function that knows the kind,
-    // which is why the web application encodes them.
+    // Twin: the same ids written with their dots and no slash after them are files to a function
+    // that knows the kind, which is why the web application ends such an address in a slash.
     expect(everyKind("/agents/report.json")).toBe("/agents/report.json");
     expect(rule.handsOn("/agents/index.html")).toBe("/agents/index.html");
     // A proposal's id is written as it is, and is a page as it is.

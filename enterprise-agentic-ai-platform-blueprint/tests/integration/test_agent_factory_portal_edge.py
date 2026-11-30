@@ -620,5 +620,11 @@ def test_refusals_at_the_apis_own_endpoint_use_up_no_request_budget(edge):
     thread.join(timeout=after + 60)
     served = beside.get("outcomes", [])
     edge["report"]["own_endpoint_flood"] = {"refused": _counted(refused), "through_the_distribution": _counted(served)}
-    assert len(refused) == REFUSED_A_SECOND * seconds and all(outcome == (403, "gateway") for _, outcome in refused), _counted(refused)
+    # None of them is served. The gateway refuses each (403). In a burst that finds few environments of the
+    # authorizer function warm, its reserved concurrency is reached for about a second and the gateway answers
+    # the rest of that second 503 (measured on 2026-11-30: 141 of 600; in an earlier run none). Neither is served
+    # and neither uses a budget; the counts are in the report.
+    unserved = ((403, "gateway"), (503, "gateway"))
+    assert len(refused) == REFUSED_A_SECOND * seconds and all(outcome in unserved for _, outcome in refused), _counted(refused)
+    assert sum(1 for _, outcome in refused if outcome == (403, "gateway")) * 2 >= len(refused), _counted(refused)
     assert len(served) >= before + seconds and all(outcome == (200, "api") for _, outcome in served), _counted(served)

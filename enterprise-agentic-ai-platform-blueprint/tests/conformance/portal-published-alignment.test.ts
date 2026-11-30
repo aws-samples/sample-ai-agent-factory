@@ -35,17 +35,25 @@
  *     started" and the like; or the list a paragraph opens with such a
  *     sentence;
  *   - two lines rest on the same passage of the same record;
- *   - a figure the line prints is in no record the line cites.
+ *   - a figure the line prints is in no record the line cites;
+ *   - a line does not name the commit whose build its run was made on (the
+ *     abbreviated id of the commit, in a code span), or names a commit that
+ *     no record it cites names. A validation is of one build: a line that
+ *     names none reads as a statement about whatever the reader has checked
+ *     out. Where the record a line rests on names no commit, the line says
+ *     so in words ("names no commit"), and then no record it cites may name
+ *     one.
  *
  * What it cannot tell: whether a passage that is in a record supports the
- * line that cites it, and what the subsection says outside the list (the
+ * line that cites it, whether the run a line describes was made on the build
+ * the line names, and what the subsection says outside the list (the
  * paragraphs before the list and after its last line). That is a reviewer's
  * judgement.
  *
- * It also holds the bounds the subsection has to state: narrower than the
- * main envelope, one nonproduction environment, deployed by operators through
- * scoped execution roles and by no pipeline, Amazon Cognito sign-in, and no
- * rollback on record.
+ * It also holds the bounds the subsection has to state: the build that was
+ * validated, narrower than the main envelope, one nonproduction environment,
+ * deployed by operators through scoped execution roles and by no pipeline,
+ * Amazon Cognito sign-in, and no rollback on record.
  *
  * Whoever changes an evidence record, or a line of the list, runs this file.
  * It reads files only: no synthesis and no AWS call.
@@ -91,6 +99,12 @@ const ANCHOR = /\[([^\]]+)\]\(([^)\s]+)\), "([^"]+)"/;
 const CITATION = new RegExp(`^ Record: ${ANCHOR.source}(?:; ${ANCHOR.source})*\\.$`);
 /** A passage is a phrase: fewer words than this anchor nothing. */
 const PASSAGE_WORDS = 4;
+/** A commit of this repository as a line and a record name it: its abbreviated id, in a code span. */
+const COMMIT = /`([0-9a-f]{7,40})`/g;
+/** How a line says that the record it rests on names no commit. */
+const NAMES_NO_COMMIT = /\bnames no commit\b/;
+/** The bound that names the build the branch publishes, and the commit it names. */
+const PUBLISHED_BUILD = /\*\*The build that was validated\.\*\*[^\n]*?commit `([0-9a-f]{7,40})`/;
 
 type Anchor = { label: string; file: string; passage: string };
 type Line = {
@@ -320,6 +334,46 @@ function problems(list: List, recordOf: (file: string) => EvidenceRecord | undef
   return found;
 }
 
+/** The commits a text names: abbreviated ids in code spans, each once. */
+function commitsOf(text: string): string[] {
+  return [...new Set([...text.matchAll(COMMIT)].map((match) => match[1]))];
+}
+
+/**
+ * What is wrong with what the list says about builds. Empty when every line
+ * names the commit whose build its run was made on, and a record the line
+ * cites names that commit too; or says that its record names no commit, and
+ * no record it cites names one.
+ *
+ * A commit counts as named by a record only where the record proves
+ * something: one that stands only in a part that says what was not validated
+ * is the build of no validation.
+ */
+function buildProblems(list: List, recordOf: (file: string) => EvidenceRecord | undefined): string[] {
+  const found: string[] = [];
+  for (const line of list.lines) {
+    const name = `"${line.text.slice(0, 48)}..."`;
+    const cited = line.anchors
+      .map((anchor) => recordOf(anchor.file))
+      .filter((record): record is EvidenceRecord => record !== undefined);
+    const named = commitsOf(line.claim);
+    if (named.length === 0) {
+      if (!NAMES_NO_COMMIT.test(line.claim)) {
+        found.push(`${name} does not name the commit whose build it was validated on`);
+      } else if (cited.some((record) => commitsOf(record.proven).length > 0)) {
+        found.push(`${name} says that its record names no commit, and a record it cites names one`);
+      }
+      continue;
+    }
+    for (const commit of named) {
+      if (!cited.some((record) => commitsOf(record.proven).includes(commit))) {
+        found.push(`${name} names the build of commit ${commit}, which no record it cites names`);
+      }
+    }
+  }
+  return found;
+}
+
 const cache = new Map<string, EvidenceRecord | undefined>();
 /** An evidence record of the repository, or undefined for anything that is not one. */
 function repositoryRecord(file: string): EvidenceRecord | undefined {
@@ -350,6 +404,7 @@ describe("the Agent Factory Portal envelope the README publishes", () => {
 
   test("states what bounds it", () => {
     const bounds: Array<[string, RegExp]> = [
+      ["the build that was validated", PUBLISHED_BUILD],
       ["narrower than the main envelope", /narrower than the one above/],
       ["one nonproduction environment", /nonproduction environment/],
       ["no production deployment", /No production deployment is on record/],
@@ -372,6 +427,16 @@ describe("the Agent Factory Portal envelope the README publishes", () => {
   test("every line of the validated list carries its own record and passage, and rests on it", () => {
     expect(list.lines.length).toBeGreaterThanOrEqual(8);
     expect(problems(list, repositoryRecord)).toEqual([]);
+  });
+
+  test("every line of the validated list names the commit whose build its run was made on", () => {
+    expect(buildProblems(list, repositoryRecord)).toEqual([]);
+    // The build the branch publishes is named in the bounds. The latest record names it
+    // too, and lines of the list are of that build.
+    const published = PUBLISHED_BUILD.exec(section)?.[1];
+    expect(published).toBeDefined();
+    expect(commitsOf(repositoryRecord(REQUIRED_RECORDS[1])!.proven)).toContain(published);
+    expect(list.lines.filter((line) => commitsOf(line.claim).includes(published!)).length).toBeGreaterThan(0);
   });
 
   test("keeps the rules of a public repository", () => {
@@ -584,5 +649,59 @@ describe("the check itself", () => {
     // A figure on a line that continues the item is a figure of the item.
     const [claim, citation] = [EDGE.slice(0, EDGE.indexOf(" Record: ")), EDGE.slice(EDGE.indexOf(" Record: ") + 1)];
     expect(checkSection(claim, "  A second flood of 500 requests was refused.", `  ${citation}`)).toEqual([expect.stringContaining("the figure 500")]);
+  });
+
+  test("reports a line that does not name the build it was validated on, or names one its record does not", () => {
+    // A record that names the commit of its build, and one of an earlier release that names none.
+    const named = evidenceRecord(
+      [
+        "# A sample, the edge module: live evidence",
+        "",
+        "The build of commit `abcdefa` was deployed, and the edge module",
+        "passed 10 of 10 on it.",
+        "",
+        "## Not validated yet",
+        "",
+        "- The edge module on the build of commit `fedcbaf`.",
+      ].join("\n"),
+    );
+    const unnamed = evidenceRecord(["# A sample, the first milestone: live evidence", "", "The edge module passed 10 of 10 on the first release."].join("\n"));
+    const EARLIER = "docs/evidence/earlier.md";
+    const records = (file: string): EvidenceRecord | undefined => (file === FILE ? named : file === EARLIER ? unnamed : undefined);
+    const builds = (...lines: string[]): string[] => buildProblems({ lines: lines.map(parseLine), strays: [] }, records);
+    const onIt = cite("the edge module passed 10 of 10 on it");
+    const first = cite("The edge module passed 10 of 10 on the first release.", EARLIER, "the first milestone");
+    const GOOD = `- **Edge.** On the build of commit \`abcdefa\`: 10 of 10.${onIt}`;
+    const unnamedBuild = [expect.stringContaining("does not name the commit whose build it was validated on")];
+
+    // No build at all, a release in words, and a commit that is not in a code span.
+    expect(builds(`- **Edge.** 10 of 10.${onIt}`)).toEqual(unnamedBuild);
+    expect(builds(`- **Edge.** On this release: 10 of 10.${onIt}`)).toEqual(unnamedBuild);
+    expect(builds(`- **Edge.** On the build of commit abcdefa: 10 of 10.${onIt}`)).toEqual(unnamedBuild);
+    // A build the cited record does not name, alone and beside one it names.
+    expect(builds(`- **Edge.** On the build of commit \`0123456\`: 10 of 10.${onIt}`)).toEqual([
+      expect.stringContaining("names the build of commit 0123456, which no record it cites names"),
+    ]);
+    expect(builds(`- **Edge.** On the builds of commits \`abcdefa\` and \`0123456\`: 10 of 10.${onIt}`)).toEqual([expect.stringContaining("commit 0123456")]);
+    // A commit the record names only where it says what was not validated is the build of no validation.
+    expect(named.whole).toContain("`fedcbaf`");
+    expect(builds(`- **Edge.** On the build of commit \`fedcbaf\`: 10 of 10.${onIt}`)).toEqual([expect.stringContaining("commit fedcbaf, which no record it cites names")]);
+    // A record that names no commit: the line has to say so, and may say so of such a record only.
+    expect(builds(`- **Edge.** On the first release: 10 of 10.${first}`)).toEqual(unnamedBuild);
+    expect(builds(`- **Edge.** On a release whose record names no commit: 10 of 10.${onIt}`)).toEqual([
+      expect.stringContaining("says that its record names no commit, and a record it cites names one"),
+    ]);
+    // Each line answers for itself: a good line beside a line without a build.
+    expect(builds(GOOD, `- **Edge.** 10 of 10.${onIt}`)).toEqual(unnamedBuild);
+
+    // Twins: the build the record names, in a code span; two records, one of which names the
+    // build; and a line that says of a record without a commit that it names none.
+    expect(builds(GOOD)).toEqual([]);
+    expect(builds(`${GOOD.slice(0, -1)}; [the first milestone](${EARLIER}), "The edge module passed 10 of 10 on the first release.".`)).toEqual([]);
+    expect(builds(`- **Edge.** On the first release, whose record names no commit: 10 of 10.${first}`)).toEqual([]);
+    expect(builds(GOOD, `- **Edge.** On the first release, whose record names no commit: 10 of 10.${first}`)).toEqual([]);
+    // What a code span holds besides a commit is not taken for one.
+    expect(commitsOf("In `eu-west-1`, `Enabled`, with `finops`, 10 of 10, on abcdefa and `abcdef`.")).toEqual([]);
+    expect(commitsOf("On `abcdefa`, then on `0123456`, then on `abcdefa` again.")).toEqual(["abcdefa", "0123456"]);
   });
 });
