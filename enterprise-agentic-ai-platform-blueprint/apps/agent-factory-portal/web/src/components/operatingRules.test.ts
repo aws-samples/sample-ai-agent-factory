@@ -2,14 +2,14 @@
 // SPDX-License-Identifier: MIT-0
 import { describe, expect, it } from 'vitest';
 import docsSrc from './Documentation.tsx?raw';
-import { ONBOARDING_RULE, operatingRules } from './operatingRules';
+import { COST_RULE, ONBOARDING_RULE, PROPOSAL_RULE, operatingRules } from './operatingRules';
 
 describe('operatingRules', () => {
-  it('states five rules either way, and the same ones except for what the portal can do in a cell', () => {
+  it('states six rules either way, and the same ones except for what the portal can do in a cell', () => {
     const off = operatingRules(false);
     const on = operatingRules(true);
-    expect(off).toHaveLength(5);
-    expect(on).toHaveLength(5);
+    expect(off).toHaveLength(6);
+    expect(on).toHaveLength(6);
     expect(on.filter((rule, i) => rule !== off[i])).toHaveLength(1);
     expect(on[0]).toBe(off[0]);
     expect(on[1]).toBe('A Workstream cell is changed only by its own pipeline.');
@@ -22,6 +22,17 @@ describe('operatingRules', () => {
     expect(ONBOARDING_RULE).toContain('creates nothing');
     expect(ONBOARDING_RULE).toContain('under their own identity');
     expect(ONBOARDING_RULE).toContain('holds no repository credential');
+  });
+
+  it('says either way where billed cost comes from, and that the portal changes no budget and activates no tag', () => {
+    for (const governedActions of [false, true]) {
+      expect(operatingRules(governedActions)[5]).toBe(COST_RULE);
+    }
+    expect(COST_RULE).toBe(
+      'Billed cost is read from a snapshot that a scheduled collector takes from AWS Cost Explorer, never by a request of a page. The portal changes no budget and activates no cost allocation tag.',
+    );
+    // The rule is about what the portal does, so it holds also where no cost is collected.
+    expect(COST_RULE).not.toMatch(/this deployment|is collected/);
   });
 
   it('says that the portal changes nothing while it is read-only', () => {
@@ -39,8 +50,37 @@ describe('operatingRules', () => {
     expect(rule).toContain('It deletes nothing and a different person can release it.');
   });
 
+  it('names release approval as the second governed exception where it is switched on, and says who deploys', () => {
+    const rule = operatingRules(true, { releaseApproval: true })[2];
+    expect(rule).not.toContain('The one governed exception is containment');
+    expect(rule).toContain('There are two governed exceptions.');
+    expect(rule).toContain('never deploys, edits or deletes');
+    expect(rule).toContain('The pipeline deploys, not the portal');
+    expect(rule).toContain('whoever proposed a change that was approved for the Workstream in the last 30 days cannot approve its release');
+    // Containment is still said with its limits.
+    expect(rule).toContain('It deletes nothing and a different person can release it.');
+    // The twin: without the feature the rule is the one it was, and it adds no rule.
+    expect(operatingRules(true, { releaseApproval: false })).toEqual(operatingRules(true));
+    expect(operatingRules(true, { releaseApproval: true })).toHaveLength(6);
+  });
+
+  it('adds a seventh rule where change proposals are switched on: a proposal changes nothing until it is merged and the pipeline has run', () => {
+    const rules = operatingRules(true, { changeProposals: true });
+    expect(rules).toHaveLength(7);
+    expect(rules[6]).toBe(PROPOSAL_RULE);
+    expect(rules.slice(0, 6)).toEqual(operatingRules(true));
+    expect(PROPOSAL_RULE).toContain('A change proposal changes nothing that is deployed.');
+    expect(PROPOSAL_RULE).toContain('takes effect only when it is merged and the Workload pipeline has run with the new value');
+    expect(PROPOSAL_RULE).toContain('The portal holds no repository credential and opens no pull request.');
+    expect(operatingRules(true, { changeProposals: false })).toHaveLength(6);
+  });
+
+  it('counts neither without governed actions: the read-only rules stay what they were', () => {
+    expect(operatingRules(false, { releaseApproval: true, changeProposals: true })).toEqual(operatingRules(false));
+  });
+
   it('is what the Documentation page lists, by the feature flag', () => {
-    expect(docsSrc).toContain('{operatingRules(governedActions).map((rule) => (');
+    expect(docsSrc).toContain('{operatingRules(governedActions, { releaseApproval, changeProposals }).map((rule) => (');
     // Every approval records a review date, so the page does not say that only some approvals count as a review.
     expect(docsSrc).toContain('A registration approved through the portal has a review date: the one it names, or a year from the');
     expect(docsSrc).toContain('approval when it names none or a later one.');

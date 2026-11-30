@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // Derived from Agentic Governance Platform (Apache-2.0); modified for the Agent Factory Portal.
-import type { EvalRun, EvalRunSummary } from '../../../api/client';
+import type { EvalRun, EvalRuns, EvalRunSummary } from '../../../api/client';
 
 /** Pure view logic for release evidence: how an evaluation run and its gate are worded. */
 
@@ -177,4 +177,40 @@ export function runLabels(
   return new Map(
     runs.map((r, i) => [r.run_id, (count.get(minute[i]) ?? 0) > 1 ? fmt(r.started_at, RUN_LABEL_SECOND) : minute[i]]),
   );
+}
+
+/** The states in which release approval is not at work for an agent: nothing is drawn for them. */
+const RELEASE_APPROVAL_OFF: ReadonlySet<string> = new Set(['', 'not_active', 'no_pipeline']);
+
+/**
+ * Whether the release evidence carries anything of a release approval to show: an approval
+ * that waits, a state to state (nothing waits, not readable, not decidable), or decisions that
+ * were taken through the portal. False against an API without release approval, in a
+ * deployment that has it switched off, and for an agent with no pipeline: the view then reads
+ * as it did before.
+ */
+export function showsReleaseApproval(
+  runs: Pick<EvalRuns, 'pending_approval' | 'release_approval' | 'release_decisions'> | null | undefined,
+): boolean {
+  if (!runs) return false;
+  if (typeof runs.pending_approval === 'object' && runs.pending_approval !== null) return true;
+  const state = typeof runs.release_approval?.state === 'string' ? runs.release_approval.state.trim().toLowerCase() : '';
+  if (!RELEASE_APPROVAL_OFF.has(state)) return true;
+  return Array.isArray(runs.release_decisions) && runs.release_decisions.length > 0;
+}
+
+/**
+ * Stands in for the release evidence when a read that followed a decision failed: an answer
+ * that holds nothing. What the decision did is then still said, above the failure.
+ */
+export const NOTHING_READ: EvalRuns = { runs: [], overrides: [], current_digest: null, current_run: null };
+
+/**
+ * Whether the whole view is the plain "No release evidence" card: the API listed no run and
+ * said why in a sentence (an agent with no cell, a cell with no pipeline). Not when there is
+ * something of a release approval to show: an approval that waits, or what the API says of it,
+ * is never left out because no run is listed.
+ */
+export function explainsNoEvidence(runs: Pick<EvalRuns, 'runs' | 'current_run' | 'warnings'>, releaseShown: boolean): boolean {
+  return !releaseShown && (runs.runs ?? []).length === 0 && !runs.current_run && (runs.warnings ?? []).length > 0;
 }

@@ -93,6 +93,42 @@ describe('parseRuntimeConfig', () => {
     expect(ok({ ...VALID, features: { governedActions: true } }).features.governedActions).toBe(true);
   });
 
+  it('carries the cost flag only for the boolean true, and no such key otherwise', () => {
+    // The portal stack writes `cost: true` when the deployment collects cost, and no key when it does not.
+    expect(ok({ ...VALID, features: { readOnly: true, cost: true } }).features).toEqual({ readOnly: true, governedActions: false, cost: true });
+    expect(ok({ ...VALID, features: { governedActions: true, cost: true } }).features).toEqual({ readOnly: true, governedActions: true, cost: true });
+    for (const value of [false, 'true', 1, 'yes', null, {}, undefined]) {
+      const features = ok({ ...VALID, features: { readOnly: true, cost: value } }).features;
+      expect(features.cost).toBeUndefined();
+      expect(Object.keys(features).sort()).toEqual(['governedActions', 'readOnly']);
+    }
+    expect('cost' in ok(VALID).features).toBe(false);
+    // It switches nothing else on.
+    expect(ok({ ...VALID, features: { cost: true } }).features.governedActions).toBe(false);
+  });
+
+  it('carries the two governed decisions with a switch of their own only for the boolean true, and only with governed actions', () => {
+    // The portal stack writes each key as true while its opt-in is on, and no key otherwise.
+    const on = { governedActions: true, releaseApproval: true, changeProposals: true };
+    expect(ok({ ...VALID, features: on }).features).toEqual({ readOnly: true, governedActions: true, releaseApproval: true, changeProposals: true });
+    expect(ok({ ...VALID, features: { governedActions: true, releaseApproval: true } }).features).toEqual({ readOnly: true, governedActions: true, releaseApproval: true });
+    expect(ok({ ...VALID, features: { governedActions: true, changeProposals: true } }).features).toEqual({ readOnly: true, governedActions: true, changeProposals: true });
+    for (const value of [false, 'true', 1, 'yes', null, {}, undefined]) {
+      const features = ok({ ...VALID, features: { governedActions: true, releaseApproval: value, changeProposals: value } }).features;
+      expect(Object.keys(features).sort()).toEqual(['governedActions', 'readOnly']);
+    }
+    // Neither is carried without governed actions: a file that says so is read as off, not as an error.
+    for (const governedActions of [false, undefined, 'true']) {
+      const features = ok({ ...VALID, features: { governedActions, releaseApproval: true, changeProposals: true } }).features;
+      expect(features.releaseApproval).toBeUndefined();
+      expect(features.changeProposals).toBeUndefined();
+    }
+    expect('releaseApproval' in ok(VALID).features).toBe(false);
+    expect('changeProposals' in ok(VALID).features).toBe(false);
+    // Neither switches governed actions on.
+    expect(ok({ ...VALID, features: { releaseApproval: true, changeProposals: true } }).features.governedActions).toBe(false);
+  });
+
   it('rejects a non-object', () => {
     expect(errors(null)).toHaveLength(1);
     expect(errors([])).toHaveLength(1);

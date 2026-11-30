@@ -62,6 +62,24 @@ export interface RuntimeConfig {
     readOnly: boolean;
     /** Governed registration and approval screens. Off unless explicitly `true`. */
     governedActions: boolean;
+    /**
+     * The deployment collects billed cost. Present, and `true`, only when the file says the
+     * boolean `true`. It only decides whether the menu offers the Cost page to the roles the
+     * API answers it to: what there is to show is always the API's word.
+     */
+    cost?: boolean;
+    /**
+     * A function of the deployment takes a person's decision on a pipeline's production
+     * approval. Present, and `true`, only when the file says the boolean `true`. Without it no
+     * route takes such a decision, so the Release evidence view offers none.
+     */
+    releaseApproval?: boolean;
+    /**
+     * The deployment takes change proposals (a policy mode, tool subscriptions). Present, and
+     * `true`, only when the file says the boolean `true`. Without it the portal has no
+     * Proposals page and offers no proposal anywhere.
+     */
+    changeProposals?: boolean;
   };
   /** Absent unless the deployment names a usable repository for onboarding descriptors. */
   onboardingRepository?: OnboardingRepository;
@@ -271,6 +289,13 @@ export function parseRuntimeConfig(raw: unknown): { config: RuntimeConfig } | { 
   const readOnly = features.readOnly !== false;
   // The only feature that issues writes. Anything other than the boolean `true` leaves it off.
   const governedActions = features.governedActions === true;
+  // A menu entry only. Anything other than the boolean `true` leaves it out.
+  const cost = features.cost === true;
+  // The two governed decisions that are switched on apart from the rest. Anything other than
+  // the boolean `true` leaves one off. Each belongs to the governed actions (the stack refuses
+  // one without them), so neither is carried into the configuration without them.
+  const releaseApproval = features.releaseApproval === true;
+  const changeProposals = features.changeProposals === true;
   // Optional, and never an error of the file: see `parseOnboardingRepository`.
   const onboarding = parseOnboardingRepository(raw.onboardingRepository);
 
@@ -282,7 +307,13 @@ export function parseRuntimeConfig(raw: unknown): { config: RuntimeConfig } | { 
       ...(cognito ? { cognito } : {}),
       ...(entra ? { entra } : {}),
       environment,
-      features: { readOnly, governedActions },
+      features: {
+        readOnly,
+        governedActions,
+        ...(cost ? { cost: true } : {}),
+        ...(governedActions && releaseApproval ? { releaseApproval: true } : {}),
+        ...(governedActions && changeProposals ? { changeProposals: true } : {}),
+      },
       ...(onboarding.repository ? { onboardingRepository: onboarding.repository } : {}),
       ...(onboarding.problems.length > 0 ? { onboardingRepositoryProblems: onboarding.problems } : {}),
     },

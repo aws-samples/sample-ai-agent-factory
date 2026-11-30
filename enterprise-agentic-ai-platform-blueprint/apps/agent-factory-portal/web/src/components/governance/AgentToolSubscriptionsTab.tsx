@@ -4,7 +4,10 @@ import { useMemo } from 'react';
 import { Link } from 'react-router-dom';
 import { agentMcpGrantsApi } from '../../api/client';
 import type { Agent } from '../../api/client';
+import { useFeatures } from '../../config/features';
+import { useUser } from '../../contexts/UserContext';
 import { computeDrift, type DriftState } from './mcpDrift';
+import { PROPOSAL_ENTRY_NOTE, offersProposal, proposalFormPath } from './proposalAccess';
 import ToolAccessPanel from './ToolAccessPanel';
 import { Badge, CARD, ErrorCard, Loading, TABLE_HEAD, TD, TH } from '../shared/ui';
 import { useAsync } from '../shared/useAsync';
@@ -25,6 +28,10 @@ const STATE_VIEW: Record<DriftState, { label: string; cls: string; hint: string 
 
 /** The tool gateways an agent may call, compared with the ones its descriptor declares. */
 export default function AgentToolSubscriptionsTab({ agent }: { agent: Agent }) {
+  const features = useFeatures();
+  const { user } = useUser();
+  // A link to the form, where the deployment takes change proposals and the caller may make this one.
+  const proposable = offersProposal(features, user, 'tool_subscription');
   const { data, loading, error, reload } = useAsync(
     () => agentMcpGrantsApi.list(agent.id),
     [agent.id],
@@ -47,6 +54,14 @@ export default function AgentToolSubscriptionsTab({ agent }: { agent: Agent }) {
         Tool subscriptions come from the agent descriptor and are applied by its pipeline; they cannot be edited here.
         In the default profile a tool gateway authorises the calling workload with AWS IAM, so a subscription is granted
         to the agent, not to individual end users.
+        {proposable && (
+          <p className="mt-2">
+            <Link to={proposalFormPath('tool_subscription', { tenantId: agent.tenant_id, agentRef: agent.id })} className="font-medium text-blue-700 hover:underline">
+              Request a change of tool subscriptions
+            </Link>{' '}
+            {PROPOSAL_ENTRY_NOTE}
+          </p>
+        )}
       </div>
       {loading ? (
         <Loading label="Loading tool subscriptions…" />

@@ -1,0 +1,339 @@
+// Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
+// SPDX-License-Identifier: MIT-0
+import { useState } from 'react';
+import type { EvalRuns } from '../api/client';
+import { Badge, TABLE_HEAD, TD, TH, formatDate } from '../components/shared/ui';
+import { useFeatures } from '../config/features';
+import { useUser } from '../contexts/UserContext';
+import ActionFailurePanel from './ActionFailurePanel';
+import { REASON_MAX, REASON_MIN, reasonError, shortSha256 } from './decisionRules';
+import type { ActionFailure } from './registrationsClient';
+import { AUDIT_INCOMPLETE_NOTE, HISTORY_TRUNCATED_NOTE, outcomeView } from './registrationView';
+import { classifyReleaseFailure, releaseApi, type ReleaseDecisionResult } from './releaseClient';
+import {
+  ATTEST_HINT,
+  ATTEST_LABEL,
+  ATTEST_MISSING,
+  DECISION_EFFECTS,
+  HISTORY_SCOPE_NOTE,
+  NO_EVIDENCE_ROWS,
+  RECORD_NOTE,
+  TWO_PERSON_NOTE,
+  WHO_DECIDES_RELEASE,
+  approvalName,
+  evidenceRows,
+  offeredRelease,
+  pendingApproval,
+  releaseActionLabel,
+  releaseHistoryRows,
+  releaseMessage,
+  releaseRequest,
+  stateNote,
+} from './releaseView';
+
+const DANGER = 'px-3.5 py-1.5 rounded-lg bg-red-700 text-white text-sm font-medium hover:bg-red-800 disabled:opacity-50';
+const APPROVE = 'px-3.5 py-1.5 rounded-lg bg-emerald-700 text-white text-sm font-medium hover:bg-emerald-800 disabled:opacity-50';
+const SECONDARY = 'px-3 py-1.5 rounded-lg bg-white border border-slate-300 text-slate-700 text-xs font-medium hover:bg-slate-50';
+const PANEL = 'rounded-xl border p-5 space-y-4';
+
+interface Decided {
+  decision: 'approve' | 'reject';
+  executionId: string;
+  result: ReleaseDecisionResult;
+}
+
+/** The release decisions taken through the portal for the agent's Workstream, refusals included. */
+function Decisions({ runs }: { runs: EvalRuns }) {
+  const rows = releaseHistoryRows(runs.release_decisions);
+  if (rows.length === 0) return null;
+  return (
+    <div>
+      <h3 className="text-sm font-semibold text-slate-900 mb-2">Release decisions taken through the portal</h3>
+      {/* Nothing in this table takes focus, so the region does: it can scroll sideways on a narrow screen. */}
+      <div className="rounded-lg border border-slate-200 bg-white overflow-x-auto" tabIndex={0} role="region" aria-label="Release decisions">
+        <table className="w-full text-sm">
+          <thead className={TABLE_HEAD}>
+            <tr>
+              <th scope="col" className={TH}>When</th>
+              <th scope="col" className={TH}>Who</th>
+              <th scope="col" className={TH}>Decision</th>
+              <th scope="col" className={TH}>Outcome</th>
+              <th scope="col" className={TH}>Execution</th>
+              <th scope="col" className={TH}>Reason</th>
+            </tr>
+          </thead>
+          <tbody className="divide-y divide-slate-100">
+            {rows.map((row) => {
+              const outcome = outcomeView(row.outcome);
+              return (
+                <tr key={row.key} className="align-top">
+                  <td className={`${TD} text-slate-700 whitespace-nowrap`}>{formatDate(row.at)}</td>
+                  <td className={`${TD} text-slate-700 break-words`}>
+                    {row.actor || 'Not recorded'}
+                    {row.role && <span className="block text-xs text-slate-600">{row.role}</span>}
+                  </td>
+                  <td className={`${TD} text-slate-700`}>
+                    {releaseActionLabel(row.action)}
+                    {row.told && <span className="block text-xs text-slate-600">Pipeline told: {row.told}</span>}
+                  </td>
+                  <td className={`${TD} whitespace-nowrap`}><Badge cls={`${outcome.cls} whitespace-nowrap`} label={outcome.label} /></td>
+                  <td className={`${TD} font-mono text-xs text-slate-700 break-all`}>{row.execution || 'Not recorded'}</td>
+                  <td className={`${TD} text-slate-600 break-words`}>{row.reason || 'Not recorded'}</td>
+                </tr>
+              );
+            })}
+          </tbody>
+        </table>
+      </div>
+      <p className="text-xs text-slate-600 mt-2">
+        {HISTORY_SCOPE_NOTE}
+        {runs.release_decisions_truncated === true && <> {HISTORY_TRUNCATED_NOTE}</>}
+      </p>
+    </div>
+  );
+}
+
+/**
+ * The production approval of an agent's Workload pipeline: whether one waits, the evidence
+ * beside the decision, the decision itself for a person to whom it is open, and the decisions
+ * taken before. Everyone who reads the agent's release evidence is shown what waits and the
+ * evidence; Approve and Reject are offered only where the API says the decision is open to the
+ * caller and the deployment takes it. Part of the governed actions feature: the Release
+ * evidence view loads it only then, and only when the API's answer carries something of a
+ * release approval.
+ *
+ * `onDecided` is called after a decision was sent, so that the view reads the evidence again.
+ */
+export default function ReleaseApprovalPanel({ runs, onDecided }: { runs: EvalRuns; onDecided: () => void }) {
+  const features = useFeatures();
+  const { user } = useUser();
+  const [reason, setReason] = useState('');
+  const [reasonProblem, setReasonProblem] = useState('');
+  const [attested, setAttested] = useState(false);
+  const [attestProblem, setAttestProblem] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [failure, setFailure] = useState<ActionFailure | null>(null);
+  const [decided, setDecided] = useState<Decided | null>(null);
+
+  const pending = pendingApproval(runs);
+  const note = stateNote(runs);
+  const evidence = pending ? (runs.release_evidence ?? null) : null;
+  const offered = offeredRelease({ features, user, runs, decidedExecution: decided?.executionId });
+  const rows = evidenceRows(evidence);
+  const reference = shortSha256(evidence?.evidence_sha256);
+  const message = decided ? releaseMessage(decided.decision, decided.result) : null;
+
+  const decide = async (decision: 'approve' | 'reject') => {
+    const problem = reasonError(reason);
+    const unattested = decision === 'approve' && offered.attest && !attested;
+    setReasonProblem(problem ?? '');
+    setAttestProblem(unattested);
+    if (problem || unattested) return;
+    const request = releaseRequest(decision, runs, reason, attested);
+    if (!request) return;
+    setBusy(true);
+    setFailure(null);
+    try {
+      const result = await (decision === 'approve' ? releaseApi.approve(request.agentId, request.body) : releaseApi.reject(request.agentId, request.body));
+      setDecided({ decision, executionId: request.body.execution_id, result: result ?? {} });
+      setReason('');
+      setAttested(false);
+      onDecided();
+    } catch (err) {
+      setFailure(classifyReleaseFailure(err, decision === 'approve' ? 'The release could not be approved' : 'The release could not be rejected'));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const readAgain = () => {
+    setFailure(null);
+    onDecided();
+  };
+
+  const outcome = (
+    <>
+      {message && decided && (
+        <div
+          className={`text-sm rounded-lg px-3 py-2 border ${message.tone === 'done' ? 'text-slate-900 bg-emerald-50 border-emerald-200' : 'text-amber-900 bg-amber-50 border-amber-200'}`}
+          role="status"
+        >
+          <p>
+            Execution <span className="font-mono text-xs break-all">{decided.executionId}</span>: {message.text}
+          </p>
+          {decided.result.request_id && (
+            <p className="mt-1">
+              Reference: <span className="font-mono break-all">{decided.result.request_id}</span>
+            </p>
+          )}
+          {decided.result.summary && (
+            <p className="mt-1 break-words">The pipeline was given this summary: {decided.result.summary}</p>
+          )}
+        </div>
+      )}
+      {decided?.result.audit_complete === false && (
+        <p className="text-sm text-amber-900 bg-amber-50 border border-amber-200 rounded-lg px-3 py-2" role="alert">
+          {AUDIT_INCOMPLETE_NOTE}
+          {decided.result.request_id && (
+            <>
+              {' '}Reference: <span className="font-mono break-all">{decided.result.request_id}</span>
+            </>
+          )}
+        </p>
+      )}
+      {/* A 409 says that what waits is no longer what was shown: the evidence is read again. */}
+      <ActionFailurePanel failure={failure} onRefresh={readAgain} refreshHint="Read the evidence again to see what waits now." refreshLabel="Read again" />
+      {/* After any other failure the pipeline may have moved on too, so reading again is offered as well. */}
+      {failure && failure.kind !== 'conflict' && (
+        <button type="button" className={SECONDARY} onClick={readAgain}>
+          Read the evidence again
+        </button>
+      )}
+    </>
+  );
+
+  if (!pending) {
+    // Nothing to decide. What the API says of the approval, what a decision made here did, and the decisions before.
+    const history = <Decisions runs={runs} />;
+    if (!note && !message && !failure && releaseHistoryRows(runs.release_decisions).length === 0) return null;
+    return (
+      <section aria-labelledby="release-approval" className={`${PANEL} border-slate-200 bg-white/70`}>
+        <div>
+          <h2 id="release-approval" className="text-sm font-semibold text-slate-900">Release approval</h2>
+          {note && (
+            <p className="text-sm text-slate-700 mt-1">
+              <span className="font-medium text-slate-900">{note.heading}.</span> {note.body}
+            </p>
+          )}
+        </div>
+        {outcome}
+        {history}
+      </section>
+    );
+  }
+
+  return (
+    <section aria-labelledby="release-approval" className={`${PANEL} border-amber-300 bg-amber-50/40`}>
+      <div>
+        <h2 id="release-approval" className="text-sm font-semibold text-slate-900">Waiting for approval</h2>
+        <p className="text-sm text-slate-800 mt-1">
+          {approvalName(pending)} of {pending.pipeline_name ? <span className="font-mono text-xs break-all">{pending.pipeline_name}</span> : 'this agent’s Workload pipeline'} waits for an
+          answer{pending.waiting_since ? `, since ${formatDate(pending.waiting_since)}` : ''}. Execution{' '}
+          <span className="font-mono text-xs break-all">{pending.execution_id}</span>.
+        </p>
+        <ul className="mt-2 list-disc list-inside text-sm text-slate-700 space-y-0.5">
+          {DECISION_EFFECTS.map((effect) => (
+            <li key={effect}>{effect}</li>
+          ))}
+        </ul>
+      </div>
+
+      <div>
+        <h3 className="text-sm font-semibold text-slate-900">Evidence for this decision</h3>
+        {rows.length === 0 ? (
+          <p className="text-sm text-slate-700 mt-1">{NO_EVIDENCE_ROWS}</p>
+        ) : (
+          <dl className="mt-2 rounded-lg border border-slate-200 bg-white divide-y divide-slate-100">
+            {rows.map((row) => (
+              <div key={row.key} className="px-4 py-2 sm:grid sm:grid-cols-4 sm:gap-4">
+                <dt className="text-xs font-medium text-slate-700">{row.label}</dt>
+                <dd className={`text-sm sm:col-span-3 mt-0.5 sm:mt-0 break-words ${row.attention ? 'text-amber-900' : 'text-slate-800'}`}>
+                  {row.lines.map((line, index) => (
+                    <span key={`${row.key}-${index}`} className="block">{line}</span>
+                  ))}
+                </dd>
+              </div>
+            ))}
+          </dl>
+        )}
+        {reference && (
+          <p className="text-xs text-slate-600 mt-2">
+            Evidence reference: <span className="font-mono">{reference}</span>. Everyone who reads this agent is shown the same evidence, and a decision names it, so two
+            people can tell that they looked at the same one.
+          </p>
+        )}
+      </div>
+
+      {outcome}
+
+      {offered.note && (
+        <p className="text-sm text-slate-800 bg-white border border-slate-200 rounded-lg px-3 py-2" role="status">
+          {offered.note}
+        </p>
+      )}
+
+      {offered.decide && (
+        <div className="rounded-lg border border-slate-200 bg-white p-4">
+          <h3 className="text-sm font-semibold text-slate-900">Decide</h3>
+          <label htmlFor="release-reason" className="block text-sm font-medium text-slate-800 mt-3">
+            Reason <span className="text-slate-600 font-normal">(required)</span>
+          </label>
+          <textarea
+            id="release-reason"
+            rows={3}
+            className="mt-1 w-full px-3 py-2 text-sm rounded-lg border border-slate-400 bg-white"
+            value={reason}
+            maxLength={REASON_MAX}
+            aria-required
+            aria-invalid={reasonProblem ? true : undefined}
+            aria-describedby={`release-reason-hint${reasonProblem ? ' release-reason-error' : ''}`}
+            onChange={(e) => {
+              setReason(e.target.value);
+              if (reasonProblem) setReasonProblem('');
+            }}
+          />
+          <p id="release-reason-hint" className="text-xs text-slate-600 mt-1">
+            {REASON_MIN} to {REASON_MAX} characters. It is recorded with the decision, and the pipeline is given its beginning.
+          </p>
+          {reasonProblem && <p id="release-reason-error" className="text-xs text-red-700 mt-1">{reasonProblem}</p>}
+
+          {offered.attest && (
+            <div className="mt-3">
+              <label className="flex items-start gap-2 text-sm text-slate-800">
+                <input
+                  type="checkbox"
+                  className="mt-0.5"
+                  checked={attested}
+                  aria-invalid={attestProblem ? true : undefined}
+                  aria-describedby={`release-attest-hint${attestProblem ? ' release-attest-error' : ''}`}
+                  onChange={(e) => {
+                    setAttested(e.target.checked);
+                    if (attestProblem) setAttestProblem(false);
+                  }}
+                />
+                <span>{ATTEST_LABEL}</span>
+              </label>
+              <p id="release-attest-hint" className="text-xs text-slate-600 mt-1">{ATTEST_HINT}</p>
+              {attestProblem && <p id="release-attest-error" className="text-xs text-red-700 mt-1">{ATTEST_MISSING}</p>}
+            </div>
+          )}
+
+          <div className="flex flex-wrap items-center gap-2 mt-3">
+            {offered.approve ? (
+              <button type="button" className={APPROVE} disabled={busy} onClick={() => void decide('approve')}>
+                Approve release
+              </button>
+            ) : (
+              // Shown, visibly unavailable, with the API's reason beside it.
+              <button type="button" className={APPROVE} disabled aria-describedby="release-approve-unavailable">
+                Approve release
+              </button>
+            )}
+            {offered.reject && (
+              <button type="button" className={DANGER} disabled={busy} onClick={() => void decide('reject')}>
+                Reject release
+              </button>
+            )}
+          </div>
+          {offered.approveNote && <p id="release-approve-unavailable" className="text-sm text-slate-800 mt-2">{offered.approveNote}</p>}
+        </div>
+      )}
+
+      <p className="text-xs text-slate-700">{WHO_DECIDES_RELEASE}</p>
+      <p className="text-xs text-slate-700">{TWO_PERSON_NOTE}</p>
+      <p className="text-xs text-slate-700">{RECORD_NOTE}</p>
+
+      <Decisions runs={runs} />
+    </section>
+  );
+}

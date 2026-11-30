@@ -1,13 +1,29 @@
 // SPDX-License-Identifier: Apache-2.0
 // Derived from Agentic Governance Platform (Apache-2.0); modified for the Agent Factory Portal.
-import { useMemo, useState } from 'react';
+import { lazy, Suspense, useMemo, useState } from 'react';
 import { agentOpsApi, isNotFound } from '../../../api/client';
-import type { EvalRun } from '../../../api/client';
+import type { EvalRun, EvalRuns } from '../../../api/client';
+import { useFeatures } from '../../../config/features';
 import { useAsync } from '../../shared/useAsync';
 import { maskAccountIds } from '../../shared/arnDisplay';
 import { formatDate } from '../../shared/ui';
-import { currentBuild, gateCard, judgeLabel, runLabels, type GateCardState } from './evaluationsLogic';
+import {
+  NOTHING_READ,
+  currentBuild,
+  explainsNoEvidence,
+  gateCard,
+  judgeLabel,
+  runLabels,
+  showsReleaseApproval,
+  type GateCardState,
+} from './evaluationsLogic';
 import { DataNotes, ObsEmptyCard } from './ObsEmptyCard';
+
+// The decision on a production approval that waits belongs to the governed actions feature.
+// This import runs only when the panel is rendered, and the panel is rendered only when the
+// feature is on and the API's answer carries something of a release approval, or a decision
+// was sent from this view.
+const ReleaseApprovalPanel = lazy(() => import('../../../actions/ReleaseApprovalPanel'));
 
 const CARD = 'bg-white/70 backdrop-blur rounded-xl border border-slate-200/60 shadow-sm';
 const TH = 'text-left py-2 font-medium';
@@ -29,20 +45,49 @@ const STATUS_CLS: Record<EvalRun['status'], string> = {
 
 /**
  * Release evidence for one agent: the gate result for its current build, recent evaluation
- * runs, and any promotion made without a passing run. Read-only; runs are started by the
- * pipeline.
+ * runs, and any promotion made without a passing run. Runs are started by the pipeline, and
+ * everything here is read.
+ *
+ * With governed actions on, a production approval of the agent's pipeline that waits is shown
+ * above the evidence, with the decision for a person who may take it, and so are the decisions
+ * taken before. The API sends these only where a function can take the decision.
  */
 export default function EvaluationsTab({ agentId }: { agentId: string }) {
-  const { data: runs, loading, error, cause } = useAsync(
+  // A read after a decision keeps the evidence, and what the decision did, on screen.
+  const { data: runs, loading, error, cause, reload } = useAsync(
     () => agentOpsApi.evalRuns(agentId),
     [agentId],
     'Failed to load evaluation runs',
+    { keepPreviousOnReload: true },
   );
+  const { governedActions } = useFeatures();
+  // The agent a decision was sent for from here: its outcome stays on screen after nothing
+  // waits any more, and is not carried to another agent's evidence.
+  const [decidedFor, setDecidedFor] = useState<string | null>(null);
+  const decidedHere = decidedFor === agentId;
   const labels = useMemo(() => runLabels(runs?.runs ?? []), [runs]);
   // Read once per mount: the clock decides whether a still-running run counts as abandoned.
   const [now] = useState(() => Date.now());
 
-  if (loading) {
+  // The release approval, above the evidence. It is the first part of the view in every
+  // branch that draws it, so the panel is not built anew between them: what a decision made
+  // here did stays on screen when the evidence cannot be read again afterwards, and `shown`
+  // is then an answer that holds nothing.
+  const approval = (shown: EvalRuns) =>
+    governedActions && (showsReleaseApproval(shown) || decidedHere) ? (
+      <Suspense fallback={<p className="text-sm text-slate-600" role="status">Loading…</p>}>
+        <ReleaseApprovalPanel
+          key={agentId}
+          runs={shown}
+          onDecided={() => {
+            setDecidedFor(agentId);
+            reload();
+          }}
+        />
+      </Suspense>
+    ) : null;
+
+  if (loading && !runs) {
     return (
       <div className={`${CARD} p-5 flex items-center gap-2 text-xs text-slate-600`} role="status">
         <span className="w-3.5 h-3.5 border-2 border-slate-300 border-t-slate-500 rounded-full animate-spin" aria-hidden="true" />
@@ -50,22 +95,33 @@ export default function EvaluationsTab({ agentId }: { agentId: string }) {
       </div>
     );
   }
-  if (isNotFound(cause)) {
-    return (
+  if (isNotFound(cause) || error || !runs) {
+    const unread = isNotFound(cause) ? (
       <ObsEmptyCard
         title="No release evidence"
         body="No evaluation has been recorded for this agent. Evidence appears once its pipeline runs an evaluation stage."
       />
+    ) : (
+      <ObsEmptyCard title="Couldn't load release evidence" body={error ?? 'No data was returned.'} tone="amber" />
+    );
+    // A decision was sent from here and the evidence could not be read again: what the
+    // decision did is still said, above the failure of the read.
+    return decidedHere ? (
+      <div className="space-y-4">
+        {approval(NOTHING_READ)}
+        {unread}
+      </div>
+    ) : (
+      unread
     );
   }
-  if (error || !runs) {
-    return <ObsEmptyCard title="Couldn't load release evidence" body={error ?? 'No data was returned.'} tone="amber" />;
-  }
 
+  const release = approval(runs);
   // An agent that belongs to no configured cell has no pipeline. The API says so in a sentence,
-  // which is shown as the plain fact it is rather than as a warning above an empty gate.
+  // which is shown as the plain fact it is rather than as a warning above an empty gate. Not
+  // when there is something of a release approval to show.
   const explanations = runs.warnings ?? [];
-  if ((runs.runs ?? []).length === 0 && !runs.current_run && explanations.length > 0) {
+  if (explainsNoEvidence(runs, release !== null)) {
     return (
       <div className={`${CARD} p-5`}>
         <h2 className="text-sm font-semibold text-slate-900">No release evidence</h2>
@@ -82,6 +138,7 @@ export default function EvaluationsTab({ agentId }: { agentId: string }) {
 
   return (
     <div className="space-y-4">
+      {release}
       <DataNotes notes={runs.warnings ?? []} />
       <div className={`${CARD} p-5`}>
         <div className="text-[11px] uppercase tracking-wide text-slate-600 font-medium">Release gate · current build</div>

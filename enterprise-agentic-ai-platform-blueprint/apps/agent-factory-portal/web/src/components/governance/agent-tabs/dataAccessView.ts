@@ -16,7 +16,11 @@ import { shownNotes } from '../toolAccessView';
 type Observed = NonNullable<AgentDataAccess['observed']>;
 
 export const NOT_KNOWN = 'Not known';
-export const NOT_SHOWN = 'Not shown to your role';
+/**
+ * A name the API did not send to this caller. Not "to your role": an approver is sent the
+ * names for some agents and not for others, so the role alone does not decide it.
+ */
+export const NOT_SHOWN = 'Not shown to you';
 export const NONE_DECLARED = 'None declared';
 
 export const DATA_ACCESS_SCOPE_NOTE =
@@ -26,9 +30,24 @@ export const UPPER_BOUND_NOTE = 'It is an upper bound: what the policies allow, 
 
 export const DEFAULT_BASIS = 'the identity policies of the role the Runtime runs as';
 
-/** The roles the API sends the names of the role and the stores to. It must name the API's own list. */
+/**
+ * The roles the API sends the names of the role and of the stores to, for every agent. With
+ * `DATA_ACCESS_DETAIL_BY_TENANT_ROLES` it must be the API's own list
+ * (`DATA_ACCESS_DETAIL_ROLES` in `api/portal_api/authorities.py`); a test holds the two equal.
+ */
+export const DATA_ACCESS_DETAIL_ROLES: readonly string[] = ['security', 'platform', 'sre'];
+
+/**
+ * The roles the API sends those names to only for an agent every tenant of which the
+ * caller's groups hold: the agents whose registration an approver may decide on. What the
+ * caller reads plays no part, so an approver who is shown an agent through another group is
+ * not sent its names for that.
+ */
+export const DATA_ACCESS_DETAIL_BY_TENANT_ROLES: readonly string[] = ['approver'];
+
+/** Who is shown the names of the role and of the stores. Said to a caller who is not. */
 export const DATA_ACCESS_DETAIL_NOTE =
-  'The names of the role and of the stores are shown to the security, platform, SRE and approver roles. You are shown what is declared, the findings and how many stores of each kind the role can reach.';
+  'The names of the role and of the stores are shown to the security, platform and SRE roles for every agent, and to an approver only where the approver’s groups hold every tenant of the agent. Being shown an agent is not enough for that. You are shown what is declared, the findings and how many stores of each kind the role can reach.';
 
 export const DATA_ACCESS_RISK_NOTE =
   'These findings are worked out for this tab and for the evidence document, from what was last read of the role. They are not part of the agent’s risk level.';

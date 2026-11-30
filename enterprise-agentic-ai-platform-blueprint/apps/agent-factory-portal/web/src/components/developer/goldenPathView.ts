@@ -15,6 +15,24 @@ export interface Chip {
 
 const UNKNOWN_CLS = 'bg-slate-100 text-slate-700';
 
+/**
+ * The API's word for a version the catalog announces for a later day, and for an agent whose
+ * registration declares such a version. It is a status of a version (`status`) and a class of
+ * an agent (`golden_path_support`, `by_class`). Both read "Not yet released".
+ */
+export const NOT_RELEASED = 'not_released';
+export const NOT_YET_RELEASED_LABEL = 'Not yet released';
+
+/** A status or class word as a key: trimmed and in lower case. */
+function word(raw: string | null | undefined): string {
+  return (raw ?? '').trim().toLowerCase();
+}
+
+/** A lookup that reads only the map's own keys: a word such as `constructor` finds nothing. */
+function own<T>(map: Record<string, T>, key: string): T | undefined {
+  return Object.prototype.hasOwnProperty.call(map, key) ? map[key] : undefined;
+}
+
 const VERSION_STATUS: Record<string, Chip> = {
   supported: { label: 'Supported', cls: 'bg-emerald-50 text-emerald-800', hint: 'This version is supported.' },
   deprecated: {
@@ -23,13 +41,19 @@ const VERSION_STATUS: Record<string, Chip> = {
     hint: 'Still supported, and marked for replacement: plan the move to a newer version.',
   },
   unsupported: { label: 'Unsupported', cls: 'bg-rose-50 text-rose-800', hint: 'The end of support has passed.' },
+  // Neutral, not green: the version is listed and is not there yet.
+  [NOT_RELEASED]: {
+    label: NOT_YET_RELEASED_LABEL,
+    cls: UNKNOWN_CLS,
+    hint: 'The catalog announces this version. A new agent cannot start from it before then.',
+  },
 };
 
 export const UNKNOWN_SUPPORT: Chip = { label: 'Support not known', cls: UNKNOWN_CLS, hint: 'The catalog gave a status this portal does not know.' };
 
 /** The chip of one catalog version. */
 export function versionStatusChip(status: string | null | undefined): Chip {
-  return VERSION_STATUS[(status ?? '').trim().toLowerCase()] ?? UNKNOWN_SUPPORT;
+  return own(VERSION_STATUS, word(status)) ?? UNKNOWN_SUPPORT;
 }
 
 const SUPPORT_CLASS: Record<string, Chip> = {
@@ -40,6 +64,11 @@ const SUPPORT_CLASS: Record<string, Chip> = {
     hint: 'The declared golden-path version is still supported and marked for replacement.',
   },
   unsupported: { label: 'Unsupported version', cls: 'bg-rose-50 text-rose-800', hint: 'The end of support of the declared golden-path version has passed.' },
+  [NOT_RELEASED]: {
+    label: NOT_YET_RELEASED_LABEL,
+    cls: UNKNOWN_CLS,
+    hint: 'The registration declares a golden-path version that the catalog announces for a later day. It is not counted as on a supported version.',
+  },
   not_in_catalog: {
     label: 'Not in the catalog',
     cls: UNKNOWN_CLS,
@@ -48,16 +77,17 @@ const SUPPORT_CLASS: Record<string, Chip> = {
   not_declared: { label: 'No golden path declared', cls: UNKNOWN_CLS, hint: 'The agent has no registration, or its registration declares no golden path.' },
 };
 
-export const SUPPORT_CLASSES = ['supported', 'deprecated', 'unsupported', 'not_in_catalog', 'not_declared'] as const;
+/** The classes of an agent, in the order the API reports them. */
+export const SUPPORT_CLASSES = ['supported', 'deprecated', 'unsupported', NOT_RELEASED, 'not_in_catalog', 'not_declared'] as const;
 
 /**
  * The chip of an agent's support class. Null when the API sent none (an API without the
  * catalog): nothing is shown then, instead of a guess.
  */
 export function supportClassChip(support: string | null | undefined): Chip | null {
-  const key = (support ?? '').trim().toLowerCase();
+  const key = word(support);
   if (!key) return null;
-  return SUPPORT_CLASS[key] ?? UNKNOWN_SUPPORT;
+  return own(SUPPORT_CLASS, key) ?? UNKNOWN_SUPPORT;
 }
 
 /** The words of the basis every adoption figure stands on. */
@@ -114,9 +144,11 @@ export interface AdoptionTile {
 export interface AdoptionView {
   tiles: AdoptionTile[];
   /**
-   * One row per class with its count, classes with no agent included. When the API counts
-   * agents in a class this build does not know, one more row holds them, so that the rows
-   * still account for every agent.
+   * One row per class with its count, classes with no agent included. The class of agents on
+   * a version that is not yet released has a row when the API names that class: an API that
+   * does not know it has not counted such agents apart, so no count of them is shown. When
+   * the API counts agents in a class this build does not know, one more row holds them, so
+   * that the rows still account for every agent.
    */
   classes: { key: string; label: string; count: number }[];
 }
@@ -124,12 +156,20 @@ export interface AdoptionView {
 /** The key of the row for agents in classes this build does not know. Not a class the API sends. */
 export const OTHER_CLASSES_KEY = 'other_classes';
 
+/** Said after the first figure's denominator when agents declare a version that is not yet released. */
+export const NOT_RELEASED_NOT_COUNTED = 'A version that is not yet released does not.';
+
 /** The adoption figures with their denominators in words. */
 export function adoptionView(adoption: GoldenPathAdoption | null | undefined): AdoptionView | null {
   if (!adoption) return null;
   const total = count(adoption.agents_total);
   const byClass = adoption.by_class ?? {};
-  const classes: AdoptionView['classes'] = SUPPORT_CLASSES.map((key) => ({ key, label: SUPPORT_CLASS[key].label, count: count(byClass[key]) }));
+  const named = (key: string) => Object.prototype.hasOwnProperty.call(byClass, key);
+  const classes: AdoptionView['classes'] = SUPPORT_CLASSES.filter((key) => key !== NOT_RELEASED || named(key)).map((key) => ({
+    key,
+    label: SUPPORT_CLASS[key].label,
+    count: named(key) ? count(byClass[key]) : 0,
+  }));
   const known: readonly string[] = SUPPORT_CLASSES;
   const elsewhere = Object.entries(byClass).reduce((n, [key, value]) => (known.includes(key) ? n : n + count(value)), 0);
   if (elsewhere > 0) classes.push({ key: OTHER_CLASSES_KEY, label: UNKNOWN_SUPPORT.label, count: elsewhere });
@@ -138,12 +178,17 @@ export function adoptionView(adoption: GoldenPathAdoption | null | undefined): A
     typeof adoption.on_supported_version === 'number' ? count(adoption.on_supported_version) : count(byClass.supported) + count(byClass.deprecated);
   const ofAll = formatPct(adoption.share_of_all_pct);
   const ofDeclared = formatPct(adoption.share_of_declared_pct);
+  // Agents on an announced version are in neither share's numerator, and the page says so when there are some.
+  const notReleased = named(NOT_RELEASED) && count(byClass[NOT_RELEASED]) > 0 ? ` ${NOT_RELEASED_NOT_COUNTED}` : '';
   return {
     tiles: [
       {
         heading: 'On a supported version, of all agents',
         figure: total === 0 ? 'No agents' : (ofAll ?? 'Not available'),
-        basis: total === 0 ? 'There is no agent in the inventory to count.' : `${onSupported} of ${agentsWord(total)} in the inventory. Deprecated versions count as supported.`,
+        basis:
+          total === 0
+            ? 'There is no agent in the inventory to count.'
+            : `${onSupported} of ${agentsWord(total)} in the inventory. Deprecated versions count as supported.${notReleased}`,
       },
       {
         heading: 'On a supported version, of agents that declare a golden path',
@@ -180,11 +225,15 @@ export function catalogDay(catalog: Pick<GoldenPathCatalog, 'generated_at'> | nu
 }
 
 /**
- * False for a version whose release date is after `today`: the catalog announces it, and it
- * is not there yet. The release day itself counts as released. A version without a readable
- * release date counts as released, since nothing says otherwise.
+ * False for a version that is announced and not there yet: one the API gives the status
+ * `not_released`, or one whose release date is after `today`. Either is enough. The API's
+ * word decides for an API that sends it, and the date still decides against an API that
+ * calls such a version supported. The release day itself counts as released. A version with
+ * another status and without a readable release date counts as released, since nothing says
+ * otherwise.
  */
-export function isReleased(version: Pick<GoldenPathVersion, 'released'>, today: string): boolean {
+export function isReleased(version: Pick<GoldenPathVersion, 'released'> & { status?: string | null }, today: string): boolean {
+  if (word(version.status) === NOT_RELEASED) return false;
   const released = (version.released ?? '').trim();
   return !DAY.test(released) || released <= today;
 }
@@ -193,7 +242,7 @@ export function isReleased(version: Pick<GoldenPathVersion, 'released'>, today: 
 export function notYetReleasedChip(released: string | null | undefined): Chip {
   const date = (released ?? '').trim();
   return {
-    label: 'Not yet released',
+    label: NOT_YET_RELEASED_LABEL,
     cls: UNKNOWN_CLS,
     hint: `The catalog announces this version${date ? ` for ${date}` : ''}. A new agent cannot start from it before then.`,
   };
@@ -205,7 +254,7 @@ export function versionChip(version: Pick<GoldenPathVersion, 'status' | 'release
 }
 
 /** The release date of a version for display: the date, said to be ahead when it is, or words when there is none. */
-export function releasedText(version: Pick<GoldenPathVersion, 'released'>, today: string): string {
+export function releasedText(version: Pick<GoldenPathVersion, 'released'> & { status?: string | null }, today: string): string {
   const date = (version.released ?? '').trim();
   if (!date) return 'Not published';
   return isReleased(version, today) ? date : `Announced for ${date}`;

@@ -4,9 +4,14 @@ import { describe, expect, it } from 'vitest';
 import type { GoldenPath, GoldenPathCatalog } from '../../api/client';
 import formSrc from '../../actions/RegistrationForm.tsx?raw';
 import intakePageSrc from '../../onboarding/Onboarding.tsx?raw';
+import agentPageSrc from '../governance/AgentDetail.tsx?raw';
 import pageSrc from './GoldenPaths.tsx?raw';
+import myAgentsSrc from './MyAgents.tsx?raw';
 import {
   DECLARED_BASIS_NOTE,
+  NOT_RELEASED,
+  NOT_RELEASED_NOT_COUNTED,
+  NOT_YET_RELEASED_LABEL,
   NO_END_OF_SUPPORT,
   OTHER_CHOICE,
   OTHER_CLASSES_KEY,
@@ -56,14 +61,22 @@ const CATALOG: GoldenPathCatalog = {
 };
 
 describe('versionStatusChip', () => {
-  it('words the three statuses', () => {
+  it('words the four statuses the API sends', () => {
     expect(versionStatusChip('supported').label).toBe('Supported');
     expect(versionStatusChip('deprecated').label).toBe('Deprecated');
     expect(versionStatusChip('UNSUPPORTED').label).toBe('Unsupported');
+    expect(versionStatusChip('not_released').label).toBe('Not yet released');
+    expect(versionStatusChip(' Not_Released ').label).toBe('Not yet released');
+  });
+
+  it('does not show a version that is not yet released in the colour of a supported one', () => {
+    expect(versionStatusChip('not_released').cls).not.toBe(versionStatusChip('supported').cls);
+    expect(versionStatusChip('not_released').hint).toBe('The catalog announces this version. A new agent cannot start from it before then.');
   });
 
   it('shows a status it does not know, or none, as not known and never as supported', () => {
-    for (const raw of ['retired', '', null, undefined]) {
+    // A word that is a property of every object finds nothing either.
+    for (const raw of ['retired', 'released', 'constructor', 'toString', '', null, undefined]) {
       expect(versionStatusChip(raw)).toBe(UNKNOWN_SUPPORT);
     }
     expect(UNKNOWN_SUPPORT.label).toBe('Support not known');
@@ -71,14 +84,27 @@ describe('versionStatusChip', () => {
 });
 
 describe('supportClassChip', () => {
-  it('words every class the API sends', () => {
+  it('words every class the API sends, in the order the API reports them', () => {
+    expect([...SUPPORT_CLASSES]).toEqual(['supported', 'deprecated', 'unsupported', 'not_released', 'not_in_catalog', 'not_declared']);
     expect(SUPPORT_CLASSES.map((c) => supportClassChip(c)?.label)).toEqual([
       'Supported version',
       'Deprecated version',
       'Unsupported version',
+      'Not yet released',
       'Not in the catalog',
       'No golden path declared',
     ]);
+  });
+
+  it('says of an agent on a version that is not yet released that it does not count as supported', () => {
+    const chip = supportClassChip('not_released')!;
+    expect(chip.label).toBe(NOT_YET_RELEASED_LABEL);
+    expect(chip.hint).toBe(
+      'The registration declares a golden-path version that the catalog announces for a later day. It is not counted as on a supported version.',
+    );
+    expect(chip.cls).not.toBe(supportClassChip('supported')!.cls);
+    // The twin: the class beside it keeps its own words.
+    expect(supportClassChip('supported')!.label).toBe('Supported version');
   });
 
   it('shows nothing when the API sent no class, and "not known" for a class it does not know', () => {
@@ -86,6 +112,7 @@ describe('supportClassChip', () => {
     expect(supportClassChip(null)).toBeNull();
     expect(supportClassChip('')).toBeNull();
     expect(supportClassChip('experimental')).toBe(UNKNOWN_SUPPORT);
+    expect(supportClassChip('constructor')).toBe(UNKNOWN_SUPPORT);
   });
 });
 
@@ -165,7 +192,55 @@ describe('adoptionView', () => {
     expect(view.tiles[0].basis).toContain('3 of 6 agents');
     // The twin: with the five classes only, there is no sixth row, also when an unknown class holds nobody.
     const plain = adoptionView({ agents_total: 3, by_class: { supported: 3, announced: 0 } })!;
-    expect(plain.classes.map((c) => c.key)).toEqual([...SUPPORT_CLASSES]);
+    expect(plain.classes.map((c) => c.key)).toEqual(['supported', 'deprecated', 'unsupported', 'not_in_catalog', 'not_declared']);
+  });
+
+  it('counts the agents on a version that is not yet released in a row of their own, worded "Not yet released"', () => {
+    // What the API sends: six classes, and the two shares without the agents on an announced version.
+    const view = adoptionView({
+      agents_total: 8,
+      by_class: { supported: 2, deprecated: 1, unsupported: 1, not_released: 2, not_in_catalog: 1, not_declared: 1 },
+      on_supported_version: 3,
+      share_of_all_pct: 37.5,
+      share_of_declared_pct: 42.9,
+    })!;
+    expect(view.classes.map((c) => [c.key, c.label, c.count])).toEqual([
+      ['supported', 'Supported version', 2],
+      ['deprecated', 'Deprecated version', 1],
+      ['unsupported', 'Unsupported version', 1],
+      ['not_released', 'Not yet released', 2],
+      ['not_in_catalog', 'Not in the catalog', 1],
+      ['not_declared', 'No golden path declared', 1],
+    ]);
+    // No "Support not known" row: the class is one this build knows.
+    expect(view.classes.some((c) => c.key === OTHER_CLASSES_KEY)).toBe(false);
+    expect(view.classes.reduce((n, c) => n + c.count, 0)).toBe(8);
+    // They are not on a supported version, and the first figure says so beside its denominator.
+    expect(view.tiles[0].figure).toBe('37.5%');
+    expect(view.tiles[0].basis).toBe(`3 of 8 agents in the inventory. Deprecated versions count as supported. ${NOT_RELEASED_NOT_COUNTED}`);
+    expect(NOT_RELEASED_NOT_COUNTED).toBe('A version that is not yet released does not.');
+    // They declare a golden path, so they are in the second denominator.
+    expect(view.tiles[1].basis).toBe('3 of 7 agents whose registration declares a golden path.');
+  });
+
+  it('keeps that row, with a zero, when the API names the class and no agent is in it, and says nothing more under the figure', () => {
+    const view = adoptionView({
+      agents_total: 3,
+      by_class: { supported: 3, deprecated: 0, unsupported: 0, not_released: 0, not_in_catalog: 0, not_declared: 0 },
+      on_supported_version: 3,
+      share_of_all_pct: 100,
+      share_of_declared_pct: 100,
+    })!;
+    expect(view.classes.map((c) => c.key)).toEqual([...SUPPORT_CLASSES]);
+    expect(view.classes.find((c) => c.key === NOT_RELEASED)).toEqual({ key: 'not_released', label: 'Not yet released', count: 0 });
+    expect(view.tiles[0].basis).toBe('3 of 3 agents in the inventory. Deprecated versions count as supported.');
+  });
+
+  it('shows no such row against an API that does not name the class: it has not counted those agents apart', () => {
+    const older = adoptionView({ agents_total: 4, by_class: { supported: 3, deprecated: 0, unsupported: 0, not_in_catalog: 0, not_declared: 1 } })!;
+    expect(older.classes.map((c) => c.key)).not.toContain(NOT_RELEASED);
+    expect(older.classes).toHaveLength(5);
+    expect(older.tiles[0].basis).not.toContain(NOT_RELEASED_NOT_COUNTED);
   });
 
   it('is null when the catalog carries no adoption', () => {
@@ -366,6 +441,86 @@ describe('a version whose release date is ahead', () => {
   });
 });
 
+describe('a version the API gives the status not_released', () => {
+  // What the API sends since it looks at the release date: the announced version has a status
+  // of its own, is never `latest`, and has no days left.
+  const asSent: GoldenPath = {
+    name: 'agenticai-task-agent',
+    versions: [
+      { version: '1.0.0', released: '2026-03-01', status: 'deprecated', supported_until: '2027-06-30', days_left: 213, latest: false, agents: 1 },
+      { version: '1.1.0', released: '2026-09-01', status: 'supported', supported_until: null, days_left: null, latest: true, agents: 3 },
+      { version: '2.0.0', released: '2027-03-01', status: 'not_released', supported_until: null, days_left: null, latest: false, agents: 2 },
+    ],
+  };
+
+  it('reads "Not yet released" in the catalog, with the date it is announced for', () => {
+    const options = versionOptions(asSent, TODAY);
+    expect(options.map((o) => o.chip.label)).toEqual(['Deprecated', 'Supported', 'Not yet released']);
+    expect(options[2].chip.hint).toBe('The catalog announces this version for 2027-03-01. A new agent cannot start from it before then.');
+    expect(releasedText(asSent.versions[2], TODAY)).toBe('Announced for 2027-03-01');
+    expect(versionChip(asSent.versions[2], TODAY).label).toBe(NOT_YET_RELEASED_LABEL);
+    // The twin: the released versions beside it keep their status and their date.
+    expect(releasedText(asSent.versions[1], TODAY)).toBe('2026-09-01');
+    expect(versionChip(asSent.versions[1], TODAY)).toBe(versionStatusChip('supported'));
+  });
+
+  it('is not offered first, cannot be chosen for a new agent and is not the latest, in either form', () => {
+    expect(defaultVersion(asSent, TODAY)).toBe('1.1.0');
+    expect(latestVersion(asSent, TODAY)).toBe('1.1.0');
+    expect(versionOptions(asSent, TODAY).map((o) => [o.version, o.label, o.selectable, o.latest])).toEqual([
+      ['1.0.0', '1.0.0 (deprecated)', true, false],
+      ['1.1.0', '1.1.0 (supported, latest)', true, true],
+      ['2.0.0', '2.0.0 (not yet released)', false, false],
+    ]);
+    expect(isSelectableVersion(asSent.versions[2], TODAY)).toBe(false);
+    expect(unselectableReason(asSent.versions[2], TODAY)).toBe('This version is not released yet. Choose a released version.');
+    // The twin: a released version of the same path can be chosen.
+    expect(isSelectableVersion(asSent.versions[1], TODAY)).toBe(true);
+    expect(unselectableReason(asSent.versions[1], TODAY)).toBeNull();
+  });
+
+  it('follows the API’s word also where the date does not say so', () => {
+    // The day the page reads the catalog on can differ from the API's by a day (a clock, an
+    // answer without a time), and a release date can be missing. The API's word stands.
+    for (const released of ['2026-11-29', '2026-11-28', undefined, null, '', 'soon']) {
+      const version = { version: '2.0.0', status: 'not_released', released };
+      expect(isReleased(version, TODAY)).toBe(false);
+      expect(versionChip(version, TODAY).label).toBe('Not yet released');
+      expect(isSelectableVersion(version, TODAY)).toBe(false);
+      expect(unselectableReason(version, TODAY)).toBe('This version is not released yet. Choose a released version.');
+      expect(defaultVersion({ name: 'x', versions: [version] }, TODAY)).toBe('');
+      expect(versionOptions({ name: 'x', versions: [version] }, TODAY)[0].label).toBe('2.0.0 (not yet released)');
+    }
+    // A version with neither a date nor that word is released, as before.
+    expect(isReleased({ status: 'supported' }, TODAY)).toBe(true);
+    expect(isReleased({ status: 'NOT_RELEASED ' }, TODAY)).toBe(false);
+  });
+
+  it('is never called the latest, also against an answer that flags it', () => {
+    // An answer the API does not give, but one the page must not turn into "Latest" on an announced version.
+    const flagged: GoldenPath = { name: 'x', versions: asSent.versions.map((v) => ({ ...v, latest: v.version === '2.0.0' })) };
+    expect(latestVersion(flagged, TODAY)).toBe('1.1.0');
+    expect(versionOptions(flagged, TODAY)[2].latest).toBe(false);
+  });
+
+  it('is a released version once the API says so', () => {
+    // On its release day the API sends `supported`, and `latest` on it.
+    const released: GoldenPath = { name: 'x', versions: asSent.versions.map((v) => (v.version === '2.0.0' ? { ...v, status: 'supported', latest: true } : { ...v, latest: false })) };
+    expect(defaultVersion(released, '2027-03-01')).toBe('2.0.0');
+    expect(versionOptions(released, '2027-03-01')[2]).toMatchObject({ label: '2.0.0 (supported, latest)', selectable: true, latest: true });
+  });
+
+  it('is what the page and both forms draw from: no place words a status by hand', () => {
+    expect(pageSrc).toContain('const options = versionOptions(path, today);');
+    expect(pageSrc).toContain('<Badge cls={chip.cls} label={chip.label} title={chip.hint} />');
+    expect(formSrc).toContain('{versionOptions(path, today).map((v) => (');
+    expect(intakePageSrc).toContain('<option key={v.version} value={v.version} disabled={!v.selectable}>{v.label}</option>');
+    for (const source of [pageSrc, formSrc, intakePageSrc]) {
+      expect(source).not.toMatch(/not_released|Not yet released/);
+    }
+  });
+});
+
 describe('goldenPathChoice', () => {
   it('maps a listed path and version onto the two selects', () => {
     expect(goldenPathChoice('agenticai-task-agent', '1.1.0', CATALOG)).toEqual({ path: 'catalog', version: 'catalog' });
@@ -394,9 +549,20 @@ describe('an agent’s golden path', () => {
   it('flags only a deprecated or unsupported version in the agents list', () => {
     expect(goldenPathAttentionChip('unsupported')?.label).toBe('Unsupported golden path');
     expect(goldenPathAttentionChip('deprecated')?.label).toBe('Deprecated golden path');
-    for (const quiet of ['supported', 'not_in_catalog', 'not_declared', 'something', '', null, undefined]) {
+    // An agent on a version that is not yet released is said to be so on its page and in the
+    // adoption figures; the list keeps its chip for a version whose support is ending or has ended.
+    for (const quiet of ['supported', 'not_released', 'not_in_catalog', 'not_declared', 'something', '', null, undefined]) {
       expect(goldenPathAttentionChip(quiet)).toBeNull();
     }
+  });
+
+  it('says "Not yet released" on the page of an agent that declares an announced version, and in the My agents table', () => {
+    const line = goldenPathLine({ governance: { golden_path: { name: 'agenticai-task-agent', version: '2.0.0' } }, golden_path_support: 'not_released' });
+    expect(line).toEqual({ declared: 'agenticai-task-agent 2.0.0', chip: supportClassChip('not_released') });
+    expect(line?.chip?.label).toBe('Not yet released');
+    // Both places draw the chip from the same rule.
+    expect(myAgentsSrc).toContain('const support = supportClassChip(agent.golden_path_support);');
+    expect(agentPageSrc).toContain('const goldenPath = goldenPathLine(agent);');
   });
 
   it('shows the declared name and version with the support chip on the agent’s page', () => {

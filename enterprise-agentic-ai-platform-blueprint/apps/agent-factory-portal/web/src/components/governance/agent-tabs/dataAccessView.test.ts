@@ -13,7 +13,9 @@ import viewSrc from './dataAccessView.ts?raw';
 import {
   CODE_ARTIFACT_NOTE,
   CONDITIONAL_NOTE,
+  DATA_ACCESS_DETAIL_BY_TENANT_ROLES,
   DATA_ACCESS_DETAIL_NOTE,
+  DATA_ACCESS_DETAIL_ROLES,
   DATA_ACCESS_KEPT_MINUTES,
   DATA_ACCESS_NOT_READABLE_FALLBACK,
   DATA_ACCESS_RISK_NOTE,
@@ -56,6 +58,16 @@ import {
   unboundedText,
   withheldText,
 } from './dataAccessView';
+
+// The API's own lists of roles, when its source is in the tree beside the front end.
+const apiSources = import.meta.glob('../../../../../api/portal_api/authorities.py', { query: '?raw', import: 'default', eager: true }) as Record<string, string>;
+const apiAuthorities = Object.values(apiSources)[0] ?? '';
+
+/** The roles a module of the API assigns to a name as `NAME = frozenset({...})`, sorted. Empty when it assigns none. */
+function rolesOf(source: string, name: string): string[] {
+  const found = new RegExp(`^${name} = frozenset\\(\\{([^}]*)\\}\\)`, 'm').exec(source);
+  return found ? [...found[1].matchAll(/"([a-z_]+)"/g)].map((match) => match[1]).sort() : [];
+}
 
 // A placeholder account id: one repeated digit, as the repository's leak guard requires.
 const ACCOUNT = '1'.repeat(12);
@@ -544,10 +556,53 @@ describe('the Data access tab', () => {
     expect(observed).toBeGreaterThan(declared);
   });
 
-  it('tells a role that is not shown the names who is, and words a name it was not sent accordingly', () => {
-    expect(DATA_ACCESS_DETAIL_NOTE).toContain('shown to the security, platform, SRE and approver roles');
+  it('tells a caller who is not shown the names who is: three roles for every agent, an approver only for the tenants held', () => {
+    expect(DATA_ACCESS_DETAIL_NOTE).toBe(
+      'The names of the role and of the stores are shown to the security, platform and SRE roles for every agent, and to an approver only where the approver’s groups hold every tenant of the agent. Being shown an agent is not enough for that. You are shown what is declared, the findings and how many stores of each kind the role can reach.',
+    );
     expect(tabSrc).toContain('{!detailsShown && <p className="text-sm text-slate-600 mt-2">{DATA_ACCESS_DETAIL_NOTE}</p>}');
-    expect(withheldText(false)).toBe('Not shown to your role');
+    // The approver is not listed with the roles that are shown the names of every agent.
+    expect(DATA_ACCESS_DETAIL_NOTE).not.toContain('SRE and approver roles');
+    expect(DATA_ACCESS_DETAIL_NOTE).not.toMatch(/approver[^.]*for every agent/);
+  });
+
+  it('names in that note every role the two lists hold, and no other', () => {
+    const named = (role: string) => new RegExp(`\\b${role}\\b`, 'i').test(DATA_ACCESS_DETAIL_NOTE);
+    expect([...DATA_ACCESS_DETAIL_ROLES]).toEqual(['security', 'platform', 'sre']);
+    expect([...DATA_ACCESS_DETAIL_BY_TENANT_ROLES]).toEqual(['approver']);
+    for (const role of [...DATA_ACCESS_DETAIL_ROLES, ...DATA_ACCESS_DETAIL_BY_TENANT_ROLES]) expect(named(role), role).toBe(true);
+    // The other roles of the portal are sent no name, and the note does not say that they are.
+    for (const role of ['developer', 'finops', 'readonly', 'registrar']) expect(named(role), role).toBe(false);
+    // The three roles come before the words "for every agent"; the approver comes after them.
+    const everyAgent = DATA_ACCESS_DETAIL_NOTE.indexOf('for every agent');
+    for (const role of DATA_ACCESS_DETAIL_ROLES) expect(DATA_ACCESS_DETAIL_NOTE.toLowerCase().indexOf(role)).toBeLessThan(everyAgent);
+    expect(DATA_ACCESS_DETAIL_NOTE.indexOf('approver')).toBeGreaterThan(everyAgent);
+  });
+
+  it.skipIf(apiAuthorities === '')('holds the two lists equal to the API’s own', () => {
+    // `DATA_ACCESS_DETAIL_ROLES` of the API holds every role that can be sent the names;
+    // `DATA_ACCESS_DETAIL_BY_TENANT_ROLES` those of them that are sent the names by tenant only.
+    const all = rolesOf(apiAuthorities, 'DATA_ACCESS_DETAIL_ROLES');
+    const byTenant = rolesOf(apiAuthorities, 'DATA_ACCESS_DETAIL_BY_TENANT_ROLES');
+    expect(all.length).toBeGreaterThan(0);
+    expect(byTenant).toEqual([...DATA_ACCESS_DETAIL_BY_TENANT_ROLES].sort());
+    expect(all.filter((role) => !byTenant.includes(role))).toEqual([...DATA_ACCESS_DETAIL_ROLES].sort());
+    for (const role of byTenant) expect(all).toContain(role);
+  });
+
+  it('reads a list of roles from the API’s source as it is written, and nothing from a comment', () => {
+    const sample = ['# OTHER_ROLES = frozenset({"nobody"})', 'SOME_ROLES = frozenset({"sre", "approver"})', 'ONE_ROLE = frozenset({"approver"})', ''].join('\n');
+    expect(rolesOf(sample, 'SOME_ROLES')).toEqual(['approver', 'sre']);
+    expect(rolesOf(sample, 'ONE_ROLE')).toEqual(['approver']);
+    expect(rolesOf(sample, 'OTHER_ROLES')).toEqual([]);
+    expect(rolesOf(sample, 'ROLES')).toEqual([]);
+  });
+
+  it('words a name it was not sent as not shown to the caller, and one that could not be read as not known', () => {
+    // Not "to your role": an approver is sent the names of some agents and not of others.
+    expect(withheldText(false)).toBe('Not shown to you');
+    expect(withheldText(false)).not.toContain('role');
+    // The twin: a caller who is shown the names reads that a missing one is not known.
     expect(withheldText(true)).toBe(NOT_KNOWN);
   });
 });

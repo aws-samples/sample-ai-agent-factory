@@ -148,8 +148,8 @@ describe('agentChips', () => {
     const flags = { unmanaged: false, contained: false, ownerless: false, review_overdue: false, inactive: false };
     expect(labels({ ...registered, flags, golden_path_support: 'unsupported' })).toEqual(['Unsupported golden path']);
     expect(labels({ ...registered, flags, golden_path_support: 'deprecated' })).toEqual(['Deprecated golden path']);
-    // A supported version, a path outside the catalog, none declared, and an API that sends no class: no chip.
-    for (const support of ['supported', 'not_in_catalog', 'not_declared', 'mystery', null, undefined]) {
+    // A supported version, one that is not yet released, a path outside the catalog, none declared, and an API that sends no class: no chip.
+    for (const support of ['supported', 'not_released', 'not_in_catalog', 'not_declared', 'mystery', null, undefined]) {
       expect(labels({ ...registered, flags, golden_path_support: support })).toEqual([]);
     }
     // It comes after the flags that are set and before what cannot be read.

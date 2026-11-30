@@ -6,6 +6,8 @@ import { useAuth } from '../auth/AuthContext';
 import { useUser } from '../contexts/UserContext';
 import { isNavItemActive, portalNav } from './nav';
 import { useFeatures } from '../config/features';
+import { offersCostOverview } from './cost/costAccess';
+import { offersProposals } from './governance/proposalAccess';
 import { initialsFor } from './governance/agentUi';
 import { userEmail, userLabel } from './userLabel';
 import { tenantNames } from './governance/tenantUi';
@@ -24,9 +26,17 @@ export default function Sidebar({ environment }: { environment: string }) {
   const profileRef = useRef<HTMLDivElement>(null);
 
   // The back end's view of the caller wins; the identity provider's is the fallback.
-  const { governedActions } = useFeatures();
+  const features = useFeatures();
+  const { governedActions } = features;
   const approver = currentUser?.can_approve === true;
-  const sections = portalNav({ governedActions, approver });
+  // Cost is listed for a deployment that collects it, and only for the roles the API answers its overview to.
+  // Proposals are listed for a deployment that takes them, and only for a person who may make or decide one.
+  const sections = portalNav({
+    governedActions,
+    approver,
+    cost: offersCostOverview(features, currentUser),
+    proposals: offersProposals(features, currentUser),
+  });
   const displayName = userLabel(currentUser, authUser);
   const displayEmail = userEmail(currentUser, authUser);
   const displayRole = currentUser?.role ?? '';

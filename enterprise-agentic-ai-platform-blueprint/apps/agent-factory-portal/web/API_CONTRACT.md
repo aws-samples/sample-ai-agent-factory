@@ -10,7 +10,10 @@ every request the front end makes. The source of truth for the types is
 - **Read-only by default.** With `features.governedActions` off (the default) every request is
   a `GET`: the front end sends no `POST`, `PUT`, `PATCH` or `DELETE` and no request body, and
   the code that could is never downloaded. With it on, the front end additionally calls the
-  registration endpoints in the last section, and writes only to `/registrations...`.
+  endpoints of the governed sections below, and writes only to `/registrations...` and to an
+  agent's `/containment...`, and, where those are switched on as well, to a cell's
+  `/release...` (`features.releaseApproval`) and to `/proposals...`
+  (`features.changeProposals`).
 - **Base path.** Paths below are relative to `apiBaseUrl` from `/config.json`, which already ends
   in `/api/v1` (for example `GET {apiBaseUrl}/agents` is `GET /api/v1/agents`). The portal
   serves the API on the site's own origin, so `apiBaseUrl` is the path `/api/v1`. An API on
@@ -160,9 +163,9 @@ every request the front end makes. The source of truth for the types is
   - An item outside the caller's tenants must answer 404 with the body of an unknown id. The
     pages show their one "not found" state and say nothing that hints the item may exist.
 - **404.** The detail pages show a "not found" state for a 404 on `GET /agents/{id}`,
-  `GET /mcp-servers/{id}` and `GET /registrations/{id}`. A 404 on `GET /agents/{id}/evals/runs` is shown as "No release
+  `GET /mcp-servers/{id}`, `GET /registrations/{id}` and `GET /proposals/{id}`. A 404 on `GET /agents/{id}/evals/runs` is shown as "No release
   evidence" and a 404 on `GET /agents/{id}/runtime` as "No runtime is recorded".
-- **A read an older API does not serve.** Endpoints 42 to 49 are newer than the rest, and the
+- **A read an older API does not serve.** Endpoints 42 to 51 are newer than the rest, and the
   front end must keep working against an API that does not have them. Such an API answers 404,
   and that is the only signal read: no version is compared and nothing is probed at start.
   - 42 (`/catalog/golden-paths`): the Golden paths page says that the catalog is not available
@@ -178,11 +181,22 @@ every request the front end makes. The source of truth for the types is
     here. The API of this deployment does not serve this view."
   - 48 (`/fleet/posture`) and 49 (`/fleet/shared-accounts`): the fleet page shows no "Posture
     sources" and no "Shared accounts" section.
+  - 50 (`/cost/summary`): the Cost page says "The cost overview is not available here. The
+    API of this deployment does not serve billed cost." The menu lists the page only when
+    `/config.json` says `features.cost: true`, which the portal stack writes together with
+    the API that serves it.
+  - 51 (`/cost/agents/{id}`): the agent's Cost tab shows no "Billed cost" card, and its
+    usage reads as it did before.
+  - 54 and 55 (`/proposals`, with `features.changeProposals` on): the Proposals page says
+    "Change proposals are not available here. The API of this deployment does not serve
+    change proposals." A 404 on endpoint 55 is the page's "not found" state.
+  - Endpoint 8 without `release_approval`, `pending_approval` and `release_decisions`: the
+    Release evidence view shows nothing of a release approval.
   - The fields that came with them are optional: without `Agent.posture_sources` the agent's
     Overview says nothing about security services, and without
     `ContainmentView.shared_account` the Containment tab shows no line about a shared account.
 
-  **Which 404 is a missing route.** Endpoints 44, 46 and 47 carry an agent's id and endpoint
+  **Which 404 is a missing route.** Endpoints 44, 46, 47 and 51 carry an agent's id and endpoint
   45 a tool gateway's, and the API answers 404 for them in two ways: `{"detail": "Not Found"}`
   for a path it has no route for (the framework's own answer), and a sentence of its own for
   an item the caller is not shown or is no longer shown (`{"detail": "Agent not found"}`, the
@@ -191,16 +205,20 @@ every request the front end makes. The source of truth for the types is
   with a 404 that carries no `detail` sentence at all, which is what a gateway or a proxy in
   front of the API answers. A 404 with any other `detail` is a failure: the two tabs and the
   tool-access section show "Couldn't load ..." with that sentence and Retry, and the
-  promotion card shows "Couldn't run the promotion check" with it. The page has loaded the
-  agent or the gateway before any of the four is asked, so this happens when the inventory
-  changes in between. The rule is `isRouteNotServed` in `src/api/client.ts`.
+  promotion card shows "Couldn't run the promotion check" with it, and the Cost tab shows
+  "Couldn't load the billed cost" with it in place of the "Billed cost" card. The page has
+  loaded the agent or the gateway before any of the five is asked, so this happens when the
+  inventory changes in between. The rule is `isRouteNotServed` in `src/api/client.ts`.
 
   Any other failure of these reads (a 403, a 5xx, no response) is never taken for a missing
   feature. The two pages, the tool-access section, the promotion card, the two tabs and the
   two fleet sections show it as an error with Retry, as for every read. A failed read of
   endpoint 49 says that the state of the tenant-tag guard is not known; nothing is ever shown
   as verified from it. The intake and the registration form, which only use the catalog to
-  fill two selects, fall back to free text and say that the catalog could not be read.
+  fill two selects, fall back to free text and say that the catalog could not be read. The
+  Cost page and the "Billed cost" card show a failure as one too, with Retry; the one answer
+  that is not a failure is the API's own 403 of endpoint 50, which carries a sentence and is
+  shown as that sentence, without Retry (see endpoint 50).
 - **Unknown fields are ignored.** The API may return more fields than are listed here.
   Optional fields (`?`) may be absent or `null`.
 - **Identifiers in paths** are sent through `encodeURIComponent`.
@@ -245,10 +263,13 @@ every request the front end makes. The source of truth for the types is
 | 47 | GET | `/agents/{id}/data-access` | none | `AgentDataAccess` |
 | 48 | GET | `/fleet/posture` | none | `FleetPosture` |
 | 49 | GET | `/fleet/shared-accounts` | none | `SharedAccount[]` |
+| 50 | GET | `/cost/summary` | none | `CostSummary` |
+| 51 | GET | `/cost/agents/{id}` | none | `AgentCost` |
 
 Endpoints 1 to 20 keep the wire shapes of the upstream console the portal is derived from.
-Endpoints 21 to 23, 36 to 38 and 41 to 49 are new in the portal. Endpoints 24 to 35 belong to the governed
-actions feature and are listed in their own sections. Endpoints 42 to 49 are reads like the
+Endpoints 21 to 23, 36 to 38 and 41 to 51 are new in the portal. Endpoints 24 to 35, 39 and 40 belong to the governed
+actions feature, endpoints 52 and 53 to release approval and endpoints 54 to 59 to change
+proposals; each group is listed in its own section. Endpoints 42 to 51 are reads like the
 rest and are called with the feature flag on or off.
 
 Which screen calls what:
@@ -265,8 +286,8 @@ Which screen calls what:
 | Agent detail: Tool subscriptions | 9, 44 |
 | Agent detail: Deployment | 4, 5 |
 | Agent detail: Traces | 6 |
-| Agent detail: Cost | 7 |
-| Agent detail: Release evidence | 8 |
+| Agent detail: Cost | 51; 7 (not for an agent in an account with no reader role), and again when the dates are changed |
+| Agent detail: Release evidence | 8; with release approval, 52 or 53 when a decision is taken, then 8 again |
 | Agent detail: Security posture | 46 (not for an agent in an account with no reader role) |
 | Agent detail: Data access | 47 (not for an agent in an account with no reader role) |
 | Agent detail: "Download evidence" (every tab) | 41 when the button is used |
@@ -276,11 +297,15 @@ Which screen calls what:
 | Tool gateway detail: Connected agents | 14, 2 (not for a gateway no reader read) |
 | Access graph | 15, 16 (a user or group node is selected), 12 (a policy edge is selected) |
 | Observability | 17, 18, 2 |
-| Release evidence | 2, 8 |
+| Cost | 50 |
+| Release evidence | 2, 8; 52 or 53 as on the agent's tab |
 | Governance catalog: Agents | 2 |
 | Governance catalog: Tools | 23 |
 | Governance catalog: Guardrail profiles | 19, 20 (a profile is expanded) |
 | Governance catalog: Models | 22 |
+| Proposals (list), with change proposals | 54 |
+| Propose a change | 21 (the Workstreams), 10 (the Tool Gateways of the tenant), 23 (the tools to add), 45 once for each gateway of the tenant that only logs (a promotion), then 56 |
+| Proposal (page) | 55; then 57, 58 or 59 on the matching action, and 55 again |
 
 ## Shared value types
 
@@ -324,6 +349,11 @@ interface CurrentUser {
   can_approve?: boolean;   // governed actions only: may approve and reject, and sees the Approvals screen
   can_contain?: boolean;   // governed actions only: may contain an agent
   can_release?: boolean;   // governed actions only: may release one, unless they contained it
+  can_read_fleet_cost?: boolean;           // is shown the cost of the fleet (endpoint 50); absent from an API without billed cost
+  portal_role?: string | null;             // the portal's own role word, for example "approver"; read only to leave out a proposal link (see "Change proposals")
+  can_approve_release?: boolean;           // release approval only: the role may answer a production approval, and the deployment takes the decision
+  can_propose?: boolean;                   // change proposals only: may propose a change
+  can_decide_proposals?: boolean;          // change proposals only: may approve or reject a proposal another person made
   registration_tenants?: string[] | null;  // tenants the caller acts for; ["*"] or null means the UI does not restrict by tenant
   read_scope?: ReadScope | null;           // what the caller is shown; absent from an API that does not scope reads
   caller_key?: string | null;              // the caller's own caller key (43 characters); null or absent: none is sent. Not displayed, not stored
@@ -359,6 +389,21 @@ The token subject is never displayed; if nothing else is known the label is "Sig
 `can_register`, `can_approve`, `can_contain`, `can_release` and `registration_tenants` only
 decide which controls are offered. Only the boolean `true` grants an authority. The action endpoints enforce every rule
 themselves, and a refusal is displayed.
+
+`can_approve_release`, `can_propose` and `can_decide_proposals` follow the same rule: only
+the boolean `true` counts, and each only decides what is offered. For a release the API's
+own word about the one approval that waits (`release_approval` of endpoint 8) decides, and
+`can_approve_release` stands in only when that answer carries no such word. `portal_role`
+is not displayed: it narrows the two proposal words by the kind of change (see "Change
+proposals"), and a profile without it, or with a role the front end does not know, is not
+narrowed.
+
+`can_read_fleet_cost` decides, together with `features.cost` of `/config.json`, whether the
+menu lists the Cost page. The API works it out from every group of the caller, so a member
+of a finops group whose `role` is another one is still listed the page. The boolean decides
+whichever way it says; only when the profile carries no such field does `role` stand in
+(`finops` and `platform`, which a test holds equal to the API's `COST_OVERVIEW_ROLES`). It
+hides or shows a link and nothing more: the page shows the API's answer, a refusal included.
 
 `registration_tenants` is also the caller's own tenants for the "My tenants" switch on the
 agents list. The switch is shown only when the list is not empty and does not hold `"*"`: a
@@ -435,7 +480,7 @@ interface Agent {
   inbound_authorizer?: string | null;  // 'AWS_IAM' | 'CUSTOM_JWT' | 'NONE'; shown instead of auth_type when present
   last_invoked_on?: string | null;
   omni_url?: string | null;            // https only; opened in a new tab
-  golden_path_support?: string | null; // 'supported' | 'deprecated' | 'unsupported' | 'not_in_catalog' | 'not_declared'; see below
+  golden_path_support?: string | null; // 'supported' | 'deprecated' | 'unsupported' | 'not_released' | 'not_in_catalog' | 'not_declared'; see below
   posture_sources?: Record<string, string> | null; // source -> state, as in endpoint 46; see below
   created_at: string;
   updated_at: string;
@@ -469,14 +514,18 @@ How the inventory fields are displayed:
 - **`golden_path_support`** is the support class of the golden-path version the registration
   declares, from the catalog of endpoint 42. On the agent's Overview the field "Golden path"
   shows `governance.golden_path` as declared, with a chip: `supported` "Supported version",
-  `deprecated` "Deprecated version", `unsupported` "Unsupported version", `not_in_catalog`
-  "Not in the catalog", `not_declared` "No golden path declared". Another word reads "Support
-  not known", never "Supported". With a chip the field links to the Golden paths page. When
+  `deprecated` "Deprecated version", `unsupported` "Unsupported version", `not_released` "Not
+  yet released" (the registration declares a version the catalog announces for a later day,
+  and the agent is not counted as on a supported version), `not_in_catalog` "Not in the
+  catalog", `not_declared` "No golden path declared". Another word reads "Support not known",
+  never "Supported". The My agents table shows the same chip. With a chip the field links to
+  the Golden paths page. When
   the field is absent or null (an API without the catalog, a catalog that could not be read,
   or `obligations_closed`), the declared value is shown without a chip and without the link,
   and nothing at all when nothing is declared. In the agents list and the agent's header only
   `deprecated` ("Deprecated golden path") and `unsupported` ("Unsupported golden path") add a
   chip, after the flag chips; it is not a flag, has no filter and changes no risk level.
+  `not_released` adds none there: it is said on the agent's page and in the adoption figures.
 
 - **`posture_sources`** is the state of each security service the risk level could draw on
   for this agent (the sources and states of endpoint 46). A source that is not `enabled`
@@ -542,7 +591,9 @@ How the inventory fields are displayed:
 - **`reader_status: "none"`** on an agent that names a runtime: the Tool subscriptions (for an
   agent with no registration), Deployment, Traces, Cost, Security posture and Data access
   tabs show "No reader role in this account" with one sentence, and endpoints 4 to 7, 9, 46
-  and 47 are not called for that agent. The
+  and 47 are not called for that agent. On the Cost tab that card stands under "Usage
+  (telemetry)", and the "Billed cost" card above it still asks endpoint 51: the API says
+  what there is, or why there is none. The
   Containment tab reads "Not readable" and endpoint 33 is not called. Release evidence still
   calls endpoint 8 and shows its `warnings` as plain sentences when there is no run.
 - **Account**: shown as `account_alias`, else as the account id masked to its last four digits
@@ -661,12 +712,15 @@ interface AgentMetrics {
 }
 ```
 
-The Cost tab renders entirely from this endpoint. All-zero `totals` with empty lists renders the
-"No cost data in this window" state.
+The "Usage (telemetry)" part of the Cost tab renders from this endpoint: the date range, the
+three totals, the daily chart, the breakdown by model and the usage by user. All-zero
+`totals` with empty lists renders the "No usage in this window" state. What was billed is a
+separate card above it, from endpoint 51, labelled "Billed (AWS Cost Explorer)".
 
 When `cost_available` is `false`, every cost figure is displayed as "Not available" (never as
 `$0.00`), a notice says so, and the model breakdown is drawn by tokens instead of cost. The same
-applies to endpoint 18.
+applies to endpoint 18. This API always sends `false`: its telemetry counts usage and cannot
+price it, which is why the billed figures come from another read.
 
 ## 8. `GET /agents/{id}/evals/runs` returns `EvalRuns`
 
@@ -678,6 +732,12 @@ interface EvalRuns {
   current_build_tag?: string | null;   // used when current_digest is null
   current_run: EvalRun | null;         // the latest run for the current build
   warnings?: string[];                 // short, safe notes; shown above the gate card
+  // Release approval. All five are absent on an API without it; see "Release approval" below.
+  pending_approval?: PendingApproval | null;     // the production approval that waits; null unless release_approval.state is 'waiting'
+  release_evidence?: ReleaseEvidence | null;     // the evidence beside the decision; null unless one waits
+  release_approval?: ReleaseApproval | null;     // whether one waits, and what the caller may do about it
+  release_decisions?: ReleaseDecisionEvent[] | null;   // the newest decisions taken through the portal, newest first
+  release_decisions_truncated?: boolean;         // true: a line under the history says that older entries are not listed
 }
 interface EvalRun {
   run_id: string;
@@ -1333,16 +1393,16 @@ interface GoldenPathVersion {
   version: string;
   released?: string | null;            // YYYY-MM-DD; absent reads "Not published"; a later day than the catalog's: see below
   supported_until?: string | null;     // YYYY-MM-DD; null reads "No end of support published"
-  status: string;                      // 'supported' | 'deprecated' | 'unsupported'
-  latest?: boolean;                    // the version released last; never shown for a version that is not released yet
+  status: string;                      // 'supported' | 'deprecated' | 'unsupported' | 'not_released' (before the release date)
+  latest?: boolean;                    // the version released last; never on, and never shown for, a version that is not released yet
   days_left?: number | null;           // days until the end of support; shown only when it is a number of 0 or more
   notes?: string | null;
   agents?: number | null;              // agents that declare this version; absent reads "Not known"
 }
 interface GoldenPathAdoption {
   agents_total: number;
-  by_class?: Record<string, number> | null;   // supported, deprecated, unsupported, not_in_catalog, not_declared
-  on_supported_version?: number | null;       // supported + deprecated
+  by_class?: Record<string, number> | null;   // supported, deprecated, unsupported, not_released, not_in_catalog, not_declared
+  on_supported_version?: number | null;       // supported + deprecated; never the agents on a version that is not released yet
   share_of_all_pct?: number | null;           // of agents_total; null when there is no agent
   share_of_declared_pct?: number | null;      // of the agents that declare a golden path; null when none does
   not_in_catalog?: { agent_id: string; name: string; declared?: { name?: string; version?: string } | null }[];
@@ -1352,20 +1412,28 @@ interface GoldenPathAdoption {
 - **Golden paths page.** One card per path: title, name, framework, best fit, kind and
   directory, then one row per version with its status, release date, end of support and the
   number of agents that declare it. `status`: `supported` "Supported", `deprecated`
-  "Deprecated", `unsupported` "Unsupported"; another word reads "Support not known". End of
+  "Deprecated", `unsupported` "Unsupported", `not_released` "Not yet released"; another word
+  reads "Support not known". End of
   support: null reads "No end of support published"; a date reads "Supported until <date>
   (<n> days left)", or "Support ended on <date>" for an unsupported version. No date is ever
   invented by the front end.
-- **A version that is not released yet.** A version whose `released` is a later day than the
-  day of `generated_at` (UTC; the browser's clock only when the answer names no time) is
-  announced, not released. Whatever `status` and `latest` say for it, the page shows the chip
-  "Not yet released", writes "Announced for <date>" in the Released column and never marks it
-  "Latest"; the intake does not let it be chosen ("This version is not released yet. Choose a
-  released version."); and neither form offers it first. On its release day it is a released
-  version. When the API flags such a version as `latest` (an API that does not look at the
-  release date), "Latest" goes to the released version that was released last, the later
-  listed of two released on the same day. A version without a readable `released` counts as
-  released.
+- **A version that is not released yet.** The API says so with `status: "not_released"`: the
+  catalog announces the version for a later day. The page shows the chip "Not yet released",
+  writes "Announced for <date>" in the Released column and never marks it "Latest"; both
+  forms label it "<version> (not yet released)"; the intake does not let it be chosen ("This
+  version is not released yet. Choose a released version."); and neither form offers it
+  first. The API's word decides, also where the page's own day would say otherwise (an
+  answer without `generated_at`, a browser clock that is off) and where the version carries
+  no `released`.
+  - **Against an API that does not send the word** (one that does not look at the release
+    date, and calls such a version `supported`) the date still decides: a version whose
+    `released` is a later day than the day of `generated_at` (UTC; the browser's clock only
+    when the answer names no time) is shown and treated the same way, whatever `status` and
+    `latest` say for it. When such an API flags that version as `latest`, "Latest" goes to
+    the released version that was released last, the later listed of two released on the
+    same day.
+  - On its release day a version is a released one. A version with another status and
+    without a readable `released` counts as released.
 - **The version a form offers first** is the `latest` one when a new agent may start from it
   (released, and not `unsupported`), else the selectable version released last, else the
   first selectable one. The registration form still lists every version, an announced one
@@ -1376,9 +1444,16 @@ interface GoldenPathAdoption {
   golden path (`share_of_declared_pct`, the denominator being `agents_total` less
   `by_class.not_declared`). A null percentage is never shown as 0%: with no agent the first
   reads "No agents", with none declaring a path the second reads "None declared", and a
-  percentage the API did not send reads "Not available". Then the count per class (agents in
-  a class of `by_class` that this build does not know are counted in one more row, "Support
-  not known", so the rows account for every agent), and the agents of `not_in_catalog` with
+  percentage the API did not send reads "Not available". Then the count per class: "Supported
+  version", "Deprecated version", "Unsupported version", "Not yet released" (`not_released`:
+  agents whose registration declares a version the catalog only announces), "Not in the
+  catalog" and "No golden path declared". Agents on a version that is not yet released are in
+  neither numerator, and when there are some the first figure says so after its denominator:
+  "A version that is not yet released does not." The row "Not yet released" is listed when
+  `by_class` names that class, also with a count of zero; against an API that does not name
+  it there is no such row, because that API has not counted those agents apart. Agents in a
+  class of `by_class` that this build does not know are counted in one more row, "Support
+  not known", so the rows account for every agent. Then the agents of `not_in_catalog` with
   what they declare. The heading reads "Adoption in your
   tenants" when the document (or, when it says nothing, the profile) is scoped to tenants.
 - **Basis.** Under the figures: "Counted from what each registration declares. It is not
@@ -1800,7 +1875,10 @@ interface ObservedGuardrail {
   reads "None declared". `registered: false` reads once "This agent has no registration, so
   nothing is declared about its data. Only what its role can reach is shown."
 - **Observed**, on the right: "Observed is taken from <basis>. It is an upper bound: what
-  the policies allow, not what the agent did."; the role; "1 policy read" (with a note when
+  the policies allow, not what the agent did."; the role (a name that was not sent reads
+  "Not shown to you" when `details_shown` is not true, and "Not known" when it is: not "to
+  your role", because an approver is sent the names of some agents and not of others); "1
+  policy read" (with a note when
   `policies_truncated`); the stores per kind in one sentence ("1 S3 bucket, 2 knowledge
   bases"), from `counts`, else counted from `stores`; and the guardrail. A role that was sent
   neither `counts` nor `stores` reads "Not known", never "none"; "The role's policies name
@@ -1850,9 +1928,17 @@ interface ObservedGuardrail {
   is `true`. Under a store: that it holds the Runtime's own code and takes part in no finding
   (`label: "code_artifact"`, whose classification reads "Not compared"), that a condition was
   not evaluated, and whether the registration names it. Otherwise the tab says once: "The
-  names of the role and of the stores are shown to the security, platform, SRE and approver
-  roles. You are shown what is declared, the findings and how many stores of each kind the
-  role can reach." That sentence names the API's list of roles and must change with it.
+  names of the role and of the stores are shown to the security, platform and SRE roles for
+  every agent, and to an approver only where the approver's groups hold every tenant of the
+  agent. Being shown an agent is not enough for that. You are shown what is declared, the
+  findings and how many stores of each kind the role can reach." That sentence states the
+  API's rule and must change with it: the three roles are the API's
+  `DATA_ACCESS_DETAIL_ROLES` without its `DATA_ACCESS_DETAIL_BY_TENANT_ROLES`, and the
+  approver is that second list (`api/portal_api/authorities.py`). A test holds the two lists
+  of `src/components/governance/agent-tabs/dataAccessView.ts` equal to the API's whenever its
+  source is in the tree beside the front end. `details_shown` is therefore per caller and,
+  for an approver, per agent: an approver who is shown an agent through another group (one
+  that reads the fleet) is not sent its names for that.
 - **Memory**: one line per entry of `memory`, with what was read of its settings as
   sentences. A setting the API does not send is left out, never assumed.
 - **Limits**, "Not covered by this comparison", are shown on every answer, with or without
@@ -1972,6 +2058,257 @@ interface TenantTagGuard {
 - The state is reported only. It changes nothing about who is offered what, here or on the
   Containment tab (see `shared_account` there). The section holds no link and no button.
 - **Account ids** in `detail` are masked to their last four digits.
+
+## 50. `GET /cost/summary` returns `CostSummary` (new)
+
+The billed cost of the fleet, from the snapshot that the API's scheduled collector stores.
+The API reads that snapshot and nothing else: no request of the front end can cause a call
+to AWS Cost Explorer or to AWS Budgets, so the page may be opened and reloaded freely.
+
+**Who is answered.** A caller one of whose groups gives the finops or the platform role
+(`can_read_fleet_cost` of endpoint 1), and who reads the fleet. Every other caller gets 403
+with a sentence in `detail` ("The cost overview requires the finops or platform role", or
+"The cost overview is of the whole fleet, and you read by tenant"). The page shows that
+sentence under "The cost overview is not shown to you", adds "The billed cost of one agent
+is on the Cost tab of its page.", and offers no Retry, because asking again changes nothing.
+A 403 without a `detail` is a refusal of the gateway or the firewall and is shown as a
+failure, as for every read.
+
+```ts
+interface CostSummary {
+  state: string;                       // 'ok' | 'stale' | 'never_collected' | 'disabled' | 'snapshot_unreadable'
+  detail?: string | null;              // why the state is what it is, as a sentence; null for 'ok'
+  collected_at?: string | null;        // when the last run of the collector finished
+  interval_hours?: number | null;      // how often the collector runs
+  month?: string | null;               // YYYY-MM, the current month of the snapshot
+  previous_month?: string | null;      // YYYY-MM
+  currency?: string | null;            // 'USD'
+  metric?: string | null;              // 'UnblendedCost'
+  excludes?: string[] | null;          // the record types that are left out: Credit, Refund, Tax
+  estimated?: boolean | null;          // the figures of the current month are an estimate; not read: lag_note says it
+  lag_note?: string | null;            // how far the figures can lag behind, as a sentence
+  accounts?: CostAccount[] | null;
+  accounts_without_cost_reader?: string[] | null;   // aliases of the accounts of configured cells that have no cost reader
+  tags?: CostTag[] | null;
+  totals?: { month_to_date_usd?: number | null; previous_month_usd?: number | null } | null;
+  allocation?: Record<string, CostAllocation> | null;   // keys: agent, tenant, application, cost_centre
+  by_agent?: CostAgentRow[] | null;
+  by_tenant?: CostRow[] | null;
+  by_application?: CostRow[] | null;
+  by_cost_centre?: CostRow[] | null;
+  budgets?: CostBudget[] | null;
+  resource_tag_coverage?: ResourceTagCoverage | null;   // filled whatever the state
+  truncated?: boolean | null;          // more tag groups exist than were read, or than are kept as rows
+  warnings?: string[] | null;          // notes about the answer; shown above the figures
+  read_scope?: ReadScope | null;       // always the fleet; not read
+}
+interface CostAccount {
+  account_alias?: string | null;       // the configured alias, else 'account-' and the last four digits
+  account?: string | null;             // the account id masked to its last four digits ('********1234'); drawn as '••••1234'
+  state: string;                       // 'ok' | 'role_missing' | 'cost_explorer_denied' | 'data_unavailable' | 'error' | 'not_reached' | 'not_collected'
+  error_code?: string | null;          // the error code alone
+  detail?: string | null;              // why the state is what it is, as a sentence; null for 'ok'
+  collected_at?: string | null;        // when this account was read
+  month_to_date_usd?: number | null;   // null unless the state is 'ok'
+  previous_month_usd?: number | null;
+  cells?: string[] | null;             // the cells configured for the account, as tenant/agent/environment
+}
+interface CostTag {
+  key: string;                         // agent-id, tenant-id, application-id, cost-centre, environment
+  status: string;                      // 'active' | 'inactive' | 'not_seen' | 'unknown'
+  source?: string | null;              // 'payer' | 'inferred' | 'none'
+  what_to_do?: string | null;          // for a tag that is not active: what an operator can do, as a sentence
+  active_since?: string | null;        // when the payer account activated the tag; null unless it says
+  grouped?: boolean | null;            // false for the tag that is reported with its status only (environment)
+}
+interface CostAllocation {
+  tag_key?: string | null;
+  available?: boolean | null;          // false when the tag is not active: every figure is then null, which is not zero
+  allocated_usd?: number | null;       // cost of the month that carries a value of the tag
+  unallocated_usd?: number | null;     // cost that carries none
+  not_read_usd?: number | null;        // cost in tag groups that were not read: in neither figure above; 0 when all were read
+  coverage_pct?: number | null;        // allocated_usd as a share of the total; null when the total is not above zero
+}
+interface CostAgentRow {
+  agent_tag: string;
+  tenant_tag?: string | null;          // null: the cost carries no tenant-id
+  account_alias?: string | null;
+  agent_ref?: string | null;           // Agent.id of the one agent whose Runtime carries exactly these two tags in that account
+  month_to_date_usd?: number | null;
+  previous_month_usd?: number | null;
+  folded?: boolean | null;             // true for the row that stands for the tagged cost beyond the rows that are kept
+}
+interface CostRow {
+  value: string;
+  month_to_date_usd?: number | null;
+  previous_month_usd?: number | null;
+  folded?: boolean | null;             // as on CostAgentRow
+}
+interface CostBudget {
+  name: string;                        // agenticai-<environment>-<tenant>
+  account_alias?: string | null;
+  tenant_id?: string | null;
+  environment?: string | null;
+  state: string;                       // 'ok' | 'not_found' | 'not_permitted' | 'error'
+  error_code?: string | null;
+  limit_usd?: number | null;
+  actual_usd?: number | null;
+  forecast_usd?: number | null;
+  used_pct?: number | null;            // actual_usd as a share of limit_usd
+  filter_tag_key?: string | null;      // the tag key the budget filters on, when it filters on exactly one
+  filter_tag_status?: string | null;   // the status of that tag, as CostTag.status; not read: note says what follows from it
+  note?: string | null;                // a sentence to show: why there are no figures, or what a figure does not count
+}
+interface ResourceTagCoverage {
+  runtimes_readable?: number | null;   // Runtimes a cell reader read, so that their tags are known
+  runtimes_unreadable?: number | null; // Runtimes no cell reader read
+  by_key?: Record<string, { tagged?: number | null; untagged?: number | null }> | null;
+}
+```
+
+The wording is in `src/components/cost/costView.ts`, one function per part of the page, each
+tested for every state. Three rules hold throughout:
+
+- **A figure that is not known is never drawn as zero.** A `null` amount reads "Not
+  available", with the reason beside it. Zero is an amount that was read, and is drawn as
+  `$0.00`. An amount that is not zero and would round to zero reads "less than $0.01".
+- **A word this build does not know reads "Not known"**, never "ok", "Read" or "Active".
+- **The API's sentences are shown as sent** (`detail`, `what_to_do`, `note`, `lag_note`,
+  `warnings`), closed with a full stop and with any account id masked. The front end's own
+  sentences stand in only where the API sends none.
+
+What the page shows:
+
+- **The state.** `disabled`: "Billed cost is not collected in this deployment", then
+  `detail`, then "There is no figure to show, and none is estimated. An operator switches
+  the cost collector on when the portal is deployed (agenticai/portalCost), for the cells
+  whose accounts granted it a cost reader role." `never_collected`: "No cost has been
+  collected yet", then `detail` (or the front end's sentence, with `interval_hours` when it
+  is sent). `snapshot_unreadable`: "The stored cost could not be read", then `detail`, then
+  "Nothing is kept of a read that failed, so asking again reads the snapshot again." and a
+  Retry button, the only one a state without figures offers. In these
+  three states the explanation stands in place of every figure, and no tile, table or tab is
+  drawn. What is still shown under it: the accounts without a cost reader, and the tags on
+  the Runtimes. `stale`: the figures, under a warning with `detail` ("The last collection
+  finished more than 24 hours ago, which is twice the collector's interval, so the figures
+  can be out of date."). `ok`: the figures. Another word: the figures as sent, under a
+  warning that says the state is not known to this portal.
+- **Above the figures:** "Collected <collected_at>. The collector runs every <n> hours.",
+  `lag_note`, what the amounts are ("Unblended cost in USD. Not counted: credit, refund and
+  tax.", from `metric`, `currency` and `excludes`), and "The portal shows billed cost only
+  from a snapshot that a scheduled collector reads from AWS Cost Explorer. Opening a page
+  causes no AWS Cost Explorer request." Then `warnings`, each once. The API puts the
+  sentence of a stale or unreadable snapshot among its warnings too; the page leaves out a
+  warning that repeats `detail`. With `truncated: true` and no warning at all it adds one of
+  its own.
+- **Four figures.** "Month to date (<month>)" from `totals`, with how many accounts it is
+  the sum of and the previous month; "Allocated to an agent", "Unallocated" and "Coverage"
+  from `allocation.agent`. The last three read "Not available" with the reason when the
+  `agent-id` tag is not an active cost allocation tag ("The agent-id tag is not an active
+  cost allocation tag, so no cost is attributed by it."; for `not_seen` and `unknown` their
+  own sentences). A split counts as available when `available` is `true` and `tags` does not
+  list its tag as not active; an answer that says both is read as not available. Under
+  "Unallocated", when `not_read_usd` is above zero: "A further <amount> is in tag groups
+  that were not read, so it is not known whether it carries a value." Under "Coverage": that
+  100 percent is not the target, because some charges cannot carry a tag and an account can
+  host other workloads.
+- **Cost allocation tags**, one row per entry of `tags`: the key, the status ("Active", "Not
+  active", "Not seen by the payer account", "Not known"), how it is known (`source`), and
+  what to do (`what_to_do`; for an active tag "Nothing: the tag is active."). With
+  `active_since`: "Active since <day>." What that means for the figures is said by the API,
+  among `warnings`, when the day is within the two months of the snapshot. With `grouped: false`: "No figure is grouped by this
+  tag: only its status is reported.", unless `what_to_do` already says so.
+- **Accounts**, one row per entry of `accounts`: alias and masked id, cells, the state in
+  words with `detail` under it and when the account was read, and both months. An account
+  whose state is not `ok` shows "Not available" for both months, whatever was sent. Then
+  `accounts_without_cost_reader` as one sentence.
+- **Cost by tag**, four tabs: by agent (`agent-id`), tenant (`tenant-id`), application
+  (`application-id`) and cost centre (`cost-centre`), each with "Allocated <a>, unallocated
+  <u>, coverage <c>." and its rows. A split that is not available shows "Not available."
+  and the reason in place of a table, and lists no row even if rows were sent. A row of the
+  split by agent links to the agent's Cost tab when `agent_ref` is set. A row with `folded:
+  true` reads "Other: the tagged cost of the groups that are not listed" and links to no
+  agent. Under the split by application: "The blueprint sets the application-id tag to the
+  tenant id, so this split is usually the same as the split by tenant."
+- **Budgets**, one row per entry of `budgets`. A budget that was read shows its limit, what
+  was spent, the forecast and the share used, "It counts cost that carries the <key> tag."
+  and `note`. One that was not read shows "Not available" in every amount and says why:
+  `note`, else the front end's sentence for the state. The portal creates and changes no
+  budget, and the section says so.
+- **Tags on the Runtimes**, from `resource_tag_coverage`: how many Runtimes were read, how
+  many carry each tag, and that this is counted from the Runtimes and not from billing. It
+  is drawn in every state, the three without figures included, and is left out only when
+  the API sends no count at all.
+
+## 51. `GET /cost/agents/{id}` returns `AgentCost` (new)
+
+The billed cost of one agent, with the state that says what its figures mean. Like endpoint
+50 it is read from the stored snapshot only. It follows the read scope like every read of
+an agent: an agent the caller is not shown answers 404 with the body of an unknown id. The
+figure is the cost that carries the two tags of the agent's Runtime (`tag`, `tenant_tag`) in
+the Runtime's account. What the agent uses in another account is not in it; `basis` says so,
+and the front end's own words for it say no more than that.
+
+```ts
+interface AgentCost {
+  agent_id?: string | null;
+  state: string;                       // 'ok' | 'no_spend' | 'disabled' | 'never_collected' | 'snapshot_unreadable' | 'no_runtime' | 'runtime_not_read' | 'no_cost_reader' | 'account_unreadable' | 'untagged' | 'tag_not_active' | 'tag_status_unknown'
+  detail?: string | null;              // what the answer rests on, as a sentence; always sent
+  collected_at?: string | null;        // when the agent's account was read
+  stale?: boolean | null;              // the figures are older than twice the collector's interval
+  tag?: { key?: string | null; value?: string | null } | null;          // agent-id and its value on the agent's Runtime
+  tenant_tag?: { key?: string | null; value?: string | null } | null;   // tenant-id and its value there
+  month?: string | null;               // YYYY-MM
+  previous_month?: string | null;
+  month_to_date_usd?: number | null;   // null unless the state is 'ok'
+  previous_month_usd?: number | null;
+  daily?: { date: string; usd?: number | null }[] | null;   // the last 30 days, oldest first; empty without figures
+  budget?: CostBudget | null;          // the budget of the agent's tenant in its environment
+  basis?: string | null;               // what the figure covers, as a sentence
+  lag_note?: string | null;
+  tag_shared_with?: number | null;     // other Runtimes the caller reads with the same two tags there; not read: detail says it
+}
+```
+
+- **Where.** The "Billed cost" card at the top of an agent's Cost tab, labelled "Billed (AWS
+  Cost Explorer)", above the usage of endpoint 7, which is labelled "Usage (telemetry)". It
+  is asked for every agent, also one in an account with no reader role.
+- **`ok`** is the only state that shows amounts: "Month to date (<month>)" and "Previous
+  month (<previous_month>)", then `detail` (which says, for example, that other Runtimes
+  carry the same tags and that the figure is of all of them), `basis`, "Collected
+  <collected_at>." with `lag_note`, the budget, and the daily amounts as a table behind
+  "Daily cost of the last <n> days". With `stale: true`: "This figure is from a collection
+  that is overdue: it is older than twice the collector's interval." `basis` and `lag_note`
+  are shown with `ok` and with `no_spend`, where they say what "nothing" covers and that
+  the cost of the last day may not have arrived; no other state shows them.
+- **Every other state** shows the state in words and `detail` in place of the amounts, and
+  no amount at all, whatever was sent:
+
+  | `state` | Heading |
+  |---|---|
+  | `no_spend` | No billed cost for this agent |
+  | `disabled` | Billed cost is not collected in this deployment |
+  | `never_collected` | No cost has been collected yet |
+  | `snapshot_unreadable` | The stored cost could not be read |
+  | `no_runtime` | No Runtime whose cost could be shown |
+  | `runtime_not_read` | The tags of the Runtime are not known |
+  | `no_cost_reader` | No cost reader in this agent's account |
+  | `account_unreadable` | This agent's cost could not be read from its account |
+  | `untagged` | The Runtime carries no tag to attribute cost by |
+  | `tag_not_active` | The tag is not an active cost allocation tag |
+  | `tag_status_unknown` | Not known whether the tag is an active cost allocation tag |
+  | another word | The state of the billed cost is not known |
+
+  `no_spend` is an answer and not a gap: the tags are active and nothing was billed. It is
+  said in words, with `basis` under it, and not drawn as `$0.00`.
+- **The tags.** When neither `detail` nor `basis` names them, the card adds "Its Runtime
+  carries agent-id=<value> and tenant-id=<value>."
+- **The budget** is the cell's, not the agent's, and is worded so: "Budget of this agent's
+  cell (<name>): <actual> of <limit> spent (<used>). Forecast for the month: <forecast>.",
+  then what it counts and `note`; or, for a budget that was not read, why.
+- **Failures.** A 404 for the route hides the card (an API without billed cost). Any other
+  failure, a 404 that names the agent included, shows "Couldn't load the billed cost" with
+  the sentence and Retry in place of the card. The usage below it is not affected.
 
 ## Governed registration and approval (only with `features.governedActions: true`)
 
@@ -2468,6 +2805,353 @@ interface ContainmentResult {
   agents list, the fleet page and the other places that show the badge read `flags.contained`
   and can lag by the cache lifetime.
 
+## Release approval (only with `features.governedActions` and `features.releaseApproval`)
+
+A Workload pipeline stops before production at a manual approval. With release approval, the
+Release evidence of an agent (its tab on the agent page, and the Release evidence page) shows
+the approval that waits with the evidence beside it, and a person to whom the decision is
+open approves or rejects it. The rules are the API's (`../api/portal_api/release.py`); this
+section lists what the front end reads and sends. The client is
+`src/actions/releaseClient.ts`, loaded only when `features.governedActions` is on and the
+answer of endpoint 8 carries something of a release approval. The portal deploys nothing:
+an approval lets the pipeline go on, a rejection fails the execution at the approval.
+
+| # | Method | Path | Body | Response |
+|---|--------|------|------|----------|
+| 52 | POST | `/agents/{cell agent id}/release/approve` | `ReleaseDecisionInput` | `ReleaseDecisionResult` |
+| 53 | POST | `/agents/{cell agent id}/release/reject` | `ReleaseDecisionInput` | `ReleaseDecisionResult` |
+
+The id in the path is **`pending_approval.cell.agent_id`**: the Workstream's agent id as the
+cell's configuration has it. It is not the `id` of the agent in `/agents`, which is the id the
+read (endpoint 8) is asked with.
+
+What the front end reads with endpoint 8, and what it sends:
+
+```ts
+interface PendingApproval {
+  execution_id: string;              // the pipeline execution that waits; sent back with a decision
+  stage?: string | null;             // shown with the action: "ProdGatewayApproval in stage Prod"
+  action?: string | null;
+  waiting_since?: string | null;     // "since <time>"
+  pipeline_name?: string | null;     // shown; "this agent's Workload pipeline" when absent
+  cell?: ReleaseCell | null;         // what a decision is addressed to; without it no decision is offered
+}
+interface ReleaseCell {
+  tenant_id: string;                 // sent in the body of a decision
+  agent_id: string;                  // the id in the path of a decision
+  environment: string;               // sent in the body of a decision
+}
+interface ReleaseEvidence {
+  agent_id?: string | null;          // shown only when agent_name is absent
+  agent_name?: string | null;
+  cell?: ReleaseCell | null;         // "Workstream cell ws1/orders-assistant (prod)"
+  pipeline_name?: string | null;     // not displayed here: the header names what waits, from pending_approval
+  execution_id?: string | null;      // not displayed here
+  stage?: string | null;             // not displayed here
+  action?: string | null;            // not displayed here
+  waiting_since?: string | null;     // not displayed here
+  source_revision?: string | null;   // null: "Not known: the execution is not among the newest executions the portal lists."
+  source_summary?: string | null;
+  evaluation_gate?: ReleaseGate | null;
+  registration?: ReleaseRegistration | null;
+  risk_level?: string | null;        // shown with a capital; 'high', 'critical' and a missing level are marked
+  risk_reasons?: string[] | null;    // the codes, after "Reasons:"
+  contained?: boolean | null;        // true "Contained: invocations of the agent are denied.", false "Not contained", null "Not known"
+  approved_proposals?: { proposal_id?: string | null; approved_at?: string | null }[] | null;
+  proposals_read?: boolean | null;   // false: "Could not be read, so it is not known whether a change was approved.", never "None"
+  proposals_window_days?: number | null;   // the row's label: "Changes approved for this Workstream in the last 30 days"
+  not_included?: string[] | null;    // sentences, shown as sent under "Not in this evidence"
+  evidence_sha256?: string | null;   // 64 hex characters; sent back with a decision; its first 12 are shown as the evidence reference
+}
+interface ReleaseGate {
+  in_pipeline?: boolean | null;      // false: "This pipeline has no evaluation gate. An approval then needs a statement that the evidence was reviewed."
+  read?: boolean | null;             // false: "The runs of the gate in this execution could not be read, so its result is not known."
+  status?: string | null;            // the pipeline service's word, shown as sent; null: "It did not run in this execution."
+  summary?: string | null;
+  started_at?: string | null;        // not displayed
+  finished_at?: string | null;       // not displayed
+}
+interface ReleaseRegistration {
+  registered?: boolean | null;       // false: "This agent has no registration."
+  status?: string | null;            // the registry status, shown with the labels of the registrations ("Approved", "Retired")
+  lifecycle_state?: string | null;   // not displayed: the label comes from status
+  review_by?: string | null;         // "Review due by 2027-05-01", or "No review date"
+  last_reviewed_at?: string | null;  // "Last reviewed 2026-11-01", or "Not reviewed yet"
+}
+interface ReleaseApproval {
+  state: string;                     // 'not_active' | 'no_pipeline' | 'not_readable' | 'none' | 'not_decidable' | 'waiting'; another word reads as not known
+  detail?: string | null;            // the API's sentence, shown as sent with 'not_readable' and 'not_decidable'
+  error_code?: string | null;        // with 'not_readable', shown when there is no sentence
+  can_approve?: boolean;             // only true offers Approve
+  can_reject?: boolean;              // only true offers Reject
+  approve_refusal?: string | null;   // why approving is not open, shown as sent (it carries the rule's id, for example REL-03-N)
+  reject_refusal?: string | null;    // why no decision is open, shown as sent
+  attestation_required?: boolean;    // true: Approve needs the attestation, which the page asks for first
+}
+interface ReleaseDecisionEvent {
+  event_id: string; request_id: string; at: string;
+  phase: string;                     // 'intent' | 'result'
+  action: string;                    // 'release_approve' "Approve release", 'release_reject' "Reject release"
+  outcome: string;                   // 'allowed' | 'denied' | 'failed'
+  reason?: string | null;
+  actor_label?: string | null; actor_role?: string | null;
+  status_after?: string | null;      // what the pipeline was told; 'unknown' reads "Not known whether the pipeline received it"
+  execution_id?: string | null;
+  evidence_attested?: boolean | null;   // not displayed
+}
+
+interface ReleaseDecisionInput {
+  tenant_id: string;                 // pending_approval.cell.tenant_id
+  environment: string;               // pending_approval.cell.environment
+  execution_id: string;              // pending_approval.execution_id, as it was shown
+  reason: string;                    // 10 to 500 characters, trimmed
+  evidence_sha256: string;           // release_evidence.evidence_sha256, as it was shown
+  evidence_attested?: boolean;       // sent, as true, only with an approval for which the person ticked the attestation
+}
+interface ReleaseDecisionResult {
+  action?: string | null;            // not displayed
+  decision?: string | null;          // not displayed: the page knows which button was used
+  outcome?: string | null;           // 'allowed' (or absent): the hand-over is claimed. Another word is shown as recorded
+  request_id?: string | null;        // shown as "Reference:"
+  execution_id?: string | null;      // not displayed: the page shows the execution it sent
+  decided_at?: string | null;        // not displayed
+  summary?: string | null;           // shown: "The pipeline was given this summary: ..."
+  audit_complete?: boolean;          // false is shown as a warning with request_id
+}
+```
+
+- **When the panel is drawn.** With `features.governedActions` on, when the answer of
+  endpoint 8 carries an approval that waits, a state other than `not_active` and
+  `no_pipeline`, or at least one release decision. Otherwise the view reads as it did
+  before: against an API without release approval, in a deployment that has it switched
+  off, and for an agent with no pipeline. An answer that lists no run and explains why in
+  `warnings` is drawn as the plain "No release evidence" card only when there is nothing
+  of a release approval to draw: an approval that waits is never left out because no run
+  is listed.
+- **States.** `waiting` (together with a `pending_approval` that names its execution):
+  "Waiting for approval", the evidence and the decision. `none`: "No approval waits. No
+  production approval of this agent's pipeline waits for a decision." `not_readable`:
+  "Whether a production approval of this agent's pipeline waits could not be read."
+  followed by `detail`, or by `error_code` when there is no sentence. `not_decidable`:
+  `detail` as sent (an approval is in progress and the pipeline gives no token for it, or
+  more than one waits), with the page's own sentence when there is none. A state word the
+  front end does not know, and `waiting` without an approval, read as not known and offer
+  nothing. No state is ever read as "nothing waits" unless it is `none`.
+- **Evidence.** Each fact of `ReleaseEvidence` is a row with fixed wording (above). A fact
+  that is not known says so in words, and a list that could not be read is never shown as
+  empty. A field the front end has no wording for is shown as a row under its own name, so
+  that nothing the API sends is left out. An account id inside a value is masked. The same
+  evidence is sent to every person who reads the agent, and the page says so beside the
+  evidence reference.
+- **Who is offered what.** Approve when `release_approval.can_approve` is `true`, Reject
+  when `can_reject` is `true`. When neither is, nothing is offered and the page shows
+  `reject_refusal` (else `approve_refusal`) after "No decision on this release is open to
+  you:". When only Reject is open, Approve is drawn disabled with `approve_refusal` after
+  "Approving is not open to you:" beside it: this is how the two-person rule (`REL-03-N`)
+  and a gate that did not succeed (`REL-04-N`) reach the person before a click. When the
+  answer carries neither boolean, `can_approve_release` of the profile stands in for both.
+  Nothing is offered without `features.releaseApproval` ("the configuration of this portal
+  does not switch release approval on"), without a `cell`, or without a well-formed
+  `evidence_sha256`, and each case says why. The tenant rule is not anticipated beyond what
+  the two booleans say.
+- **Who may.** Beside every approval that waits, to every reader: "A release is decided by
+  the approver, the platform or the security role, by a person who holds the tenant of
+  every cell that uses the pipeline." A test holds the three roles equal to the API's
+  `RELEASE_APPROVER_ROLES`.
+- **Two people.** Beside every decision: "whoever proposed a change that was approved for
+  this Workstream in the last 30 days cannot approve the release, because it may carry that
+  change. Another person approves it. Rejecting is open to everyone who may decide."
+- **Attestation.** With `attestation_required`, a checkbox "I have reviewed the evidence
+  above and state so, in place of an evaluation gate." An approval without it is not sent:
+  the page says "Tick the statement above to approve: this pipeline has no evaluation
+  gate." A rejection needs none and never carries it.
+- **What is said before the decision.** That approving lets the execution go on with what
+  follows the approval in the production stage, and that the pipeline deploys; that rejecting fails the execution at the approval;
+  that an unanswered approval fails in the same way when the pipeline's time limit runs
+  out (seven days unless the pipeline sets another); and that the pipeline's own record
+  names the function's role with a summary of the portal's reference, the role and the
+  reason, while the person is in the portal's audit trail under the same reference.
+- **After a 200** the page says "The approval was handed to the pipeline. The execution
+  goes on with what follows the approval in the production stage." or "The rejection was handed to the pipeline. The
+  execution fails at the approval, and nothing of it is deployed to production.", with the
+  execution, `request_id` and `summary`, and reads endpoint 8 again. The message stays
+  while the view is open, also once nothing waits any more. If the approval of the same
+  execution is still listed as waiting, no second decision is offered on it. If that read
+  of endpoint 8 fails, the message stays above "Couldn't load release evidence": a
+  decision the pipeline took is not left looking as if it had failed.
+- **Errors**, shown with `detail` as sent and `request_id` as the reference: 403 "You do
+  not hold the authority for this action"; 409 "The release changed since this page read
+  it" with "Read again" (another execution waits, the approval was answered or has
+  expired, or who proposed the approved changes could not be established); 404 "This
+  release was not found" (a cell that is not configured, or one whose pipeline belongs to
+  a tenant the caller does not hold: the API answers both alike); 502 "The decision was
+  not confirmed" (the pipeline could not be read, refused the answer, or did not say
+  whether it took it: the sentence says which); 503 "Nothing was changed"; 422 "The API did
+  not accept this decision" with the field and the message. After any failure "Read the
+  evidence again" is offered.
+- **History.** "Release decisions taken through the portal": one row per decision from
+  `release_decisions`, taken from the `result` events; an `intent` with no `result` of the
+  same request is kept and marked "No result recorded"; a refusal is a row of its own.
+  Every caller who reads the agent is shown them. Under the table: "Only decisions taken
+  through the portal are listed. An approval that was answered in the AWS CodePipeline
+  console is not in this history."
+
+## Change proposals (only with `features.governedActions` and `features.changeProposals`)
+
+One person proposes a change of a Workstream's policy mode or of its tool subscriptions, a
+second person approves or rejects it, and an approved proposal yields a change descriptor.
+**Descriptor only:** the portal holds no repository credential, opens no pull request and
+never calls a repository. The client is `src/actions/proposalsClient.ts`, loaded only when
+both flags are on.
+
+**The API for these endpoints was not in the tree when this section was written.** The
+shapes below are what the front end reads and sends, taken from the design
+(`policy-proposals`, slice D, descriptor only) and from the routes the portal stack builds.
+The request bodies carry exactly the fields listed and no other.
+
+| # | Method | Path | Body | Response |
+|---|--------|------|------|----------|
+| 54 | GET | `/proposals` | none (the front end sends no query) | `Proposal[]` |
+| 55 | GET | `/proposals/{proposal_id}` | none | `Proposal` |
+| 56 | POST | `/proposals` | `ProposalInput` | `ProposalCreated` (201) |
+| 57 | POST | `/proposals/{proposal_id}/approve` | `{ reason }` | `ProposalDecision` |
+| 58 | POST | `/proposals/{proposal_id}/reject` | `{ reason }` | `ProposalDecision` |
+| 59 | POST | `/proposals/{proposal_id}/withdraw` | `{ reason }` | `ProposalDecision` |
+
+```ts
+interface Proposal {
+  proposal_id: string;
+  tenant_id?: string | null;         // the Workstream: its tenant ...
+  agent_id?: string | null;          // ... and its agent id in the cell configuration (not an Agent.id)
+  kind: string;                      // 'policy_mode' | 'tool_subscription'; another word is shown as recorded
+  change?: ProposalChange | null;
+  status: string;                    // 'proposed' | 'approved' | 'rejected' | 'withdrawn'; 'descriptor' reads as approved; another word is shown as recorded
+  reason?: string | null;
+  proposed_by_label?: string | null;
+  proposed_by_role?: string | null;
+  proposed_at?: string | null;
+  proposed_by_me?: boolean;          // true: no decision is offered, with the reason; Withdraw is offered instead
+  decided_by_label?: string | null;
+  decided_by_role?: string | null;
+  decided_at?: string | null;
+  decision_reason?: string | null;
+  check?: ProposalCheck | null;      // a promotion only: the promotion check the API ran
+  descriptor?: ChangeDescriptor | null;   // null until the proposal is approved
+  events?: AuditEvent[] | null;      // endpoint 55 only: the history, newest first (the shape of endpoint 26)
+  events_truncated?: boolean;
+}
+interface ProposalChange {
+  from?: string | null;              // policy_mode: 'LOG_ONLY' | 'ENFORCE', the mode the reader reports now
+  to?: string | null;                // policy_mode: 'ENFORCE' | 'LOG_ONLY'
+  add?: string[] | null;             // tool_subscription: tool ids to subscribe to
+  remove?: string[] | null;          // tool_subscription: tool ids to drop
+}
+interface ProposalCheck {
+  verdict?: string | null;           // as PromotionCheck.verdict (endpoint 45), worded the same way
+  totals?: { allow?: number | null; deny?: number | null; no_determining_policy?: number | null; mismatch_errors?: number | null } | null;
+  window?: { from?: string | null; to?: string | null; days?: number | null } | null;   // not displayed
+  check_sha256?: string | null;      // its first 12 characters are shown as the check reference
+  acknowledged?: boolean | null;     // true: "The proposer acknowledged the calls that would have been denied."
+}
+interface ChangeDescriptor {           // the JSON document of an approved proposal; downloaded as it was sent
+  path?: string | null;              // where the descriptor goes in the repository, as a relative path
+  sha256?: string | null;            // 64 hex characters; its first 12 are shown as the reference
+  [field: string]: unknown;          // everything else is the API's, and is neither read nor changed
+}
+
+interface ProposalInput {
+  tenant_id: string;
+  agent_id: string;
+  kind: 'policy_mode' | 'tool_subscription';
+  change: { from: string; to: string } | { add: string[]; remove: string[] };   // both lists are always sent; one may be empty
+  reason: string;                    // 10 to 500 characters, trimmed
+  acknowledge_denies?: boolean;      // sent, as true, only with a promotion for which the proposer ticked the acknowledgement
+}
+interface ProposalCreated {
+  proposal_id: string;               // the page opens /proposals/{proposal_id}
+  status?: string | null;            // not displayed
+  request_id?: string | null;
+  audit_complete?: boolean;          // false is shown as a warning with request_id
+}
+interface ProposalDecision {
+  status?: string | null;            // 'descriptor' | 'approved' | 'rejected' | 'withdrawn'; another word is shown as recorded
+  descriptor?: ChangeDescriptor | null;   // after an approval; stands in until endpoint 55 carries the proposal's own
+  request_id?: string | null;
+  audit_complete?: boolean;
+}
+```
+
+- **Every page of the feature says what a proposal is.** "A proposal changes nothing that
+  is deployed. Once a second person approves it, it is a change descriptor: a file. The
+  change takes effect only when the descriptor is merged in the repository and the
+  Workload pipeline has run with the new value. Today that pipeline takes the policy mode
+  and the subscribed tools from the context values it was deployed with
+  (`agenticai/gatewayPolicyEngineMode` and `agenticai/gaRegistryExpectedToolIds`), not from
+  a file in the repository, so the person who operates the pipeline applies a merged
+  descriptor there." The list and the form show this sentence; a proposal's page and the
+  two parts of the form show the one for their kind, which names its one context key. A
+  test holds the claim about the pipeline to `pipelines/workload-pipeline-stack.ts`.
+- **Who is offered what** (from `/users/me`). The menu lists Proposals when `can_propose`
+  or `can_decide_proposals` is `true`. `portal_role` narrows the two by kind: a change of
+  the policy mode is proposed and decided by `security` and `platform`; a change of tool
+  subscriptions is proposed by `developer` and `platform` and decided by `approver`,
+  `security` and `platform`. A profile without `portal_role`, or with a role outside these
+  lists, is not narrowed. On a proposal that waits, Approve and Reject are offered when
+  the caller may decide its kind, `registration_tenants` holds its tenant (or `"*"`, or is
+  null) and `proposed_by_me` is not `true`. A proposer who holds the authority to decide
+  is told "You made this proposal, so you cannot approve or reject it. A second person
+  must decide."; the proposer, with `can_propose`, is offered Withdraw instead. A decision
+  and a withdrawal are never offered to the same caller. Every reader of a proposal that
+  waits is told who decides it ("A proposal is decided by a second person: whoever made it
+  cannot approve or reject it.", then the roles of each kind and that the decider must
+  hold the tenant of the Workstream): a decider with the decision, everyone else on the
+  page. A proposal that no longer waits does not say it.
+- **Where a proposal starts.** "Propose a change" on the Proposals page; "Propose a change
+  of the policy mode" on a Tool Gateway's Policies tab, while its mode is `log_only` or
+  `enforce`; "Request a change of tool subscriptions" on an agent's Tool subscriptions tab.
+  The two tabs draw a link and call nothing: `/proposals/new?kind=...&tenant=...` with
+  `gateway` or `agent` (the `Agent.id`).
+- **The form.** The Workstream is chosen from the cells of endpoint 21 (each
+  `tenant_id`/`agent_id` once, with its environments); it starts with the Workstream of the
+  agent the person came from (`agent_ref`), else with the only one of the tenant. A change
+  of mode is one of two: `LOG_ONLY` to `ENFORCE`, or `ENFORCE` to `LOG_ONLY`; attaching or
+  removing a policy engine cannot be proposed, and the form says so. The Tool Gateways of
+  the tenant are listed with their mode (endpoint 10; a gateway carries its tenant, not its
+  Workstream), and the form warns when none is in the mode the proposal starts from. For a
+  promotion, the promotion check (endpoint 45) of each gateway of the tenant that only logs
+  is drawn beside the choice, and a checkbox acknowledges calls that would have been
+  denied. Tools to add are the catalog tools whose `status` is `APPROVED` (endpoint 23);
+  tools to remove are the tools with a `tool_id` that a gateway of the tenant serves now.
+  The form checks before sending: a kind, a Workstream, a change, no tool in both lists,
+  tool ids of the registration schema's form, and a reason of 10 to 500 characters.
+- **Errors**: 422 items are tied to the form's fields by the name in `loc` (`reason`,
+  `add` or `remove`, `from` or `to`, `tenant_id` or `agent_id`, `kind`); anything else is
+  shown above the form. 403, 409, 502 and 503 are worded as for a registration, with
+  `detail` and `request_id`; a 404 reads "This proposal was not found".
+- **The descriptor** of an approved proposal: "Download descriptor" saves `descriptor` as
+  indented JSON with a final newline, exactly the fields the API sent. Its place in the
+  repository is `descriptor.path` when that is a plain relative path (letters, digits,
+  `.`, `_`, `-` and `/`, no `.` or `..` segment, at most 240 characters), else
+  `changes/<tenant>/<agent>/<proposal id>.json`. With `onboardingRepository` in
+  `/config.json` the page also offers "Open the new-file page in the repository (new
+  tab)": the repository host's own page with that path and the descriptor filled in,
+  opened under the person's own identity (`rel="noopener noreferrer"`). Without a
+  repository, with one whose configuration cannot be used, or when the address would be
+  longer than 6,000 characters, no link is offered and the page says why. An approved
+  proposal for which the API sent no descriptor says so.
+- **After a decision** the page shows what the answer said ("The proposal is approved. Its
+  change descriptor is below: nothing is changed until it is merged and the pipeline has
+  run."), reads endpoint 55 again, and keeps showing the answered status while that read
+  still says `proposed`. An answer with another status is reported as it is.
+- **History** of a proposal (`events` of endpoint 55): one row per action, taken from the
+  `result` events; an `intent` with no `result` of the same request and action is kept and
+  marked "No result recorded". The action is worded with or without the prefix `proposal_`
+  (`propose` or `create` "Propose", `approve` "Approve", `reject` "Reject", `withdraw`
+  "Withdraw"); another word is shown as recorded.
+- **The list** is filtered by status in the browser; nothing is sent as a query. An answer
+  of endpoint 54 that is not a list is shown as a failure ("Couldn't read the proposals"),
+  never as an empty list.
+
 ## Runtime configuration and sign-in (what infrastructure must provide)
 
 The site must serve `/config.json` next to the bundle:
@@ -2514,6 +3198,23 @@ The site must serve `/config.json` next to the bundle:
   covers the API). With a same-origin API nothing else is needed. With an API on another
   origin, CORS on the action endpoints must allow `POST`, `PUT`, `DELETE` and the
   `content-type` request header.
+- `features.releaseApproval` and `features.changeProposals` are optional and off unless
+  they are the boolean `true`, which the portal stack writes with
+  `agenticai/portalReleaseApproval` and `agenticai/portalChangeProposals`, and leaves out
+  otherwise. Each counts only together with `features.governedActions`. Without
+  `releaseApproval` the Release evidence view offers no decision; without
+  `changeProposals` the portal has no `/proposals` routes, no menu entry and no link that
+  leads to one. Neither needs a Content Security Policy change. With a same-origin API
+  nothing else is needed; with an API on another origin, CORS on the release and proposal
+  endpoints must allow `POST` and the `content-type` request header.
+- `features.cost` is optional and off unless it is the boolean `true`, which the portal
+  stack writes when the deployment collects billed cost (`agenticai/portalCost`), and leaves
+  out otherwise. It decides one thing: whether the menu, and the list of screens on the
+  Documentation page, hold the Cost page, for a caller the profile says is shown the cost of
+  the fleet. The page's route and the "Billed cost" card of an agent's Cost tab exist either
+  way and show what the API answers: without the feature that is the state `disabled`, and
+  against an API that does not serve the reads a 404. It needs no Content Security Policy
+  change and no CORS change: both reads are `GET` requests to the API.
 - `onboardingRepository` is optional. Leave the whole block out when no repository receives
   onboarding descriptors; the intake then offers the download only. With it, the intake
   offers a link to the repository host's own new-file page with the path and the descriptor
@@ -2536,6 +3237,11 @@ The site must serve `/config.json` next to the bundle:
 - Serve `/config.json` with `Cache-Control: no-cache`; the front end also requests it with
   `cache: 'no-store'`.
 - The host must answer unknown paths with `index.html` (single-page application routing).
+- The bundle fetches the file of most pages when the page is first opened. A site that is
+  published without the files of the bundle before it leaves a tab that was opened earlier
+  asking for a file that is gone. The page area then says "This page could not be loaded",
+  with a button that reloads the portal, while the menu stays; opening another page lets go
+  of the failure. Nothing has to be kept for it: the reload fetches the current files.
 
 Identity provider registration:
 

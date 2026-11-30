@@ -35,7 +35,8 @@ export function ObsEmptyCard({ title, body, tone = 'slate' }: { title: string; b
   const iconBg = tone === 'amber' ? 'bg-amber-100' : 'bg-slate-100';
   const iconFg = tone === 'amber' ? 'text-amber-600' : 'text-slate-600';
   const titleFg = tone === 'amber' ? 'text-amber-900' : 'text-slate-900';
-  const bodyFg = tone === 'amber' ? 'text-amber-700/80' : 'text-slate-600';
+  // The same amber as the title: a lighter, translucent one did not stand out enough from the card to be read.
+  const bodyFg = tone === 'amber' ? 'text-amber-900' : 'text-slate-600';
   return (
     <div className={wrap}>
       <div className="flex items-start gap-4">

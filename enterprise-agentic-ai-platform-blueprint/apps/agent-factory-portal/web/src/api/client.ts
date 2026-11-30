@@ -346,6 +346,24 @@ export interface CurrentUser {
   can_register?: boolean;
   /** May approve and reject registrations. The action endpoints enforce it. */
   can_approve?: boolean;
+  /**
+   * Is shown the billed cost of the fleet (`GET /cost/summary`): one of the caller's groups
+   * gives the finops or the platform role. A read, and no authority. Absent on an API without
+   * billed cost.
+   */
+  can_read_fleet_cost?: boolean;
+  /**
+   * The portal's own role word, for example `approver` or `security`. `role` above is the
+   * console's three-level word. Read only to leave out a link to a proposal the role cannot
+   * make or decide; the action endpoints enforce every rule.
+   */
+  portal_role?: string | null;
+  /** May answer the production approval of a Workload pipeline. Absent on an API without release approval. */
+  can_approve_release?: boolean;
+  /** May propose a change (a policy mode, tool subscriptions). Absent on an API without change proposals. */
+  can_propose?: boolean;
+  /** May approve or reject a proposal another person made. Absent on an API without change proposals. */
+  can_decide_proposals?: boolean;
   /** Tenants the caller acts for: `["*"]` for every tenant, null when not known. */
   registration_tenants?: string[] | null;
   /** For a caller whose reads are scoped, only the tenants held; otherwise every tenant of the fleet. */
@@ -551,7 +569,8 @@ export interface Agent {
   omni_url?: string | null;
   /**
    * Where the declared golden-path version stands in the catalog: `supported`, `deprecated`,
-   * `unsupported`, `not_in_catalog` or `not_declared`. Absent on an API without the catalog.
+   * `unsupported`, `not_released` (the catalog announces the version for a later day),
+   * `not_in_catalog` or `not_declared`. Absent on an API without the catalog.
    */
   golden_path_support?: string | null;
   /**
@@ -987,6 +1006,137 @@ export interface EvalRun {
   regressions?: string[];
 }
 
+/** The Workstream cell whose pipeline holds an approval: what a decision names. */
+export interface ReleaseCell {
+  tenant_id: string;
+  /** The Workstream's agent id as the cell's configuration has it. Not an `Agent.id`. */
+  agent_id: string;
+  environment: string;
+}
+
+/**
+ * A production approval of the agent's Workload pipeline that waits for an answer. The token
+ * the pipeline service issues for it is never sent to the browser.
+ */
+export interface PendingApproval {
+  /** The execution that waits. Sent back with a decision, so that a decision is about what was shown. */
+  execution_id: string;
+  /** The stage and the manual approval action of the pipeline, for example `Prod` and `ProdApproval`. */
+  stage?: string | null;
+  action?: string | null;
+  waiting_since?: string | null;
+  pipeline_name?: string | null;
+  /** What a decision is addressed to: its agent id goes in the path, its tenant and environment in the body. */
+  cell?: ReleaseCell | null;
+}
+
+/** The `EvaluationGate` action of the execution that waits. */
+export interface ReleaseGate {
+  /** False: the pipeline has no action of that name, and an approval needs the evidence attested. */
+  in_pipeline?: boolean | null;
+  /** False when the pipeline has one and its runs in this execution could not be read to their end. */
+  read?: boolean | null;
+  /** The pipeline service's word for its newest run: `Succeeded`, `Failed`, `InProgress` or `Abandoned`. Null when it did not run, or was not read. */
+  status?: string | null;
+  summary?: string | null;
+  started_at?: string | null;
+  finished_at?: string | null;
+}
+
+/** What the agent's registration says, as the inventory holds it. */
+export interface ReleaseRegistration {
+  registered?: boolean | null;
+  /** The registry's own status. Null without a registration. */
+  status?: string | null;
+  lifecycle_state?: string | null;
+  /** The effective review date, YYYY-MM-DD. */
+  review_by?: string | null;
+  last_reviewed_at?: string | null;
+}
+
+/**
+ * What stands beside a release decision: the same document for every person who reads the
+ * agent. The front end words the facts below, shows any other fact the API sends under its
+ * own name, and sends `evidence_sha256` back with the decision.
+ */
+export interface ReleaseEvidence {
+  agent_id?: string | null;
+  agent_name?: string | null;
+  cell?: ReleaseCell | null;
+  pipeline_name?: string | null;
+  execution_id?: string | null;
+  stage?: string | null;
+  action?: string | null;
+  waiting_since?: string | null;
+  /** The revision the execution releases. Null when the execution is not among the newest the portal lists. */
+  source_revision?: string | null;
+  source_summary?: string | null;
+  evaluation_gate?: ReleaseGate | null;
+  registration?: ReleaseRegistration | null;
+  risk_level?: string | null;
+  /** The codes of the risk reasons. */
+  risk_reasons?: string[] | null;
+  /** Null: not known. */
+  contained?: boolean | null;
+  /** The proposals of the Workstream that were approved in the last `proposals_window_days` days, newest first. */
+  approved_proposals?: { proposal_id?: string | null; approved_at?: string | null }[] | null;
+  /** False when that could not be read: an empty list then does not mean "none". */
+  proposals_read?: boolean | null;
+  proposals_window_days?: number | null;
+  /** What a person may want to look at as well and this document does not hold, as sentences. */
+  not_included?: string[] | null;
+  /** SHA-256 of this document. Identifies exactly this evidence. */
+  evidence_sha256?: string | null;
+  [fact: string]: unknown;
+}
+
+/**
+ * Whether a production approval of the agent's pipeline waits, and what the caller may do
+ * about it. The two booleans are the API's aid for the page: the release approval function
+ * reads the pipeline again and decides itself.
+ */
+export interface ReleaseApproval {
+  /**
+   * `not_active` (release approval is not switched on), `no_pipeline`, `not_readable`, `none`
+   * (nothing waits), `not_decidable` (one is in progress and cannot be decided through the
+   * portal) or `waiting`. Another word is shown as not known, and nothing is offered.
+   */
+  state: string;
+  /** A sentence for every state but `none` and `waiting`. */
+  detail?: string | null;
+  /** With `not_readable`: the error code. */
+  error_code?: string | null;
+  can_approve?: boolean;
+  can_reject?: boolean;
+  /** Why not, as the function would say it, with the rule's id. Null when the decision is open to the caller. */
+  approve_refusal?: string | null;
+  reject_refusal?: string | null;
+  /** True when an approval needs `evidence_attested`: the pipeline has no evaluation gate. */
+  attestation_required?: boolean;
+}
+
+/** One event of the release decisions taken through the portal for the agent's Workstream. */
+export interface ReleaseDecisionEvent {
+  event_id: string;
+  request_id: string;
+  at: string;
+  /** `intent` or `result`. */
+  phase: string;
+  /** `release_approve` or `release_reject`. */
+  action: string;
+  /** `allowed`, `denied` or `failed`. */
+  outcome: string;
+  reason?: string | null;
+  actor_label?: string | null;
+  actor_role?: string | null;
+  /** What the pipeline was told (`Approved` or `Rejected`), or `unknown` when it is not known whether it received the decision. */
+  status_after?: string | null;
+  /** The pipeline execution whose approval waited. */
+  execution_id?: string | null;
+  /** True when the person stated that the evidence was reviewed. */
+  evidence_attested?: boolean | null;
+}
+
 /** A promotion made without a passing evaluation, with the reason recorded. */
 export interface PromoteOverride {
   repo_id: string;
@@ -1007,6 +1157,19 @@ export interface EvalRuns {
   current_run: EvalRun | null;
   /** Short, safe notes about gaps in the evidence. */
   warnings?: string[];
+  /**
+   * The production approval that waits, and the evidence beside it. Both are null unless
+   * `release_approval.state` is `waiting`; all four fields below are absent on an API without
+   * release approval.
+   */
+  pending_approval?: PendingApproval | null;
+  release_evidence?: ReleaseEvidence | null;
+  /** Whether an approval waits at all, and what the caller may do about it. */
+  release_approval?: ReleaseApproval | null;
+  /** The newest release decisions of the agent's Workstream taken through the portal, newest first, refusals included. */
+  release_decisions?: ReleaseDecisionEvent[] | null;
+  /** True when the history holds older events than the ones listed. */
+  release_decisions_truncated?: boolean;
 }
 
 export const agentOpsApi = {
@@ -1034,6 +1197,8 @@ export interface McpTool {
   name: string;
   description?: string;
   input_schema: Record<string, unknown>;
+  /** The id of the tool's record in the tools catalog. Null or absent for a tool that has none. */
+  tool_id?: string | null;
 }
 
 /**
@@ -1568,8 +1733,12 @@ export interface GoldenPathVersion {
   released?: string | null;
   /** YYYY-MM-DD, or null when no end of support is published. */
   supported_until?: string | null;
-  /** `supported`, `deprecated` or `unsupported`. */
+  /**
+   * `supported`, `deprecated`, `unsupported`, or `not_released` before the release date. An
+   * API that does not look at the release date sends one of the first three for such a version.
+   */
   status: string;
+  /** Never true on a version that is not released yet. */
   latest?: boolean;
   days_left?: number | null;
   notes?: string | null;
@@ -1591,9 +1760,12 @@ export interface GoldenPath {
 
 export interface GoldenPathAdoption {
   agents_total: number;
-  /** Agents per class: `supported`, `deprecated`, `unsupported`, `not_in_catalog`, `not_declared`. */
+  /**
+   * Agents per class: `supported`, `deprecated`, `unsupported`, `not_released`, `not_in_catalog`,
+   * `not_declared`. An older API sends no `not_released`.
+   */
   by_class?: Record<string, number> | null;
-  /** Agents on a version that is still supported, deprecated ones included. */
+  /** Agents on a version that is still supported, deprecated ones included. Never one that is not released yet. */
   on_supported_version?: number | null;
   /** Of all agents. Null when there is no agent. */
   share_of_all_pct?: number | null;
@@ -1620,4 +1792,229 @@ export const catalogApi = {
   /** Answers 404 on an API that does not serve the catalog; callers then fall back or say so. */
   goldenPaths: async (): Promise<GoldenPathCatalog> =>
     (await client.get<GoldenPathCatalog>('/catalog/golden-paths')).data,
+};
+
+// --- Billed cost (read from a snapshot that a scheduled collector writes) -----------------
+//
+// Neither read causes an AWS Cost Explorer request: the API serves what its collector stored.
+// A figure that is `null` is not known, or cannot be attributed, and is never drawn as zero:
+// zero is an amount that was read. Where the API sends a sentence (`detail`, `what_to_do`,
+// `note`, `basis`, `lag_note`) the pages show that sentence.
+
+/** One account with a cost reader, as the collector's last run left it. */
+export interface CostAccount {
+  /** The configured alias, else `account-` and the last four digits of the id. */
+  account_alias?: string | null;
+  /** The account id as the API masks it, to its last four digits. Never a full id. */
+  account?: string | null;
+  /**
+   * `ok`, `role_missing`, `cost_explorer_denied`, `data_unavailable`, `error`, `not_reached`
+   * (the run ended before it came to the account) or `not_collected` (no run has read it yet).
+   * Another word is shown as not known.
+   */
+  state: string;
+  /** The error code alone, with a state that has one. */
+  error_code?: string | null;
+  /** Why the state is what it is, as a sentence. Null for `ok`. */
+  detail?: string | null;
+  /** When this account was read. Null when it was not. */
+  collected_at?: string | null;
+  /** Null unless the state is `ok`. */
+  month_to_date_usd?: number | null;
+  previous_month_usd?: number | null;
+  /** The cells configured for the account, as `tenant/agent/environment`. */
+  cells?: string[] | null;
+}
+
+/** One cost allocation tag of the blueprint, and whether the payer account counts cost by it. */
+export interface CostTag {
+  /** `agent-id`, `tenant-id`, `application-id`, `cost-centre` or `environment`. */
+  key: string;
+  /** `active`, `inactive`, `not_seen` or `unknown`. Another word is shown as not known, never as active. */
+  status: string;
+  /** `payer` (the payer account says so), `inferred` (cost with a value of the tag came back) or `none`. */
+  source?: string | null;
+  /** What an operator can do about a tag that is not active, as a sentence. Null for an active tag. */
+  what_to_do?: string | null;
+  /** When the payer account activated the tag. Cost from before carries no value of it. Null unless it says. */
+  active_since?: string | null;
+  /** False for a tag that is reported with its status only: no figure is grouped by it. */
+  grouped?: boolean | null;
+}
+
+/** How much of the cost of the current month carries a value of one tag. No figure unless the tag is active. */
+export interface CostAllocation {
+  tag_key?: string | null;
+  /** False when the tag is not active: every figure is then null, which is not the same as zero. */
+  available?: boolean | null;
+  /** Cost that carries a value of the tag. */
+  allocated_usd?: number | null;
+  /** Cost that carries none. */
+  unallocated_usd?: number | null;
+  /**
+   * Cost in tag groups that were not read, so that it is not known whether it carries a value.
+   * It is in neither of the two figures above. Zero when every group was read.
+   */
+  not_read_usd?: number | null;
+  /** `allocated_usd` as a share of the total. Null when the total is not above zero. */
+  coverage_pct?: number | null;
+}
+
+/** The cost that carries one value of `agent-id` and one of `tenant-id` in one account. */
+export interface CostAgentRow {
+  agent_tag: string;
+  /** Null: the cost carries no `tenant-id`. */
+  tenant_tag?: string | null;
+  account_alias?: string | null;
+  /**
+   * `Agent.id` of the one agent whose Runtime runs in that account with exactly these two tags.
+   * Null when there is none, or more than one.
+   */
+  agent_ref?: string | null;
+  month_to_date_usd?: number | null;
+  previous_month_usd?: number | null;
+  /** True for the row of an account that stands for the tagged cost beyond the rows that are kept. */
+  folded?: boolean | null;
+}
+
+/** The cost that carries one value of a tag, over every account that was read. */
+export interface CostRow {
+  value: string;
+  month_to_date_usd?: number | null;
+  previous_month_usd?: number | null;
+  /** True for the row that stands for the tagged cost beyond the rows that are kept. */
+  folded?: boolean | null;
+}
+
+/** The AWS Budgets budget of one tenant in one environment, as far as it could be read. The portal never changes a budget. */
+export interface CostBudget {
+  name: string;
+  account_alias?: string | null;
+  tenant_id?: string | null;
+  environment?: string | null;
+  /** `ok`, `not_found`, `not_permitted` or `error`. Another word is shown as not known. */
+  state: string;
+  error_code?: string | null;
+  limit_usd?: number | null;
+  actual_usd?: number | null;
+  forecast_usd?: number | null;
+  /** `actual_usd` as a share of `limit_usd`. */
+  used_pct?: number | null;
+  /** The tag key the budget filters on, when it filters on exactly one. */
+  filter_tag_key?: string | null;
+  /** The status of that tag, as in `CostTag.status`. */
+  filter_tag_status?: string | null;
+  /** A sentence to show: why there are no figures, or what a figure does not count. */
+  note?: string | null;
+}
+
+/** How many of the Runtimes the caller reads carry each tag. Read from the Runtimes, not from billing. */
+export interface ResourceTagCoverage {
+  /** Runtimes a cell reader read, so that their tags are known. */
+  runtimes_readable?: number | null;
+  /** Runtimes no cell reader read: their tags are not known. */
+  runtimes_unreadable?: number | null;
+  by_key?: Record<string, { tagged?: number | null; untagged?: number | null }> | null;
+}
+
+/**
+ * `GET /cost/summary`: the cost of the fleet. Answered to a caller who holds the finops or the
+ * platform role and reads the fleet; every other caller gets 403 with a sentence.
+ */
+export interface CostSummary {
+  /**
+   * `ok`, `stale` (older than twice the collector's interval), `never_collected`, `disabled` or
+   * `snapshot_unreadable`. Another word is shown as not known.
+   */
+  state: string;
+  /** Why the state is what it is, as a sentence. Null for `ok`. */
+  detail?: string | null;
+  /** When the last run of the collector finished. */
+  collected_at?: string | null;
+  /** How often the collector runs. */
+  interval_hours?: number | null;
+  /** The current and the previous month of the snapshot, as `YYYY-MM`. */
+  month?: string | null;
+  previous_month?: string | null;
+  /** `USD`. */
+  currency?: string | null;
+  /** `UnblendedCost`. */
+  metric?: string | null;
+  /** The record types that are left out, for example `Credit`, `Refund`, `Tax`. */
+  excludes?: string[] | null;
+  /** The figures of the current month are an estimate. */
+  estimated?: boolean | null;
+  /** How far the figures can lag behind, as a sentence. */
+  lag_note?: string | null;
+  accounts?: CostAccount[] | null;
+  /** Aliases of the accounts of configured cells that have no cost reader. */
+  accounts_without_cost_reader?: string[] | null;
+  tags?: CostTag[] | null;
+  totals?: { month_to_date_usd?: number | null; previous_month_usd?: number | null } | null;
+  /** By `agent`, `tenant`, `application` and `cost_centre`. */
+  allocation?: Record<string, CostAllocation> | null;
+  by_agent?: CostAgentRow[] | null;
+  by_tenant?: CostRow[] | null;
+  by_application?: CostRow[] | null;
+  by_cost_centre?: CostRow[] | null;
+  budgets?: CostBudget[] | null;
+  /** Filled whatever the state: it is read from the Runtimes and needs no cost reader. */
+  resource_tag_coverage?: ResourceTagCoverage | null;
+  /** True when more tag groups exist than were read, or than are kept as rows. */
+  truncated?: boolean | null;
+  warnings?: string[] | null;
+  /** What the answer covers. Always the fleet: a caller who reads by tenant is refused. */
+  read_scope?: ReadScope | null;
+}
+
+/** `GET /cost/agents/{id}`: the billed cost of one agent, with the state that says what the figures mean. */
+export interface AgentCost {
+  agent_id?: string | null;
+  /**
+   * `ok`, `no_spend`, `disabled`, `never_collected`, `snapshot_unreadable`, `no_runtime`,
+   * `runtime_not_read`, `no_cost_reader`, `account_unreadable`, `untagged`, `tag_not_active`
+   * or `tag_status_unknown`. Only `ok` carries figures. Another word is shown as not known.
+   */
+  state: string;
+  /** What the answer rests on, as a sentence to show. With `ok` it can say that other Runtimes carry the same tags. */
+  detail?: string | null;
+  /** When the agent's account was read. Null when it was not. */
+  collected_at?: string | null;
+  /** True when the figures are older than twice the collector's interval. */
+  stale?: boolean | null;
+  /** The two tags the cost is attributed by, with their values on the agent's Runtime. */
+  tag?: { key?: string | null; value?: string | null } | null;
+  tenant_tag?: { key?: string | null; value?: string | null } | null;
+  /** The current and the previous month, as `YYYY-MM`. */
+  month?: string | null;
+  previous_month?: string | null;
+  month_to_date_usd?: number | null;
+  previous_month_usd?: number | null;
+  /** The last 30 days, oldest first. Empty without figures. */
+  daily?: { date: string; usd?: number | null }[] | null;
+  /** The budget of the agent's tenant in its environment. Null when there is none to name. */
+  budget?: CostBudget | null;
+  /** What the figure covers, as a sentence. */
+  basis?: string | null;
+  /** How far the figures can lag behind, as a sentence. */
+  lag_note?: string | null;
+  /**
+   * How many other Runtimes the caller reads carry the same two tags in the same account: the
+   * figure is of all of them, and `detail` says so. Null when the agent's tags are not known.
+   */
+  tag_shared_with?: number | null;
+}
+
+export const costApi = {
+  /**
+   * Answers 403 with a sentence to a caller who is not shown the fleet's cost, and 404 on an
+   * API that does not serve it (`isRouteNotServed`).
+   */
+  summary: async (): Promise<CostSummary> => (await client.get<CostSummary>('/cost/summary')).data,
+  /**
+   * Answers 404 on an API that does not serve it (`isRouteNotServed`), and, with a sentence of
+   * the API's own, for an agent the caller is not shown. The two are told apart.
+   */
+  agent: async (agentId: string): Promise<AgentCost> =>
+    (await client.get<AgentCost>(`/cost/agents/${encodeURIComponent(agentId)}`)).data,
 };

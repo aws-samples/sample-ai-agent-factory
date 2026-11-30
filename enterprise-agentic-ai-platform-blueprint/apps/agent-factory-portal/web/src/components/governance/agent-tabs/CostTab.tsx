@@ -6,24 +6,54 @@ import {
   PieChart, Pie, Cell,
 } from 'recharts';
 import { observabilityApi } from '../../../api/client';
+import BilledCostCard from '../../cost/BilledCostCard';
+import { USAGE_LABEL } from '../../cost/costView';
 import { maskAccountIds } from '../../shared/arnDisplay';
 import { tooltipStyle } from '../../shared/chartTheme';
+import { noReaderSentence } from '../inventory';
 import { defaultDateRange } from '../observability/observabilityMetrics';
 import { COST_UNAVAILABLE_NOTE, agentMetricsToSeries, costText, emptyState, fmtUsd } from './agentObservability';
 import { useAsync } from '../../shared/useAsync';
-import { DataNotes, ObsEmptyCard } from './ObsEmptyCard';
+import { DataNotes, NoReaderCard, ObsEmptyCard } from './ObsEmptyCard';
 
 const CARD = 'bg-white/70 backdrop-blur rounded-xl border border-slate-200/60 shadow-sm p-5';
 
 const fmtInt = (n: number) => n.toLocaleString();
 
-/** Cost, tokens and trace counts for one agent over a date range. */
 const NO_USAGE = {
-  title: 'No cost data in this window',
-  body: 'No usage was recorded for this agent in the selected dates. Cost and token usage appear here once the agent has been invoked. Try widening the date range.',
+  title: 'No usage in this window',
+  body: 'No usage was recorded for this agent in the selected dates. Token usage and invocations appear here once the agent has been invoked. Try widening the date range.',
 };
 
-export default function CostTab({ agentId }: { agentId: string }) {
+/**
+ * The Cost tab of an agent: what was billed, then what was used.
+ *
+ * The two come from different places and are labelled so. Billed cost is what AWS Cost
+ * Explorer reports for the agent's tag, read from the API's snapshot. Usage is the agent's
+ * telemetry over a date range: invocations and tokens, which telemetry counts and may not be
+ * able to price.
+ *
+ * Usage is read with the reader role of the agent's account. Without one (`noReader`) that
+ * part says so instead of asking the API. Billed cost is asked for either way: the API says
+ * what there is, or why there is none.
+ */
+export default function CostTab({ agentId, noReader = false }: { agentId: string; noReader?: boolean }) {
+  return (
+    <div className="space-y-6">
+      <BilledCostCard agentId={agentId} />
+      <section aria-labelledby="usage-heading" className="space-y-4">
+        <div className="flex flex-wrap items-baseline justify-between gap-x-3 gap-y-1">
+          <h2 id="usage-heading" className="text-sm font-semibold text-slate-900">Usage</h2>
+          <span className="text-xs text-slate-600">{USAGE_LABEL}</span>
+        </div>
+        {noReader ? <NoReaderCard body={noReaderSentence('its usage')} /> : <Usage agentId={agentId} />}
+      </section>
+    </div>
+  );
+}
+
+/** Cost, tokens and trace counts for one agent over a date range, from its telemetry. */
+function Usage({ agentId }: { agentId: string }) {
   const [range, setRange] = useState(() => defaultDateRange());
   const { data: metrics, loading, error } = useAsync(
     () => observabilityApi.getAgentMetrics(agentId, { dateFrom: range.dateFrom, dateTo: range.dateTo }),

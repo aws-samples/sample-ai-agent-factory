@@ -28,9 +28,11 @@ const ICON = {
   // Plain outline shapes drawn for the portal.
   registrations: 'M7 3h7l5 5v13H7V3z M14 3v5h5 M10 13h6 M10 17h6',
   approvals: 'M12 3l7 3.5V12c0 4.4-2.9 7.9-7 9-4.1-1.1-7-4.6-7-9V6.5L12 3z M9 12l2 2 4-4',
+  proposals: 'M5 4h14v12H9l-4 4V4z M9 8h6 M9 12h4',
   myAgents: 'M12 12a4 4 0 100-8 4 4 0 000 8z M4 20c0-3.3 3.6-6 8-6s8 2.7 8 6',
   goldenPaths: 'M4 6h16 M4 12h16 M4 18h16 M8 4v4 M14 10v4 M10 16v4',
   onboarding: 'M12 5v14 M5 12h14 M4 4h16v16H4z',
+  cost: 'M3 7h18v10H3z M12 14.5a2.5 2.5 0 100-5 2.5 2.5 0 000 5z M6.5 10.5v3 M17.5 10.5v3',
   docs: 'M12 6.042A8.967 8.967 0 006 3.75c-1.052 0-2.062.18-3 .512v14.25A8.987 8.987 0 016 18c2.305 0 4.408.867 6 2.292m0-14.25a8.966 8.966 0 016-2.292c1.052 0 2.062.18 3 .512v14.25A8.987 8.987 0 0018 18a8.967 8.967 0 00-6 2.292m0-14.25v14.25',
 } as const;
 
@@ -70,18 +72,37 @@ export const PORTAL_NAV: NavSection[] = [
 
 const REGISTRATIONS: NavItem = { to: '/registrations', label: 'Registrations', icon: ICON.registrations };
 const APPROVALS: NavItem = { to: '/approvals', label: 'Approvals', icon: ICON.approvals };
+export const PROPOSALS: NavItem = { to: '/proposals', label: 'Proposals', icon: ICON.proposals };
+export const COST: NavItem = { to: '/cost', label: 'Cost', icon: ICON.cost };
+
+/** Cost stands after Observability: usage first, then what was billed. */
+function withCost(items: NavItem[]): NavItem[] {
+  const after = items.findIndex((item) => item.to === '/observability');
+  return after < 0 ? [...items, COST] : [...items.slice(0, after + 1), COST, ...items.slice(after + 1)];
+}
 
 /**
- * The navigation for this caller. With governed actions off it is exactly `PORTAL_NAV`. With
- * them on, Platform control gains Registrations, and Approvals for holders of that authority.
+ * The navigation for this caller. With governed actions off and no cost entry it is exactly
+ * `PORTAL_NAV`. With governed actions on, Platform control gains Registrations, and Approvals
+ * for holders of that authority. With `cost`, Assurance and operations gains Cost: the caller
+ * passes true only for a deployment that collects cost and a role that may read its overview
+ * (`offersCostOverview`). With `proposals`, Platform control gains Proposals after the other
+ * governed entries: the caller passes true only for a deployment that takes change proposals
+ * and a person who may make or decide one (`offersProposals`). It is part of the governed
+ * actions and is never listed without them.
  */
-export function portalNav(opts: { governedActions: boolean; approver: boolean }): NavSection[] {
-  if (!opts.governedActions) return PORTAL_NAV;
-  return PORTAL_NAV.map((section) =>
-    section.id === 'platform-control'
-      ? { ...section, items: [...section.items, REGISTRATIONS, ...(opts.approver ? [APPROVALS] : [])] }
-      : section,
-  );
+export function portalNav(opts: { governedActions: boolean; approver: boolean; cost?: boolean; proposals?: boolean }): NavSection[] {
+  if (!opts.governedActions && opts.cost !== true) return PORTAL_NAV;
+  return PORTAL_NAV.map((section) => {
+    if (section.id === 'platform-control' && opts.governedActions) {
+      return {
+        ...section,
+        items: [...section.items, REGISTRATIONS, ...(opts.approver ? [APPROVALS] : []), ...(opts.proposals === true ? [PROPOSALS] : [])],
+      };
+    }
+    if (section.id === 'assurance-operations' && opts.cost === true) return { ...section, items: withCost(section.items) };
+    return section;
+  });
 }
 
 export function isNavItemActive(item: NavItem, pathname: string): boolean {

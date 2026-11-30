@@ -2,6 +2,8 @@
 // Derived from Agentic Governance Platform (Apache-2.0); modified for the Agent Factory Portal.
 import { Link } from 'react-router-dom';
 import { useFeatures } from '../config/features';
+import { BILLED_COST_DOC, withCostScreen } from './cost/costDocs';
+import { PROPOSALS_DOC, RELEASE_APPROVAL_DOC, withDecisionScreens } from './decisionDocs';
 import { EVIDENCE_CONTENTS, EVIDENCE_DATA_ACCESS_NOTE, EVIDENCE_NEVER_NOTE, EVIDENCE_POSTURE_NOTE, EVIDENCE_SHOWN_NOTE } from './governance/evidenceView';
 import { operatingRules } from './operatingRules';
 import { CARD, Page, PageHeader } from './shared/ui';
@@ -57,8 +59,13 @@ const H2 = 'text-base font-semibold text-slate-900 mb-3';
 
 /** In-app guide: what the portal is, what each screen shows, and the rules it follows. */
 export default function Documentation() {
-  const { governedActions } = useFeatures();
-  const screens = governedActions ? [...SCREENS, ...GOVERNED_SCREENS] : SCREENS;
+  const features = useFeatures();
+  const { governedActions, cost } = features;
+  // The two governed decisions with a switch of their own count only with governed actions on.
+  const releaseApproval = governedActions && features.releaseApproval === true;
+  const changeProposals = governedActions && features.changeProposals === true;
+  // The Cost page is listed where the deployment collects cost, as in the menu, and Proposals where it takes them.
+  const screens = withDecisionScreens(withCostScreen(governedActions ? [...SCREENS, ...GOVERNED_SCREENS] : SCREENS, cost), { releaseApproval, changeProposals });
   return (
     <Page wide={false}>
       <PageHeader
@@ -103,7 +110,7 @@ export default function Documentation() {
       <section className="mb-8" aria-labelledby="docs-rules">
         <h2 id="docs-rules" className={H2}>Operating rules</h2>
         <ul className={`${CARD} p-5 space-y-2 list-disc list-inside text-sm text-slate-700`}>
-          {operatingRules(governedActions).map((rule) => (
+          {operatingRules(governedActions, { releaseApproval, changeProposals }).map((rule) => (
             <li key={rule}>{rule}</li>
           ))}
         </ul>
@@ -152,6 +159,28 @@ export default function Documentation() {
               history are shown to the security, platform and SRE roles; every other role sees that it is contained and
               since when.
             </p>
+          </div>
+        </section>
+      )}
+
+      {releaseApproval && (
+        <section className="mb-8" aria-labelledby="docs-release-approval">
+          <h2 id="docs-release-approval" className={H2}>Release approval</h2>
+          <div className={`${CARD} p-5 text-sm text-slate-700 space-y-2`}>
+            {RELEASE_APPROVAL_DOC.map((paragraph) => (
+              <p key={paragraph}>{paragraph}</p>
+            ))}
+          </div>
+        </section>
+      )}
+
+      {changeProposals && (
+        <section className="mb-8" aria-labelledby="docs-proposals">
+          <h2 id="docs-proposals" className={H2}>Change proposals</h2>
+          <div className={`${CARD} p-5 text-sm text-slate-700 space-y-2`}>
+            {PROPOSALS_DOC.map((paragraph) => (
+              <p key={paragraph}>{paragraph}</p>
+            ))}
           </div>
         </section>
       )}
@@ -215,6 +244,10 @@ export default function Documentation() {
             agent’s Runtime runs as is allowed to reach, and lists the differences. What is observed is read from that
             role’s policies, so it is an upper bound, and the tab always lists what was not evaluated. Its findings are not
             part of the risk level.
+          </p>
+          <p>
+            An agent’s <strong>Cost</strong> tab shows two things that come from different places. <strong>Billed cost</strong>{' '}
+            {BILLED_COST_DOC.billed} <strong>Usage</strong> {BILLED_COST_DOC.usage}
           </p>
           <p>
             In an account that several tenants share, the tenant-id tag on a Runtime decides which tenant an agent belongs

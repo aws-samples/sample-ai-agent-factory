@@ -255,7 +255,8 @@ export default function AgentDetail() {
           {noReader ? <NoReaderCard body={noReaderSentence('its traces')} /> : <TracesTab agent={agent} />}
         </div>
       ) : activeTab.id === 'cost' ? (
-        noReader ? <NoReaderCard body={noReaderSentence('its usage and cost')} /> : <CostTab agentId={agent.id} />
+        // Billed cost is read from the API's snapshot either way. Usage needs the reader role, and says so without it.
+        <CostTab agentId={agent.id} noReader={noReader} />
       ) : activeTab.id === 'posture' ? (
         // The security services of the agent's account are read with the reader role.
         noReader ? <NoReaderCard body={noReaderSentence('its security posture')} /> : <PostureTab agentId={agent.id} />

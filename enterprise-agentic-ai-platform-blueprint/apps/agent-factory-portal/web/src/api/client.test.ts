@@ -12,6 +12,7 @@ import client, {
   agentsApi,
   catalogApi,
   configureApiClient,
+  costApi,
   errorBodyOf,
   fleetApi,
   formatApiErrorDetail,
@@ -141,6 +142,17 @@ describe('the endpoints the portal calls', () => {
       '/fleet/shared-accounts',
     ]);
     expect(get.mock.calls.map((c) => c[1])).toEqual([undefined, undefined, undefined, undefined]);
+    for (const write of writes) expect(write).not.toHaveBeenCalled();
+  });
+
+  it('calls the two billed cost reads at their documented paths, with GET only and no parameter', async () => {
+    const get = vi.spyOn(client, 'get').mockResolvedValue({ data: {} });
+    const writes = (['post', 'put', 'patch', 'delete'] as const).map((method) => vi.spyOn(client, method));
+    await costApi.summary();
+    await costApi.agent('a/1 b');
+    expect(get.mock.calls.map((c) => c[0])).toEqual(['/cost/summary', '/cost/agents/a%2F1%20b']);
+    // Neither takes a parameter: the API serves its snapshot, and no request can ask it for another period.
+    expect(get.mock.calls.map((c) => c[1])).toEqual([undefined, undefined]);
     for (const write of writes) expect(write).not.toHaveBeenCalled();
   });
 

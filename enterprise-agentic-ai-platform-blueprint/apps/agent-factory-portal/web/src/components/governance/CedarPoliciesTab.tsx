@@ -1,11 +1,15 @@
 // SPDX-License-Identifier: Apache-2.0
 // Derived from Agentic Governance Platform (Apache-2.0); modified for the Agent Factory Portal.
 import { useState } from 'react';
+import { Link } from 'react-router-dom';
 import { mcpServersApi } from '../../api/client';
 import type { CedarPolicyRow, McpServer } from '../../api/client';
+import { useFeatures } from '../../config/features';
+import { useUser } from '../../contexts/UserContext';
 import { NO_POLICY_SOURCE, enforcementView, hasPolicySource, policyEffectChip, policyModeChip, postureWarning, toEnforcementMode } from './cedarPosture';
 import { DataNotes } from './agent-tabs/ObsEmptyCard';
 import PromotionCheckCard from './PromotionCheckCard';
+import { PROPOSAL_ENTRY_NOTE, offersProposal, proposalFormPath } from './proposalAccess';
 import { offersPromotionCheck } from './promotionView';
 import { maskAccountIds } from '../shared/arnDisplay';
 import { Badge, CARD, ErrorCard, Loading, TABLE_HEAD, TD, TH } from '../shared/ui';
@@ -68,8 +72,14 @@ function PolicyRow({ policy }: { policy: CedarPolicyRow }) {
 /**
  * Read-only view of a tool gateway's Cedar policies and enforcement mode. Policies are
  * authored as code and applied by the platform pipeline; nothing here changes them.
+ *
+ * Where the deployment takes change proposals, a person who may propose a change of the mode
+ * is given the way to the form. That is a link: the proposal itself is made, and decided, on
+ * the Proposals page, and changes nothing until its descriptor is merged and the pipeline has run.
  */
 export default function CedarPoliciesTab({ mcp }: { mcp: McpServer }) {
+  const features = useFeatures();
+  const { user } = useUser();
   const policies = useAsync(() => mcpServersApi.policies(mcp.id), [mcp.id], 'Failed to load policies.');
   const enforcement = useAsync(() => mcpServersApi.policyEnforcement(mcp.id), [mcp.id], 'Failed to read the enforcement mode.');
 
@@ -81,8 +91,11 @@ export default function CedarPoliciesTab({ mcp }: { mcp: McpServer }) {
   const rows = policies.data?.policies ?? [];
   // When the mode is not one of the three, the policies were not read either: an empty list
   // then means "not read", and the API's own sentence says why when it sent one.
-  const modeKnown = toEnforcementMode(mode) !== null;
+  const known = toEnforcementMode(mode);
+  const modeKnown = known !== null;
   const why = (enforcement.data?.detail ?? '').trim();
+  // Only the change between logging and enforcing can be proposed, so only from one of the two.
+  const proposable = (known === 'log_only' || known === 'enforce') && offersProposal(features, user, 'policy_mode');
 
   return (
     <div className="space-y-4">
@@ -99,6 +112,14 @@ export default function CedarPoliciesTab({ mcp }: { mcp: McpServer }) {
           <p className="text-xs text-slate-600 mt-3">
             Policies and the enforcement mode are defined as code and applied by the platform pipeline. They cannot be changed from this portal.
           </p>
+          {proposable && (
+            <p className="text-xs text-slate-600 mt-2">
+              <Link to={proposalFormPath('policy_mode', { tenantId: mcp.tenant_id, gatewayId: mcp.id })} className="font-medium text-blue-700 hover:underline">
+                Propose a change of the policy mode
+              </Link>{' '}
+              {PROPOSAL_ENTRY_NOTE}
+            </p>
+          )}
         </div>
       )}
 

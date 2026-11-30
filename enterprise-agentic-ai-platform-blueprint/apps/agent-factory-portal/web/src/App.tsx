@@ -19,6 +19,7 @@ import McpServerDetail from './components/governance/McpServerDetail';
 import GovernanceCatalog from './components/catalog/GovernanceCatalog';
 import GoldenPaths from './components/developer/GoldenPaths';
 import MyAgents from './components/developer/MyAgents';
+import PageErrorBoundary from './components/shared/PageBoundary';
 import ScopeNotice from './components/shared/ScopeNotice';
 import { CARD, Loading, Page } from './components/shared/ui';
 
@@ -33,10 +34,16 @@ const Onboarding = lazy(() => import('./onboarding/Onboarding'));
 // The in-app guide is text that most visits never open; it is loaded when first opened.
 const Documentation = lazy(() => import('./components/Documentation'));
 
+// The fleet's billed cost is a page of two roles; it is loaded when first opened.
+const CostOverview = lazy(() => import('./components/cost/CostOverview'));
+
 // Governed registration and approval. These imports run only when a route below renders, and
 // the routes exist only when `features.governedActions` is true.
 const GovernedActions = lazy(() => import('./actions/GovernedActions'));
 const Approvals = lazy(() => import('./actions/GovernedActions').then((m) => ({ default: m.Approvals })));
+// Change proposals: one more governed action, with a switch of its own. The import runs only
+// when its route renders, and the route exists only when both switches are on.
+const Proposals = lazy(() => import('./actions/Proposals'));
 
 function RouteFallback() {
   return (
@@ -105,6 +112,9 @@ function AuthGate({ config }: { config: RuntimeConfig }) {
 
   if (!isAuthenticated) return <SignInPage environment={config.environment} />;
   const governedActions = config.features.governedActions;
+  // Each needs governed actions: the configuration carries neither without them.
+  const releaseApproval = governedActions && config.features.releaseApproval === true;
+  const changeProposals = governedActions && config.features.changeProposals === true;
 
   return (
     <UserProvider>
@@ -114,6 +124,9 @@ function AuthGate({ config }: { config: RuntimeConfig }) {
           governedActions,
           onboardingRepository: config.onboardingRepository,
           onboardingRepositoryProblems: config.onboardingRepositoryProblems,
+          cost: config.features.cost === true,
+          releaseApproval,
+          changeProposals,
         }}
       >
       <a href="#main-content" className="skip-link">Skip to main content</a>
@@ -126,6 +139,8 @@ function AuthGate({ config }: { config: RuntimeConfig }) {
             {/* Shown only to a caller whose reads are scoped to some tenants. */}
             <ScopeNotice />
             <div className="relative flex-1 min-h-0">
+            {/* A page whose file cannot be fetched, or that fails while it is drawn, takes only the page area with it. */}
+            <PageErrorBoundary>
             <Suspense fallback={<RouteFallback />}>
             <Routes>
               {/* Developer experience: three screens that only read */}
@@ -140,6 +155,8 @@ function AuthGate({ config }: { config: RuntimeConfig }) {
               <Route path="/tool-gateways/:id" element={<McpServerDetail />} />
               <Route path="/access-graph" element={<GovernanceGraph />} />
               <Route path="/observability" element={<Observability />} />
+              {/* Listed in the menu for the finops and platform roles; the API answers every other role with a refusal, which the page shows. */}
+              <Route path="/cost" element={<CostOverview />} />
               <Route path="/release-evidence" element={<ReleaseEvidence />} />
               <Route path="/release-evidence/:agentId" element={<ReleaseEvidence />} />
               {/* Platform control */}
@@ -147,6 +164,7 @@ function AuthGate({ config }: { config: RuntimeConfig }) {
               <Route path="/catalog/:section" element={<GovernanceCatalog />} />
               {governedActions && <Route path="/registrations/*" element={<GovernedActions />} />}
               {governedActions && <Route path="/approvals" element={<Approvals />} />}
+              {changeProposals && <Route path="/proposals/*" element={<Proposals />} />}
               {/* Resources */}
               <Route path="/docs" element={<Documentation />} />
               {/* The sign-in redirect lands here; the provider has already consumed it. */}
@@ -154,6 +172,7 @@ function AuthGate({ config }: { config: RuntimeConfig }) {
               <Route path="*" element={<NotFound />} />
             </Routes>
             </Suspense>
+            </PageErrorBoundary>
             </div>
           </div>
         </main>

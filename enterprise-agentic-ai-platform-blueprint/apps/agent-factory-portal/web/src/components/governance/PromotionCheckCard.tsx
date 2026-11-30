@@ -34,8 +34,20 @@ const countCls = (cell: ToolCount) => (cell.alarming ? 'text-rose-800 font-mediu
  * only for a gateway in that mode, and it shows nothing against an API that does not serve the
  * check (a 404 for the route). A 404 that names the gateway is a failure like any other, shown
  * with the API's sentence and Retry.
+ *
+ * A page that shows the check of several gateways gives each card its own `headingId` and
+ * names the gateway in `subject`, so that each heading says which gateway it is about.
  */
-export default function PromotionCheckCard({ gatewayId }: { gatewayId: string }) {
+export default function PromotionCheckCard({
+  gatewayId,
+  headingId = 'promotion-check',
+  subject,
+}: {
+  gatewayId: string;
+  headingId?: string;
+  /** The gateway's name, where the page around the card does not already say which gateway this is. */
+  subject?: string;
+}) {
   const [days, setDays] = useState(DEFAULT_PROMOTION_DAYS);
   const selectId = useId();
   const { data, loading, error, cause, reload } = useAsync(
@@ -53,10 +65,12 @@ export default function PromotionCheckCard({ gatewayId }: { gatewayId: string })
   const quiet = data?.tools_not_exercised ?? [];
 
   return (
-    <section aria-labelledby="promotion-check" className={`${CARD} ${view?.ring ?? ''} p-4`}>
+    <section aria-labelledby={headingId} className={`${CARD} ${view?.ring ?? ''} p-4`}>
       <div className="flex flex-wrap items-start justify-between gap-3">
         <div>
-          <h2 id="promotion-check" className="text-sm font-semibold text-slate-900">Before enforcing: promotion check</h2>
+          <h2 id={headingId} className="text-sm font-semibold text-slate-900">
+            Before enforcing: promotion check{subject ? ` of ${subject}` : ''}
+          </h2>
           <p className="text-xs text-slate-600 mt-0.5 max-w-2xl">{PROMOTION_SCOPE_NOTE}</p>
         </div>
         <div>
@@ -64,6 +78,8 @@ export default function PromotionCheckCard({ gatewayId }: { gatewayId: string })
           <select
             id={selectId}
             className="px-2.5 py-1.5 text-sm rounded-lg border border-slate-400 bg-white"
+            // The heading names the gateway where a page shows more than one check.
+            aria-describedby={subject ? headingId : undefined}
             value={days}
             onChange={(e) => setDays(Number(e.target.value))}
           >

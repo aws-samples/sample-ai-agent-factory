@@ -4,8 +4,24 @@ import type { ActionFailure } from './registrationsClient';
 
 const BTN = 'mt-3 px-3 py-1.5 rounded-lg bg-white border border-slate-300 text-slate-700 text-xs font-medium hover:bg-slate-50';
 
-/** Shows a failed action: what kind of refusal it was and the server's own explanation. */
-export default function ActionFailurePanel({ failure, onRefresh }: { failure: ActionFailure | null; onRefresh?: () => void }) {
+/** Said with the Refresh button of a state conflict, unless the page says what there is to read again. */
+export const REFRESH_HINT = 'Refresh to see the record’s current state.';
+
+/**
+ * Shows a failed action: what kind of refusal it was and the server's own explanation. A page
+ * whose conflict is not about a record says what is read again (`refreshHint`, `refreshLabel`).
+ */
+export default function ActionFailurePanel({
+  failure,
+  onRefresh,
+  refreshHint = REFRESH_HINT,
+  refreshLabel = 'Refresh',
+}: {
+  failure: ActionFailure | null;
+  onRefresh?: () => void;
+  refreshHint?: string;
+  refreshLabel?: string;
+}) {
   if (!failure) return null;
   return (
     <div className="rounded-xl border border-red-200 bg-red-50 p-4" role="alert">
@@ -32,9 +48,9 @@ export default function ActionFailurePanel({ failure, onRefresh }: { failure: Ac
       )}
       {failure.kind === 'conflict' && onRefresh && (
         <>
-          <p className="text-sm text-red-800 mt-1">Refresh to see the record’s current state.</p>
+          <p className="text-sm text-red-800 mt-1">{refreshHint}</p>
           <button type="button" className={BTN} onClick={onRefresh}>
-            Refresh
+            {refreshLabel}
           </button>
         </>
       )}

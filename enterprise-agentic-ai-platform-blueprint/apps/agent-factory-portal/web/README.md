@@ -11,7 +11,9 @@ changes an agent, a tool gateway, a policy or a Workstream cell: those change th
 descriptors and pipelines.
 
 **Governed actions** are optional and off unless `features.governedActions` is `true` in
-`/config.json`. There are two groups:
+`/config.json`. There are two groups, and two more that each have a switch of their own
+(`features.releaseApproval`, `features.changeProposals`; see "Release approval and change
+proposals" below):
 
 - **Registration, approval and what follows.** A registration records an agent's governance
   document and the decision on it. Once it is approved, an approver can confirm its periodic
@@ -32,11 +34,13 @@ descriptors and pipelines.
   after 2, 4, 8 and 16 seconds. A contain of an agent that was already contained does not
   make the caller its holder on that card, so Release stays available to a different person.
 
-Every write goes through one of two modules, `src/actions/registrationsClient.ts` (to
-`/registrations` only) and `src/actions/containmentClient.ts` (to an agent's `/containment`
-only). A test (`src/hygiene.test.ts`) fails the build if a write is added anywhere else, or if
-anything outside `src/actions/` imports that folder other than through the dynamic imports in
-`App.tsx` and on the agent page, each of which is rendered only when the flag is on.
+Every write goes through one of four modules: `src/actions/registrationsClient.ts` (to
+`/registrations` only), `src/actions/containmentClient.ts` (to an agent's `/containment`
+only), `src/actions/releaseClient.ts` (approve or reject, to a cell's `/release` only) and
+`src/actions/proposalsClient.ts` (to `/proposals` only). A test (`src/hygiene.test.ts`) fails
+the build if a write is added anywhere else, or if anything outside `src/actions/` imports
+that folder other than through the dynamic imports in `App.tsx`, on the agent page and on the
+Release evidence view, each of which is rendered only when the flag is on.
 
 ## Screens
 
@@ -46,14 +50,16 @@ anything outside `src/actions/` imports that folder other than through the dynam
 | | Golden paths: the published agent templates with their versions, support status, end of support and adoption | `/golden-paths` |
 | | Onboard an agent: an intake that produces a descriptor file, the scaffolding command and pull request text, in the browser only | `/onboarding` |
 | Assurance and operations | Fleet (home): inventory and risk counts, what needs attention, cell health, which security services could be read in each account, the accounts several tenants share, the agents telemetry observes | `/` |
-| | Agents: one inventory with state, risk, flags, filters, a "My tenants" switch and export; detail (Overview, Tool subscriptions with the effective access per tool, Deployment, Traces, Cost, Release evidence, Security posture, Data access, and Containment with the feature flag), with "Download evidence" for an auditor | `/agents`, `/agents/:id` |
+| | Agents: one inventory with state, risk, flags, filters, a "My tenants" switch and export; detail (Overview, Tool subscriptions with the effective access per tool, Deployment, Traces, Cost with what was billed above what was used, Release evidence, Security posture, Data access, and Containment with the feature flag), with "Download evidence" for an auditor | `/agents`, `/agents/:id` |
 | | Tool gateways: list (with account, tools, policy mode and whether a reader read it) and detail (Overview, Tools, Policies with the promotion check while the engine only logs, Connected agents) | `/tool-gateways`, `/tool-gateways/:id` |
 | | Access graph | `/access-graph` |
 | | Observability | `/observability` |
-| | Release evidence | `/release-evidence`, `/release-evidence/:agentId` |
+| | Cost: what AWS billed the accounts that granted a cost reader, by agent, tenant, application and cost centre, with the tag status, the budgets and the tags on the Runtimes (listed in the menu with `features.cost`, for the finops and platform roles) | `/cost` |
+| | Release evidence: the evaluation runs and the gate result of an agent's builds; with release approval, the production approval that waits, its evidence and the decision | `/release-evidence`, `/release-evidence/:agentId` |
 | Platform control | Governance catalog: Agents, Tools, Guardrail profiles, Models | `/catalog/:section` |
 | | Registrations: list, register, record page with history, review and retirement (feature flag) | `/registrations`, `/registrations/new`, `/registrations/:id`, `/registrations/:id/edit` |
 | | Approvals queue (feature flag, approver authority) | `/approvals` |
+| | Proposals: list, propose a change, proposal page with the decision, the change descriptor and the history (feature flag and `features.changeProposals`) | `/proposals`, `/proposals/new`, `/proposals/:id` |
 | Resources | Documentation | `/docs` |
 
 `/auth/callback` is the sign-in redirect target.
@@ -66,13 +72,18 @@ them writes anywhere.
 - **Golden paths** (`GET /catalog/golden-paths`) lists the agent templates the platform
   publishes: each version with its status (supported, deprecated, unsupported), its end of
   support or the words "No end of support published", and the number of agents that declare
-  it. A version the catalog announces for a later day reads "Not yet released": it is never
-  marked "Latest", the intake does not let it be chosen and neither form offers it first,
-  whatever status the API sent for it. Two adoption figures state their denominators in words (of all agents, and of the
-  agents that declare a golden path), and a null figure is never drawn as 0%. Everything is
-  counted from what registrations declare and is not verified against the deployed image; the
-  page says so under the figures. An agent's page shows the support class of its declared
-  version, and the agents list adds a chip only for a deprecated or unsupported one.
+  it. A version the catalog announces for a later day reads "Not yet released": the API
+  gives it the status `not_released`, and against an API that does not, its release date
+  decides. Such a version is never marked "Latest", the intake does not let it be chosen and
+  neither form offers it first. Two adoption figures state their denominators in words (of
+  all agents, and of the agents that declare a golden path), and a null figure is never drawn
+  as 0%. Agents whose registration declares a version that is not yet released are counted
+  in a row of their own, "Not yet released", and are in neither figure; the first figure
+  says so when there are some. Everything is counted from what registrations declare and is
+  not verified against the deployed image; the page says so under the figures. An agent's
+  page and the My agents table show the support class of its declared version ("Not yet
+  released" included), and the agents list adds a chip only for a deprecated or unsupported
+  one.
 - **My agents** (`GET /me/agents`) lists the agents matched to the caller by owner group or
   by tenant, with the latest execution of each one's Workload pipeline, or the reason there
   is none: no cell configured, no pipeline configured, no executions yet, or not readable
@@ -136,6 +147,90 @@ Against an API that does not serve them (it answers 404 for the route), the sect
 the card are simply absent. A 404 that names the agent or the gateway is shown as a failure,
 with the API's sentence and Retry.
 
+Where the deployment takes change proposals, the Policies tab and the Tool subscriptions tab
+also carry a link to the form that proposes a change, for a caller who may propose that kind.
+The tabs themselves still change nothing and call nothing new.
+
+## Release approval and change proposals
+
+Two governed decisions, each off unless its own switch is `true` together with
+`features.governedActions`. Neither deploys anything from the portal, and both follow one
+rule: **two people**.
+
+**Release approval** (`features.releaseApproval`). A Workload pipeline stops before
+production at a manual approval. The Release evidence of an agent (its tab on the agent page
+and the Release evidence page) then shows, above the evaluation runs:
+
+- **What waits**: the approval action and stage, the pipeline, the execution and since when.
+  When nothing waits the panel says so; when the pipeline's state could not be read, or an
+  approval is in progress that the pipeline gives no token for, it says that, with the API's
+  sentence. It never reads one of these as "nothing waits".
+- **The evidence beside the decision**: the revision the execution releases, the evaluation
+  gate of that execution, the agent's registration, risk level and containment, and the
+  changes approved for its Workstream in the last 30 days, with what the evidence does not
+  hold. Every person who reads the agent is shown the same evidence and the same evidence
+  reference. A fact that is not known says so, a list that could not be read is never shown
+  as empty, and a field the page has no wording for is shown under its own name.
+- **The decision**: Approve and Reject with a reason of 10 to 500 characters, offered where
+  the API says the decision is open to the caller (`release_approval.can_approve`,
+  `can_reject`). Where only Reject is open, Approve is drawn disabled with the API's own
+  reason beside it. That is how the two-person rule reaches a person before a click: whoever
+  proposed a change that was approved for the Workstream in the last 30 days cannot approve
+  its release, and can still reject it. A pipeline without an evaluation gate needs a
+  statement that the evidence was reviewed, which the page asks for before it sends an
+  approval.
+- **What is said before a decision**: approving lets the execution go on with what follows
+  the approval in the production stage, and the pipeline deploys, not the portal; rejecting fails the execution at the approval; an
+  approval nobody answers fails in the same way when the pipeline's time limit runs out
+  (seven days unless the pipeline sets another); and the pipeline's own record names the
+  portal's function role with a summary of the portal's reference, the role and the reason,
+  while the person is in the portal's audit trail under the same reference.
+- **The decisions taken before** through the portal, refusals included. An approval that
+  was answered in the AWS CodePipeline console is not among them, and the panel says so.
+
+A decision is addressed to the cell of the approval (`pending_approval.cell`), not to the
+agent's id in the inventory. A 409 reads "The release changed since this page read it" and
+offers to read the evidence again. After a decision the evidence is read again and what the
+decision did stays on screen, also when that read fails: a decision the pipeline took is not
+left looking as if it had failed. The wording is in `src/actions/releaseView.ts`; a test
+(`src/api/decisionContract.test.ts`) holds the fields, the state words, the reason length
+and the roles equal to the API's source.
+
+**Change proposals** (`features.changeProposals`). A person proposes a change of a
+Workstream's policy mode (between logging and enforcing) or of its tool subscriptions; a
+second person approves or rejects it; the proposer may withdraw it while it waits.
+
+- **Descriptor only.** The portal holds no repository credential, opens no pull request and
+  never calls a repository. An approved proposal yields a change descriptor, a JSON file.
+  The proposal's page offers it as a download and, when `/config.json` names an
+  `onboardingRepository`, a link that opens the repository's own new-file page with the path
+  and the descriptor filled in, under the person's own identity.
+- **A descriptor takes effect only when it is merged and the pipeline has run.** Every page
+  of the feature says so, and where today's pipeline takes the value from: the Workload
+  pipeline takes the policy mode and the subscribed tools from the context values it was
+  deployed with (`agenticai/gatewayPolicyEngineMode`, `agenticai/gaRegistryExpectedToolIds`),
+  not from a file in the repository, so the person who operates the pipeline applies a merged
+  descriptor there. A test holds that sentence to `pipelines/workload-pipeline-stack.ts`.
+- **Where a proposal starts**: "Propose a change" on the Proposals page, "Propose a change
+  of the policy mode" on a tool gateway's Policies tab, "Request a change of tool
+  subscriptions" on an agent's Tool subscriptions tab. The two tabs only draw a link.
+- **The form** lists the Workstreams of the cells the caller is shown and, for a change of
+  mode, the tool gateways of the tenant with their mode. A promotion to enforcing is proposed
+  beside the promotion check of each gateway of the tenant that only logs, with a checkbox
+  that acknowledges calls that would have been denied; the API runs the check itself when
+  the proposal is made and again when it is decided. Tools to add are the approved tools of
+  the catalog; tools to remove are the catalog tools a gateway of the tenant serves now.
+- **Who is offered what** follows the profile (`can_propose`, `can_decide_proposals`,
+  narrowed by `portal_role` to the kinds the role may propose or decide). The proposer is
+  never offered a decision on their own proposal. Every reader of a proposal that waits is
+  told who decides it: a second person, of which roles, who holds the tenant of the
+  Workstream.
+
+The API for proposals was not in the tree when the screens were written: the shapes the
+front end reads and sends are in `API_CONTRACT.md`, taken from the design and from the routes
+the portal stack builds. Against an API that does not serve them the Proposals page says
+that change proposals are not available here.
+
 ## Security posture, data access and shared accounts
 
 Four reads, offered to every role with the feature flag on or off. None of them changes
@@ -181,7 +276,12 @@ anything, and none of their screens holds a control other than Retry and a copy 
   for an agent with no registration and when nothing could be read. The tab also says that
   what is read of the role is kept for up to 15 minutes, beside the time it was read at, so
   a finding is not expected to go the moment its cause is removed. The names of the role and
-  the stores follow `details_shown` too. The wording is in
+  the stores follow `details_shown` too, and the tab says once who is shown them: the
+  security, platform and SRE roles for every agent, and an approver only where the
+  approver's groups hold every tenant of the agent. Being shown an agent (through another
+  group that reads the fleet) is not enough for that, so a name that was not sent reads "Not
+  shown to you", not "to your role". The two lists of roles behind that sentence are held
+  equal to the API's own by a test. The wording is in
   `src/components/governance/agent-tabs/dataAccessView.ts`.
 - **Posture sources**, a section of the fleet page (`GET /fleet/posture`): for each account
   the portal reads, the state of the five services, GuardDuty AI Protection, and the
@@ -225,6 +325,77 @@ each answer carries the type the front end reads it as, written by
 `src/api/wireFixtures.test.ts` fails when the copy and the API's files differ, or when a
 field the API sends is missing from the types or from `API_CONTRACT.md`. After the API
 changed an answer: run the script, then the type check and the tests.
+
+## Billed cost
+
+Two reads, both `GET`, both answered by the API from a snapshot that its scheduled collector
+stores. No request of the front end can cause a call to AWS Cost Explorer or AWS Budgets,
+which bill by the request, so both screens may be opened and reloaded freely.
+
+- **The Cost page** (`GET /cost/summary`, route `/cost`) is the cost of the fleet, for a
+  caller the API shows it to: one of whose groups gives the finops or the platform role. The
+  menu lists the page when `/config.json` says `features.cost: true` and the profile says
+  `can_read_fleet_cost` (`src/components/cost/costAccess.ts`). Any other caller who opens
+  the address reads the API's own refusal, and where the cost of one agent is. The page
+  shows when the figures were collected and how far they can lag; four figures (month to
+  date, allocated to an agent, unallocated, coverage); the cost allocation tags with their
+  status and what to do about one that is not active; the accounts with the state of each;
+  the cost by agent, tenant, application and cost centre; the budgets of the cells; and how
+  many Runtimes carry each tag.
+- **The "Billed cost" card** (`GET /cost/agents/{id}`) stands at the top of an agent's Cost
+  tab, labelled "Billed (AWS Cost Explorer)", above the usage that was there before, which is
+  labelled "Usage (telemetry)". It is shown to every role that is shown the agent. Only the
+  state `ok` shows amounts: the month to date and the previous month, with the daily amounts
+  behind a disclosure.
+
+Every state that has no figure says so in words (`src/components/cost/costView.ts`, tested
+state by state):
+
+| What the API says | What the page says |
+|---|---|
+| `disabled` | cost is not collected in this deployment, and how it is switched on |
+| `never_collected` | the collector has not completed a run yet |
+| `snapshot_unreadable` | what the collector stored could not be read, with the error code |
+| `stale` | the figures, under a warning that they can be out of date |
+| an account that is not `ok` | the account's state in words with the API's reason, and no amount |
+| a tag that is `inactive`, `not_seen` or `unknown` | "Not available" where a figure by that tag would be, with the reason |
+| a budget that is not `ok` | why it was not read, and no amount |
+| an agent state other than `ok` | the state as a heading with the API's sentence, and no amount |
+
+- A figure that is not known is never drawn as zero: `null` reads "Not available". Zero is
+  an amount that was read and is drawn as `$0.00`.
+- A state word this build does not know reads "Not known", never "ok".
+- Where the API sends a sentence (`detail`, `what_to_do`, `note`, `lag_note`, `basis`,
+  `warnings`) the page shows that sentence; its own stand in only where none is sent.
+- No account id is shown in full: the API masks it, and the page draws it as the rest of
+  the portal does.
+- The budget on an agent's card is the cell's, and is worded so.
+- The figure of an agent is the cost that carries the two tags of its Runtime (`agent-id`
+  and `tenant-id`) in the Runtime's account. What the agent uses in another account, such as
+  an inference profile in the Platform account, is not in it. The API's `basis` sentence says
+  so on the card, and the Documentation page says it too.
+
+Against an API that does not serve these reads (it answers 404 for the route) the Cost page
+says that the overview is not available here, and the Cost tab has no "Billed cost" card and
+reads as before. A 404 that names the agent is a failure, shown with the API's sentence and
+Retry.
+
+Three things hold the front end to what the API sends, whenever the API is in the tree
+beside it:
+
+- `src/api/costContract.test.ts` compares the fields of the two answers in
+  `src/api/client.ts` and in `API_CONTRACT.md` with the API's own models, and the state words
+  this build has wording for with the API's lists. A field or a state the API adds fails
+  there by name.
+- `src/api/costWireFixtures.ts` is a copy of the API's own answers for the two reads
+  (`../api/tests/fixtures/wire-cost/*.json`, in the states a screen has to draw), each typed
+  as the front end reads it, so the compiler refuses a field the type does not declare. It
+  is written by `node scripts/sync-wire-fixtures.mjs`, the script that writes
+  `src/api/wireFixtures.ts`; a file the API adds for a further state is taken in without a
+  change to the script.
+- `src/components/cost/costWire.test.ts` runs the views on those answers, and fails when the
+  copy and the API's files differ. After the API changed an answer: run the script, then the
+  type check and the tests.
 
 ## What a caller is shown
 
@@ -282,6 +453,15 @@ infrastructure next to the bundle, and the application loads it before it render
   and retirement of a registration (also from the agent page), and the Containment tab.
   Anything else leaves them off, and then their code is never downloaded and only `GET`
   requests are made.
+- `features.releaseApproval` and `features.changeProposals`: optional. The boolean `true`,
+  which the portal stack writes with `agenticai/portalReleaseApproval` and
+  `agenticai/portalChangeProposals`, switches on the release decision on the Release evidence
+  view, and the Proposals page with the links that lead to it. Each counts only together
+  with `features.governedActions`; anything else, a missing key included, leaves it off.
+- `features.cost`: optional. The boolean `true`, which the portal stack writes when the
+  deployment collects billed cost, lists the Cost page in the menu for a caller who is shown
+  the cost of the fleet. Anything else, a missing key included, leaves it out. It switches
+  nothing else: what there is to show is always the API's answer.
 - `onboardingRepository`: optional. The repository that receives onboarding descriptors;
   leave the block out when there is none. `webUrl` is the `https` address of the repository
   page (an owner and a repository, nothing after them, written out plainly: a `?` or `#` at
@@ -470,9 +650,21 @@ must answer unknown paths with `index.html`. The application calls only the conf
 identity provider; it loads no font, script or image from a third party.
 
 The first download holds what every visit needs. The agent page, the access graph, the
-observability screen, the onboarding intake, the Documentation page, the governed actions
-and the sign-in provider's library are fetched when they are first opened (`lazy` in
-`src/App.tsx`). `npm run build` prints an advisory when the entry chunk passes 500 kB.
+observability screen, the Cost page, the onboarding intake, the Documentation page, the
+governed actions (the release approval panel and the Proposals pages among them) and the
+sign-in provider's library are fetched when they are first opened (`lazy` in `src/App.tsx`,
+on the agent page and on the Release evidence view). `npm run build` prints an advisory when the entry chunk passes
+500 kB.
+
+A tab that was opened before the site was updated asks for page files that are gone, because
+the site is published without the files of the bundle before it. One boundary around the
+pages (`src/components/shared/PageBoundary.tsx`, inside the profile gate in `src/App.tsx`)
+catches that, and any fault while a page is drawn: the page area says "This page could not
+be loaded" and offers "Reload the portal", while the menu, the profile and the notice of
+what the caller is shown stay. The failure belongs to the address it happened at (the path
+and the query string), so opening another page, or the browser's Back button, lets go of it
+without a reload. Without the boundary the same failure removed the whole portal from the
+screen.
 
 ## Inventory, risk and hand-off to CloudWatch Omni
 
@@ -554,24 +746,34 @@ src/
                            redirect a page load came back from (entraStartup.ts)
   api/                     typed read-only client, 401 handling (authRetry.ts: one reload,
                            then a sentence), the caller key, wording of refusals in front of
-                           the API; wireFixtures.ts holds the API's own answers for the
-                           posture reads, for tests only
+                           the API; wireFixtures.ts and costWireFixtures.ts hold the API's own
+                           answers for the posture reads and the billed cost reads, for
+                           tests only
   contexts/                the caller's profile, the rule for reading it again, and the
                            wording of the page shown when it cannot be read
   actions/                 governed actions: registration, approval, review, retirement and
-                           containment (loaded only when enabled)
+                           containment; release approval (releaseClient.ts, releaseView.ts,
+                           ReleaseApprovalPanel.tsx) and change proposals (proposalsClient.ts,
+                           proposalView.ts, Proposals.tsx, ProposalForm.tsx,
+                           ProposalDetail.tsx), each with a switch of its own (loaded only
+                           when enabled)
   onboarding/              the onboarding intake: the form, and the pure module that builds
                            the descriptor, the command, the pull request text and the link
   components/              screens, grouped as in the navigation; the two fleet sections
                            (posture sources, shared accounts) with their wording rules
     developer/             Golden paths and My agents, with their wording rules
+    cost/                  the Cost page, the "Billed cost" card of an agent, their wording
+                           rules (costView.ts) and who the menu offers the page to
     governance/            agents and tool gateways; evidenceView.ts says what the evidence
-                           document holds
+                           document holds; proposalAccess.ts says who is offered a change
+                           proposal, for the menu and the two tabs that link to the form
     governance/agent-tabs/ the tabs of an agent, among them Security posture and Data access
     shared/                pieces every screen uses; sentence.ts closes a cause that is shown
-                           beside a sentence of the portal's own
+                           beside a sentence of the portal's own; PageBoundary.tsx is the
+                           boundary around the pages
 scripts/
-  sync-wire-fixtures.mjs   copies the API's own answers into src/api/wireFixtures.ts
+  sync-wire-fixtures.mjs   copies the API's own answers into src/api/wireFixtures.ts and
+                           src/api/costWireFixtures.ts
 ```
 
 ## Licence and origin
