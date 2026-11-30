@@ -167,8 +167,17 @@ def list_runtime_versions(client: Any, runtime_id: str) -> list[dict[str, Any]]:
     return paginate(client, "list_agent_runtime_versions", "agentRuntimes", agentRuntimeId=runtime_id)
 
 
-def list_gateways(client: Any) -> list[dict[str, Any]]:
-    """Gateways in one account and Region: ``{"gateway", "targets", "tags"}`` each."""
+def list_gateways(client: Any, *, strict: bool = False) -> list[dict[str, Any]]:
+    """Gateways in one account and Region: ``{"gateway", "targets", "tags"}`` each.
+
+    For the inventory, what cannot be read is left out and logged: a gateway
+    that fails is not listed, a target that fails keeps its summary, and
+    tags that fail are empty. With ``strict`` each of those raises instead.
+    That is for a decision that rests on the whole list (a change proposal
+    is checked against every Tool Gateway of its Workstream): a gateway that
+    was silently left out, or whose tags were, must not read as one that is
+    not there.
+    """
     summaries = paginate(client, "list_gateways", "items")
 
     def fetch(summary: dict[str, Any]) -> dict[str, Any]:
@@ -183,15 +192,23 @@ def list_gateways(client: Any) -> list[dict[str, Any]]:
                 detail.pop("ResponseMetadata", None)
                 return {**target, **detail}
             except Exception as exc:  # noqa: BLE001 - keep the summary
+                if strict:
+                    raise
                 logger.warning("Gateway target could not be read: %s", error_code(exc))
                 return target
 
         targets = [fetch_target(t) for t in target_summaries]
-        return {"gateway": gateway, "targets": targets, "tags": _tags(client, gateway["gatewayArn"])}
+        if strict:
+            tags = dict(client.list_tags_for_resource(resourceArn=gateway["gatewayArn"]).get("tags") or {})
+        else:
+            tags = _tags(client, gateway["gatewayArn"])
+        return {"gateway": gateway, "targets": targets, "tags": tags}
 
     bundles: list[dict[str, Any]] = []
     for result in pmap(fetch, summaries):
         if isinstance(result, BaseException):
+            if strict:
+                raise result
             logger.warning("Gateway could not be read: %s", error_code(result))
         else:
             bundles.append(result)

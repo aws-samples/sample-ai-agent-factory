@@ -7,11 +7,17 @@ is read by assuming the cell's reader role (with its external id when set); the
 temporary credentials are cached until shortly before they expire.
 
 Each function assumes a role of its own in a cell: the read API the cell's
-reader role, the containment function the containment target role, and the
+reader role, the containment function the containment target role, the
 sweeper the sweep target role, which trusts the sweeper's role alone and
-holds no resource policy write. So the role is the limit of what a function
-can do in a cell, not the function's code. Each also uses a session name of
-its own, so the cell's CloudTrail names both the role and the function.
+holds no resource policy write, and the cost collector the cost reader role
+of the cell's account, which trusts the collector's role alone and holds two
+billing reads. The two proposal functions assume no role of their own in a
+cell: where a cell lets them (``proposalChecks``), they assume the cell's
+reader role, which then trusts them beside the read API, and read with it
+what a proposed change is checked against. So the role is the limit of what
+a function can do in a cell, not the function's code. Each also uses a
+session name of its own, so the cell's CloudTrail names both the role and
+the function.
 
 A function can narrow what the assumed role may do with a session policy.
 The sweeper does, as a second layer: the document repeats what its role
@@ -43,6 +49,10 @@ _SESSION_DURATION_SECONDS = 900
 SESSION_READER = "portal-reader"  # the read API, with a cell's reader role
 SESSION_CONTAINMENT = "portal-containment"  # the containment function, with a cell's containment role
 SESSION_SWEEPER = "portal-sweeper"  # the sweeper, with a cell's sweep role and a session policy
+# The cost collector, with an account's cost reader role and with the billing tag reader of the payer account.
+SESSION_COST = "portal-cost"
+# The two proposal functions, with the reader role of a cell that lets them check a proposed change.
+SESSION_PROPOSALS = "portal-proposals"
 
 
 class AwsClients:

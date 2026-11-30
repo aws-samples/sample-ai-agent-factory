@@ -67,6 +67,17 @@ Nothing in the table says who wrote an item or when, other than the item
 itself, so the rule goes by the time an event carries. See
 ``CONTAINMENT_CONTRACT.md`` ("Sweep events from before the sweeper's own
 partition") for what that leaves open.
+
+The change proposals of a Workstream are kept in two partitions as well, for
+the same reason: what a person proposed (``proposal_requests_key``), which
+only the proposer function writes, and what a second person decided
+(``proposals_key``), which only the change approver function writes. In
+each, ``EVENT#`` holds the intent and the result of what was done and
+``OTHER#`` the refusals, so the read that release approval makes of the
+decisions (``read_approved_proposals``) does not grow with refusals. What a
+proposal is at any moment is read from four items that are each written
+once (``MADE_PREFIX`` and the three beside it), by their keys, and never by
+following a history (``portal_api/aws/proposal_store.py``).
 """
 
 from __future__ import annotations
@@ -116,6 +127,13 @@ _FIELDS = (
     "sessions_not_active",
     "duration_ms",
     "detail",
+    "pipeline_name",
+    "execution_id",
+    "approval_action",
+    "evidence_sha256",
+    "evidence_attested",
+    "proposal_id",
+    "proposed_by",
 )
 
 
@@ -161,6 +179,61 @@ def sweep_key(runtime_arn: str) -> str:
     one spelling the portal builds.
     """
     return f"SWEEP#{runtime_arn}"
+
+
+def release_key(tenant_id: str, agent_id: str) -> str:
+    """The partition of the release decisions of one Workstream: its tenant and its agent id.
+
+    Both come from the configuration of the cell whose pipeline was decided
+    on, never from a registration and never as a caller spelled them. The
+    nonproduction and the production cell of a Workstream share the
+    partition, as they share the pipeline. Only the release approval
+    function writes under ``RELEASE#``.
+    """
+    return f"RELEASE#{tenant_id}/{agent_id}"
+
+
+def proposals_key(tenant_id: str, agent_id: str) -> str:
+    """The partition of the change proposals of one Workstream: its tenant and its agent id.
+
+    It holds what a second person decided: only the change approver
+    function writes it. The release approval function only reads it: the
+    proposer of a change that was approved may not approve the release that
+    may carry it (``read_approved_proposals``). What a person proposed is in
+    another partition (``proposal_requests_key``), which the change approver
+    function cannot write.
+    """
+    return f"PROPOSALS#{tenant_id}/{agent_id}"
+
+
+def proposal_requests_key(tenant_id: str, agent_id: str) -> str:
+    """The partition of what was proposed for one Workstream: the proposals as they were made, and their withdrawals.
+
+    Only the proposer function writes it, and it cannot write the partition
+    of the decisions (``proposals_key``). IAM can tell partitions apart and
+    not the items of one, so the two-person rule rests on two partitions:
+    neither function can write what the other records. Tenant and agent id
+    are the Workstream's, as the cells' configuration has them, never as a
+    caller spelled them.
+    """
+    return f"PROPOSAL-REQUESTS#{tenant_id}/{agent_id}"
+
+
+# What a proposal is made of, beside its events: four items that are each written once, with the
+# condition that the item does not exist, under a sort key made of one of these prefixes and the
+# proposal's serial. A serial begins with the time the proposal was made, so the items of one
+# prefix sort by that time. The first two lie in the partition of what was proposed, the last two
+# in the partition of the decisions. No read of a history returns them: a history is read under
+# ``EVENT#`` or ``OTHER#``.
+MADE_PREFIX = "MADE#"  # the proposal as it was made
+WITHDRAWN_PREFIX = "WITHDRAWN#"  # its proposer took it back: the claim of the withdrawal
+VERDICT_PREFIX = "VERDICT#"  # a second person decided it: the claim of the decision, first come
+STANDS_PREFIX = "STANDS#"  # that decision stands: no withdrawal was claimed before it was confirmed
+
+
+def state_sort_key(prefix: str, serial: str) -> str:
+    """The sort key of one of a proposal's four items."""
+    return f"{prefix}{serial}"
 
 
 def once_sort_key(state: str, subject: str, action: str, rule: str) -> str:
@@ -437,6 +510,55 @@ def read_back(
         if read >= max_events or (enough is not None and enough(events)):
             return Trail(items, events, False, read - len(events))
     return Trail(items, events, True, read - len(events))
+
+
+def read_item(client: Any, table: str, partition_key: str, sort_key: str) -> dict[str, Any] | None:
+    """One item by its whole key, or ``None`` when there is none. One request, strongly consistent.
+
+    A strongly consistent read returns what every write that was answered
+    before it left behind, so a function that wrote an item of its own and
+    then asks for another function's item is told of it whenever that item
+    was written first.
+    """
+    for page in _pages(client, table, partition_key, page_size=1, prefix=sort_key):
+        for item in page.get("Items") or []:
+            if item.get("sk", {}).get("S") == sort_key:
+                return item
+        break
+    return None
+
+
+def read_items(
+    client: Any,
+    table: str,
+    partition_key: str,
+    prefix: str,
+    *,
+    limit: int,
+    floor: str | None = None,
+) -> tuple[list[dict[str, Any]], bool]:
+    """The items of one partition under one sort-key prefix, highest sort key first, and whether more exist.
+
+    For the items that are no events (a proposal's four, each under a
+    prefix of its own). At most ``limit`` are returned. ``floor`` is a sort
+    key: the read stops at the first item below it, and such an item is not
+    "more". So the items that belong to a given list of newer ones are read
+    without following the partition to its end. Bounded like every read
+    here: one more item than ``limit`` is asked for, to say whether older
+    ones were left out.
+    """
+    found: list[dict[str, Any]] = []
+    for page in _pages(client, table, partition_key, page_size=limit + 1, prefix=prefix):
+        for item in page.get("Items") or []:
+            sort_key = item.get("sk", {}).get("S", "")
+            if floor is not None and sort_key < floor:
+                return found, False
+            if len(found) == limit:
+                return found, True
+            found.append(item)
+        if not page.get("LastEvaluatedKey"):
+            break
+    return found, False
 
 
 def latest(client: Any, table: str, partition_key: str, count: int) -> list[AuditEvent]:
@@ -838,3 +960,67 @@ def submitter(events: list[AuditEvent]) -> AuditEvent | None:
         if event.phase == "intent" and event.request_id not in results:
             return event
     return None
+
+
+# --- change proposals, as release approval reads them -------------------------------------------------
+
+# The action of the events that record the approval of a proposal. Its intent and its result both
+# carry ``proposal_id`` and ``proposed_by``, the subject of the person who made the proposal, so
+# that one bounded read says whose approved proposals a Workstream has, without a second read
+# for each proposal's own beginning.
+PROPOSAL_APPROVE = "proposal_approve"
+
+
+@dataclass(frozen=True)
+class ApprovedProposals:
+    """The approvals of a Workstream's proposals since a given time, as far as its history was read."""
+
+    events: list[AuditEvent]  # one for each approval, newest first
+    # True when the history was read back past that time, or to its end, and every approval
+    # names who proposed. When it is false, whose proposals were approved is not known, and that
+    # must not read as "nobody's".
+    settled: bool
+
+    @property
+    def proposers(self) -> frozenset[str]:
+        return frozenset(event.proposed_by for event in self.events if event.proposed_by)
+
+
+def approved_proposals(events: list[AuditEvent]) -> list[AuditEvent]:
+    """The events that say a proposal was approved. ``events`` is newest first, and so is the answer.
+
+    The result of an approval that was allowed counts. So does an approval
+    whose intent was written and whose result is missing: the approval may
+    have been taken, and a gap in the trail must not let its proposer
+    approve the release. An approval whose result says anything but
+    ``allowed`` was not taken.
+    """
+    results = {e.request_id for e in events if e.action == PROPOSAL_APPROVE and e.phase == "result"}
+    found = []
+    for event in events:
+        if event.action != PROPOSAL_APPROVE or event.outcome != "allowed":
+            continue
+        if event.phase == "result" or (event.phase == "intent" and event.request_id not in results):
+            found.append(event)
+    return found
+
+
+def read_approved_proposals(
+    client: Any, table: str, tenant_id: str, agent_id: str, since: dt.datetime
+) -> ApprovedProposals:
+    """The approvals of one Workstream's proposals since ``since``, read back that far and no further.
+
+    Bounded like every decision read: at most ``MAX_DECISION_EVENTS``. An
+    approval whose time cannot be read counts as inside the window.
+    """
+
+    def covered(events: list[AuditEvent]) -> bool:
+        oldest = parse_instant(events[-1].at) if events else None
+        return oldest is not None and oldest < since
+
+    trail = read_back(client, table, proposals_key(tenant_id, agent_id), covered)
+    found = [
+        event for event in approved_proposals(trail.events) if (at := parse_instant(event.at)) is None or at >= since
+    ]
+    settled = (trail.ended or covered(trail.events)) and all(event.proposed_by for event in found)
+    return ApprovedProposals(found, settled)

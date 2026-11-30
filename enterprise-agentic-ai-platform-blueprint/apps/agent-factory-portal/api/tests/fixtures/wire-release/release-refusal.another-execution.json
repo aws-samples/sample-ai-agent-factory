@@ -1,0 +1,8 @@
+{
+  "status": 409,
+  "body": {
+    "detail": "the production approval that waits is for another execution than the one that was reviewed; read the release evidence again (REL-02-N)",
+    "action": "release_approve",
+    "request_id": "00000000-0000-4000-8000-000000000004"
+  }
+}

@@ -1,0 +1,14 @@
+{
+  "status": 200,
+  "body": {
+    "action": "proposal_reject",
+    "outcome": "allowed",
+    "proposal_id": "ws1.travel-agent.20261130T100015Z-000000000002",
+    "status": "rejected",
+    "reason": "Reviewed with the owners of the Workstream.",
+    "descriptor": null,
+    "note": null,
+    "request_id": "00000000-0000-4000-8000-000000000011",
+    "audit_complete": true
+  }
+}

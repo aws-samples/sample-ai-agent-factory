@@ -8,7 +8,7 @@ from collections.abc import Mapping
 
 from fastapi import APIRouter, Depends, Request, Response
 
-from portal_api import authorities
+from portal_api import authorities, proposals
 from portal_api.config import Settings, get_settings
 from portal_api.deps import CallerScope, CurrentPrincipal, Service
 from portal_api.identity import caller_key
@@ -80,6 +80,12 @@ def me(
         can_approve=principal.role in authorities.APPROVER_ROLES,
         can_contain=principal.role in authorities.CONTAIN_ROLES,
         can_release=principal.role in authorities.RELEASE_ROLES,
+        can_read_fleet_cost=authorities.reads_fleet_cost(principal.role, principal.groups, settings.group_role_map),
+        # Only where a function can take the decision: without release approval nothing is offered.
+        can_approve_release=settings.release_approval and principal.role in authorities.RELEASE_APPROVER_ROLES,
+        # Only where the two functions exist: without change proposals nothing is offered.
+        can_propose=settings.change_proposals and principal.role in proposals.ANY_PROPOSE_ROLES,
+        can_decide_proposals=settings.change_proposals and principal.role in proposals.ANY_DECIDE_ROLES,
         authorities=[
             name
             for name, roles in (("registrar", authorities.REGISTRAR_ROLES), ("approver", authorities.APPROVER_ROLES))

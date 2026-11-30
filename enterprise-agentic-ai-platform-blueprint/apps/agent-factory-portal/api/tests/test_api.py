@@ -84,6 +84,7 @@ ALL_DATA_PATHS = [
     "/catalog/tools",
     "/catalog/golden-paths",
     "/me/agents",
+    "/cost/agents/recAgent0001",
 ]
 
 
@@ -722,6 +723,13 @@ def test_current_user_shape(call):
         "can_approve": True,
         "can_contain": True,
         "can_release": True,
+        # One of the caller's groups gives the platform role: the cost of the fleet is shown to it.
+        "can_read_fleet_cost": True,
+        # Release approval is not switched on in this deployment, so no role is offered a decision.
+        "can_approve_release": False,
+        # Change proposals are not switched on either, so nothing is offered to propose or to decide.
+        "can_propose": False,
+        "can_decide_proposals": False,
         "authorities": ["registrar", "approver"],
         "registration_tenants": ["*"],
         "read_scope": {"mode": "fleet", "tenants": []},

@@ -1,0 +1,210 @@
+{
+  "state": "ok",
+  "detail": null,
+  "collected_at": "2026-11-30T09:00:00.000000Z",
+  "interval_hours": 12,
+  "month": "2026-11",
+  "previous_month": "2026-10",
+  "currency": "USD",
+  "metric": "UnblendedCost",
+  "excludes": [
+    "Credit",
+    "Refund",
+    "Tax"
+  ],
+  "estimated": true,
+  "lag_note": "AWS Cost Explorer data can be up to 24 hours behind, and the figures of the current month are an estimate.",
+  "accounts": [
+    {
+      "account_alias": "place-one",
+      "account": "********2222",
+      "state": "ok",
+      "error_code": null,
+      "detail": null,
+      "collected_at": "2026-11-30T09:00:00.000000Z",
+      "month_to_date_usd": 35.75,
+      "previous_month_usd": 24.5,
+      "cells": [
+        "hub9/hub-tools/nonprod",
+        "ws1/alpha-agent/nonprod"
+      ]
+    },
+    {
+      "account_alias": "place-two",
+      "account": "********3333",
+      "state": "ok",
+      "error_code": null,
+      "detail": null,
+      "collected_at": "2026-11-30T09:00:00.000000Z",
+      "month_to_date_usd": 42.75,
+      "previous_month_usd": 26.25,
+      "cells": [
+        "ws2/beta-agent/prod"
+      ]
+    }
+  ],
+  "accounts_without_cost_reader": [],
+  "tags": [
+    {
+      "key": "agent-id",
+      "status": "inactive",
+      "source": "payer",
+      "what_to_do": "Activate this tag as a cost allocation tag in the payer account. It can take up to 24 hours to take effect, and it applies to cost from then on unless a backfill is requested.",
+      "active_since": null,
+      "grouped": true
+    },
+    {
+      "key": "tenant-id",
+      "status": "inactive",
+      "source": "payer",
+      "what_to_do": "Activate this tag as a cost allocation tag in the payer account. It can take up to 24 hours to take effect, and it applies to cost from then on unless a backfill is requested.",
+      "active_since": null,
+      "grouped": true
+    },
+    {
+      "key": "application-id",
+      "status": "inactive",
+      "source": "payer",
+      "what_to_do": "Activate this tag as a cost allocation tag in the payer account. It can take up to 24 hours to take effect, and it applies to cost from then on unless a backfill is requested.",
+      "active_since": null,
+      "grouped": true
+    },
+    {
+      "key": "cost-centre",
+      "status": "inactive",
+      "source": "payer",
+      "what_to_do": "Activate this tag as a cost allocation tag in the payer account. It can take up to 24 hours to take effect, and it applies to cost from then on unless a backfill is requested.",
+      "active_since": null,
+      "grouped": true
+    },
+    {
+      "key": "environment",
+      "status": "inactive",
+      "source": "payer",
+      "what_to_do": "Activate this tag as a cost allocation tag in the payer account. It can take up to 24 hours to take effect, and it applies to cost from then on unless a backfill is requested.",
+      "active_since": null,
+      "grouped": false
+    }
+  ],
+  "totals": {
+    "month_to_date_usd": 78.5,
+    "previous_month_usd": 50.75
+  },
+  "allocation": {
+    "agent": {
+      "tag_key": "agent-id",
+      "available": false,
+      "allocated_usd": null,
+      "unallocated_usd": null,
+      "not_read_usd": null,
+      "coverage_pct": null
+    },
+    "tenant": {
+      "tag_key": "tenant-id",
+      "available": false,
+      "allocated_usd": null,
+      "unallocated_usd": null,
+      "not_read_usd": null,
+      "coverage_pct": null
+    },
+    "application": {
+      "tag_key": "application-id",
+      "available": false,
+      "allocated_usd": null,
+      "unallocated_usd": null,
+      "not_read_usd": null,
+      "coverage_pct": null
+    },
+    "cost_centre": {
+      "tag_key": "cost-centre",
+      "available": false,
+      "allocated_usd": null,
+      "unallocated_usd": null,
+      "not_read_usd": null,
+      "coverage_pct": null
+    }
+  },
+  "by_agent": [],
+  "by_tenant": [],
+  "by_application": [],
+  "by_cost_centre": [],
+  "budgets": [
+    {
+      "name": "agenticai-nonprod-hub9",
+      "account_alias": "place-one",
+      "tenant_id": "hub9",
+      "environment": "nonprod",
+      "state": "ok",
+      "error_code": null,
+      "limit_usd": 999.0,
+      "actual_usd": 77.7,
+      "forecast_usd": null,
+      "used_pct": 7.8,
+      "filter_tag_key": "application-id",
+      "filter_tag_status": "inactive",
+      "note": "The budget filters on a tag that is not an active cost allocation tag, so AWS Budgets counts no spend against it."
+    },
+    {
+      "name": "agenticai-nonprod-ws1",
+      "account_alias": "place-one",
+      "tenant_id": "ws1",
+      "environment": "nonprod",
+      "state": "ok",
+      "error_code": null,
+      "limit_usd": 100.0,
+      "actual_usd": 40.5,
+      "forecast_usd": 81.0,
+      "used_pct": 40.5,
+      "filter_tag_key": "application-id",
+      "filter_tag_status": "inactive",
+      "note": "The budget filters on a tag that is not an active cost allocation tag, so AWS Budgets counts no spend against it."
+    },
+    {
+      "name": "agenticai-prod-ws2",
+      "account_alias": "place-two",
+      "tenant_id": "ws2",
+      "environment": "prod",
+      "state": "ok",
+      "error_code": null,
+      "limit_usd": 250.0,
+      "actual_usd": 12.0,
+      "forecast_usd": 24.0,
+      "used_pct": 4.8,
+      "filter_tag_key": "application-id",
+      "filter_tag_status": "inactive",
+      "note": "The budget filters on a tag that is not an active cost allocation tag, so AWS Budgets counts no spend against it."
+    }
+  ],
+  "resource_tag_coverage": {
+    "runtimes_readable": 5,
+    "runtimes_unreadable": 1,
+    "by_key": {
+      "agent-id": {
+        "tagged": 4,
+        "untagged": 1
+      },
+      "tenant-id": {
+        "tagged": 4,
+        "untagged": 1
+      },
+      "application-id": {
+        "tagged": 0,
+        "untagged": 5
+      },
+      "cost-centre": {
+        "tagged": 4,
+        "untagged": 1
+      },
+      "environment": {
+        "tagged": 4,
+        "untagged": 1
+      }
+    }
+  },
+  "truncated": false,
+  "warnings": [],
+  "read_scope": {
+    "mode": "fleet",
+    "tenants": []
+  }
+}

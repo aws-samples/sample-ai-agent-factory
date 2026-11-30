@@ -1,0 +1,8 @@
+{
+  "status": 409,
+  "body": {
+    "detail": "the production approval was answered or has expired since it was read (InvalidApprovalTokenException); nothing was decided by this request; read the release evidence again (REL-02-N)",
+    "action": "release_approve",
+    "request_id": "00000000-0000-4000-8000-000000000001"
+  }
+}

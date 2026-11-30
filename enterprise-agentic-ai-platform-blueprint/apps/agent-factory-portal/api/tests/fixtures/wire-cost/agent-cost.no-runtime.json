@@ -1,0 +1,24 @@
+{
+  "agent_id": "recOmega0001",
+  "state": "no_runtime",
+  "detail": "This agent has no Runtime, so there are no tags to attribute billed cost by.",
+  "collected_at": "2026-11-30T09:00:00.000000Z",
+  "stale": false,
+  "tag": {
+    "key": "agent-id",
+    "value": null
+  },
+  "tenant_tag": {
+    "key": "tenant-id",
+    "value": null
+  },
+  "month": "2026-11",
+  "previous_month": "2026-10",
+  "month_to_date_usd": null,
+  "previous_month_usd": null,
+  "daily": [],
+  "budget": null,
+  "basis": "Billed cost is attributed by tags: the unblended cost of the resources in the account of the agent's Runtime that carry the Runtime's agent-id and tenant-id. Credits, refunds and tax are left out. What the agent uses in another account is not in the figure.",
+  "lag_note": "AWS Cost Explorer data can be up to 24 hours behind, and the figures of the current month are an estimate.",
+  "tag_shared_with": null
+}

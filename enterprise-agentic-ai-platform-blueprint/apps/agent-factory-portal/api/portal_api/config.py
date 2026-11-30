@@ -85,6 +85,20 @@ class Cell:
     # one account and Region share, so it counts for all of them once one of them declares it.
     posture: bool = False
     data_access: bool = False
+    # Opt-in per account: the cell's account deployed the cost reader role. The read API is told
+    # that as a flag and assumes nothing with it: it serves the snapshot the cost collector
+    # stored. The role is of the account, so it counts for every cell of an account once one of
+    # them declares it.
+    cost: bool = False
+    # The role the cost collector assumes in the cell's account (with the cell's external id).
+    # Only the collector's configuration carries it.
+    cost_role_arn: str | None = None
+    # Opt-in per account: the fleet reader of the cell's account also trusts the two proposal
+    # functions, so they may read the Workstream's Tool Gateways and their decision metrics to
+    # check a proposed change. Only those two functions and the read function are told. Without
+    # it the two functions hold no role for the account and ask it for nothing: a proposal that
+    # needs such a check is refused, with the reason.
+    proposal_checks: bool = False
     # The cell account's CloudWatch Omni domain, for linking out, and the Region it lives in.
     omni_domain_url: str | None = None
     omni_region: str | None = None
@@ -156,6 +170,18 @@ class Settings:
     # an AgentCore Memory). Its value is compared, in any case, with the four classifications of
     # the registration schema; any other value counts as no classification.
     data_classification_tag: str = DEFAULT_DATA_CLASSIFICATION_TAG
+    # Optional: the table the cost collector writes its snapshot to. The read API serves billed
+    # cost from it and from nothing else. Unset means the cost feature is off, and it says so.
+    cost_table: str | None = None
+    # Release approval is switched on in this deployment: a function with a role of its own can
+    # answer the production approval of the pipelines the cells name. Only then does the read API
+    # read the state of a pipeline's stages (its role holds that read only then), and offer a
+    # decision. Off unless the deployment says otherwise.
+    release_approval: bool = False
+    # Change proposals are switched on in this deployment: two functions with a role each record a
+    # proposed change and a second person's decision on it. Only then does the read API serve
+    # proposals and offer one. Off unless the deployment says otherwise.
+    change_proposals: bool = False
     # How the read API verifies the caller's bearer token. None only in local development with
     # the header-based identity; inside AWS Lambda it is always set, or the configuration is refused.
     token: TokenSettings | None = None
@@ -246,9 +272,23 @@ def _parse_cells(raw: Any) -> tuple[Cell, ...]:
             containment_spans=_flag(item.get("containmentSpans"), f"{label}.containmentSpans"),
             posture=_flag(item.get("posture"), f"{label}.posture"),
             data_access=_flag(item.get("dataAccess"), f"{label}.dataAccess"),
+            cost=_flag(item.get("cost"), f"{label}.cost"),
+            cost_role_arn=_optional(_ROLE_ARN, item.get("costRoleArn"), f"{label}.costRoleArn"),
+            proposal_checks=_flag(item.get("proposalChecks"), f"{label}.proposalChecks"),
             omni_domain_url=_optional(_HTTPS_URL, item.get("omniDomainUrl"), f"{label}.omniDomainUrl"),
             omni_region=_optional(_REGION, item.get("omniRegion"), f"{label}.omniRegion"),
         )
+        if cell.cost_role_arn and f":{cell.account_id}:" not in cell.cost_role_arn:
+            raise ConfigError(f"{label}.costRoleArn is not in the cell account")
+        if cell.cost_role_arn and _partition(cell.cost_role_arn) != _partition(cell.reader_role_arn):
+            raise ConfigError(f"{label}.costRoleArn is not in the partition of readerRoleArn")
+        if cell.cost_role_arn and cell.cost_role_arn in (
+            cell.reader_role_arn,
+            cell.containment_role_arn,
+            cell.sweep_role_arn,
+        ):
+            # The cost reader is a role of its own: no other role of a cell holds a billing read.
+            raise ConfigError(f"{label}.costRoleArn must not be another role of the cell")
         if cell.containment_role_arn and f":{cell.account_id}:" not in cell.containment_role_arn:
             raise ConfigError(f"{label}.containmentRoleArn is not in the cell account")
         if cell.containment_role_arn and _partition(cell.containment_role_arn) != _partition(cell.reader_role_arn):
@@ -362,6 +402,25 @@ def _parse_classification_tag(env: Mapping[str, str]) -> str:
     return value
 
 
+# What the stack sets a feature's variable to while the feature is on. It leaves the variable
+# out otherwise: an absent variable is how a function knows that a feature is off.
+FEATURE_ON = "true"
+
+
+def _feature(env: Mapping[str, str], name: str) -> bool:
+    """An opt-in of the deployment: ``true`` switches it on; unset, empty or ``false`` leaves it off.
+
+    Nothing else is accepted: a word that only looks like "on" is a
+    configuration error, never a feature that is silently off or on.
+    """
+    value = (env.get(name) or "").strip()
+    if value in ("", "false"):
+        return False
+    if value != FEATURE_ON:
+        raise ConfigError(f"{name} must be true or false, or not set")
+    return True
+
+
 def load_settings(env: Mapping[str, str] | None = None) -> Settings:
     """Parse and validate the environment. Raises ``ConfigError`` on any problem."""
     env = os.environ if env is None else env
@@ -432,6 +491,9 @@ def load_settings(env: Mapping[str, str] | None = None) -> Settings:
         ),
         read_scope=_parse_read_scope(env),
         data_classification_tag=_parse_classification_tag(env),
+        cost_table=_optional(_TABLE_NAME, (env.get("PORTAL_COST_TABLE") or "").strip(), "PORTAL_COST_TABLE"),
+        release_approval=_feature(env, "PORTAL_RELEASE_APPROVAL"),
+        change_proposals=_feature(env, "PORTAL_CHANGE_PROPOSALS"),
         # The read API verifies the caller's token itself, like the action functions: a role read
         # from the invocation event would be whatever a direct invoker wrote there.
         token=_parse_token_settings(env, provider),
@@ -458,6 +520,12 @@ _CONFIG_KEYS = (
     "PORTAL_GROUP_TENANT_MAP",
     "PORTAL_READ_SCOPE",
     "PORTAL_DATA_CLASSIFICATION_TAG",
+    "PORTAL_COST_TABLE",
+    "PORTAL_COST_REFRESH_HOURS",
+    "PORTAL_BILLING_READER_ROLE_ARN",
+    "PORTAL_BILLING_READER_EXTERNAL_ID",
+    "PORTAL_RELEASE_APPROVAL",
+    "PORTAL_CHANGE_PROPOSALS",
     "PORTAL_ACTION_ROLE",
     "PORTAL_SWEEP_QUEUE_URL",
     "PORTAL_JWT_ISSUER",
@@ -483,7 +551,15 @@ def get_settings() -> Settings:
     return settings
 
 
-ACTION_ROLES = ("registrar", "approver", "containment")
+# The release approval function's part. It answers the production approval of a Workload pipeline.
+RELEASE_APPROVER_ROLE = "release-approver"
+# The two parts of change proposals. The proposer function records a proposed change and its
+# withdrawal; the change approver function records a second person's decision on it. Two
+# functions with a role each: neither role can write what the other records.
+PROPOSER_ROLE = "proposer"
+CHANGE_APPROVER_ROLE = "change-approver"
+ACTION_ROLES = ("registrar", "approver", "containment", RELEASE_APPROVER_ROLE, PROPOSER_ROLE, CHANGE_APPROVER_ROLE)
+ACTION_ROLES_SAID = "registrar, approver, containment, release-approver, proposer or change-approver"
 ALL_TENANTS = "*"  # same marker as portal_api.authorities.ALL_TENANTS
 # The roles whose group may be mapped to "*" in the tenant map.
 ALL_TENANTS_ROLES = ("platform", "readonly")
@@ -588,12 +664,15 @@ def _key_set_address(provider: str, issuer: str, configured: str, entra: re.Matc
 
 @dataclass(frozen=True)
 class ActionSettings:
-    """Configuration of one action function (registrar, approver or containment).
+    """Configuration of one action function: one of the six parts ``ACTION_ROLES`` names.
 
     Deliberately smaller than ``Settings``: an action function does not need
     guardrail tags or the model allow-list. It needs the cells: the
-    containment function to act in them, the other two to know which tenant
-    runs where.
+    containment function to act in them, the registrar and the approver to
+    know which tenant runs where, the release approver to know which
+    pipeline a cell names and whose it is, and the two proposal functions
+    to know which Workstreams there are and which of their accounts let a
+    proposed change be checked.
     """
 
     env: str
@@ -648,7 +727,7 @@ def load_action_settings(env: Mapping[str, str] | None = None) -> ActionSettings
         raise ConfigError("PORTAL_ENV must be nonprod or prod")
     action_role = _required(env, "PORTAL_ACTION_ROLE")
     if action_role not in ACTION_ROLES:
-        raise ConfigError("PORTAL_ACTION_ROLE must be registrar, approver or containment")
+        raise ConfigError(f"PORTAL_ACTION_ROLE must be {ACTION_ROLES_SAID}")
     provider = _required(env, "PORTAL_IDENTITY_PROVIDER")
     if provider not in ("cognito", "entra"):
         raise ConfigError("PORTAL_IDENTITY_PROVIDER must be cognito or entra")
@@ -668,7 +747,10 @@ def load_action_settings(env: Mapping[str, str] | None = None) -> ActionSettings
         allowed_origins=tuple(origins),
         # The containment function acts in the cells. The registrar and approver functions only
         # read which tenant each cell belongs to, to refuse a registration that names another
-        # tenant's Runtime, Tool Gateway or policy engine.
+        # tenant's Runtime, Tool Gateway or policy engine. The release approver reads which
+        # pipeline a cell names, and the tenant of every cell that names it. The two proposal
+        # functions read which Workstreams there are, and assume the reader of a cell that
+        # says ``proposalChecks``.
         cells=_parse_cells(_json(env, "PORTAL_CELLS")),
         **_sweep_queue(env, action_role),
         token=_parse_token_settings(env, provider),
@@ -720,6 +802,119 @@ def load_sweeper_settings(env: Mapping[str, str] | None = None) -> SweeperSettin
         registry_region=_match(_REGION, _required(env, "PORTAL_REGISTRY_REGION"), "PORTAL_REGISTRY_REGION"),
         audit_table=_match(_TABLE_NAME, _required(env, "PORTAL_AUDIT_TABLE"), "PORTAL_AUDIT_TABLE"),
         cells=_parse_cells(_json(env, "PORTAL_CELLS")),
+    )
+
+
+COST_COLLECTOR_ROLE = "cost-collector"
+DEFAULT_COST_REFRESH_HOURS = 12
+# What the collector accepts as its interval, in hours. The stack offers 6 to 24.
+MIN_COST_REFRESH_HOURS, MAX_COST_REFRESH_HOURS = 1, 168
+
+
+@dataclass(frozen=True)
+class CostAccount:
+    """One account whose cost the collector reads: its cost reader role, and the cells that run there."""
+
+    account_id: str
+    role_arn: str
+    external_id: str | None
+    alias: str | None
+    cells: tuple[Cell, ...]
+
+    @property
+    def partition(self) -> str:
+        """The AWS partition of the account, as the ARN of its cost reader role spells it."""
+        return self.role_arn.split(":", 2)[1]
+
+
+@dataclass(frozen=True)
+class CollectorSettings:
+    """Configuration of the cost collector function. It serves no caller, so it has no identity settings.
+
+    It reads no registry and no Runtime. Of a cell it uses the account, the
+    cost reader role, the external id, the alias, and the tenant and
+    environment that name the cell's budget.
+    """
+
+    env: str
+    home_region: str  # the portal's own Region: where the snapshot table is, and where roles are assumed from
+    cost_table: str
+    refresh_hours: int
+    accounts: tuple[CostAccount, ...]
+    # Optional: the role in the payer account that reads which cost allocation tags are active.
+    billing_reader_role_arn: str | None = None
+    billing_reader_external_id: str | None = None
+
+
+def _cost_accounts(cells: tuple[Cell, ...]) -> tuple[CostAccount, ...]:
+    """The accounts with a cost reader, in order of account id, each with its cells that name the role.
+
+    The cost reader is one role of an account with one external id. Cells of
+    one account that name two roles, or two external ids, are a
+    configuration error: the collector would otherwise present whichever it
+    met first.
+    """
+    by_account: dict[str, list[Cell]] = {}
+    for cell in cells:
+        if cell.cost_role_arn:
+            by_account.setdefault(cell.account_id, []).append(cell)
+    accounts = []
+    for account_id in sorted(by_account):
+        found = by_account[account_id]
+        if len({(cell.cost_role_arn, cell.external_id) for cell in found}) != 1:
+            raise ConfigError(
+                "PORTAL_CELLS names more than one cost reader role or external id for one account: "
+                "the cost reader of an account is one role with one external id"
+            )
+        accounts.append(
+            CostAccount(
+                account_id=account_id,
+                role_arn=found[0].cost_role_arn or "",
+                external_id=found[0].external_id,
+                alias=next((cell.account_alias for cell in found if cell.account_alias), None),
+                cells=tuple(found),
+            )
+        )
+    return tuple(accounts)
+
+
+def load_collector_settings(env: Mapping[str, str] | None = None) -> CollectorSettings:
+    """Parse and validate the environment of the cost collector function. Fails closed."""
+    env = os.environ if env is None else env
+    if _required(env, "PORTAL_ACTION_ROLE") != COST_COLLECTOR_ROLE:
+        raise ConfigError("PORTAL_ACTION_ROLE must be cost-collector for the cost collector function")
+    portal_env = _required(env, "PORTAL_ENV")
+    if portal_env not in ("nonprod", "prod"):
+        raise ConfigError("PORTAL_ENV must be nonprod or prod")
+    hours_raw = (env.get("PORTAL_COST_REFRESH_HOURS") or str(DEFAULT_COST_REFRESH_HOURS)).strip()
+    try:
+        hours = int(hours_raw)
+    except ValueError as exc:
+        raise ConfigError("PORTAL_COST_REFRESH_HOURS must be an integer") from exc
+    if not MIN_COST_REFRESH_HOURS <= hours <= MAX_COST_REFRESH_HOURS:
+        raise ConfigError(
+            f"PORTAL_COST_REFRESH_HOURS must be between {MIN_COST_REFRESH_HOURS} and {MAX_COST_REFRESH_HOURS}"
+        )
+    role = _optional(
+        _ROLE_ARN, (env.get("PORTAL_BILLING_READER_ROLE_ARN") or "").strip(), "PORTAL_BILLING_READER_ROLE_ARN"
+    )
+    external_id = _optional(
+        _EXTERNAL_ID,
+        (env.get("PORTAL_BILLING_READER_EXTERNAL_ID") or "").strip(),
+        "PORTAL_BILLING_READER_EXTERNAL_ID",
+    )
+    if external_id and not role:
+        raise ConfigError("PORTAL_BILLING_READER_EXTERNAL_ID is set but PORTAL_BILLING_READER_ROLE_ARN is not")
+    if role and not external_id:
+        raise ConfigError("PORTAL_BILLING_READER_ROLE_ARN is set but PORTAL_BILLING_READER_EXTERNAL_ID is not")
+    return CollectorSettings(
+        env=portal_env,
+        home_region=_match(_REGION, _required(env, "PORTAL_REGISTRY_REGION"), "PORTAL_REGISTRY_REGION"),
+        cost_table=_match(_TABLE_NAME, _required(env, "PORTAL_COST_TABLE"), "PORTAL_COST_TABLE"),
+        refresh_hours=hours,
+        accounts=_cost_accounts(_parse_cells(_json(env, "PORTAL_CELLS"))),
+        billing_reader_role_arn=role,
+        billing_reader_external_id=external_id,
     )
 
 

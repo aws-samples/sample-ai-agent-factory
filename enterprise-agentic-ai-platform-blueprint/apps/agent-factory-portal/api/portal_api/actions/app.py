@@ -1,8 +1,10 @@
 # Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 # SPDX-License-Identifier: MIT-0
-"""FastAPI applications of the action functions (registrar, approver, containment).
+"""FastAPI applications of the action functions.
 
-Each function serves only its own routes. Anything else, including the other
+Six of them: the registrar, the approver, the containment function, the
+release approver, and the two functions of change proposals (the proposer
+and the change approver). Each function serves only its own routes. Anything else, including the other
 function's routes and every read route, is answered with 404. A function whose
 ``PORTAL_ACTION_ROLE`` does not match the handler it runs answers 404 for
 everything, so a mis-wired function fails closed.
@@ -28,14 +30,27 @@ from fastapi.responses import JSONResponse
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.types import ASGIApp, Receive, Scope, Send
 
-from portal_api.actions import sweep_queue
+from portal_api.actions import proposal_checks, sweep_queue
+from portal_api.actions import release as release_calls
 from portal_api.actions.containment_flow import ContainmentService
 from portal_api.actions.engine import ActionEngine, ActionError
-from portal_api.aws.session import BOTO_CONFIG, SESSION_CONTAINMENT, AwsClients
-from portal_api.config import ACTION_ROLES, ActionSettings, ConfigError, get_action_settings
+from portal_api.actions.proposal_flow import ProposalService
+from portal_api.actions.release_flow import ReleaseService
+from portal_api.aws.session import BOTO_CONFIG, SESSION_CONTAINMENT, SESSION_PROPOSALS, AwsClients
+from portal_api.config import (
+    ACTION_ROLES,
+    ACTION_ROLES_SAID,
+    CHANGE_APPROVER_ROLE,
+    PROPOSER_ROLE,
+    RELEASE_APPROVER_ROLE,
+    ActionSettings,
+    ConfigError,
+    get_action_settings,
+)
 from portal_api.identity import verify as tokens
 from portal_api.identity.deps import KEYS_UNAVAILABLE, principal_from_request
 from portal_api.identity.provider import NotAuthenticated, NotAuthorized, Principal
+from portal_api.logging_setup import set_log_level
 from portal_api.models.portal import (
     ActionResult,
     ContainmentInput,
@@ -45,6 +60,8 @@ from portal_api.models.portal import (
     RetireInput,
     ReviewInput,
 )
+from portal_api.models.proposals import ProposalCreated, ProposalDecision, ProposalInput, ProposalReasonInput
+from portal_api.models.release import ReleaseDecisionInput, ReleaseDecisionResult
 
 logger = logging.getLogger("portal_api.actions")
 
@@ -56,11 +73,12 @@ _lock = threading.Lock()
 _clients: dict[str, Any] = {}
 
 
-def _client(service: str, region: str) -> Any:
-    key = f"{service}:{region}"
+def _client(service: str, region: str, config: Any = BOTO_CONFIG, variant: str = "") -> Any:
+    """One client for a service and Region, reused across invocations. ``variant`` names another configuration."""
+    key = f"{service}:{region}:{variant}"
     with _lock:
         if key not in _clients:
-            _clients[key] = boto3.session.Session().client(service, region_name=region, config=BOTO_CONFIG)
+            _clients[key] = boto3.session.Session().client(service, region_name=region, config=config)
         return _clients[key]
 
 
@@ -204,6 +222,111 @@ def _containment_router() -> APIRouter:
     return router
 
 
+def pipeline_client(settings: ActionSettings = Depends(get_action_settings)) -> Any:
+    """AWS CodePipeline in the function's own account and Region, where the Workload pipelines are: for the reads."""
+    return _client("codepipeline", settings.registry_region)
+
+
+def approval_client(settings: ActionSettings = Depends(get_action_settings)) -> Any:
+    """The same service through a client that sends a request once: for the answer to an approval.
+
+    An answer the SDK sent a second time, after the first was taken and its
+    reply was lost, would come back as "already answered" and be recorded as
+    somebody else's decision (``actions/release.APPROVAL_CONFIG``).
+    """
+    return _client("codepipeline", settings.registry_region, release_calls.APPROVAL_CONFIG, "once")
+
+
+def release_service(
+    settings: ActionSettings = Depends(get_action_settings),
+    principal: Principal = Depends(action_principal),
+    pipelines: Any = Depends(pipeline_client),
+    approvals: Any = Depends(approval_client),
+    dynamodb: Any = Depends(dynamodb_client),
+) -> ReleaseService:
+    return ReleaseService(settings, pipelines, approvals, dynamodb, principal)
+
+
+Release = Annotated[ReleaseService, Depends(release_service)]
+
+
+def _release_router() -> APIRouter:
+    """The two routes of the release approval function.
+
+    ``agent_id`` is the agent id of a Workstream cell, as the cell's
+    configuration has it (``pending_approval.cell.agent_id`` of the read
+    API). It is not a registration's record id: the function reads no
+    registry, and decides on what its own configuration names.
+    """
+    router = APIRouter(prefix="/agents", tags=["release"])
+
+    @router.post("/{agent_id}/release/approve", response_model=ReleaseDecisionResult)
+    def approve(agent_id: AgentId, body: ReleaseDecisionInput, service: Release) -> ReleaseDecisionResult:
+        return service.decide("approve", agent_id, body)
+
+    @router.post("/{agent_id}/release/reject", response_model=ReleaseDecisionResult)
+    def reject(agent_id: AgentId, body: ReleaseDecisionInput, service: Release) -> ReleaseDecisionResult:
+        return service.decide("reject", agent_id, body)
+
+    return router
+
+
+def proposal_clients(settings: ActionSettings = Depends(get_action_settings)) -> Any:
+    """Assumed-role clients for the reader role of the cells that let the proposal functions in, reused."""
+    key = f"proposals:{settings.registry_region}"
+    with _lock:
+        if key not in _clients:
+            _clients[key] = AwsClients(home_region=settings.registry_region, session_name=SESSION_PROPOSALS)
+        return _clients[key]
+
+
+def proposal_service(
+    settings: ActionSettings = Depends(get_action_settings),
+    principal: Principal = Depends(action_principal),
+    registry: Any = Depends(registry_client),
+    dynamodb: Any = Depends(dynamodb_client),
+    clients: Any = Depends(proposal_clients),
+) -> ProposalService:
+    """The service of the two proposal functions. ``registry`` is the Platform Registry: the one they are told of."""
+    return ProposalService(settings, dynamodb, principal, proposal_checks.Reader(settings, clients, registry))
+
+
+Proposals = Annotated[ProposalService, Depends(proposal_service)]
+# A proposal's id is the caller's own words until it is found. It is not held to a pattern here:
+# anything that is not the id of a proposal the caller has a part in is answered 404, with one body.
+ProposalId = Annotated[str, Path(max_length=320)]
+
+
+def _proposer_router() -> APIRouter:
+    """The two routes of the proposer function: a proposal is made, and taken back by the person who made it."""
+    router = APIRouter(prefix="/proposals", tags=["proposals"])
+
+    @router.post("", response_model=ProposalCreated, status_code=201)
+    def create(body: ProposalInput, service: Proposals) -> ProposalCreated:
+        return service.create(body)
+
+    @router.post("/{proposal_id}/withdraw", response_model=ProposalDecision)
+    def withdraw(proposal_id: ProposalId, body: ProposalReasonInput, service: Proposals) -> ProposalDecision:
+        return service.withdraw(proposal_id, body)
+
+    return router
+
+
+def _change_approver_router() -> APIRouter:
+    """The two routes of the change approver function: a second person approves or rejects a proposal."""
+    router = APIRouter(prefix="/proposals", tags=["proposals"])
+
+    @router.post("/{proposal_id}/approve", response_model=ProposalDecision)
+    def approve(proposal_id: ProposalId, body: ProposalReasonInput, service: Proposals) -> ProposalDecision:
+        return service.decide("approve", proposal_id, body)
+
+    @router.post("/{proposal_id}/reject", response_model=ProposalDecision)
+    def reject(proposal_id: ProposalId, body: ProposalReasonInput, service: Proposals) -> ProposalDecision:
+        return service.decide("reject", proposal_id, body)
+
+    return router
+
+
 def _allowed_origins() -> list[str]:
     try:
         origins = json.loads(os.environ.get("PORTAL_ALLOWED_ORIGINS") or "[]")
@@ -214,8 +337,8 @@ def _allowed_origins() -> list[str]:
 
 def create_action_app(role: str) -> FastAPI:
     if role not in ACTION_ROLES:
-        raise ValueError("role must be registrar, approver or containment")
-    logging.getLogger().setLevel(os.environ.get("PORTAL_LOG_LEVEL", "INFO"))
+        raise ValueError(f"role must be {ACTION_ROLES_SAID}")
+    set_log_level()
     app = FastAPI(
         title=f"Agent Factory Portal {role} API", version="1.0.0", docs_url=None, redoc_url=None, openapi_url=None
     )
@@ -225,7 +348,8 @@ def create_action_app(role: str) -> FastAPI:
         app.add_middleware(
             CORSMiddleware,
             allow_origins=origins,
-            allow_methods=["POST", "PUT", "DELETE"] if role == "registrar" else ["POST"],  # approver, containment
+            # Every function but the registrar serves POST alone.
+            allow_methods=["POST", "PUT", "DELETE"] if role == "registrar" else ["POST"],
             allow_headers=["authorization", "content-type", tokens.CALLER_HEADER],
             max_age=600,
         )
@@ -266,6 +390,13 @@ def create_action_app(role: str) -> FastAPI:
         ]
         return JSONResponse({"detail": detail}, status_code=422)
 
-    routers = {"registrar": _registrar_router, "approver": _approver_router, "containment": _containment_router}
+    routers = {
+        "registrar": _registrar_router,
+        "approver": _approver_router,
+        "containment": _containment_router,
+        RELEASE_APPROVER_ROLE: _release_router,
+        PROPOSER_ROLE: _proposer_router,
+        CHANGE_APPROVER_ROLE: _change_approver_router,
+    }
     app.include_router(routers[role](), prefix=API_PREFIX)
     return app

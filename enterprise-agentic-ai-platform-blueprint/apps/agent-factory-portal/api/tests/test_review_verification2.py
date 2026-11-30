@@ -353,10 +353,19 @@ def test_one_item_and_no_other_is_ever_replaced():
     # The value the stored time is compared with is the item's own, never one handed in beside it.
     keep = inspect.getsource(audit_writer._keep_latest)
     assert 'ExpressionAttributeNames={"#at": "at"}' in keep and 'ExpressionAttributeValues={":at": item["at"]}' in keep
-    # No other module writes to the table.
+    # No other module writes to the table. One other module writes at all, and into another table:
+    # the cost collector's snapshot writer (``tests/test_cost_collector.py`` holds what it writes).
     for path in SOURCES:
-        if path.name != "audit_writer.py":
+        if path.name not in ("audit_writer.py", "snapshot_writer.py"):
             assert "put_item(" not in path.read_text(), path.name
+    snapshot_writer = source("cost/snapshot_writer.py")
+    assert snapshot_writer.count("client.put_item(") == 1 and "TableName=table" in snapshot_writer
+    for trace in ("portal_api.aws.audit", "audit_writer", "audit_table", "AUDIT_TABLE", "REVIEWS", "RECORD#"):
+        assert trace not in snapshot_writer, trace
+    # The table it is handed is the snapshot table, and what it puts there is under the cost key.
+    collector = source("cost/collector.py")
+    assert collector.count("snapshot_writer.put(self.dynamodb, self.settings.cost_table,") == 2
+    assert "audit" not in collector.replace("no audit event", "")
 
 
 def test_what_the_documents_say_about_the_attestations():
@@ -894,8 +903,12 @@ def test_what_reads_both_ranges_never_decides_the_holder_on_them_together():
     assert inspect.getsource(audit_reader.read_holder).count("prefix=") == 0  # the default: the first range
     for reader in (audit_reader.read_history, audit_reader.read_newest, audit_reader.read_for_sweep):
         assert inspect.getsource(reader).count("prefix=OTHER_PREFIX") == 1
-    # And every read of either range still goes through the one bounded function.
-    assert audit.count("_pages(") == 4 and audit.count("for page in _pages(") == 3
+    # And every read of either range still goes through the one bounded function. The two reads
+    # that were added since are of items that are no events (a change proposal's four), each
+    # bounded in its own way (``tests/test_review_wave2.py``).
+    assert audit.count("_pages(") == 6 and audit.count("for page in _pages(") == 5
+    assert "read_back(" not in inspect.getsource(audit_reader.read_item)
+    assert "read_back(" not in inspect.getsource(audit_reader.read_items)
 
 
 def test_every_event_of_the_containment_function_and_of_the_sweeper_names_its_range():

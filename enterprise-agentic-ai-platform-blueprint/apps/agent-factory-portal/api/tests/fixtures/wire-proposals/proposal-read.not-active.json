@@ -1,0 +1,6 @@
+{
+  "status": 404,
+  "body": {
+    "detail": "Change proposals are not switched on in this deployment."
+  }
+}

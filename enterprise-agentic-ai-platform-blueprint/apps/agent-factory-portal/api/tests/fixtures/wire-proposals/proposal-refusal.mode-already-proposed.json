@@ -1,0 +1,8 @@
+{
+  "status": 403,
+  "body": {
+    "detail": "a change of the policy mode of this Workstream already waits for a decision; decide or withdraw it first (PRO-06-N)",
+    "action": "proposal_create",
+    "request_id": "00000000-0000-4000-8000-000000000018"
+  }
+}

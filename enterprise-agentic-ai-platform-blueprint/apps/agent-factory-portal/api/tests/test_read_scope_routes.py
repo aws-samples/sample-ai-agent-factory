@@ -406,6 +406,8 @@ HIDDEN_AND_UNKNOWN = {
     "server_id": [(w.G2_ID, w.UNKNOWN_GATEWAY)],
     "principal_id": [("beta-owners", "nobody-owners")],
     "record_id": [(w.REC_BETA, w.UNKNOWN_RECORD), (w.GONE_WS2, w.UNKNOWN_RECORD)],
+    # A proposal of ws2 in each status, each beside an id of the same form that names no proposal.
+    "proposal_id": [(proposal_id, w.UNKNOWN_PROPOSAL) for proposal_id in w.PROPOSALS["ws2"].values()],
 }
 BY_ID = [
     (template, name, hidden, unknown)
@@ -416,12 +418,14 @@ BY_ID = [
     for hidden, unknown in pairs
     # A deleted record has a history and nothing else.
     if not (hidden == w.GONE_WS2 and not template.endswith("/history"))
+    # Only an approved proposal has a descriptor: its own tenant is answered 404 for every other.
+    if not (template.endswith("/descriptor") and hidden != w.PROPOSALS["ws2"]["approved"])
 ]
 
 
 def test_every_tenant_route_with_an_id_is_tried():
     with_id = {template for template, kind in ROUTE_SCOPE.items() if kind == "tenant" and "{" in template}
-    assert {template for template, *_ in BY_ID} == with_id and len(with_id) == 21
+    assert {template for template, *_ in BY_ID} == with_id and len(with_id) == 24
 
 
 @pytest.mark.parametrize(("template", "name", "hidden", "unknown"), BY_ID)
@@ -513,6 +517,19 @@ def test_the_evidence_download_says_how_it_was_scoped(world):
     assert json.loads(body)["generated_by"]["read_scope"] == {"mode": "tenants", "tenants": ["ws1"]}
     whole = json.loads(world.call(f"/agents/{w.REC_ALPHA}/evidence", w.SECURITY)[1])
     assert whole["generated_by"]["read_scope"] == {"mode": "fleet", "tenants": []}
+
+
+def test_the_descriptor_download_says_how_it_was_scoped(world):
+    path = f"/proposals/{w.PROPOSALS['ws1']['approved']}/descriptor"
+    status, body, headers = world.call(path, w.DEV1)
+    assert status == 200 and headers[HEADER] == "tenants" and "attachment" in headers["content-disposition"]
+    assert json.loads(body)["tenant_id"] == "ws1"
+    # The file is the same for a fleet reader: the scope decides who is handed it, not what it holds.
+    whole = world.call(path, w.SECURITY)
+    assert whole[0] == 200 and whole[2][HEADER] == "fleet" and whole[1] == body
+    # Twin: a caller who does not read the tenant is handed nothing, and is told how that was scoped.
+    status, _, headers = world.call(path, w.DEV2)
+    assert status == 404 and headers[HEADER] == "tenants"
 
 
 AGGREGATES = (

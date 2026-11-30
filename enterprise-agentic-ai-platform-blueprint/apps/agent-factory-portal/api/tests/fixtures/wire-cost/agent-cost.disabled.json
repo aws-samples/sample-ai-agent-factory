@@ -1,0 +1,24 @@
+{
+  "agent_id": "recAlpha0001",
+  "state": "disabled",
+  "detail": "Billed cost is not switched on in this deployment.",
+  "collected_at": null,
+  "stale": false,
+  "tag": {
+    "key": "agent-id",
+    "value": "alpha-agent"
+  },
+  "tenant_tag": {
+    "key": "tenant-id",
+    "value": "ws1"
+  },
+  "month": null,
+  "previous_month": null,
+  "month_to_date_usd": null,
+  "previous_month_usd": null,
+  "daily": [],
+  "budget": null,
+  "basis": "Billed cost (the unblended cost AWS Cost Explorer reports) of the resources in the account of this agent's Runtime that carry agent-id=alpha-agent and tenant-id=ws1. Credits, refunds and tax are left out. What the agent uses in another account, such as an inference profile or a Tool Gateway in the Platform account, is not in this figure.",
+  "lag_note": "AWS Cost Explorer data can be up to 24 hours behind, and the figures of the current month are an estimate.",
+  "tag_shared_with": 0
+}

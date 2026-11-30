@@ -1,0 +1,8 @@
+{
+  "status": 403,
+  "body": {
+    "detail": "a proposal of a change of the policy mode needs the platform or security role; principal holds 'developer' (PRO-01-N)",
+    "action": "proposal_create",
+    "request_id": "00000000-0000-4000-8000-000000000002"
+  }
+}

@@ -1,0 +1,15 @@
+{
+  "status": 201,
+  "body": {
+    "action": "proposal_create",
+    "outcome": "allowed",
+    "proposal_id": "ws1.travel-agent.20261130T100004Z-000000000001",
+    "status": "proposed",
+    "tenant_id": "ws1",
+    "agent_id": "travel-agent",
+    "kind": "tool_subscription",
+    "note": "The proposal is recorded and waits for the decision of a second person. Nothing that is deployed was changed, and an approval changes nothing that is deployed either: it yields a change descriptor, which takes effect only when it is merged in the repository and the Workload pipeline of the Workstream has run with the new value. Today that pipeline takes the value from the CDK context value agenticai/gaRegistryExpectedToolIds that its stack was deployed with, not from a file of the repository.",
+    "request_id": "00000000-0000-4000-8000-000000000005",
+    "audit_complete": true
+  }
+}

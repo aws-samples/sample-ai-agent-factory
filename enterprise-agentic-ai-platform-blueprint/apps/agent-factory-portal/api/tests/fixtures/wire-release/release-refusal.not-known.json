@@ -1,0 +1,8 @@
+{
+  "status": 502,
+  "body": {
+    "detail": "It is not known whether the pipeline received the decision (InternalFailure). Look at the pipeline's approval before deciding again: when it did, the approval is answered and its summary names this request.",
+    "action": "release_approve",
+    "request_id": "00000000-0000-4000-8000-000000000003"
+  }
+}

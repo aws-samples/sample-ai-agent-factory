@@ -14,7 +14,8 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
-from portal_api.models.portal import ReadScopeInfo
+from portal_api.models.portal import AuditEvent, ReadScopeInfo
+from portal_api.models.release import PendingApproval, ReleaseApproval, ReleaseEvidence
 
 # --- Current user ------------------------------------------------------------
 
@@ -37,6 +38,19 @@ class UserInfo(BaseModel):
     can_approve: bool = False
     can_contain: bool = False
     can_release: bool = False  # still subject to the two-person rule, see contained_by_me
+    # Whether the caller is shown the billed cost of the fleet (``/cost/summary``): one of the
+    # caller's groups gives the finops or the platform role. A read, and no authority.
+    can_read_fleet_cost: bool = False
+    # Whether the caller's role may answer the production approval of a Workload pipeline, and
+    # release approval is switched on in this deployment. The release approval function enforces
+    # it, with the tenant of the pipeline and the rules of a decision (``portal_api/release.py``).
+    can_approve_release: bool = False
+    # Whether change proposals are switched on in this deployment and the caller's role may
+    # propose a change of some kind, or decide one. Which kind follows the role
+    # (``portal_api/authorities.py``), and every request also needs the tenant of the Workstream.
+    # The two proposal functions enforce all of it (``portal_api/proposals.py``).
+    can_propose: bool = False
+    can_decide_proposals: bool = False
     authorities: list[str] = Field(default_factory=list)  # "registrar", "approver"
     # Tenants the caller acts for: ["*"] for every tenant, null when the read API is not told.
     registration_tenants: list[str] | None = None
@@ -361,6 +375,17 @@ class EvalRuns(BaseModel):
     current_build_tag: str | None = None
     current_run: EvalRun | None = None
     warnings: list[str] = Field(default_factory=list)  # portal addition
+    # portal additions: release approval. The production approval of the pipeline that waits for
+    # an answer, the evidence beside it, and whether one waits at all and what the caller may do
+    # about it. Both are null unless ``release_approval.state`` is "waiting". The token the
+    # pipeline service issues for an approval is in none of them.
+    pending_approval: PendingApproval | None = None
+    release_evidence: ReleaseEvidence | None = None
+    release_approval: ReleaseApproval = Field(default_factory=ReleaseApproval)
+    # The newest release decisions of the agent's Workstream that were taken through the portal,
+    # newest first: at most 50 events, refusals of people who may decide included.
+    release_decisions: list[AuditEvent] = Field(default_factory=list)
+    release_decisions_truncated: bool = False  # the history holds older events that are not listed
 
 
 # --- MCP servers (Workstream Tool Gateways) ----------------------------------

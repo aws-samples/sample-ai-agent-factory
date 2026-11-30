@@ -1,0 +1,95 @@
+{
+  "state": "never_collected",
+  "detail": "The cost collector has not stored a snapshot yet. It runs on a schedule, and the first figures appear after its first run.",
+  "collected_at": null,
+  "interval_hours": null,
+  "month": null,
+  "previous_month": null,
+  "currency": "USD",
+  "metric": "UnblendedCost",
+  "excludes": [
+    "Credit",
+    "Refund",
+    "Tax"
+  ],
+  "estimated": true,
+  "lag_note": "AWS Cost Explorer data can be up to 24 hours behind, and the figures of the current month are an estimate.",
+  "accounts": [],
+  "accounts_without_cost_reader": [],
+  "tags": [],
+  "totals": {
+    "month_to_date_usd": null,
+    "previous_month_usd": null
+  },
+  "allocation": {
+    "agent": {
+      "tag_key": "agent-id",
+      "available": false,
+      "allocated_usd": null,
+      "unallocated_usd": null,
+      "not_read_usd": null,
+      "coverage_pct": null
+    },
+    "tenant": {
+      "tag_key": "tenant-id",
+      "available": false,
+      "allocated_usd": null,
+      "unallocated_usd": null,
+      "not_read_usd": null,
+      "coverage_pct": null
+    },
+    "application": {
+      "tag_key": "application-id",
+      "available": false,
+      "allocated_usd": null,
+      "unallocated_usd": null,
+      "not_read_usd": null,
+      "coverage_pct": null
+    },
+    "cost_centre": {
+      "tag_key": "cost-centre",
+      "available": false,
+      "allocated_usd": null,
+      "unallocated_usd": null,
+      "not_read_usd": null,
+      "coverage_pct": null
+    }
+  },
+  "by_agent": [],
+  "by_tenant": [],
+  "by_application": [],
+  "by_cost_centre": [],
+  "budgets": [],
+  "resource_tag_coverage": {
+    "runtimes_readable": 5,
+    "runtimes_unreadable": 1,
+    "by_key": {
+      "agent-id": {
+        "tagged": 4,
+        "untagged": 1
+      },
+      "tenant-id": {
+        "tagged": 4,
+        "untagged": 1
+      },
+      "application-id": {
+        "tagged": 0,
+        "untagged": 5
+      },
+      "cost-centre": {
+        "tagged": 4,
+        "untagged": 1
+      },
+      "environment": {
+        "tagged": 4,
+        "untagged": 1
+      }
+    }
+  },
+  "truncated": false,
+  "warnings": [],
+  "read_scope": {
+    "mode": "fleet",
+    "tenants": []
+  }
+}

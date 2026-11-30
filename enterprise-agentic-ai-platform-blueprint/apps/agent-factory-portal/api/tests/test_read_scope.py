@@ -566,6 +566,11 @@ SCOPED = {
     "evidence": ("x", Principal("s", None, None, (), "security")),
     "catalog_golden_paths": (),
     "my_agents": (Principal("s", None, None, ("devs1",), "developer"),),
+    "cost_summary": (Principal("s", None, None, ("fin",), "finops"),),
+    "agent_cost": ("x",),
+    "proposals": ("subject",),
+    "proposal": ("x", "subject"),
+    "proposal_descriptor": ("x",),
 }
 GLOBAL = {"guardrails", "guardrail", "catalog_models", "catalog_tools", "window", "for_scope"}
 LOADERS = {"records", "agent_registry_records"}
@@ -636,6 +641,12 @@ def test_nothing_that_fills_the_cache_looks_at_the_scope():
         "_posture",
         "_observation",
         "_tenant_guard",
+        # The cost snapshot the collector stored: of the fleet, and cut for each caller afterwards.
+        "_cost_snapshot",
+        # What a pipeline's state says about its production approval, and the proposals that were
+        # approved for a Workstream: of the pipeline and of the Workstream, whoever asked first.
+        "_release_facts",
+        "_approved_proposals",
     )
     scoped_reads = re.compile(
         r"self\._scope\b|_require_scope|self\.scope\b|self\.inventory\(|self\.fleet_health\(|self\.agents\(|for_scope"

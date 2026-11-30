@@ -1,0 +1,14 @@
+{
+  "status": 200,
+  "body": {
+    "action": "proposal_withdraw",
+    "outcome": "allowed",
+    "proposal_id": "ws1.travel-agent.20261130T100022Z-000000000003",
+    "status": "withdrawn",
+    "reason": "No longer needed by the team.",
+    "descriptor": null,
+    "note": null,
+    "request_id": "00000000-0000-4000-8000-000000000013",
+    "audit_complete": true
+  }
+}

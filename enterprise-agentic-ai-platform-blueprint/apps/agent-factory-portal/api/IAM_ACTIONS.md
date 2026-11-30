@@ -4,9 +4,10 @@ This file lists every IAM action the code calls, per role, and nothing else.
 `tests/test_readonly.py` fails if a role's code calls an operation that is not
 in its table, or if a table lists an action that role's code does not call.
 
-There are six Lambda functions, each with a role of its own. Each cell
+There are ten Lambda functions, each with a role of its own. Each cell
 account has a reader role and, where the cell opts in, a containment role and
-a sweep role:
+a sweep role. An account that grants the cost reads has a cost reader role,
+and the payer account can have a billing tag reader:
 
 | Function | Handler | Role | Can change |
 | --- | --- | --- | --- |
@@ -16,9 +17,16 @@ a sweep role:
 | Containment | `containment_handler.handler` | containment function role, and each opted-in cell's containment role | One deny statement in a Runtime's resource policy; stops Runtime sessions; appends audit events; sends sweep messages |
 | Sweeper | `sweep_handler.handler` | sweeper function role, and each opted-in cell's sweep role | Stops the sessions of a Runtime that is contained; appends its own audit events, in a partition of its own. It serves no route and cannot write a resource policy |
 | Gateway authorizer | `authorizer_handler.handler` | gateway authorizer role (section 11) | Nothing. It reads the generations of the origin secret, makes the caller keys from them and answers Amazon API Gateway; it serves no route and assumes no role |
+| Cost collector | `cost_handler.handler` | cost collector role (section 12), the cost reader role of each account that deployed one (section 13), and the billing tag reader of the payer account when one is configured (section 14) | The cost snapshot table: it replaces the item of each account and the item of the run. It reads billing data and changes none of it. Its schedule invokes it; it serves no route |
+| Release approver | `release_approver_handler.handler` | release approver role (section 15) | The answer to the production approval of a Workload pipeline the cells name (`Approved` or `Rejected`, with a summary); appends audit events, in a partition of its own. It cannot start, stop, retry or change a pipeline, and can answer no other approval. Only where release approval is switched on |
+| Proposer | `proposer_handler.handler` | proposer role (section 16), and the reader role of each cell that lets it in (section 2c) | Nothing that is deployed. It records a proposed change for a Workstream and its withdrawal: items and audit events in a partition of its own. It cannot record a decision on a proposal. Only where change proposals are switched on |
+| Change approver | `change_approver_handler.handler` | change approver role (section 17), and the reader role of each cell that lets it in (section 2c) | Nothing that is deployed. It records a second person's approval or rejection of a proposal, and the change descriptor of an approval: items and audit events in a partition of its own. It cannot record a proposal, holds no credential of any repository and opens no pull request. Only where change proposals are switched on |
 
 The read API has no code path that creates, updates, deletes, tags or invokes
-anything, and it does not import the action code at all.
+anything, and it does not import the action code at all. It does not import
+the cost collector's code either, and holds no AWS Cost Explorer or AWS
+Budgets action: it serves billed cost from the snapshot the collector stored
+(section 1b), so no request to the portal causes a billed request.
 
 **Roles and role session names in a cell.** Each function assumes a role of
 its own in a cell, under a session name of its own. Both are in every
@@ -30,6 +38,8 @@ the session name as the last part of the caller's ARN.
 | Read API | the cell's reader role (`readerRoleArn`) | `portal-reader` |
 | Containment | the cell's containment role (`containmentRoleArn`) | `portal-containment` |
 | Sweeper | the cell's sweep role (`sweepRoleArn`, section 7), with a session policy as a second layer | `portal-sweeper` |
+| Cost collector | the cost reader role of the cell's account (`costRoleArn`, section 13) | `portal-cost` |
+| Proposer and change approver | the cell's reader role (`readerRoleArn`), and only in a cell whose account lets them (`proposalChecks`, section 2c). They have no role of their own in a cell | `portal-proposals` |
 
 The cell's sweep role holds no `PutResourcePolicy` and no
 `DeleteResourcePolicy`, and the sweeper function's role may not assume the
@@ -40,7 +50,8 @@ the cell's containment role is therefore exact.
 
 Placeholders: `PLATFORM` is the platform account id, `CELL` is a cell account
 id, `REGION` is the Region of the resource, `AUDIT_TABLE` is the table named in
-`PORTAL_AUDIT_TABLE`.
+`PORTAL_AUDIT_TABLE`, `COST_TABLE` is the table named in `PORTAL_COST_TABLE`,
+`PAYER` is the management (payer) account id.
 
 ## 1. Read role (platform account)
 
@@ -53,7 +64,7 @@ Region for every platform-account call is `PORTAL_REGISTRY_REGION`.
 | `agent-registry:GetRegistryRecord` | `arn:aws:agent-registry:REGION:PLATFORM:registry/<PORTAL_REGISTRY_ID>/record/*` and, when set, the records of the registries named in `PORTAL_AGENT_REGISTRY_ID` and `PORTAL_DISCOVERY_REGISTRY_ID` | Same as `ListRegistryRecords` (the list operation does not return descriptors) |
 | `codepipeline:ListPipelineExecutions` | `arn:aws:codepipeline:REGION:PLATFORM:<pipelineName>` for each `pipelineName` in `PORTAL_CELLS` | `/agents/{id}/evals/runs`, `/me/agents` |
 | `codepipeline:ListActionExecutions` | Same pipeline ARNs | `/agents/{id}/evals/runs`, `/me/agents` (EvaluationGate action result) |
-| `dynamodb:Query` | `arn:aws:dynamodb:REGION:PLATFORM:table/AUDIT_TABLE` | `/registrations/{record_id}`, `/registrations/{record_id}/history`, `/agents/{id}/containment`, `/agents/{id}/evidence`; also every endpoint that returns agents (`/agents*`, `/agents/export`, `/fleet/summary`, `/governance-graph`, `/catalog/golden-paths`, `/me/agents`): two queries per inventory load read the latest review attestation of every record |
+| `dynamodb:Query` | `arn:aws:dynamodb:REGION:PLATFORM:table/AUDIT_TABLE` | `/registrations/{record_id}`, `/registrations/{record_id}/history`, `/agents/{id}/containment`, `/agents/{id}/evidence`; also every endpoint that returns agents (`/agents*`, `/agents/export`, `/fleet/summary`, `/governance-graph`, `/catalog/golden-paths`, `/me/agents`): two queries per inventory load read the latest review attestation of every record. With change proposals also `/proposals`, `/proposals/{proposal_id}` and `/proposals/{proposal_id}/descriptor`: the items of a proposal by their keys, the newest proposals of each Workstream the caller reads, and the events of one proposal. Without `PORTAL_CHANGE_PROPOSALS` none of these is asked |
 | `cloudwatch:GetContextGraph` | `*`; can be limited to the Omni Region (the cells' `omniRegion`) with an `aws:RequestedRegion` condition | `/omni/observed-services` |
 | `bedrock:ListGuardrails` | `*` (list operation) | `/guardrails`, `/guardrails/{id}` |
 | `bedrock:ListTagsForResource` | `arn:aws:bedrock:REGION:PLATFORM:guardrail/*` | `/guardrails`, `/guardrails/{id}`. Called only when `PORTAL_GUARDRAIL_TAG_KEY` is set (tag filter); not needed when it is empty |
@@ -146,6 +157,62 @@ is reported and changes no authority.
   root.
 - No other role of the portal holds an Organizations action, and without a
   shared account the read role holds none.
+
+## 1b. Cost snapshot read of the read role (only with the cost feature)
+
+One read, made with the read function's own role, and only when
+`PORTAL_COST_TABLE` is set. It is all the read API does for billed cost
+(`portal_api/aws/cost_store.py`): it reads what the cost collector stored.
+
+| Action | Resource it can be narrowed to | Needed by |
+| --- | --- | --- |
+| `dynamodb:Query` | `arn:aws:dynamodb:REGION:PLATFORM:table/COST_TABLE`, with the condition `ForAllValues:StringLike` on `dynamodb:LeadingKeys` of `COST#*` | `/cost/summary`, `/cost/agents/{id}`: one request for the item of the last run, and one for the item of each account that run names and of each account whose cells say `cost`. What was read is kept in the process for `PORTAL_CACHE_TTL_SECONDS` |
+
+- The read role holds no AWS Cost Explorer action and no AWS Budgets action,
+  with or without the feature, and assumes no role for cost. Every request
+  to the AWS Cost Explorer API is billed (AWS Cost Explorer pricing), and a
+  signed-in person can send the portal as many requests as the edge lets
+  through, so the request path is given no way to cause one.
+- It cannot write the snapshot table: nothing a request does changes what
+  the collector stored.
+- Each request is for one item by its whole key (`pk`, and `sk` `LATEST`). No
+  partition of that table holds more than one item, and nothing follows one.
+- A read that fails, or an item that is not of the stored form, is a state
+  of the answer (`snapshot_unreadable`, or the account's state), never an
+  error answer, and is not kept.
+
+## 1c. Release approval read of the read role (only with release approval)
+
+Two reads of AWS CodePipeline, made with the read function's own role, and
+only when `PORTAL_RELEASE_APPROVAL` is `true`
+(`portal_api/aws/pipeline_state.py`). They say whether the production
+approval of an agent's Workload pipeline waits, for which execution, and what
+the evaluation gate of that execution ended with.
+
+| Action | Resource it can be narrowed to | Needed by |
+| --- | --- | --- |
+| `codepipeline:GetPipelineState` | `arn:aws:codepipeline:REGION:PLATFORM:<pipelineName>` for each `pipelineName` in `PORTAL_CELLS` | `/agents/{id}/evals/runs`: the state of the stages of the pipeline the agent's cell names. One request, kept in the process for `PORTAL_CACHE_TTL_SECONDS`. It is made again, once, when a release decision is on record that is newer than what was kept |
+| `codepipeline:ListActionExecutions` | Same pipeline ARNs. The read role holds this action already (section 1) | `/agents/{id}/evals/runs`, only while an approval waits in a pipeline that has an `EvaluationGate` action: the runs of that action in the execution that waits |
+
+- Without the variable neither request is made, the read role does not need
+  `GetPipelineState`, and the answer says so
+  (`release_approval.state: "not_active"`).
+- The answer of `GetPipelineState` holds the token of an approval that waits.
+  The read function drops it where it reads the answer
+  (`pipeline_state.read`): it keeps nothing that holds a token and sends it
+  to nobody, which `tests/test_readonly.py` and `tests/test_release_read.py`
+  hold. The token is not a credential on its own: AWS CodePipeline asks for
+  it together with `codepipeline:PutApprovalResult` on the approval action.
+- The read role holds no `codepipeline:PutApprovalResult`, with release
+  approval or without. The one function that answers an approval has a role
+  of its own (section 15).
+- The same request reads two partitions of the audit table with the
+  `dynamodb:Query` of section 1: the release decisions of the agent's
+  Workstream (`RELEASE#<tenant>/<agent id>`, its newest 50 events) and the
+  approvals of the proposals of each Workstream the pipeline releases
+  (`PROPOSALS#<tenant>/<agent id>`, back 30 days).
+- A state that cannot be read is a state of the answer (`not_readable`, with
+  the error code), never an error answer, and is not kept.
 
 ## 2. Cell reader role (each cell account)
 
@@ -368,6 +435,43 @@ Notes for the policy author:
   read. The answer says so.
 - The classification tag is `PORTAL_DATA_CLASSIFICATION_TAG`
   (`data-classification` unless set).
+
+## 2c. Proposal checks with the cell reader role (only in a cell that lets the two proposal functions in)
+
+The two proposal functions (sections 16 and 17) check a proposed change
+against what a Workstream runs. For that they assume the reader role of the
+Workstream's cells, the role of section 2, and call a part of what it
+holds. They are given no role of their own in a cell, and no action is
+added to the reader role: the cell adds two principals to its trust.
+
+| Action | Resource it can be narrowed to | Needed by |
+| --- | --- | --- |
+| `bedrock-agentcore:ListGateways` | `*` (list operation) | A change of the policy mode, and a change of tool subscriptions that removes a tool: the Tool Gateways in the account and Region of each cell of the Workstream |
+| `bedrock-agentcore:GetGateway` | `arn:aws:bedrock-agentcore:REGION:CELL:gateway/*` | The same: each gateway's policy engine configuration, which holds its mode |
+| `bedrock-agentcore:ListGatewayTargets` | `arn:aws:bedrock-agentcore:REGION:CELL:gateway/*` | The same: the targets of each gateway |
+| `bedrock-agentcore:GetGatewayTarget` | `arn:aws:bedrock-agentcore:REGION:CELL:gateway/*` | The same: the tools each target serves |
+| `bedrock-agentcore:ListTagsForResource` | `arn:aws:bedrock-agentcore:REGION:CELL:gateway/*` | The same: the `tenant-id` and `agent-id` tags, which say which gateways are the Workstream's. Not optional here: a gateway whose tags cannot be read stops the check |
+| `cloudwatch:ListMetrics` | `*` (no resource-level permissions) | A promotion to `ENFORCE`: which decision metrics each gateway's policy engine has published (the promotion check, as in section 2) |
+| `cloudwatch:GetMetricData` | `*` (no resource-level permissions) | The same: the decision counts of the window |
+
+- **The opt-in is the cell's.** The cell's account deploys its fleet reader
+  with `agenticai/portalProposalChecks=true`, which adds the proposer role
+  and the change approver role to the reader's trust, with the same external
+  id. The portal is then told so for the cells of that account
+  (`proposalChecks` in `PORTAL_CELLS`), and only then is either function's
+  role given `sts:AssumeRole` on that reader.
+- **A cell that did not opt in is asked nothing.** The functions read
+  `proposalChecks` before any request. A proposal that needs one of these
+  reads in such a cell is refused with that reason (409), and no call is
+  made, so nothing is refused in an account that granted nothing.
+- **The reads are strict.** A gateway, a target or a gateway's tags that
+  cannot be read stop the check (502): a gateway that was silently left out
+  would read as one that is not there
+  (`agentcore.list_gateways(..., strict=True)`).
+- A proposal that only adds tools needs none of these: it is checked against
+  the Platform Registry alone, with the function's own role.
+- The session name of these reads is `portal-proposals`, so the cell's
+  CloudTrail tells them from the read API's (`portal-reader`).
 
 ## 3. Registrar role (platform account)
 
@@ -678,7 +782,7 @@ is a false sweep count or quiet time on a view, never a changed holder and
 never a sweep that does not run. The role gains nothing by it: it already
 writes the events that name the holder, and the Runtime's policy.
 
-Three kinds of item are not events, and no read of a history returns them:
+Four kinds of item are not events, and no read of a history returns them:
 
 - The latest review attestation of a record: `RECORD#<record id>` in the
   partition `REVIEWS`. One item for a record, and the only item of the table
@@ -699,14 +803,29 @@ Three kinds of item are not events, and no read of a history returns them:
   The containment function writes the same kind of mark in the Runtime's
   own partition, for a refused release: once for each person, rule and
   containment.
+- The four items a change proposal is made of, each written once under a
+  sort key of its own prefix and the proposal's serial: `MADE#<serial>` (the
+  proposal as it was made) and `WITHDRAWN#<serial>` (the claim of its
+  withdrawal) in `PROPOSAL-REQUESTS#<tenant>/<agent id>`, which only the
+  proposer function writes; `VERDICT#<serial>` (the claim of a decision,
+  with the change descriptor of an approval) and `STANDS#<serial>` (the
+  confirmation that the decision stands) in `PROPOSALS#<tenant>/<agent id>`,
+  which only the change approver function writes. What a proposal is at any
+  moment is read from these four by their keys
+  ([PROPOSALS_CONTRACT.md](PROPOSALS_CONTRACT.md), "How a proposal is
+  settled"). The two functions also write the mark `ONCE#<hash>` there, for
+  a refusal of a person who has a part.
 
 | Function (role) | Writes (`PutItem`) | Reads (`Query`) | Leading keys |
 | --- | --- | --- | --- |
-| Read API (read role) | nothing | `RECORD#<record id>`, `RECORD#NAME#<record name>`, `CONTAINMENT#<Runtime ARN>`, `SWEEP#<Runtime ARN>`, `REVIEWS` | `RECORD#*`, `CONTAINMENT#*`, `SWEEP#*`, `REVIEWS` |
+| Read API (read role) | nothing | `RECORD#<record id>`, `RECORD#NAME#<record name>`, `CONTAINMENT#<Runtime ARN>`, `SWEEP#<Runtime ARN>`, `REVIEWS`; with release approval also `RELEASE#<tenant>/<agent id>` and `PROPOSALS#<tenant>/<agent id>`; with change proposals also `PROPOSAL-REQUESTS#<tenant>/<agent id>` and `PROPOSALS#<tenant>/<agent id>` | `RECORD#*`, `CONTAINMENT#*`, `SWEEP#*`, `REVIEWS`; with release approval also `RELEASE#*`, `PROPOSALS#*`; with change proposals also `PROPOSAL-REQUESTS#*`, `PROPOSALS#*` |
 | Registrar (registrar role) | `RECORD#<record id>`, `RECORD#NAME#<record name>` | nothing | `RECORD#*` |
 | Approver (approver role) | `RECORD#<record id>`, `REVIEWS` | `RECORD#<record id>` | `RECORD#*`, `REVIEWS` |
 | Containment (containment function role) | `CONTAINMENT#<Runtime ARN>`: events in either range, and marks | `CONTAINMENT#<Runtime ARN>`, `SWEEP#<Runtime ARN>` | write `CONTAINMENT#*`; read `CONTAINMENT#*`, `SWEEP#*` |
 | Sweeper (sweeper function role) | `SWEEP#<Runtime ARN>`: one claim and one event for each sweep | `CONTAINMENT#<Runtime ARN>`, `SWEEP#<Runtime ARN>` | write `SWEEP#*`; read `CONTAINMENT#*`, `SWEEP#*` |
+| Release approver (release approver role) | `RELEASE#<tenant>/<agent id>`: events and marks | `PROPOSALS#<tenant>/<agent id>` | write `RELEASE#*`; read `PROPOSALS#*` |
+| Proposer (proposer role) | `PROPOSAL-REQUESTS#<tenant>/<agent id>`: a proposal, the claim of its withdrawal, their events, and marks | `PROPOSAL-REQUESTS#<tenant>/<agent id>`, `PROPOSALS#<tenant>/<agent id>` | write `PROPOSAL-REQUESTS#*`; read `PROPOSAL-REQUESTS#*`, `PROPOSALS#*` |
+| Change approver (change approver role) | `PROPOSALS#<tenant>/<agent id>`: the claim of a decision, its confirmation, their events, and marks | `PROPOSAL-REQUESTS#<tenant>/<agent id>`, `PROPOSALS#<tenant>/<agent id>` | write `PROPOSALS#*`; read `PROPOSAL-REQUESTS#*`, `PROPOSALS#*` |
 
 - The registrar writes under `RECORD#NAME#<record name>` what is decided
   before a record has an id: the intent of a create, and the refusal of a
@@ -717,6 +836,22 @@ Three kinds of item are not events, and no read of a history returns them:
   write an attestation there, which only the approver may.
 - The Runtime ARN in a key is always the one the function built from the
   cell's configuration (`portal_api/arns.py`), never one a caller wrote.
+- The tenant and the agent id in a `RELEASE#` or `PROPOSALS#` key are those
+  of a configured cell (`PORTAL_CELLS`), never a registration's and never as
+  a caller spelled them. The release approver cannot write a proposal, a
+  registration's history or a containment: a release decision it records can
+  therefore not be taken for one of those, and none of those functions can
+  write a release decision.
+- What a person proposed and what a second person decided are two
+  partitions, because IAM can tell partitions apart and not the items of
+  one. The proposer function cannot write an approval, and the change
+  approver function cannot write a proposal: an approved proposal with its
+  descriptor needs both functions. The release approver reads the
+  decisions (`PROPOSALS#*`) and can write neither.
+- In both partitions of a Workstream's proposals the events of what was
+  done lie under `EVENT#` and the refusals under `OTHER#`. The read the
+  release approver makes of the decisions is of `EVENT#` alone, so it does
+  not grow with refusals.
 - No function reads a partition to its end: every read is bounded
   (`portal_api/aws/audit.py`).
 
@@ -798,8 +933,8 @@ identity comes from the registry record.
 Actions considered for these roles that this code does not call (not needed
 for milestone 1):
 
-- Portal role: agent-registry GetRegistry; codepipeline GetPipelineState and
-  GetPipelineExecution.
+- Portal role: agent-registry GetRegistry; codepipeline GetPipelineExecution.
+  `GetPipelineState` is called only with release approval (section 1c).
 - Cell reader role: bedrock-agentcore ListAgentRuntimeEndpoints,
   GetPolicyEngine, ListPolicyEngines, ListMemories; logs StopQuery and
   DescribeLogGroups. `GetMemory` is called only in a cell that grants the
@@ -882,3 +1017,207 @@ API Gateway invokes the function through a resource-based permission on the
 function (`lambda:InvokeFunction` for `apigateway.amazonaws.com`, limited to
 this API's authorizers). That is a statement on the function, not an action
 of this role.
+
+## 12. Cost collector role (platform account)
+
+The cost collector (`cost_handler.handler`, `portal_api/cost/collector.py`)
+is invoked by its schedule and by nothing a caller of the portal sends. It
+is the only function of the portal that asks AWS Cost Explorer and AWS
+Budgets anything, and it does so with roles it assumes, never with its own.
+Its own role holds two actions besides writing its own log:
+
+| Action | Resource | Used for |
+| --- | --- | --- |
+| `sts:AssumeRole` | The `costRoleArn` of each account in the collector's `PORTAL_CELLS` (exact role ARNs, no wildcard), and the role named in `PORTAL_BILLING_READER_ROLE_ARN` when it is set | Each run: one role for each account that deployed a cost reader, and the billing tag reader of the payer account. Session name `portal-cost` |
+| `dynamodb:PutItem` | `arn:aws:dynamodb:REGION:PLATFORM:table/COST_TABLE`, with the condition `ForAllValues:StringLike` on `dynamodb:LeadingKeys` of `COST#*` | Storing the snapshot: one item for each account (`COST#ACCOUNT#<account id>`) and one for the run (`COST#RUN`), each under the sort key `LATEST` |
+
+What it does not hold, on purpose:
+
+- No `ce:` and no `budgets:` action of its own: in the Platform account it
+  can read no cost. What it reads in an account is what that account's cost
+  reader role allows.
+- No `dynamodb:Query`, `GetItem`, `UpdateItem` or `DeleteItem`: it never
+  reads the table back, never changes a part of an item and never deletes
+  one. Each write carries the condition
+  `attribute_not_exists(#at) OR #at < :at`, so an item is replaced only by
+  one that describes a later moment.
+- No action on the audit table, the registries, a queue or a secret, and no
+  AgentCore action. It may not assume a cell's reader role, containment role
+  or sweep role, and no other function of the portal may assume a cost
+  reader or the billing tag reader.
+
+**What a run costs.** Each request to the AWS Cost Explorer API is billed,
+and each page of an answer counts as a request (AWS Cost Explorer pricing
+and FAQ). One run sends three requests for each account with a cost reader
+when every answer fits in one page, and one more to the payer account when a
+billing tag reader is configured. A reading follows at most five pages; an
+account whose first reading was cut at five pages takes one request more,
+for its total. So one run sends at most 16 requests for an account, and the
+run stores how many it sent (`requests`). The function takes nothing from
+the event that invokes it: whoever may invoke it starts exactly the run the
+schedule starts, billed like any other. Treat `lambda:InvokeFunction` on
+the collector as an authority that spends money.
+
+## 13. Cost reader role (each account that grants it)
+
+Trust: the cost collector's role only, with an external id condition. The
+collector presents the external id of the account's cells. A role of its
+own, and not the cell reader role: billing data is of another sensitivity
+than what the reader reads, and an account grants it by deploying this role.
+
+| Action | Resource it can be narrowed to | Used for |
+| --- | --- | --- |
+| `ce:GetCostAndUsage` | `*`. The Service Authorization Reference lists one resource type for the action, a billing view, and does not require it; the collector names no billing view. Whether a statement on the account's primary billing view alone authorizes such a request is not documented and was not measured | Three readings for each run, each of at most five pages: the previous and the current month grouped by the tags `agent-id` and `tenant-id`, the same months grouped by `application-id` and `cost-centre`, and the last 30 days grouped by `agent-id` and `tenant-id`. One more request, without groups, only when the first reading was cut |
+| `budgets:ViewBudget` | `arn:aws:budgets::CELL:budget/agenticai-*` | `DescribeBudget`, for the budget of each cell of the account, by its exact name `agenticai-<environment>-<tenant id>` |
+
+- Every cost request asks for `UnblendedCost`, leaves out the record types
+  `Credit`, `Refund` and `Tax`, and filters on the linked account being the
+  account itself. In a member account the last changes nothing. In the
+  management account of an organization the same request without it returns
+  the cost of every account (API reference), so a cost reader deployed there
+  is still read for that account alone. IAM cannot hold the role to that:
+  the role itself can read every cost figure of whatever the account can
+  see.
+- The collector never asks for the list of budgets (`DescribeBudgets`), for
+  tag values (`ce:GetTags`), for a forecast, or for resource-level cost, and
+  the role holds no action for them.
+- The role cannot read whether a tag is an active cost allocation tag: a
+  member account is refused that list (measured), which is why section 14
+  exists.
+- The client is made for the Region the partition's one endpoint is signed
+  for (`us-east-1` in the `aws` partition), for both services.
+- What is not documented, to be measured before relying on it: that
+  `DescribeBudget` is authorized against the ARN of the named budget when
+  the statement is scoped by name; which resource a `GetCostAndUsage`
+  request that names no billing view is authorized against; what
+  `GetCostAndUsage` answers in an account for which AWS Cost Explorer was
+  never enabled (the portal reports any `AccessDeniedException` as
+  `cost_explorer_denied` and names the three causes it cannot tell apart).
+
+## 14. Billing tag reader role (payer account, optional)
+
+Trust: the cost collector's role only, with an external id of its own
+(`PORTAL_BILLING_READER_EXTERNAL_ID`). It exists because only the payer
+account can say which cost allocation tags are active.
+
+| Action | Resource it can be narrowed to | Used for |
+| --- | --- | --- |
+| `ce:ListCostAllocationTags` | `*` (the action has no resource type) | One request for each run, for the five tag keys of the blueprint (`agent-id`, `tenant-id`, `application-id`, `cost-centre`, `environment`) of the type `UserDefined`: whether each is `Active` or `Inactive`, and when that last changed |
+
+- The answer holds tag keys, their status and two dates, and no amount. The
+  role cannot activate or deactivate a tag
+  (`ce:UpdateCostAllocationTagsStatus`), start a backfill, or read cost.
+- Without this role, or when its read fails, the portal knows a tag to be
+  active only when a value of it came back with some cost, and says
+  `unknown` otherwise: from a member account an inactive tag and an active
+  tag with no tagged cost look alike (measured). It never says `inactive`
+  on its own.
+- Whether a `ListCostAllocationTags` request is billed like the cost
+  requests is not documented; the run counts it among its requests.
+
+## 15. Release approver role (platform account)
+
+Function `release_approver_handler.handler`,
+`PORTAL_ACTION_ROLE=release-approver`. It exists only where release approval
+is switched on. It answers the production approval of a Workload pipeline
+with a person's decision, and records the decision
+([RELEASE_CONTRACT.md](RELEASE_CONTRACT.md)).
+
+| Action | Resource it can be narrowed to | Needed by |
+| --- | --- | --- |
+| `codepipeline:GetPipelineState` | `arn:aws:codepipeline:REGION:PLATFORM:<pipelineName>` for each `pipelineName` in `PORTAL_CELLS` | Both routes: which production approval waits, for which execution, and the token the answer needs |
+| `codepipeline:ListActionExecutions` | Same pipeline ARNs | `POST /agents/{agent_id}/release/approve`, in a pipeline that has an `EvaluationGate` action: the runs of that action in the execution that waits (REL-04). A rejection does not call it |
+| `codepipeline:PutApprovalResult` | `arn:aws:codepipeline:REGION:PLATFORM:<pipelineName>/Prod/ProdGatewayApproval` and `arn:aws:codepipeline:REGION:PLATFORM:<pipelineName>/Prod/ProdApproval` for each of those pipelines: exact action ARNs, no wildcard | Both routes: the answer to the approval, `Approved` or `Rejected` with a summary. Sent once: the SDK does not send it a second time |
+| `dynamodb:Query` | `arn:aws:dynamodb:REGION:PLATFORM:table/AUDIT_TABLE`, with the leading key `PROPOSALS#*` | Approve: the approvals of the proposals of each Workstream the pipeline releases, back 30 days (REL-03; strongly consistent read). A rejection does not query |
+| `dynamodb:PutItem` | The same table, with the leading key `RELEASE#*` | Both routes: the intent and the result of a decision, the refusal of a person who may decide, and the mark that records such a refusal once |
+
+- AWS CodePipeline authorizes `PutApprovalResult` against the approval
+  action, `<pipeline>/<stage>/<action>`, and the two reads against the
+  pipeline (Service Authorization Reference for AWS CodePipeline: resource
+  types `action` and `pipeline`). So the role can be held to the production
+  approval of the pipelines the cells name: it cannot answer
+  `GatewayPermissionReady` of the same pipeline, the `SecurityReview` of the
+  Platform pipeline, or any approval of a pipeline no cell names. The code
+  names the stage and the action the same way (`portal_api/release.py`,
+  `APPROVAL_STAGE` and `APPROVAL_ACTIONS`): it takes them from the state of
+  the pipeline, among those two names, and never from the request.
+- The role cannot start, stop, retry, roll back or change a pipeline, and
+  cannot switch a stage transition. It reads no registry, assumes no role in
+  a cell, and holds no `bedrock-agentcore` permission.
+- Of the audit table it writes under `RELEASE#*` and nowhere else, with the
+  condition every event carries (`attribute_not_exists(pk)`), and it reads
+  `PROPOSALS#*` and nothing else. It does not read its own partition: every
+  entry it writes is a conditional put, the mark that records a refusal
+  once included, and the read API is what shows a Workstream's release
+  decisions. It has no `dynamodb:UpdateItem` and no `dynamodb:DeleteItem`.
+- The pipeline's own record of an answer, and the CloudTrail event
+  `PutApprovalResult`, name this role and not the person. The person is in
+  the portal's audit trail. The two are tied by the request id: the summary
+  the pipeline is given is `Agent Factory Portal request <request id>; role
+  <portal role>; <reason>`.
+- Whoever controls this function can answer a production approval of every
+  pipeline the cells name. Treat the role as a protected authority, and
+  alarm on a `PutApprovalResult` by it that the portal's audit trail has no
+  request for.
+
+## 16. Proposer role (platform account)
+
+Function `proposer_handler.handler`, `PORTAL_ACTION_ROLE=proposer`. It exists
+only where change proposals are switched on. It records a change that a
+person proposes for a Workstream, and its withdrawal by that person
+([PROPOSALS_CONTRACT.md](PROPOSALS_CONTRACT.md)). It changes nothing that
+is deployed.
+
+| Action | Resource it can be narrowed to | Needed by |
+| --- | --- | --- |
+| `agent-registry:ListRegistryRecords` | `arn:aws:agent-registry:REGION:PLATFORM:registry/<Platform Registry id>` | `POST /proposals` for a change of tool subscriptions: the tool records, to tell whether a tool to add has an APPROVED record (PRO-04) and which record a gateway's target stands for |
+| `agent-registry:GetRegistryRecord` | `arn:aws:agent-registry:REGION:PLATFORM:registry/<Platform Registry id>/record/*` | The same: each record's document, which names its tool |
+| `sts:AssumeRole` | The reader role of each cell account that lets the function in: `arn:aws:iam::CELL:role/<reader role name>` | `POST /proposals` for a change of the policy mode, and for a change of tool subscriptions that removes a tool: the reads of section 2c |
+| `dynamodb:Query` | `arn:aws:dynamodb:REGION:PLATFORM:table/AUDIT_TABLE`, with the leading keys `PROPOSAL-REQUESTS#*` and `PROPOSALS#*` | Both routes: a proposal's items by their keys, the newest proposals of a Workstream (PRO-06), and the last look at a decision's claim after a withdrawal was claimed (strongly consistent reads) |
+| `dynamodb:PutItem` | The same table, with the leading key `PROPOSAL-REQUESTS#*` | Both routes: the proposal, the claim of its withdrawal, the intent and the result of each, the refusal of a person who has a part, and the mark that records such a refusal once |
+
+- `PORTAL_REGISTRY_ID` of this function is the Platform Registry, which
+  holds the tool records. It holds no action on the agent Registry, and no
+  action that creates, changes, submits, approves or deletes a record.
+- Of the audit table it writes under `PROPOSAL-REQUESTS#*` and nowhere
+  else, each item with the condition that it does not exist
+  (`attribute_not_exists(pk)`). It cannot write under `PROPOSALS#*`, where a
+  decision on a proposal is recorded and where release approval reads the
+  approvals: a proposal cannot be approved by the function that records it.
+- It holds no action on a pipeline, a repository or a secret, and no
+  `bedrock-agentcore` or `cloudwatch` permission of its own: what it reads
+  in a cell it reads with the cell's reader role, where the cell lets it.
+- A proposal that only adds tools assumes no role: it is checked against
+  the Platform Registry alone.
+
+## 17. Change approver role (platform account)
+
+Function `change_approver_handler.handler`,
+`PORTAL_ACTION_ROLE=change-approver`. It exists only where change proposals
+are switched on. It records a second person's approval or rejection of a
+proposal, and the change descriptor of an approval
+([PROPOSALS_CONTRACT.md](PROPOSALS_CONTRACT.md)). It changes nothing that is
+deployed, holds no credential of any repository and opens no pull request.
+
+| Action | Resource it can be narrowed to | Needed by |
+| --- | --- | --- |
+| `agent-registry:ListRegistryRecords` | `arn:aws:agent-registry:REGION:PLATFORM:registry/<Platform Registry id>` | `POST /proposals/{proposal_id}/approve` of a change of tool subscriptions: the tool records, asked again when the proposal is approved (PRO-04). A rejection does not call it |
+| `agent-registry:GetRegistryRecord` | `arn:aws:agent-registry:REGION:PLATFORM:registry/<Platform Registry id>/record/*` | The same |
+| `sts:AssumeRole` | The reader role of each cell account that lets the function in: `arn:aws:iam::CELL:role/<reader role name>` | Approve, for a change of the policy mode and for a change of tool subscriptions that removes a tool: the reads of section 2c, asked again when the proposal is approved (PRO-04, PRO-05, PRO-08). A rejection assumes no role |
+| `dynamodb:Query` | `arn:aws:dynamodb:REGION:PLATFORM:table/AUDIT_TABLE`, with the leading keys `PROPOSAL-REQUESTS#*` and `PROPOSALS#*` | Both routes: the proposal's items by their keys, and the last look at a withdrawal's claim after the decision was claimed (strongly consistent reads) |
+| `dynamodb:PutItem` | The same table, with the leading key `PROPOSALS#*` | Both routes: the claim of the decision (with the change descriptor of an approval), the confirmation that it stands, the intent and the result, the refusal of a person who has a part, and the mark that records such a refusal once |
+
+- Of the audit table it writes under `PROPOSALS#*` and nowhere else, each
+  item with the condition that it does not exist. It cannot write under
+  `PROPOSAL-REQUESTS#*`: it cannot make the proposal it then approves.
+- The two roles hold the same reads and differ in the one partition each
+  may write. That is what keeps the two-person rule in IAM as well as in
+  the functions' rules: with one role for both halves, the rule would hold
+  in code alone.
+- It holds no `secretsmanager` action, no action on a pipeline and no
+  network path to a repository host in its code: an approval yields a JSON
+  document, which is stored with the decision and handed back.
+- Whoever controls this function can record an approval of any proposal
+  that waits. Such an approval changes nothing that is deployed. It yields
+  a descriptor, and it counts for the rule of release approval that keeps
+  the proposer of an approved change from approving its release (REL-03).

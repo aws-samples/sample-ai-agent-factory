@@ -21,16 +21,19 @@ from portal_api.config import ConfigError
 from portal_api.identity import verify as tokens
 from portal_api.identity.deps import KEYS_UNAVAILABLE
 from portal_api.identity.provider import NotAuthenticated, NotAuthorized
+from portal_api.logging_setup import set_log_level
 from portal_api.read_scope import HEADER as READ_SCOPE_HEADER
 from portal_api.routes import (
     agents,
     catalog,
+    cost,
     fleet,
     governance,
     guardrails,
     mcp_servers,
     observability,
     omni,
+    proposals,
     registrations,
     users,
 )
@@ -103,7 +106,7 @@ def _allowed_origins() -> list[str]:
 
 
 def create_app() -> FastAPI:
-    logging.getLogger().setLevel(os.environ.get("PORTAL_LOG_LEVEL", "INFO"))
+    set_log_level()
     app = FastAPI(
         title="Agent Factory Portal API",
         version="1.0.0",
@@ -197,6 +200,8 @@ def create_app() -> FastAPI:
         catalog,
         registrations,
         omni,
+        cost,
+        proposals,
     ):
         app.include_router(module.router, prefix=API_PREFIX)
     return app

@@ -19,6 +19,23 @@ control, and a policy that names a bucket. Each place also holds two
 findings about an operator, which name no agent's role. ``place-one`` is in
 the portal's organization, with the tenant-tag guard attached.
 
+Both places have a cost reader, and billed cost was collected once
+(``tests/cost_world.py``): every tagged Runtime and Tool Gateway has cost
+under its own tags, each place has cost with no tag, and each tenant has a
+budget. So the snapshot of the shared place holds rows and a budget of
+each of its tenants.
+
+With ``release=True`` the deployment has release approval switched on: every
+cell names a Workload pipeline, the pipelines of ``ws1`` and ``ws2`` each hold
+an execution whose production approval waits, and each of the two Workstreams
+has one earlier release decision and one approved proposal on record
+(``tests/release_fakes.py``). Without it no cell names a pipeline, as before.
+
+The deployment takes change proposals, and the Workstreams of ``ws1`` and of
+``ws2`` each hold four of them, one in each status, made and settled by the
+functions' own code (``tests/proposal_world.py``). With ``proposals=False``
+the deployment does not take proposals, and none exist.
+
 ``World`` builds the whole fleet, or a part of it, over fakes. A test gets a
 caller's answer from it through the real application and the real dependency
 that binds the service to the caller's scope: the service the world hands to
@@ -41,6 +58,7 @@ from portal_api.aws import agentcore, omni, registry
 from portal_api.aws import audit as audit_reader
 from portal_api.config import load_settings
 from portal_api.models.portal import AuditEvent
+from tests import cost_world, proposal_world
 from tests.conftest import (
     BASE_ENV,
     T0,
@@ -59,6 +77,7 @@ from tests.fakes import (
     control_finding,
     threat,
 )
+from tests.release_fakes import FakeCodePipeline
 from tests.test_api import event
 from tests.test_inventory import full_record, summary
 from tests.test_omni import agent_node
@@ -92,6 +111,21 @@ GUARD_STATEMENTS = list(GUARD.statements)
 OMNI_URL = "https://d-a1b2c3d4e5.cloudwatch-omni.global.app.aws"
 
 
+# Release approval (``release=True``). The execution of each tenant's pipeline whose production
+# approval waits, the one that was decided earlier, and when that decision and the approval of a
+# proposal were recorded: a day ago, the same moment for every fleet built in one test run.
+RELEASE_WAITING = {"ws1": "aaaaaaaa-1111-4111-8111-aaaaaaaaaaa1", "ws2": "bbbbbbbb-2222-4222-8222-bbbbbbbbbbb2"}
+RELEASE_EARLIER = {"ws1": "aaaaaaaa-0000-4000-8000-aaaaaaaaaaa0", "ws2": "bbbbbbbb-0000-4000-8000-bbbbbbbbbbb0"}
+RELEASE_SEEDED_AT = (
+    (dt.datetime.now(dt.UTC) - dt.timedelta(days=1)).isoformat(timespec="microseconds").replace("+00:00", "Z")
+)
+
+
+def release_pipeline(tenant: str, agent: str) -> str:
+    """The name of the Workload pipeline of a Workstream, as the blueprint names it."""
+    return f"agenticai-workload-{tenant}-{agent}"
+
+
 def _arn(account: str, kind: str, name: str) -> str:
     return f"arn:aws:bedrock-agentcore:{REGION}:{account}:{kind}/{name}"
 
@@ -115,6 +149,14 @@ G1_ID, HUB_ID, G2_ID = (arn.rsplit("/", 1)[-1] for arn in (G1_ARN, HUB_ARN, G2_A
 REC_ALPHA, REC_OMEGA, REC_BETA, REC_CROSS = "recAlpha0001", "recOmega0001", "recBeta00001", "recCross0001"
 GONE_WS1, GONE_WS2 = "recGoneWs1ab", "recGoneWs2ab"  # deleted records: only their histories remain
 UNKNOWN_RECORD, UNKNOWN_AGENT, UNKNOWN_GATEWAY = "recNoSuch001", "nosuch_agent-XXXXXXXXXX", "nosuch-tools-xxxxxxxxxx"
+# The Workstreams that hold proposals, and the proposals of each by what became of them. The last
+# id has the form of a proposal of ws2 and names none.
+PROPOSAL_WORKSTREAMS = {"ws1": "alpha-agent", "ws2": "beta-agent"}
+PROPOSALS = {
+    tenant: {which: proposal_world.seeded_id(tenant, agent, which) for which in proposal_world.SEEDED}
+    for tenant, agent in PROPOSAL_WORKSTREAMS.items()
+}
+UNKNOWN_PROPOSAL = "ws2.beta-agent.20200101T000000Z-ffffffffffff"
 
 CELL_WS1 = {
     "tenantId": "ws1",
@@ -347,6 +389,12 @@ class World:
     ``granted``: the tenants whose cells declare the posture and the data-access reads.
     ``roles``: whether the reader read the role each Runtime runs as. Without it a test gives a
     Runtime its role itself, or leaves it not read.
+    ``billed``: whether the deployment collects billed cost: a snapshot table, a cost reader in the
+    account of every cell, and one collection stored. ``billing`` then holds that side of the fleet.
+    ``release``: whether release approval is switched on: every cell names a pipeline, and
+    ``pipelines`` is the pipeline service, with an approval that waits for each tenant in ``parts``.
+    ``proposals``: whether the deployment takes change proposals. With it the Workstreams of ws1
+    and ws2 hold their four proposals each, for the tenants in ``parts`` whose cells are configured.
     """
 
     def __init__(
@@ -363,6 +411,9 @@ class World:
         omni_in_place_one: bool = False,
         granted: tuple[str, ...] = ("ws1", "hub9", "ws2"),
         roles: bool = True,
+        billed: bool = True,
+        release: bool = False,
+        proposals: bool = True,
     ) -> None:
         patch_aws(monkeypatch)
         if tenant_guard.load_guard() is None:
@@ -375,17 +426,32 @@ class World:
             for cell in cells:
                 if cell["accountId"] == PLACE_ONE:
                     cell.update(omniDomainUrl=OMNI_URL, omniRegion=REGION)
+        if billed:
+            for cell in cells:
+                cell["cost"] = True
+        if release:
+            for cell in cells:
+                cell["pipelineName"] = release_pipeline(cell["tenantId"], cell["agentId"])
         env = {
             **BASE_ENV,
             "PORTAL_CELLS": json.dumps(cells),
             "PORTAL_GROUP_ROLE_MAP": json.dumps(ROLE_MAP),
             "PORTAL_DISCOVERY_REGISTRY_ID": DISCOVERY,
         }
+        if billed:
+            env["PORTAL_COST_TABLE"] = cost_world.TABLE
+        if release:
+            env["PORTAL_RELEASE_APPROVAL"] = "true"
+        if proposals:
+            env["PORTAL_CHANGE_PROPOSALS"] = "true"
         env.pop("PORTAL_GROUP_TENANT_MAP")
         if tenant_map is not None:
             env["PORTAL_GROUP_TENANT_MAP"] = json.dumps(tenant_map)
         if read_scope is not None:
             env["PORTAL_READ_SCOPE"] = read_scope
+        # What the functions of this deployment are configured with: a test that also runs an
+        # action function loads that function's settings from it.
+        self.env = env
         self.settings = load_settings(env)
 
         one, two = FakeClient(), FakeClient()
@@ -592,12 +658,40 @@ class World:
                 ),
             }
         )
+        # The Workload pipelines, with release approval: one for each configured cell, and an
+        # approval that waits in the pipeline of each tenant whose part of the fleet exists.
+        self.pipelines = FakeCodePipeline() if release else None
+        if self.pipelines is not None:
+            for cell in cells:
+                self.pipelines.add(cell["pipelineName"])
+            for tenant, agent in (("ws1", "alpha-agent"), ("ws2", "beta-agent")):
+                if tenant in parts and tenant in tenants:
+                    self._release(tenant, agent)
+            self.clients.clients[("platform", "codepipeline")] = self.pipelines
+        # The proposals of each Workstream whose tenant's part of the fleet exists, as the two
+        # proposal functions record them. The functions need a tenant map, whatever the read API has.
+        if proposals:
+            functions_env = {**env, "PORTAL_GROUP_TENANT_MAP": json.dumps(tenant_map or TENANT_MAP)}
+            table = self.dynamo
+            before = (len(table.calls), len(table.queried), len(table.prefixes))
+            counters = (table.pages_read, table.items_read, table._puts)
+            for tenant, agent in PROPOSAL_WORKSTREAMS.items():
+                if tenant in parts and tenant in tenants:
+                    proposal_world.seed(monkeypatch, functions_env, table, tenant, agent)
+            # What the functions asked of the table while they made the proposals is not what a
+            # test asks about: the table's record of requests is as it was before.
+            del table.calls[before[0] :], table.queried[before[1] :], table.prefixes[before[2] :]
+            table.pages_read, table.items_read, table._puts = counters
         # Bound to no scope, as the process-wide service is: only the routes' dependency binds it.
         self.service = make_service(self.settings, self.clients, scope=None)
         self.app = create_app()
         self.app.dependency_overrides[deps.get_service] = lambda: self.service
         self.app.dependency_overrides[config.get_settings] = lambda: self.settings
         self.handler = Mangum(self.app, lifespan="off")
+        # What was billed for what runs here, collected once into the fleet's table.
+        self.billing = cost_world.Billing(self, cells) if billed else None
+        if self.billing is not None:
+            self.billing.collect()
 
     @staticmethod
     def _hold(services: FakeCellServices, runtime_arn: str, severity: float) -> None:
@@ -620,6 +714,49 @@ class World:
             }
         }
         services.buckets[bucket] = {"data-classification": "restricted", "owner": f"{name}-team"}
+
+    def _release(self, tenant: str, agent: str) -> None:
+        """One Workstream's releases: an approval that waits, an earlier decision, and an approved proposal."""
+        pipeline = release_pipeline(tenant, agent)
+        self.pipelines.start(pipeline, RELEASE_EARLIER[tenant], summary=f"Earlier change of {agent}")
+        self.pipelines.finish(pipeline, RELEASE_EARLIER[tenant])
+        self.pipelines.start(pipeline, RELEASE_WAITING[tenant], summary=f"Change of {agent}")
+        common = {
+            "at": RELEASE_SEEDED_AT,
+            "phase": "result",
+            "outcome": "allowed",
+            "actor_role": "approver",
+            "tenant_id": tenant,
+            "agent_id": agent,
+        }
+        decided = AuditEvent(
+            event_id=f"release-of-{tenant}",
+            request_id=f"request-release-of-{tenant}",
+            action="release_approve",
+            reason=f"Released after the review of {agent}.",
+            actor_subject=f"releaser-of-{tenant}",
+            actor_label=f"releaser-of-{tenant}@example.com",
+            pipeline_name=pipeline,
+            execution_id=RELEASE_EARLIER[tenant],
+            approval_action="Prod/ProdApproval",
+            status_before="InProgress",
+            status_after="Approved",
+            evidence_sha256="ab" * 32,
+            **common,
+        )
+        audit_writer.put_event(self.dynamo, TABLE, audit_reader.release_key(tenant, agent), decided)
+        approved = AuditEvent(
+            event_id=f"proposal-of-{tenant}",
+            request_id=f"request-proposal-of-{tenant}",
+            action=audit_reader.PROPOSAL_APPROVE,
+            reason=f"A second person approved the change of {agent}.",
+            actor_subject=f"decider-of-{tenant}",
+            actor_label=f"decider-of-{tenant}@example.com",
+            proposal_id=f"proposal-{tenant}-0001",
+            proposed_by=f"proposer-of-{tenant}",
+            **common,
+        )
+        audit_writer.put_event(self.dynamo, TABLE, audit_reader.proposals_key(tenant, agent), approved)
 
     def _history(self, record_id: str, tenant: str, action: str = "create") -> None:
         audit_writer.put_event(
@@ -698,6 +835,18 @@ ROUTE_SCOPE = {
     "/registrations/{record_id}": "tenant",
     "/registrations/{record_id}/history": "tenant",
     "/omni/observed-services": "tenant",
+    # The cost of the fleet: answered to the finops and the platform role, which read the fleet,
+    # and refused to every other. Its tag coverage and its links to agents are of the caller's inventory.
+    "/cost/summary": "tenant",
+    # The billed cost of one agent the caller reads: the rows that carry the tags of its Runtime,
+    # and the budget of its own tenant. Nothing of the account beyond them.
+    "/cost/agents/{agent_id}": "tenant",
+    # The change proposals of the Workstreams whose tenant the caller reads, and one of them with
+    # its history. A proposal's id names its Workstream: one of another tenant is not read at all.
+    "/proposals": "tenant",
+    "/proposals/{proposal_id}": "tenant",
+    # The change descriptor of an approved proposal, as a download: for whoever reads the proposal.
+    "/proposals/{proposal_id}/descriptor": "tenant",
 }
 
 # The values a path parameter is tried with: ids of ws1, of ws2, of neither, and one that does not exist.
@@ -717,6 +866,12 @@ PARAMETERS = {
     "principal_id": ("alpha-owners", "beta-owners", "nobody-owners"),
     "guardrail_id": ("aaa111",),
     "record_id": (REC_ALPHA, REC_OMEGA, REC_BETA, REC_CROSS, GONE_WS1, GONE_WS2, UNKNOWN_RECORD),
+    "proposal_id": (
+        *PROPOSALS["ws1"].values(),
+        *PROPOSALS["ws2"].values(),
+        UNKNOWN_PROPOSAL,
+        "no-such-proposal",
+    ),
 }
 QUERIES = {
     "/agents/export": ("format=csv", "format=json"),
@@ -726,6 +881,7 @@ QUERIES = {
     "/agents": ("", "tenant_id=ws2"),
     "/mcp-servers": ("", "tenant_id=ws2"),
     "/mcp-servers/{server_id}/promotion-check": ("", "days=14"),
+    "/proposals": ("", "tenant_id=ws1", "tenant_id=ws2", "agent_id=beta-agent", "status=approved"),
 }
 
 

@@ -31,6 +31,10 @@ def new_request_id() -> str:
     return str(uuid.uuid4())
 
 
+def new_event_id() -> str:
+    return str(uuid.uuid4())
+
+
 def now_stamp() -> str:
     return dt.datetime.now(dt.UTC).isoformat(timespec="microseconds").replace("+00:00", "Z")
 
@@ -143,6 +147,31 @@ def mark_once(
         "rule": {"S": rule},
         "request_id": {"S": request_id},
     }
+    try:
+        _append(client, table, item)
+    except ClientError as exc:
+        if (exc.response.get("Error") or {}).get("Code") != "ConditionalCheckFailedException":
+            raise
+        return False
+    return True
+
+
+def put_once(client: Any, table: str, partition_key: str, sort_key: str, fields: dict[str, str | None]) -> bool:
+    """Write one item that is no event, under a key that is written once. False when the key is taken.
+
+    For the items a change proposal is made of: the proposal as it was made,
+    the claim of its withdrawal, the claim of a decision on it, and the
+    confirmation that the decision stands (``audit.MADE_PREFIX`` and the
+    three beside it). The condition is the one every write here carries, so
+    of two requests that claim the same thing only the first gets it, and
+    an item is never replaced. ``fields`` are stored as strings; one that
+    is ``None`` or empty is left out. Any other failure of the write is
+    raised: whether the item is there is then not known.
+    """
+    item = {"pk": {"S": partition_key}, "sk": {"S": sort_key}}
+    for name, value in fields.items():
+        if value is not None and value != "":
+            item[name] = {"S": str(value)}
     try:
         _append(client, table, item)
     except ClientError as exc:

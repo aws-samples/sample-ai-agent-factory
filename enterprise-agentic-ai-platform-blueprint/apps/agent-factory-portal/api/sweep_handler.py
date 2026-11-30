@@ -7,11 +7,9 @@ own, which is not the containment function's. ``PORTAL_ACTION_ROLE`` must be
 ``sweeper``.
 """
 
-import logging
-import os
-
 from portal_api.actions.sweeper import lambda_handler
+from portal_api.logging_setup import set_log_level
 
-logging.getLogger().setLevel(os.environ.get("PORTAL_LOG_LEVEL", "INFO"))
+set_log_level()
 
 handler = lambda_handler

@@ -1,0 +1,8 @@
+{
+  "status": 409,
+  "body": {
+    "detail": "this proposal is approved; only a proposal that waits for a decision can be rejected",
+    "action": "proposal_reject",
+    "request_id": "00000000-0000-4000-8000-000000000009"
+  }
+}

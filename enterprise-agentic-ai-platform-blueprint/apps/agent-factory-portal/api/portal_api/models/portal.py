@@ -285,7 +285,9 @@ class AuditEvent(BaseModel):
     request_id: str
     at: str
     phase: str  # "intent" | "result"
-    action: str  # create | update | submit | delete | approve | reject | retire | review; contain | release | sweep
+    # create | update | submit | delete | approve | reject | retire | review; contain | release | sweep;
+    # release_approve | release_reject (a decision on a pipeline's production approval)
+    action: str
     outcome: str  # allowed | denied | failed | unchanged; a sweep can also be skipped
     reason: str
     actor_subject: str
@@ -323,6 +325,21 @@ class AuditEvent(BaseModel):
     # For example why sessions could not be listed; on a retirement, what retirement means; on an
     # approval, that its review date could not be recorded.
     detail: str | None = None
+    # A release decision (release_approve, release_reject), in the history of a Workstream. There
+    # ``tenant_id`` and ``agent_id`` are the Workstream's own, from the cell's configuration (the
+    # agent id is not a registration's record id), ``status_before`` is the pipeline's word for an
+    # approval that waits, and ``status_after`` is what the pipeline was told (Approved or
+    # Rejected), or "unknown" when it is not known whether the pipeline received the decision.
+    pipeline_name: str | None = None
+    execution_id: str | None = None  # the pipeline execution whose approval waited
+    approval_action: str | None = None  # the approval that was answered, as <stage>/<action>
+    # The hash of the release evidence the person was shown, as the request carried it.
+    evidence_sha256: str | None = None
+    evidence_attested: bool | None = None  # true when the person stated that the evidence was reviewed
+    # The approval of a change proposal, in the history of a Workstream's proposals: the proposal,
+    # and the subject of the person who made it.
+    proposal_id: str | None = None
+    proposed_by: str | None = None
 
 
 class RegistrationHistory(BaseModel):

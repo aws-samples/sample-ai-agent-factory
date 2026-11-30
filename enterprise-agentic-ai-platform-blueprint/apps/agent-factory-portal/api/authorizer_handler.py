@@ -11,12 +11,10 @@ environment starts, so the first caller does not wait for them and a
 passing failure of either does not become that caller's answer.
 """
 
-import logging
-import os
-
 from portal_api.identity import gateway_authorizer
+from portal_api.logging_setup import set_log_level
 
-logging.getLogger().setLevel(os.environ.get("PORTAL_LOG_LEVEL", "INFO"))
+set_log_level()
 
 gateway_authorizer.warm()
 handler = gateway_authorizer.lambda_handler

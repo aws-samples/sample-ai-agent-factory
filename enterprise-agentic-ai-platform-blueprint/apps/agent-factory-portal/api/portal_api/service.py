@@ -9,14 +9,17 @@ Every read is made for a read scope (``portal_api/read_scope.py``): the whole
 fleet, or the tenants the caller holds. The routes are handed a view of the
 service that is bound to the caller's scope (``PortalService.for_scope``, from
 ``portal_api/deps.py``). ``inventory()`` narrows the cached fleet inventory
-to that scope, and the few reads that do not go through the inventory apply
-the scope themselves, each beginning with ``_require_scope()``. A service
+to that scope, and the few reads that do not go through the inventory
+(registrations, their history, fleet health, the Omni hand-off, change
+proposals) apply the scope themselves, each beginning with
+``_require_scope()``. A service
 that is bound to no scope refuses to serve any of them (``ScopeRequired``).
 
 What is cached is always the fleet, whoever asked first: nothing that fills
 the cache (``_load_inventory``, ``_assess``, ``_cell_states``, ``_detections``,
 ``_load_attestations``, ``_load_fleet_health``, ``_posture``, ``_tenant_guard``,
-``_observation``) may look at the scope.
+``_observation``, ``_cost_snapshot``, ``_release_facts``, ``_approved_proposals``)
+may look at the scope.
 """
 
 from __future__ import annotations
@@ -48,14 +51,31 @@ from portal_api import (
     tenant_guard,
 )
 from portal_api import evidence as evidence_builder
+from portal_api import proposals as proposal_rules
 from portal_api import registrations as registration_helpers
-from portal_api.aws import agentcore, cloudwatch, datastores, guardrails, logs, omni, organizations, pipelines, registry
+from portal_api import release as release_approval
+from portal_api.aws import (
+    agentcore,
+    cloudwatch,
+    cost_store,
+    datastores,
+    guardrails,
+    logs,
+    omni,
+    organizations,
+    pipeline_state,
+    pipelines,
+    proposal_store,
+    registry,
+)
 from portal_api.aws import audit as audit_reader
 from portal_api.aws import posture as posture_reader
 from portal_api.aws.cache import TTLCache
 from portal_api.aws.parallel import pmap
 from portal_api.aws.session import SESSION_READER, AwsClients, error_code
 from portal_api.config import Cell, ConfigError, Settings
+from portal_api.cost import snapshot as cost_snapshot
+from portal_api.cost import view as cost_view
 from portal_api.identity.provider import Principal
 from portal_api.mappers import agents as agent_mapper
 from portal_api.mappers import discovery as discovery_mapper
@@ -66,12 +86,14 @@ from portal_api.mappers import mcp as mcp_mapper
 from portal_api.mappers import observability as observability_mapper
 from portal_api.mappers import omni as omni_mapper
 from portal_api.mappers import promotion as promotion_mapper
+from portal_api.mappers import proposals as proposal_mapper
 from portal_api.mappers import registry as registry_mapper
 from portal_api.mappers import release as release_mapper
 from portal_api.mappers import tool_access as tool_access_mapper
 from portal_api.mappers.agents import AgentEntry, Runtime
 from portal_api.mappers.common import arn_parts, arn_resource_id, now_iso, now_precise, parse_instant
 from portal_api.mappers.mcp import GatewayEntry
+from portal_api.models.cost import AgentCost, CostSummary
 from portal_api.models.evidence import AgentEvidence
 from portal_api.models.portal import (
     AgentAttention,
@@ -115,6 +137,7 @@ from portal_api.models.posture import (
     SharedAccount,
     TenantTagGuard,
 )
+from portal_api.models.proposals import Proposal
 from portal_api.models.wire import (
     AgentMcpGrant,
     AgentMetricRow,
@@ -187,6 +210,8 @@ ROLE_ELSEWHERE = "The role this agent's Runtime runs as is in another account, w
 POLICIES_UNREADABLE = "The policies of the role this agent's Runtime runs as could not be read ({code})."
 # Said with the adoption counts of the golden-path catalog when a source of the inventory was not read.
 ADOPTION_INCOMPLETE = "Agents known only from a source that was not read are missing from the adoption counts."
+# How many of a Workstream's release decisions the release evidence lists: its newest events.
+MAX_RELEASE_EVENTS = 50
 
 
 def _day_bounds(start: dt.datetime, end: dt.datetime) -> tuple[dt.datetime, dt.datetime]:
@@ -237,6 +262,20 @@ class _ReloadLimiter:
 
     clock: Callable[[], float]
     reloaded_at: float | None = None
+
+
+@dataclass(frozen=True)
+class _ReleaseFacts:
+    """What was read of one pipeline for release approval, whoever asked. It holds no token."""
+
+    state: release_approval.ApprovalState
+    # The newest run of the evaluation gate in the execution whose approval waits. None when
+    # nothing waits, when the pipeline has no such action, and when its runs could not be read.
+    gate: release_approval.GateRun | None
+    gate_error: str | None  # the error code when they could not be read
+    # When the pipeline was asked, to the microsecond and taken before the request: a release
+    # decision that is on record later than this may not be in what was read.
+    read_at: str
 
 
 @dataclass
@@ -1606,8 +1645,20 @@ class PortalService:
 
     # --- release evidence ----------------------------------------------------
 
-    def eval_runs(self, agent_id: str) -> EvalRuns:
-        return self._eval_runs(self.agent(agent_id))
+    def eval_runs(self, agent_id: str, principal: Principal | None = None) -> EvalRuns:
+        """The release evidence of one agent the caller reads: its pipeline's executions and its production approval.
+
+        The executions are those of the Workload pipeline of the agent's
+        cell. Where release approval is switched on, the answer also says
+        whether the pipeline's production approval waits, for which
+        execution, with the evidence that stands beside a decision, and
+        what ``principal`` may do about it (``_release_approval``). Without
+        a principal nothing is said about that last part.
+        """
+        entry = self.agent(agent_id)
+        runs = self._eval_runs(entry)
+        self._release_approval(runs, entry, principal)
+        return runs
 
     def _eval_runs(self, entry: AgentEntry) -> EvalRuns:
         cell = entry.cell
@@ -1623,6 +1674,199 @@ class PortalService:
 
         items = self._cached(("pipeline-executions", pipeline_name), load)
         return release_mapper.eval_runs(entry.agent.id, cell.environment, pipeline_name, items)
+
+    # --- release approval ----------------------------------------------------
+
+    def _release_approval(self, runs: EvalRuns, entry: AgentEntry, principal: Principal | None) -> None:
+        """Add to ``runs`` what the pipeline's production approval is doing, for an agent the caller reads.
+
+        Nothing is read unless release approval is switched on: the read
+        role holds ``codepipeline:GetPipelineState`` only then. The state is
+        that of the pipeline the agent's cell names, read with the read
+        function's own role and kept like the executions beside it. A state
+        that cannot be read is said (``not_readable``) and never fails the
+        answer.
+
+        The read is of the pipeline, whoever asked, and holds no token: the
+        token of an approval is dropped where the pipeline's answer is read
+        (``aws/pipeline_state.read``), so it is in nothing this service
+        keeps and in no answer.
+
+        The release decisions listed are those of the Workstream of the
+        agent's cell, which the caller reads. They are read when they are
+        asked for, not from the cache, and a decision that is newer than
+        what was read of the pipeline makes it be read again, once: a
+        person who has just decided is not shown the approval as waiting.
+
+        What the caller may do is what the release approval function would
+        decide on the same facts (``release.evaluate``): it is an aid for
+        the page, and the function decides again on what it reads itself.
+        """
+        scope = self._require_scope()
+        view = runs.release_approval
+        if not self.settings.release_approval:
+            view.detail = release_mapper.NOT_ACTIVE
+            return
+        cell = entry.cell
+        if cell is None or not cell.pipeline_name:
+            view.state = "no_pipeline"
+            view.detail = release_mapper.NO_CELL if cell is None else release_mapper.NO_PIPELINE
+            return
+        pipeline_name = cell.pipeline_name
+        try:
+            facts = self._release_facts(pipeline_name)
+        except Exception as exc:  # noqa: BLE001 - said as the state of the answer
+            code = error_code(exc)
+            logger.warning("The state of a pipeline could not be read: %s", code)
+            view.state, view.error_code = "not_readable", code
+            view.detail = release_mapper.NOT_READABLE.format(code=code)
+            return
+
+        if scope.holds(cell.tenant_id):
+            decisions = self._release_decisions(runs, cell)
+            if decisions and decisions[0].at > facts.read_at:
+                # Something was decided after the pipeline was read. It is read again, once.
+                try:
+                    with self._reading_afresh(("release-approval", pipeline_name)):
+                        facts = self._release_facts(pipeline_name)
+                except Exception as exc:  # noqa: BLE001 - what was read before is still an answer
+                    logger.warning("The state of a pipeline could not be read again: %s", error_code(exc))
+
+        state = facts.state
+        waiting = state.waiting
+        if waiting is None:
+            if state.undecidable:
+                view.state, view.detail = "not_decidable", release_mapper.NOT_DECIDABLE
+            else:
+                view.state = "none"
+            return
+        view.state = "waiting"
+        view.attestation_required = not state.has_gate
+        if facts.gate_error:
+            runs.warnings.append(release_mapper.GATE_NOT_READ.format(code=facts.gate_error))
+
+        # The approved proposals of every Workstream the pipeline releases: the rule about the
+        # proposer reads them all. The evidence lists those of the agent's own Workstream.
+        approvals = {
+            workstream: self._approved_proposals(*workstream)
+            for workstream in release_approval.pipeline_workstreams(self.settings.cells, pipeline_name)
+        }
+        own = approvals.get((cell.tenant_id, cell.agent_id)) if scope.holds(cell.tenant_id) else None
+        own_read = own is not None and own.settled
+        if not own_read:
+            runs.warnings.append(release_mapper.PROPOSALS_NOT_READ)
+        runs.pending_approval = release_mapper.pending_approval(waiting, cell)
+        runs.release_evidence = release_mapper.release_evidence(
+            entry=entry,
+            cell=cell,
+            waiting=waiting,
+            has_gate=state.has_gate,
+            gate=facts.gate,
+            run=next((run for run in runs.runs if run.run_id == waiting.execution_id), None),
+            approved=own.events if own is not None and own_read else None,
+        )
+        if principal is None:
+            return
+        proposers: frozenset[str] | None = frozenset()
+        for found in approvals.values():
+            if found is None or not found.settled:
+                proposers = None
+                break
+            proposers = proposers | found.proposers
+        caller = {
+            "role": principal.role,
+            "principal_id": principal.subject,
+            "pipeline_tenants": release_approval.pipeline_tenants(self.settings.cells, pipeline_name),
+            "held_tenants": authorities.tenants_of(principal.groups, self.settings.group_tenant_map or {}),
+            "holds_all_tenants": authorities.holds_all_tenants(principal.role),
+            "waiting_execution_id": waiting.execution_id,
+            "reviewed_execution_id": waiting.execution_id,
+            "approved_proposers": proposers,
+            "has_gate": state.has_gate,
+            "gate": facts.gate,
+            # Whether an approval is open to a caller who attests where that is asked for.
+            "evidence_attested": True,
+        }
+        approve = release_approval.evaluate(action="approve", **caller)
+        reject = release_approval.evaluate(action="reject", **caller)
+        view.can_approve, view.approve_refusal = approve.allowed, None if approve.allowed else approve.reason
+        view.can_reject, view.reject_refusal = reject.allowed, None if reject.allowed else reject.reason
+
+    def _release_facts(self, pipeline_name: str) -> _ReleaseFacts:
+        """What the pipeline's state says about its production approval, kept for the cache's lifetime.
+
+        Of the pipeline, whoever asked first. Two reads at most: the state
+        of its stages and, when an approval waits in a pipeline that has an
+        evaluation gate, the actions of that execution. A state that cannot
+        be read raises and is not kept. A gate that cannot be read does not
+        fail the state: the facts say so, and are not kept either, so that
+        the next request asks again.
+        """
+
+        def load() -> _ReleaseFacts:
+            read_at = now_precise()
+            client = self.clients.platform("codepipeline", self.settings.registry_region)
+            state = pipeline_state.read(client, pipeline_name)
+            gate, gate_error = None, None
+            if state.waiting is not None and state.has_gate:
+                try:
+                    gate = pipeline_state.gate_run(client, pipeline_name, state.waiting.execution_id)
+                except Exception as exc:  # noqa: BLE001 - the approval is still shown, and an approval is refused
+                    gate_error = error_code(exc)
+                    logger.warning("The evaluation gate of an execution could not be read: %s", gate_error)
+            return _ReleaseFacts(state, gate, gate_error, read_at)
+
+        def lifetime(facts: _ReleaseFacts) -> float:
+            return 0.0 if facts.gate_error else self.settings.cache_ttl_seconds
+
+        key = ("release-approval", pipeline_name)
+        return self.cache.get_or_load(
+            key, self.settings.cache_ttl_seconds, load, refresh=key in self._afresh, ttl_for=lifetime
+        )
+
+    def _release_decisions(self, runs: EvalRuns, cell: Cell) -> list[AuditEvent]:
+        """Put the newest release decisions of the cell's Workstream into ``runs``, and return them. Never raises.
+
+        Read when they are asked for, in one request, from the partition of
+        the Workstream of a cell whose tenant the caller holds. Without an
+        audit table, and when the read fails, nothing is listed and a
+        warning says so.
+        """
+        table = self.settings.audit_table
+        if not table:
+            return []
+        try:
+            dynamodb = self.clients.platform("dynamodb", self.settings.registry_region)
+            key = audit_reader.release_key(cell.tenant_id, cell.agent_id)
+            events, truncated = audit_reader.newest(dynamodb, table, key, MAX_RELEASE_EVENTS)
+        except Exception as exc:  # noqa: BLE001 - the approval that waits is still shown
+            logger.warning("The release decisions of a Workstream could not be read: %s", error_code(exc))
+            runs.warnings.append(f"The release decisions of this Workstream could not be read ({error_code(exc)}).")
+            return []
+        runs.release_decisions, runs.release_decisions_truncated = events, truncated
+        return events
+
+    def _approved_proposals(self, tenant_id: str, agent_id: str) -> audit_reader.ApprovedProposals | None:
+        """The approvals of one Workstream's proposals in the window, or ``None`` when they could not be read.
+
+        Of the Workstream, whoever asked, and kept for the cache's lifetime.
+        The window is the one the release approval function applies
+        (``release.PROPOSER_WINDOW_DAYS``). ``None`` without an audit table.
+        """
+        table = self.settings.audit_table
+        if not table:
+            return None
+
+        def load() -> audit_reader.ApprovedProposals:
+            dynamodb = self.clients.platform("dynamodb", self.settings.registry_region)
+            since = _now() - dt.timedelta(days=release_approval.PROPOSER_WINDOW_DAYS)
+            return audit_reader.read_approved_proposals(dynamodb, table, tenant_id, agent_id, since)
+
+        try:
+            return self._cached(("approved-proposals", tenant_id, agent_id), load)
+        except Exception as exc:  # noqa: BLE001 - said in the answer, and an approval is refused
+            logger.warning("The approved proposals of a Workstream could not be read: %s", error_code(exc))
+            return None
 
     # --- MCP servers (Tool Gateways) ----------------------------------------
 
@@ -2080,6 +2324,113 @@ class PortalService:
             events.extend(e for e in named if e.record_id in (None, record_id) and e.tenant_id in own)
         events.sort(key=lambda e: (e.at, e.event_id), reverse=True)
         return events[:limit], truncated or len(events) > limit
+
+    # --- change proposals ----------------------------------------------------
+
+    def _proposals_table(self) -> str:
+        """The audit table the proposals are read from, where the deployment takes proposals.
+
+        Without the opt-in nothing is read, and the answer says that
+        proposals are not switched on: 404 with that sentence, for every
+        caller alike.
+        """
+        if not self.settings.change_proposals:
+            raise NotFound(proposal_mapper.NOT_ACTIVE)
+        if not self.settings.audit_table:
+            raise ConfigError("PORTAL_AUDIT_TABLE is not set")
+        return self.settings.audit_table
+
+    def proposals(
+        self,
+        caller_subject: str,
+        tenant_id: str | None = None,
+        agent_id: str | None = None,
+        status: str | None = None,
+    ) -> list[Proposal]:
+        """The change proposals of the Workstreams whose tenant the caller reads, newest first.
+
+        A proposal belongs to its Workstream, and a Workstream to the tenant
+        the cells' configuration gives it. Only the partitions of such
+        Workstreams are read, so what a caller is sent does not depend on
+        what any other tenant proposed. Of each Workstream the newest
+        ``proposals.LIST_LIMIT`` proposals are listed; an older one is still
+        read by its id. Read when it is asked for, never from the cache: a
+        person who has just proposed or decided is shown what is on record.
+        The filters narrow the list and never widen it.
+        """
+        scope = self._require_scope()
+        table = self._proposals_table()
+        dynamodb = self.clients.platform("dynamodb", self.settings.registry_region)
+        wanted = [
+            workstream
+            for workstream in proposal_rules.workstreams(self.settings.cells)
+            if scope.holds(workstream.tenant_id)
+            and tenant_id in (None, workstream.tenant_id)
+            and agent_id in (None, workstream.agent_id)
+        ]
+
+        def read(workstream: proposal_rules.Workstream) -> list[proposal_rules.State]:
+            return proposal_store.list_states(dynamodb, table, workstream.tenant_id, workstream.agent_id)[0]
+
+        found: list[proposal_rules.State] = []
+        for result in pmap(read, wanted):
+            if isinstance(result, BaseException):
+                # A list that left a Workstream out would read as one with no proposals there.
+                raise result
+            found.extend(state for state in result if status in (None, state.status))
+        found.sort(key=lambda state: (state.made.proposed_at, state.made.proposal_id), reverse=True)
+        return [proposal_mapper.proposal(state, caller_subject) for state in found]
+
+    def proposal(self, proposal_id: str, caller_subject: str) -> Proposal:
+        """One change proposal with its history, for a caller who reads the tenant of its Workstream.
+
+        A proposal's id names its Workstream. One of a Workstream that is
+        not configured, or of a tenant the caller does not read, is answered
+        like one that does not exist, and before anything is read. The
+        status is read from the proposal's own items by their keys, and the
+        history back to the moment the proposal was made.
+        """
+        dynamodb, table, state = self._proposal_state(proposal_id)
+        events, truncated = proposal_store.read_events(dynamodb, table, state.made)
+        return proposal_mapper.proposal(state, caller_subject, events, truncated)
+
+    def proposal_descriptor(self, proposal_id: str) -> tuple[str, str]:
+        """The change descriptor of an approved proposal as a file: its name, and its content.
+
+        For a caller who reads the tenant of the proposal's Workstream, as
+        the proposal itself is. The content is the stored document, as
+        indented JSON: the same file for every reader, and the one the
+        approval handed out. A proposal that is not approved has no
+        descriptor, and the answer says so. Four reads by key; the
+        proposal's history is not read.
+        """
+        _, _, state = self._proposal_state(proposal_id)
+        descriptor = state.descriptor
+        ref = proposal_rules.parse_proposal_id(state.made.proposal_id)
+        if descriptor is None or ref is None:
+            raise NotFound(proposal_mapper.NO_DESCRIPTOR)
+        # The name is made from the serial of the id, which has one form: nothing stored reaches a header.
+        return proposal_rules.descriptor_file_name(ref.serial), proposal_rules.descriptor_file(descriptor)
+
+    def _proposal_state(self, proposal_id: str) -> tuple[Any, str, proposal_rules.State]:
+        """One proposal as its four items say, for a caller who reads the tenant of its Workstream.
+
+        Returns the table's client and name beside it. Anything else is
+        answered like a proposal that does not exist: an id that names no
+        proposal, a Workstream that is not configured, and a tenant the
+        caller does not read, which is refused before anything is read.
+        """
+        scope = self._require_scope()
+        table = self._proposals_table()
+        ref = proposal_rules.parse_proposal_id(proposal_id)
+        workstream = proposal_rules.workstream_named(self.settings.cells, ref.tenant_id, ref.agent_id) if ref else None
+        if ref is None or workstream is None or not scope.holds(workstream.tenant_id):
+            raise NotFound(proposal_mapper.NOT_FOUND)
+        dynamodb = self.clients.platform("dynamodb", self.settings.registry_region)
+        state = proposal_store.read_state(dynamodb, table, workstream.tenant_id, workstream.agent_id, ref.serial)
+        if state is None:
+            raise NotFound(proposal_mapper.NOT_FOUND)
+        return dynamodb, table, state
 
     # --- fleet summary and export --------------------------------------------
 
@@ -2698,6 +3049,135 @@ class PortalService:
             return pipelines.latest_execution(client, pipeline_name)
 
         return release_mapper.latest_execution(pipeline_name, self._cached(("pipeline-latest", pipeline_name), load))
+
+    # --- billed cost ---------------------------------------------------------
+
+    def cost_summary(self, principal: Principal) -> CostSummary:
+        """The billed cost of the fleet, from the snapshot the scheduled collector stored.
+
+        Shown to a caller one of whose groups gives the ``finops`` or the
+        ``platform`` role (``authorities.reads_fleet_cost``); every other
+        caller is refused. Both roles read the fleet, and the figures are
+        those of whole accounts, so a view that reads by tenant is refused
+        as well: no aggregate is handed to a caller who does not read
+        everything it counts.
+
+        Nothing here asks AWS Cost Explorer or AWS Budgets anything, and no
+        role is assumed for it: the answer is built from the stored
+        snapshot and from the inventory (which Runtime carries which tags).
+        A snapshot that is missing, old or unreadable is a state of the
+        answer, never an error answer.
+        """
+        scope = self._require_scope()
+        if not authorities.reads_fleet_cost(principal.role, principal.groups, self.settings.group_role_map):
+            raise Forbidden(cost_view.COST_OVERVIEW_FORBIDDEN)
+        if not scope.all_tenants:
+            raise Forbidden(cost_view.COST_OVERVIEW_NEEDS_FLEET)
+        inventory = self.inventory()
+        runtimes = [facts for entry in inventory.agents if (facts := self._runtime_facts(entry)) is not None]
+        coverage = cost_view.tag_coverage(
+            (
+                entry.runtime_arn,
+                entry.runtime is not None and entry.runtime.cell is not None,
+                entry.runtime.tags if entry.runtime is not None else {},
+            )
+            for entry in inventory.agents
+            if entry.runtime_arn
+        )
+        return cost_view.summary(self._cost_source(), self.settings.cells, runtimes, coverage, scope.info(), _now())
+
+    def agent_cost(self, agent_id: str) -> AgentCost:
+        """The billed cost of one agent the caller reads, from the stored snapshot, with the state that explains it.
+
+        An agent the caller does not read answers as one that does not
+        exist, before anything of the snapshot is read. The cost that is an
+        agent's is the cost that carries the two tags of its Runtime in the
+        Runtime's account (``portal_api/cost/view.py``): the tags are those
+        the cell reader read, never those a registration claims. How many
+        other Runtimes carry the same tags there is counted over the agents
+        the caller reads. The budget is the one of the agent's cell, whose
+        tenant the caller holds.
+
+        Nothing here asks AWS Cost Explorer or AWS Budgets anything.
+        """
+        self._require_scope()
+        inventory = self.inventory()
+        entry = self._entry_of(inventory, agent_id)
+        if entry is None:
+            raise self._agent_not_found(inventory, agent_id)
+        runtime = self._runtime_facts(entry)
+        shared = None
+        if runtime is not None and runtime.agent_tag:
+            tagged_alike = (runtime.account_id, runtime.agent_tag, runtime.tenant_tag)
+            shared = len(
+                {
+                    other.runtime_arn
+                    for other in map(self._runtime_facts, inventory.agents)
+                    if other is not None
+                    and other.runtime_arn != runtime.runtime_arn
+                    and (other.account_id, other.agent_tag, other.tenant_tag) == tagged_alike
+                }
+            )
+        facts = cost_view.AgentFacts(
+            agent_id=entry.agent.id,
+            has_runtime=bool(entry.runtime_arn),
+            not_read=self._not_read(inventory, entry, "what its Runtime is tagged with") if entry.runtime_arn else None,
+            account_id=runtime.account_id if runtime is not None else None,
+            agent_tag=runtime.agent_tag if runtime is not None else None,
+            tenant_tag=runtime.tenant_tag if runtime is not None else None,
+            budget_cell=entry.cell,
+            shared_with=shared,
+        )
+        return cost_view.agent_cost(self._cost_source(), self.settings.cells, facts, _now())
+
+    @staticmethod
+    def _runtime_facts(entry: AgentEntry) -> cost_view.RuntimeFacts | None:
+        """An agent's Runtime as the cost rules need it: its account and two tags. ``None`` unless a reader read it."""
+        runtime = entry.runtime
+        if runtime is None or runtime.cell is None:
+            return None
+        return cost_view.RuntimeFacts(
+            agent_id=entry.agent.id,
+            runtime_arn=runtime.arn,
+            account_id=runtime.account_id,
+            agent_tag=runtime.tags.get(agent_mapper.TAG_AGENT) or None,
+            tenant_tag=runtime.tags.get(agent_mapper.TAG_TENANT) or None,
+        )
+
+    def _cost_source(self) -> cost_view.Source:
+        """What this function has of the cost snapshot for one answer. Never raises.
+
+        Without a snapshot table the feature is off. A snapshot that cannot
+        be read is said with the error code, and is not kept: the next
+        request reads again.
+        """
+        table = self.settings.cost_table
+        if not table:
+            return cost_view.Source(configured=False)
+        try:
+            return cost_view.Source(configured=True, stored=self._cost_snapshot(table))
+        except cost_snapshot.SnapshotError as exc:
+            logger.error("The stored cost snapshot is not of the stored form: %s", exc)
+            return cost_view.Source(configured=True, error_code=cost_snapshot.NOT_A_SNAPSHOT)
+        except Exception as exc:  # noqa: BLE001 - said as the state of the answer
+            logger.warning("The cost snapshot could not be read: %s", error_code(exc))
+            return cost_view.Source(configured=True, error_code=error_code(exc))
+
+    def _cost_snapshot(self, table: str) -> cost_snapshot.Stored:
+        """The stored cost snapshot, kept for the cache's lifetime. Raises when the last run cannot be read.
+
+        It is of the fleet, whoever asked first: the last run, the item of
+        each account the run names, and the item of each account whose
+        cells say that it has a cost reader. Each answer is cut for its
+        caller afterwards.
+        """
+        flagged = sorted({cell.account_id for cell in self.settings.cells if cell.cost})
+
+        def load() -> cost_snapshot.Stored:
+            client = self.clients.platform("dynamodb", self.settings.registry_region)
+            return cost_store.read(client, table, flagged)
+
+        return self._cached(("cost-snapshot", table), load)
 
 
 def _now() -> dt.datetime:

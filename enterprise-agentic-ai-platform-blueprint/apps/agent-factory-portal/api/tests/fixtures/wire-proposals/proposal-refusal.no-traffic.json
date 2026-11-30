@@ -1,0 +1,8 @@
+{
+  "status": 403,
+  "body": {
+    "detail": "the promotion check found no decision on a single action for ws1-tools in its window, so nothing says what enforcing would block; the proposal cannot be made (PRO-05-N)",
+    "action": "proposal_create",
+    "request_id": "00000000-0000-4000-8000-000000000014"
+  }
+}

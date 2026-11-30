@@ -283,6 +283,15 @@ interface AuditEvent {
   next_review_by: string | null;   // that date
   attested_at: string | null;      // result events only: when it was recorded; equals last_reviewed_at
   detail: string | null;           // the result event of a retire: what retirement means
+  // Null on every event of a registration. Set on a release decision and on the approval of a
+  // change proposal, which are events of other histories (RELEASE_CONTRACT.md):
+  pipeline_name: string | null;
+  execution_id: string | null;
+  approval_action: string | null;
+  evidence_sha256: string | null;
+  evidence_attested: boolean | null;
+  proposal_id: string | null;
+  proposed_by: string | null;
 }
 
 interface RegistrationHistory {
@@ -1029,6 +1038,10 @@ Each function serves only its own routes and answers 404 for anything else:
 | Read API | every `GET`, including the three above and `GET /agents/{agent_id}/evidence`. Any other method is 405 |
 | Registrar | `POST /registrations`, `PUT /registrations/{record_id}`, `POST /registrations/{record_id}/submit`, `DELETE /registrations/{record_id}` |
 | Approver | `POST /registrations/{record_id}/approve`, `POST /registrations/{record_id}/reject`, `POST /registrations/{record_id}/retire`, `POST /registrations/{record_id}/review` |
+| Containment | `POST /agents/{id}/containment/contain`, `POST /agents/{id}/containment/release` (CONTAINMENT_CONTRACT.md) |
+| Release approver | `POST /agents/{agent_id}/release/approve`, `POST /agents/{agent_id}/release/reject`, only where release approval is switched on (RELEASE_CONTRACT.md) |
+| Proposer | `POST /proposals`, `POST /proposals/{proposal_id}/withdraw`, only where change proposals are switched on (PROPOSALS_CONTRACT.md) |
+| Change approver | `POST /proposals/{proposal_id}/approve`, `POST /proposals/{proposal_id}/reject`, only where change proposals are switched on (PROPOSALS_CONTRACT.md) |
 
 CORS: with `PORTAL_ALLOWED_ORIGINS` set, the registrar function allows `POST`,
 `PUT`, `DELETE` and the approver function allows `POST`, with the request

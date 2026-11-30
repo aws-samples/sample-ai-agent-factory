@@ -1,0 +1,949 @@
+# Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
+# SPDX-License-Identifier: MIT-0
+"""The release approval function through its Lambda handler, with a stand-in pipeline service and audit table.
+
+Every refusal has its positive twin, in the same test or right beside it.
+"""
+
+from __future__ import annotations
+
+import datetime as dt
+import json
+import subprocess
+import sys
+import uuid
+from pathlib import Path
+from typing import Any
+
+import pytest
+from botocore.exceptions import ReadTimeoutError
+from fastapi.routing import iter_route_contexts
+from mangum import Mangum
+
+from portal_api import release
+from portal_api.actions import app as actions_app
+from portal_api.actions import audit_writer, release_flow
+from portal_api.actions import release as release_calls
+from portal_api.app import create_app
+from portal_api.aws import audit as audit_reader
+from portal_api.aws.session import BOTO_CONFIG
+from portal_api.config import ConfigError, load_action_settings
+from portal_api.models.portal import AuditEvent
+from tests.conftest import BASE_ENV, CELL_ACCOUNT, OTHER_ACCOUNT, REGION
+from tests.fakes import FakeDynamo, client_error
+from tests.release_fakes import FUNCTION_ROLE, FakeCodePipeline, workload_stages
+from tests.test_api import event
+from tests.test_sweeper_role import LeadingKeys
+
+ROOT = Path(__file__).resolve().parent.parent
+TABLE = BASE_ENV["PORTAL_AUDIT_TABLE"]
+PROD_ACCOUNT = "555555555555"
+PIPELINE_ONE = "agenticai-workload-ws1-travel-agent"  # an evaluation gate, and ProdApproval
+PIPELINE_TWO = "agenticai-workload-ws2-claims-agent"  # no evaluation gate, and ProdGatewayApproval
+PIPELINE_SHARED = "agenticai-workload-shared"  # named by a cell of ws1 and by a cell of ws2
+
+
+def cell(tenant: str, agent: str, environment: str, account: str, pipeline: str | None = None) -> dict[str, Any]:
+    return {
+        "tenantId": tenant,
+        "agentId": agent,
+        "environment": environment,
+        "accountId": account,
+        "region": REGION,
+        "readerRoleArn": f"arn:aws:iam::{account}:role/agenticai-portal-reader",
+        "externalId": "portal-ext-id",
+        **({"pipelineName": pipeline} if pipeline else {}),
+    }
+
+
+CELLS = [
+    cell("ws1", "travel-agent", "nonprod", CELL_ACCOUNT, PIPELINE_ONE),
+    cell("ws1", "travel-agent", "prod", PROD_ACCOUNT, PIPELINE_ONE),
+    cell("ws2", "claims-agent", "prod", OTHER_ACCOUNT, PIPELINE_TWO),
+    cell("ws2", "quiet-agent", "nonprod", OTHER_ACCOUNT),
+    cell("ws1", "shared-a", "nonprod", CELL_ACCOUNT, PIPELINE_SHARED),
+    cell("ws2", "shared-b", "nonprod", OTHER_ACCOUNT, PIPELINE_SHARED),
+]
+# The approvals the function's role may answer: the two names in the stage Prod of each pipeline a cell names.
+ALLOWED = {
+    f"{pipeline}/Prod/{action}"
+    for pipeline in (PIPELINE_ONE, PIPELINE_TWO, PIPELINE_SHARED)
+    for action in ("ProdGatewayApproval", "ProdApproval")
+}
+
+# approver, tenant ws1; recorded by the verified email
+ANN = {"sub": "ann-1", "email": "ann@example.com", "email_verified": True, "cognito:groups": "[approvers]"}
+ANN3 = {"sub": "ann-3", "cognito:groups": "[approvers]"}  # a second approver of ws1
+ANN2 = {"sub": "ann-2", "cognito:groups": "[approvers2]"}  # approver, tenant ws2
+SEC = {"sub": "sec-1", "cognito:groups": "[sec]"}  # security, tenants ws1 and ws2
+PAT = {"sub": "pat-1", "cognito:groups": "[platform-admins]"}  # platform, every tenant
+DEV = {"sub": "dev-1", "cognito:groups": "[devs]"}
+SRE = {"sub": "sre-1", "cognito:groups": "[sre-team]"}
+VIEW = {"sub": "view-1", "cognito:groups": "[viewers]"}
+
+REASON = "Reviewed the evidence with the owners."
+HASH = "ab" * 32
+NOT_FOUND = (404, {"detail": "Agent not found"})
+
+
+class World:
+    """The release approval function over one pipeline service and one audit table."""
+
+    def __init__(self, monkeypatch: pytest.MonkeyPatch, start: bool = True) -> None:
+        monkeypatch.setenv("PORTAL_CELLS", json.dumps(CELLS))
+        monkeypatch.setenv("PORTAL_ACTION_ROLE", "release-approver")
+        self.pipelines = FakeCodePipeline()
+        self.pipelines.add(PIPELINE_ONE)
+        self.pipelines.add(PIPELINE_TWO, workload_stages("ProdGatewayApproval", gate=False))
+        self.pipelines.add(PIPELINE_SHARED)
+        self.pipelines.allowed = set(ALLOWED)
+        self.dynamo: Any = FakeDynamo()
+        self.application = actions_app.create_action_app("release-approver")
+        self.application.dependency_overrides[actions_app.pipeline_client] = lambda: self.pipelines
+        self.application.dependency_overrides[actions_app.approval_client] = lambda: self.pipelines
+        self.application.dependency_overrides[actions_app.dynamodb_client] = lambda: self.dynamo
+        self.handler = Mangum(self.application, lifespan="off")
+        self.answers: list[str] = []  # every answer, as it was sent
+        self.execution = self.pipelines.start(PIPELINE_ONE) if start else ""
+
+    def post(
+        self,
+        action: str = "approve",
+        claims: dict | None = ANN,
+        agent: str = "travel-agent",
+        body: Any = None,
+        **changes: Any,
+    ) -> tuple[int, Any]:
+        if body is None:
+            body = {
+                "tenant_id": "ws1",
+                "environment": "nonprod",
+                "execution_id": self.execution,
+                "reason": REASON,
+                "evidence_sha256": HASH,
+                **changes,
+            }
+        request = event(f"/agents/{agent}/release/{action}", "POST", claims)
+        request["body"] = body if isinstance(body, str) else json.dumps(body)
+        request["headers"]["content-type"] = "application/json"
+        response = self.handler(request, None)
+        self.answers.append(response["body"])
+        return response["statusCode"], json.loads(response["body"])
+
+    def trail(self) -> list[tuple[str, str, str]]:
+        return [(e["action"], e["phase"], e["outcome"]) for e in self.dynamo.events()]
+
+    def puts(self) -> list[dict[str, Any]]:
+        """Every answer the function sent to the pipeline service."""
+        return [arguments for operation, arguments in self.pipelines.calls if operation == "put_approval_result"]
+
+    def waits(self, pipeline: str = PIPELINE_ONE) -> bool:
+        return self.pipelines.approval(pipeline).status == "InProgress"
+
+    def proposal(
+        self,
+        proposer: str | None,
+        days_ago: float = 1,
+        *,
+        tenant: str = "ws1",
+        agent: str = "travel-agent",
+        phase: str = "result",
+        outcome: str = "allowed",
+        request: str | None = None,
+    ) -> None:
+        """Record the approval of a proposal that ``proposer`` made for a Workstream."""
+        at = dt.datetime.now(dt.UTC) - dt.timedelta(days=days_ago, seconds=0 if phase == "result" else 5)
+        approved = AuditEvent(
+            event_id=str(uuid.uuid4()),
+            request_id=request or str(uuid.uuid4()),
+            at=at.isoformat(timespec="microseconds").replace("+00:00", "Z"),
+            phase=phase,
+            action=audit_reader.PROPOSAL_APPROVE,
+            outcome=outcome,
+            reason="A second person approved the change.",
+            actor_subject="decider-1",
+            actor_label="decider-1",
+            actor_role="approver",
+            tenant_id=tenant,
+            agent_id=agent,
+            proposal_id=f"proposal-{uuid.uuid4().hex[:8]}",
+            proposed_by=proposer,
+        )
+        audit_writer.put_event(self.dynamo, TABLE, audit_reader.proposals_key(tenant, agent), approved)
+
+    def releases(self) -> list[dict[str, str]]:
+        """The events of the release histories, oldest first."""
+        return [row for row in self.dynamo.events() if row["pk"].startswith("RELEASE#")]
+
+    def stored(self) -> str:
+        """Everything the audit table holds, as one text."""
+        return json.dumps(list(self.dynamo.items.values()))
+
+
+@pytest.fixture
+def world(monkeypatch: pytest.MonkeyPatch) -> World:
+    return World(monkeypatch)
+
+
+def refusals_logged(caplog: pytest.LogCaptureFixture) -> list[str]:
+    """The refusals the function logged instead of writing them to the audit trail."""
+    return [r.getMessage() for r in caplog.records if "not written to the audit trail" in r.getMessage()]
+
+
+# --- a decision that is taken -------------------------------------------------------------------------
+
+
+def test_an_approver_of_the_tenant_approves_and_the_pipeline_is_told(world):
+    code, body = world.post("approve")
+    assert code == 200, body
+    request_id = body["request_id"]
+    summary = f"Agent Factory Portal request {request_id}; role approver; {REASON}"
+    assert body == {
+        "action": "release_approve",
+        "decision": "Approved",
+        "outcome": "allowed",
+        "reason": REASON,
+        "request_id": request_id,
+        "tenant_id": "ws1",
+        "agent_id": "travel-agent",
+        "environment": "nonprod",
+        "pipeline_name": PIPELINE_ONE,
+        "approval_action": "Prod/ProdApproval",
+        "execution_id": world.execution,
+        "decided_at": body["decided_at"],
+        "summary": summary,
+        "evidence_sha256": HASH,
+        "audit_complete": True,
+    }
+    assert body["decided_at"].startswith("2026-11-30T09:")  # when the pipeline service took the answer
+    # The pipeline was told once, for the approval the configuration names, and records the function's role.
+    assert world.puts() == [
+        {
+            "pipelineName": PIPELINE_ONE,
+            "stageName": "Prod",
+            "actionName": "ProdApproval",
+            "result": {"status": "Approved", "summary": summary},
+        }
+    ]
+    approval = world.pipelines.approval(PIPELINE_ONE)
+    assert (approval.status, approval.summary, approval.updated_by) == ("Succeeded", summary, FUNCTION_ROLE)
+    # The summary names the request and the role, never the person.
+    assert "ann-1" not in summary and "ann@example.com" not in summary
+    # What it read: the state, the proposals of the Workstream, the gate of the execution.
+    assert world.pipelines.operations() == ["get_pipeline_state", "list_action_executions", "put_approval_result"]
+    assert world.dynamo.queried == ["PROPOSALS#ws1/travel-agent"]
+    assert world.dynamo.calls == ["query", "put_item", "put_item"]
+
+
+def test_an_approval_is_recorded_before_and_after_the_pipeline_is_told(world):
+    code, body = world.post("approve")
+    assert code == 200
+    intent, result = world.dynamo.events()
+    common = {
+        "pk": "RELEASE#ws1/travel-agent",
+        "request_id": body["request_id"],
+        "action": "release_approve",
+        "outcome": "allowed",
+        "actor_subject": "ann-1",
+        "actor_label": "ann@example.com",
+        "actor_role": "approver",
+        "tenant_id": "ws1",
+        "agent_id": "travel-agent",
+        "pipeline_name": PIPELINE_ONE,
+        "execution_id": world.execution,
+        "approval_action": "Prod/ProdApproval",
+        "status_before": "InProgress",
+        "evidence_sha256": HASH,
+    }
+    for name, value in common.items():
+        assert intent[name] == result[name] == value, name
+    assert intent["phase"] == "intent" and intent["reason"] == release.allow_reason("approve", True)
+    assert "status_after" not in intent
+    assert (result["phase"], result["reason"], result["status_after"]) == ("result", REASON, "Approved")
+    assert intent["sk"].startswith("EVENT#") and result["sk"].startswith("EVENT#") and intent["at"] < result["at"]
+    # No attestation was given, and none is recorded.
+    assert "evidence_attested" not in intent and "evidence_attested" not in result
+    # Nothing but the two events was written: an allowed decision leaves no mark.
+    assert len(world.dynamo.items) == 2
+
+
+def test_a_rejection_fails_the_execution_and_is_recorded_like_an_approval(world):
+    code, body = world.post("reject")
+    assert code == 200, body
+    assert (body["action"], body["decision"], body["outcome"]) == ("release_reject", "Rejected", "allowed")
+    approval = world.pipelines.approval(PIPELINE_ONE)
+    assert (approval.status, approval.updated_by) == ("Failed", FUNCTION_ROLE) and body[
+        "request_id"
+    ] in approval.summary
+    assert world.pipelines.pipelines[PIPELINE_ONE].executions[-1].status == "Failed"
+    assert world.trail() == [("release_reject", "intent", "allowed"), ("release_reject", "result", "allowed")]
+    intent, result = world.dynamo.events()
+    assert intent["reason"] == release.allow_reason("reject", True) and result["status_after"] == "Rejected"
+    # A rejection reads neither the proposals nor the evaluation gate.
+    assert world.pipelines.operations() == ["get_pipeline_state", "put_approval_result"]
+    assert world.dynamo.calls == ["put_item", "put_item"]
+
+
+def test_either_cell_of_the_workstream_names_its_pipeline_and_its_one_history(world):
+    code, body = world.post("approve", environment="prod")
+    assert code == 200 and (body["environment"], body["pipeline_name"]) == ("prod", PIPELINE_ONE)
+    assert {row["pk"] for row in world.dynamo.events()} == {"RELEASE#ws1/travel-agent"}
+
+
+# --- REL-01: the role ------------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(("claims", "role"), [(DEV, "developer"), (SRE, "sre"), (VIEW, "readonly")])
+@pytest.mark.parametrize("action", ["approve", "reject"])
+def test_a_role_that_may_not_decide_a_release_is_refused_before_anything_is_looked_up(
+    world, caplog, claims, role, action
+):
+    code, body = world.post(action, claims=claims)
+    assert code == 403 and body["detail"] == release.ROLE_REFUSED.format(role=role) and "REL-01-N" in body["detail"]
+    assert body["action"] == f"release_{action}" and body["request_id"]
+    # Nothing was read of the pipeline or of the audit trail, and nothing was written.
+    assert world.pipelines.calls == [] and world.dynamo.calls == [] and world.waits()
+    (logged,) = refusals_logged(caplog)
+    assert body["request_id"] in logged and claims["sub"] in logged and "REL-01-N" in logged
+    # The same answer for a cell that does not exist: the role is refused before the cell is looked at.
+    nowhere = world.post(action, claims=claims, agent="no-such-agent")
+    assert nowhere[0] == 403 and nowhere[1]["detail"] == body["detail"]
+
+
+@pytest.mark.parametrize(("claims", "role"), [(ANN, "approver"), (SEC, "security"), (PAT, "platform")])
+def test_the_three_roles_that_decide_a_registration_decide_a_release(world, claims, role):
+    code, body = world.post("approve", claims=claims)
+    assert code == 200 and f"; role {role}; " in body["summary"]
+    assert world.dynamo.events()[-1]["actor_role"] == role
+
+
+# --- REL-01: the tenant, and a cell that is not there ----------------------------------------------------
+
+
+def test_a_decider_of_another_tenant_is_answered_as_for_a_cell_that_does_not_exist(world, caplog):
+    unknown = world.post("approve", claims=ANN, agent="no-such-agent")
+    assert unknown == NOT_FOUND
+    for action in ("approve", "reject"):
+        # ann-2 decides for ws2 and does not hold ws1.
+        assert world.post(action, claims=ANN2) == unknown
+    # Nothing was read of the pipeline, nothing was written, and the approval still waits.
+    assert world.pipelines.calls == [] and world.dynamo.calls == [] and world.waits()
+    logged = refusals_logged(caplog)
+    assert len(logged) == 3 and all("answered 404" in line for line in logged)
+    assert "REL-01-N" in logged[1] and "ann-2" in logged[1] and "cell=ws1/travel-agent/nonprod" in logged[1]
+    # Twins: people who hold the tenant decide, whatever their role of the three.
+    assert world.post("approve", claims=SEC)[0] == 200
+
+
+@pytest.mark.parametrize(
+    "named",
+    [
+        {"agent": "no-such-agent"},
+        {"agent": "claims-agent"},  # a cell of ws2 has this agent id, not one of ws1
+        {"tenant_id": "ws9"},
+        {"environment": "prod", "agent": "shared-a"},  # the cell exists in nonprod only
+        {"agent": "recAgent0001"},  # a registration's record id is not a cell's agent id
+        {"agent": "travel_agent-AbCdEf1234"},  # neither is a Runtime's id
+    ],
+)
+def test_a_cell_that_is_not_configured_is_not_found_whoever_asks(world, named):
+    agent = named.pop("agent", "travel-agent")
+    for claims in (ANN, PAT):
+        assert world.post("approve", claims=claims, agent=agent, **named) == NOT_FOUND
+    assert world.pipelines.calls == [] and world.dynamo.calls == [] and world.waits()
+
+
+def test_a_cell_that_names_no_pipeline_has_no_release_to_decide(world):
+    quiet = {"tenant_id": "ws2", "environment": "nonprod", "agent": "quiet-agent"}
+    code, body = world.post("approve", claims=ANN2, **quiet)
+    assert (code, body["detail"]) == (409, release_flow.NO_PIPELINE) and body["request_id"]
+    # A person who does not hold that cell's tenant is told nothing about it.
+    assert world.post("approve", claims=ANN, **quiet) == NOT_FOUND
+    assert world.pipelines.calls == [] and world.dynamo.calls == []
+
+
+def test_a_pipeline_that_cells_of_two_tenants_name_is_decided_by_someone_who_holds_both(world):
+    execution = world.pipelines.start(PIPELINE_SHARED)
+    via_ws1 = {"tenant_id": "ws1", "environment": "nonprod", "agent": "shared-a", "execution_id": execution}
+    via_ws2 = {"tenant_id": "ws2", "environment": "nonprod", "agent": "shared-b", "execution_id": execution}
+    # Each approver holds the tenant of the cell they name, and not the other tenant of the pipeline.
+    assert world.post("approve", claims=ANN, **via_ws1) == NOT_FOUND
+    assert world.post("approve", claims=ANN2, **via_ws2) == NOT_FOUND
+    assert world.pipelines.calls == [] and world.waits(PIPELINE_SHARED)
+    # The proposer rule reads the proposals of both Workstreams: here the caller proposed for the other one.
+    world.proposal("sec-1", tenant="ws2", agent="shared-b")
+    code, body = world.post("approve", claims=SEC, **via_ws1)
+    assert code == 403 and "REL-03-N" in body["detail"]
+    assert world.dynamo.queried == ["PROPOSALS#ws1/shared-a", "PROPOSALS#ws2/shared-b"]
+    # Twin: the platform role holds every tenant, and proposed nothing.
+    code, body = world.post("approve", claims=PAT, **via_ws1)
+    assert code == 200 and body["pipeline_name"] == PIPELINE_SHARED
+    # The decision is in the history of the Workstream whose cell was named.
+    assert {row["pk"] for row in world.releases()} == {"RELEASE#ws1/shared-a"}
+
+
+# --- REL-02: what waits is what was reviewed --------------------------------------------------------------
+
+
+def test_a_decision_for_another_execution_than_the_one_that_waits_is_refused(world, caplog):
+    made_up = [str(uuid.uuid4()) for _ in range(5)]
+    for execution_id in made_up:
+        code, body = world.post("approve", execution_id=execution_id)
+        assert (code, body["detail"]) == (409, release.ANOTHER_EXECUTION) and "REL-02-N" in body["detail"]
+        assert body["action"] == "release_approve" and body["request_id"]
+    assert world.puts() == [] and world.waits()
+    # Recorded once for this person, rule and execution that waits, however many ids were tried.
+    (denied,) = world.dynamo.events()
+    assert (denied["action"], denied["phase"], denied["outcome"]) == ("release_approve", "result", "denied")
+    assert denied["execution_id"] == world.execution and denied["reason"] == release.ANOTHER_EXECUTION
+    # None of the ids the caller made up is in the table: the history is not the caller's to write.
+    assert not any(execution_id in world.stored() for execution_id in made_up)
+    assert sum("already on record" in r.getMessage() for r in caplog.records) == 4
+    # Twin: the execution that waits is decided.
+    assert world.post("approve")[0] == 200
+
+
+def test_a_decision_that_was_taken_cannot_be_taken_again(world):
+    assert world.post("approve")[0] == 200
+    for action in ("approve", "reject"):
+        code, body = world.post(action)
+        assert (code, body["detail"]) == (409, release.NOTHING_WAITS)
+        code, body = world.post(action, claims=SEC)
+        assert (code, body["detail"]) == (409, release.NOTHING_WAITS)
+    assert len(world.puts()) == 1 and world.pipelines.approval(PIPELINE_ONE).status == "Succeeded"
+    # A refusal of each person and action is on record once.
+    denied = [row for row in world.dynamo.events() if row["outcome"] == "denied"]
+    assert sorted((row["actor_subject"], row["action"]) for row in denied) == [
+        ("ann-1", "release_approve"),
+        ("ann-1", "release_reject"),
+        ("sec-1", "release_approve"),
+        ("sec-1", "release_reject"),
+    ]
+    assert all("execution_id" not in row for row in denied)  # nothing waits, so no execution is named
+    # The next execution that reaches the approval is decided: the mark of "nothing waits" does not stand in its way.
+    world.execution = world.pipelines.start(PIPELINE_ONE)
+    assert world.post("reject")[0] == 200
+
+
+def test_nothing_is_decided_in_a_pipeline_whose_approval_does_not_wait(monkeypatch):
+    world = World(monkeypatch, start=False)
+    code, body = world.post("approve", execution_id=str(uuid.uuid4()))
+    assert (code, body["detail"]) == (409, release.NOTHING_WAITS) and world.puts() == []
+
+
+def test_an_approval_that_waits_in_another_stage_is_not_the_one_the_portal_answers(monkeypatch):
+    from tests.release_fakes import T0, Execution
+
+    world = World(monkeypatch, start=False)
+    pipeline = world.pipelines.pipelines[PIPELINE_ONE]
+    pipeline.executions.append(
+        Execution("0d0d0d0d-0000-4000-8000-00000000000d", "InProgress", T0, "rev", "x", "RegistryRoles")
+    )
+    hand_off = world.pipelines.run(
+        PIPELINE_ONE, "0d0d0d0d-0000-4000-8000-00000000000d", "RegistryRoles", "GatewayPermissionReady", "InProgress"
+    )
+    code, body = world.post("approve", execution_id="0d0d0d0d-0000-4000-8000-00000000000d")
+    assert (code, body["detail"]) == (409, release.NOTHING_WAITS)
+    assert world.puts() == [] and hand_off.status == "InProgress" and hand_off.token
+
+
+@pytest.mark.parametrize("kind", ["parallel", "two"])
+def test_an_approval_the_pipeline_gives_no_token_for_cannot_be_decided_here(monkeypatch, kind):
+    world = World(monkeypatch, start=False)
+    if kind == "parallel":
+        world.pipelines.add(PIPELINE_ONE, parallel=True)
+    else:
+        world.pipelines.add(PIPELINE_ONE, (("Prod", ("ProdGatewayApproval", "ProdApproval")),))
+    execution = world.pipelines.start(PIPELINE_ONE)
+    for action in ("approve", "reject"):
+        code, body = world.post(action, execution_id=execution)
+        assert (code, body["detail"]) == (409, release.NOT_DECIDABLE) and "AWS CodePipeline console" in body["detail"]
+    assert world.puts() == []
+    # Twin: the same pipeline as the blueprint builds it is decided.
+    world.pipelines.add(PIPELINE_ONE)
+    execution = world.pipelines.start(PIPELINE_ONE)
+    assert world.post("approve", execution_id=execution)[0] == 200
+
+
+# --- REL-03: the proposer of an approved change -----------------------------------------------------------
+
+
+def test_the_proposer_of_an_approved_change_is_refused_the_approval_and_another_person_approves(world):
+    world.proposal("ann-1")
+    code, body = world.post("approve")
+    assert (code, body["detail"]) == (403, release.PROPOSER_REFUSED) and "REL-03-N" in body["detail"]
+    assert world.puts() == [] and world.waits()
+    # The gate was not read for a caller the rule before it refuses.
+    assert world.pipelines.operations() == ["get_pipeline_state"]
+    (denied,) = world.releases()
+    assert (denied["outcome"], denied["actor_subject"], denied["execution_id"]) == ("denied", "ann-1", world.execution)
+    # Repeated, it is not written again.
+    assert world.post("approve")[0] == 403 and len(world.releases()) == 1
+    # Twin: a second approver of the same tenant approves.
+    assert world.post("approve", claims=ANN3)[0] == 200
+
+
+def test_the_proposer_may_still_reject(world):
+    world.proposal("ann-1")
+    assert world.post("approve")[0] == 403
+    code, body = world.post("reject")
+    assert code == 200 and body["decision"] == "Rejected"
+
+
+@pytest.mark.parametrize(
+    ("seeded", "refused"),
+    [
+        ({"days_ago": 29}, True),
+        ({"days_ago": 31}, False),  # outside the window
+        ({"phase": "intent"}, True),  # an approval whose result is missing may have been taken
+        ({"outcome": "denied"}, False),  # an approval that was refused was not taken
+        ({"tenant": "ws2", "agent": "claims-agent"}, False),  # a change of another Workstream
+    ],
+)
+def test_which_approved_changes_stop_their_proposer(world, seeded, refused):
+    world.proposal("ann-1", **seeded)
+    assert world.post("approve")[0] == (403 if refused else 200)
+
+
+def test_an_approval_of_a_proposal_that_failed_does_not_stop_its_proposer(world):
+    world.proposal("ann-1", phase="intent", request="r-1")
+    world.proposal("ann-1", outcome="failed", request="r-1")
+    assert world.post("approve")[0] == 200
+
+
+def test_the_platform_role_does_not_bypass_the_proposer_rule(world):
+    world.proposal("pat-1")
+    code, body = world.post("approve", claims=PAT)
+    assert code == 403 and "REL-03-N" in body["detail"]
+    assert world.post("approve", claims=SEC)[0] == 200  # twin
+
+
+def test_no_approval_is_taken_while_the_proposals_cannot_be_read(world):
+    world.dynamo.fail_query = True
+    code, body = world.post("approve")
+    assert (code, body) == (503, {"detail": release_flow.TRAIL_NOT_READ})
+    assert world.puts() == [] and world.waits() and world.dynamo.items == {}
+    # Twin: a rejection reads no proposal, and is taken.
+    assert world.post("reject")[0] == 200
+
+
+def test_no_approval_is_taken_on_a_history_that_does_not_say_who_proposed(world, caplog):
+    world.proposal(None)
+    code, body = world.post("approve")
+    assert (code, body["detail"]) == (409, release_flow.PROPOSERS_NOT_FOUND) and body["request_id"]
+    assert world.puts() == [] and world.releases() == [] and len(refusals_logged(caplog)) == 1
+    assert world.post("reject")[0] == 200  # twin
+
+
+# --- REL-04: the evaluation gate, or the attestation -------------------------------------------------------
+
+
+@pytest.mark.parametrize("gate", ["Failed", "InProgress", "Abandoned", None])
+def test_an_approval_needs_the_gate_of_the_execution_and_a_rejection_does_not(monkeypatch, gate):
+    world = World(monkeypatch, start=False)
+    world.execution = world.pipelines.start(PIPELINE_ONE, gate=gate)
+    # An attestation does not stand in for a gate that did not succeed.
+    code, body = world.post("approve", evidence_attested=True)
+    wanted = release.GATE_DID_NOT_RUN if gate is None else release.GATE_NOT_SUCCEEDED.format(status=gate)
+    assert (code, body["detail"]) == (403, wanted) and "REL-04-N" in body["detail"]
+    assert world.puts() == [] and world.waits()
+    assert world.trail() == [("release_approve", "result", "denied")]
+    # Twin: the same execution is rejected.
+    assert world.post("reject")[0] == 200
+
+
+@pytest.mark.parametrize("newest_first", [False, True])
+def test_a_gate_that_succeeded_when_the_stage_was_retried_counts(monkeypatch, newest_first):
+    world = World(monkeypatch, start=False)
+    world.pipelines.newest_actions_first = newest_first
+    world.execution = world.pipelines.start(PIPELINE_ONE, gate="Failed")
+    assert world.post("approve")[0] == 403
+    world.pipelines.run(PIPELINE_ONE, world.execution, "Prod", "EvaluationGate", "Succeeded")
+    assert world.post("approve")[0] == 200
+
+
+def test_no_approval_is_taken_on_a_gate_that_could_not_be_read(world, caplog):
+    world.pipelines.fail["list_action_executions"] = client_error("AccessDeniedException")
+    code, body = world.post("approve")
+    assert (code, body["detail"]) == (502, release_flow.GATE_NOT_READ.format(code="AccessDeniedException"))
+    assert world.puts() == [] and world.waits() and world.releases() == []
+    assert len(refusals_logged(caplog)) == 1 and body["request_id"] in refusals_logged(caplog)[0]
+    # Twin: a rejection does not read the gate.
+    assert world.post("reject")[0] == 200
+
+
+def test_a_pipeline_without_a_gate_is_approved_only_when_the_evidence_is_attested(world):
+    execution = world.pipelines.start(PIPELINE_TWO)
+    claims_agent = {"tenant_id": "ws2", "environment": "prod", "agent": "claims-agent", "execution_id": execution}
+    code, body = world.post("approve", claims=ANN2, **claims_agent)
+    assert (code, body["detail"]) == (403, release.NOT_ATTESTED) and "REL-04-N" in body["detail"]
+    assert world.puts() == [] and world.waits(PIPELINE_TWO)
+    # Twin: attested, the approval is taken, for the approval action this pipeline has.
+    code, body = world.post("approve", claims=ANN2, evidence_attested=True, **claims_agent)
+    assert code == 200 and body["approval_action"] == "Prod/ProdGatewayApproval"
+    assert world.puts()[0]["actionName"] == "ProdGatewayApproval"
+    intent, result = [row for row in world.releases() if row["outcome"] == "allowed"]
+    assert intent["evidence_attested"] == result["evidence_attested"] == "True"
+    assert intent["reason"] == release.allow_reason("approve", False)
+    # A pipeline that has no gate is not asked for its runs.
+    assert "list_action_executions" not in world.pipelines.operations()
+
+
+def test_a_rejection_of_a_pipeline_without_a_gate_needs_no_attestation(world):
+    execution = world.pipelines.start(PIPELINE_TWO)
+    code, body = world.post(
+        "reject", claims=ANN2, tenant_id="ws2", environment="prod", agent="claims-agent", execution_id=execution
+    )
+    assert code == 200 and body["decision"] == "Rejected"
+
+
+# --- the pipeline's state cannot be read -------------------------------------------------------------------
+
+
+def test_nothing_is_decided_when_the_state_of_the_pipeline_cannot_be_read(world, caplog):
+    world.pipelines.fail["get_pipeline_state"] = client_error("AccessDeniedException")
+    for action in ("approve", "reject"):
+        code, body = world.post(action)
+        assert (code, body["detail"]) == (502, release_flow.STATE_NOT_READ.format(code="AccessDeniedException"))
+        assert body["action"] == f"release_{action}" and body["request_id"]
+    assert world.puts() == [] and world.dynamo.calls == [] and len(refusals_logged(caplog)) == 2
+    del world.pipelines.fail["get_pipeline_state"]
+    assert world.post("approve")[0] == 200  # twin
+
+
+# --- the answer to the pipeline fails ----------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("failure", "status", "said", "after"),
+    [
+        # Somebody answered between the read and the answer, or the approval expired.
+        (client_error("InvalidApprovalTokenException"), 409, "REL-02-N", None),
+        (client_error("ApprovalAlreadyCompletedException"), 409, "REL-02-N", None),
+        # The pipeline was changed in between.
+        (client_error("ActionNotFoundException"), 409, "no longer has this approval", "InProgress"),
+        (client_error("StageNotFoundException"), 409, "no longer has this approval", "InProgress"),
+        # A refusal: nothing was decided.
+        (client_error("AccessDeniedException"), 502, "refused the decision (AccessDeniedException)", "InProgress"),
+        (client_error("ThrottlingException"), 502, "refused the decision (ThrottlingException)", "InProgress"),
+        (client_error("ValidationException"), 502, "refused the decision (ValidationException)", "InProgress"),
+        # No reply that says so: it is not known.
+        (client_error("InternalFailure"), 502, "It is not known whether the pipeline received", "unknown"),
+        (ReadTimeoutError(endpoint_url="https://codepipeline.example"), 502, "It is not known whether", "unknown"),
+    ],
+    ids=[
+        "answered",
+        "completed",
+        "action-gone",
+        "stage-gone",
+        "denied",
+        "throttled",
+        "invalid",
+        "server-error",
+        "no-reply",
+    ],
+)
+def test_an_answer_the_pipeline_did_not_take_is_recorded_as_what_it_is(world, failure, status, said, after):
+    world.pipelines.fail["put_approval_result"] = failure
+    code, body = world.post("approve")
+    assert code == status and said in body["detail"], body
+    assert body["action"] == "release_approve" and body["request_id"]
+    # The answer was sent once, and the intent and what became of it are on record.
+    assert len(world.puts()) == 1 and world.waits()
+    intent, result = world.dynamo.events()
+    assert (intent["phase"], intent["outcome"]) == ("intent", "allowed")
+    assert (result["phase"], result["outcome"], result["reason"]) == ("result", "failed", body["detail"])
+    assert intent["request_id"] == result["request_id"] == body["request_id"]
+    assert result.get("status_after") == after and result["status_before"] == "InProgress"
+    # Twin: the pipeline takes the answer.
+    del world.pipelines.fail["put_approval_result"]
+    assert world.post("approve")[0] == 200
+
+
+def test_an_answer_whose_reply_was_lost_is_not_known_and_the_pipeline_names_the_request(world):
+    world.pipelines.lose_reply = True
+    code, body = world.post("approve")
+    assert code == 502 and body["detail"] == release_flow.NOT_KNOWN_WHETHER_SENT.format(code="ReadTimeoutError")
+    result = world.dynamo.events()[-1]
+    assert (result["outcome"], result["status_after"]) == ("failed", "unknown")
+    # The pipeline did take it. Its approval is answered, and its summary names the request the person was told.
+    approval = world.pipelines.approval(PIPELINE_ONE)
+    assert approval.status == "Succeeded" and body["request_id"] in approval.summary
+    assert len(world.puts()) == 1  # it was not sent a second time
+    # Deciding again is refused: nothing waits any more.
+    world.pipelines.lose_reply = False
+    assert world.post("approve")[0] == 409
+
+
+def test_which_failures_of_the_answer_leave_it_open_whether_it_was_taken():
+    applied = release_calls.may_have_been_applied
+    assert applied(ReadTimeoutError(endpoint_url="x")) and applied(ConnectionError()) and applied(TimeoutError())
+    assert applied(client_error("InternalFailure")) and applied(client_error("ServiceUnavailableException"))
+    for refused in ("AccessDeniedException", "ValidationException", "InvalidApprovalTokenException"):
+        assert not applied(client_error(refused))
+    # The answer is sent once, so "too many requests" is a refusal like any other.
+    assert (
+        not applied(client_error("ThrottlingException"))
+        and client_error("ThrottlingException").response["ResponseMetadata"]["HTTPStatusCode"] == 429
+    )
+    no_status = client_error("Odd")
+    del no_status.response["ResponseMetadata"]
+    assert applied(no_status)
+
+
+def test_the_answer_is_sent_through_a_client_that_sends_it_once():
+    settings = load_action_settings({**BASE_ENV, "PORTAL_ACTION_ROLE": "release-approver"})
+    actions_app._clients.clear()
+    try:
+        answers = actions_app.approval_client(settings)
+        reads = actions_app.pipeline_client(settings)
+        assert answers is not reads and answers is actions_app.approval_client(settings)
+        assert answers.meta.config.retries == {"total_max_attempts": 1, "mode": "standard"}
+        assert reads.meta.config.retries == BOTO_CONFIG.retries != answers.meta.config.retries
+        assert answers.meta.region_name == reads.meta.region_name == settings.registry_region
+        assert answers.meta.config.read_timeout == BOTO_CONFIG.read_timeout
+    finally:
+        actions_app._clients.clear()
+
+
+# --- the audit trail cannot be written ----------------------------------------------------------------------
+
+
+def test_nothing_is_sent_to_the_pipeline_when_the_intent_cannot_be_written(world):
+    world.dynamo.fail_put_numbers = {1}
+    code, body = world.post("reject")
+    assert (code, body) == (503, {"detail": release_flow.TRAIL_NOT_WRITTEN})
+    assert world.puts() == [] and world.waits() and world.dynamo.items == {}
+    assert world.post("reject")[0] == 200  # twin: the trail is written, and the decision is sent
+
+
+def test_a_decision_whose_result_cannot_be_written_stands_and_says_so(world):
+    world.dynamo.fail_put_numbers = {2}
+    code, body = world.post("approve")
+    assert code == 200 and body["audit_complete"] is False
+    assert world.pipelines.approval(PIPELINE_ONE).status == "Succeeded"
+    assert world.trail() == [("release_approve", "intent", "allowed")]  # the intent records it
+
+
+def test_a_refusal_whose_mark_cannot_be_written_is_not_written_either(world, caplog):
+    world.dynamo.fail_put_numbers = {1}
+    code, body = world.post("approve", execution_id=str(uuid.uuid4()))
+    assert code == 409 and world.dynamo.items == {}
+    assert any("logged, not written to the audit trail" in r.getMessage() for r in caplog.records)
+    # Twin: with the table back, the same refusal is written once.
+    assert world.post("approve", execution_id=str(uuid.uuid4()))[0] == 409 and len(world.releases()) == 1
+
+
+def test_the_function_keeps_to_the_partitions_its_role_may_touch(world):
+    """Approvals, refusals and a rejection under the leading keys of the role: write RELEASE#, read PROPOSALS#."""
+    world.proposal("ann-1")
+    world.dynamo = guarded = LeadingKeys(world.dynamo.items, write=("RELEASE#",), read=("PROPOSALS#",))
+    assert world.post("approve")[0] == 403  # the proposer
+    assert world.post("approve", execution_id=str(uuid.uuid4()), claims=ANN3)[0] == 409
+    assert world.post("approve", claims=ANN3)[0] == 200
+    world.execution = world.pipelines.start(PIPELINE_ONE)
+    assert world.post("reject", claims=SEC)[0] == 200
+    assert guarded.denied == []
+    assert {pk.split("#", 1)[0] for pk, _ in guarded.items} == {"RELEASE", "PROPOSALS"}
+    # Twin: a role that may write another function's partition and not this one is stopped at the intent.
+    world.execution = world.pipelines.start(PIPELINE_ONE)
+    world.dynamo = wrong = LeadingKeys(world.dynamo.items, write=("RECORD#", "CONTAINMENT#"), read=("PROPOSALS#",))
+    assert world.post("reject", claims=SEC)[0] == 503
+    assert wrong.denied == [("PutItem", "RELEASE#ws1/travel-agent")] and world.waits()
+
+
+# --- the token of an approval -------------------------------------------------------------------------------
+
+
+def test_the_token_of_an_approval_is_in_no_answer_no_log_line_and_no_audit_event(world, caplog):
+    caplog.set_level("DEBUG")
+    world.proposal("ann-1")
+    assert world.post("approve")[0] == 403
+    assert world.post("approve", claims=DEV)[0] == 403
+    assert world.post("approve", claims=ANN2)[0] == 404
+    assert world.post("approve", claims=ANN3, execution_id=str(uuid.uuid4()))[0] == 409
+    world.pipelines.fail["put_approval_result"] = client_error("InternalFailure")
+    assert world.post("approve", claims=ANN3)[0] == 502
+    world.pipelines.fail["put_approval_result"] = client_error("InvalidApprovalTokenException")
+    assert world.post("approve", claims=ANN3)[0] == 409
+    del world.pipelines.fail["put_approval_result"]
+    assert world.post("approve", claims=ANN3)[0] == 200
+    world.execution = world.pipelines.start(PIPELINE_ONE)
+    assert world.post("reject", claims=SEC)[0] == 200
+    tokens = world.pipelines.tokens()
+    assert len(tokens) == 2
+    said = "\n".join([*world.answers, caplog.text, world.stored()])
+    assert len(world.answers) == 8 and len(said) > 4000
+    for token in tokens:
+        assert token not in said
+    # Twin: the function did hand the pipeline service a token it accepted, twice.
+    assert world.pipelines.spent == tokens
+
+
+# --- what is not a decision ----------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"reason": "short"},
+        {"reason": ""},
+        {"reason": "x" * 501},
+        {"execution_id": "not-an-execution"},
+        {"evidence_sha256": "zz"},
+        {"environment": "staging"},
+        {"pipeline_name": PIPELINE_TWO},
+        {"stage": "RegistryRoles", "approval_action": "GatewayPermissionReady"},
+        {"token": "0a1b2c3d-0000-4000-8000-00000000000a"},
+    ],
+)
+def test_a_request_that_is_not_a_decision_is_refused_before_anything_is_read(world, change):
+    code, body = world.post("approve", **change)
+    assert code == 422 and isinstance(body["detail"], list)
+    assert world.pipelines.calls == [] and world.dynamo.calls == [] and world.waits()
+
+
+@pytest.mark.parametrize("missing", ["tenant_id", "environment", "execution_id", "reason", "evidence_sha256"])
+def test_every_part_of_a_decision_is_asked_for(world, missing):
+    body = {
+        "tenant_id": "ws1",
+        "environment": "nonprod",
+        "execution_id": world.execution,
+        "reason": REASON,
+        "evidence_sha256": HASH,
+    }
+    del body[missing]
+    assert world.post("approve", body=body)[0] == 422 and world.pipelines.calls == []
+    assert world.post("approve", body="{not json")[0] == 422
+
+
+def test_a_caller_without_a_token_or_a_role_is_refused(world):
+    assert world.post("approve", claims=None) == (401, {"detail": "Not authenticated"})
+    stranger = {"sub": "x", "cognito:groups": "[strangers]"}
+    assert world.post("approve", claims=stranger) == (403, {"detail": "No portal role is assigned to this identity"})
+    assert world.pipelines.calls == [] and world.dynamo.calls == []
+
+
+def test_the_claims_in_the_event_carry_no_weight(world):
+    """A caller who invokes the function directly writes the event. The token alone says who the caller is."""
+    request = event("/agents/travel-agent/release/approve", "POST", DEV)
+    request["requestContext"]["authorizer"] = {"jwt": {"claims": ANN, "scopes": []}, "lambda": {"subject": "ann-1"}}
+    request["body"] = json.dumps(
+        {
+            "tenant_id": "ws1",
+            "environment": "nonprod",
+            "execution_id": world.execution,
+            "reason": REASON,
+            "evidence_sha256": HASH,
+        }
+    )
+    request["headers"]["content-type"] = "application/json"
+    response = world.handler(request, None)
+    assert response["statusCode"] == 403 and "'developer'" in response["body"] and world.waits()
+
+
+# --- the function serves its two routes and nothing else ------------------------------------------------------
+
+
+def test_the_function_serves_its_two_routes_and_nothing_else(world):
+    served = sorted((route.path, sorted(route.methods)) for route in iter_route_contexts(world.application.routes))
+    assert served == [
+        ("/api/v1/agents/{agent_id}/release/approve", ["POST"]),
+        ("/api/v1/agents/{agent_id}/release/reject", ["POST"]),
+    ]
+    for method, path in (
+        ("GET", "/agents/travel-agent/release/approve"),
+        ("POST", "/agents/travel-agent/release/override"),
+        ("POST", "/agents/travel-agent/containment/contain"),
+        ("POST", "/registrations/rec000000001/approve"),
+        ("GET", "/agents/travel-agent/evals/runs"),
+        ("GET", "/users/me"),
+    ):
+        response = world.handler(event(path, method, PAT), None)
+        assert (response["statusCode"], json.loads(response["body"])) == (404, {"detail": "Not found"}), path
+
+
+@pytest.mark.parametrize("role_env", ["approver", "containment", "registrar", "release", None])
+def test_a_function_that_is_wired_as_another_serves_nothing(world, monkeypatch, role_env):
+    if role_env is None:
+        monkeypatch.delenv("PORTAL_ACTION_ROLE")
+    else:
+        monkeypatch.setenv("PORTAL_ACTION_ROLE", role_env)
+    assert world.post("approve", claims=PAT) == (404, {"detail": "Not found"})
+    assert world.pipelines.calls == [] and world.waits()
+
+
+@pytest.mark.parametrize("role", ["registrar", "approver", "containment"])
+def test_no_other_action_function_serves_a_release_decision(monkeypatch, role):
+    monkeypatch.setenv("PORTAL_ACTION_ROLE", role)
+    handler = Mangum(actions_app.create_action_app(role), lifespan="off")
+    for action in ("approve", "reject"):
+        request = event(f"/agents/travel-agent/release/{action}", "POST", PAT)
+        request["body"] = json.dumps({"reason": REASON})
+        assert handler(request, None)["statusCode"] == 404
+
+
+def test_the_read_api_serves_no_release_decision():
+    handler = Mangum(create_app(), lifespan="off")
+    for action in ("approve", "reject"):
+        response = handler(event(f"/agents/travel-agent/release/{action}", "POST", PAT), None)
+        assert response["statusCode"] == 405
+
+
+def test_a_preflight_is_answered_for_post_alone(world):
+    preflight = {"origin": "https://portal.example.com", "access-control-request-method": "POST"}
+    response = world.handler(event("/agents/a/release/approve", "OPTIONS", None, headers=preflight), None)
+    assert response["statusCode"] == 200
+    assert response["headers"]["access-control-allow-methods"] == "POST"
+    refused = world.handler(
+        event(
+            "/agents/a/release/approve", "OPTIONS", None, headers={**preflight, "access-control-request-method": "PUT"}
+        ),
+        None,
+    )
+    assert refused["statusCode"] == 400
+
+
+# --- configuration, the entry point and the package -----------------------------------------------------------
+
+
+def test_the_settings_of_the_release_approval_function():
+    env = {**BASE_ENV, "PORTAL_ACTION_ROLE": "release-approver", "PORTAL_CELLS": json.dumps(CELLS)}
+    settings = load_action_settings(env)
+    assert settings.action_role == "release-approver"
+    assert [c.pipeline_name for c in settings.cells] == [
+        PIPELINE_ONE,
+        PIPELINE_ONE,
+        PIPELINE_TWO,
+        None,
+        PIPELINE_SHARED,
+        PIPELINE_SHARED,
+    ]
+    for wrong in ("release", "release_approver", "releaser"):
+        with pytest.raises(ConfigError, match="registrar, approver, containment, release-approver, proposer or"):
+            load_action_settings({**env, "PORTAL_ACTION_ROLE": wrong})
+    with pytest.raises(ConfigError, match="PORTAL_CELLS"):
+        load_action_settings({k: v for k, v in env.items() if k != "PORTAL_CELLS"})
+    # A pipeline name that could be a pattern is refused when the function starts.
+    bad = [cell("ws1", "travel-agent", "nonprod", CELL_ACCOUNT, "agenticai-*")]
+    with pytest.raises(ConfigError, match="pipelineName"):
+        load_action_settings({**env, "PORTAL_CELLS": json.dumps(bad)})
+    with pytest.raises(ValueError, match="release-approver"):
+        actions_app.create_action_app("release")
+
+
+def test_the_entry_point_loads_the_function_and_the_build_copies_it():
+    script = (
+        "import release_approver_handler as entry\n"
+        "from fastapi.routing import iter_route_contexts\n"
+        "paths = sorted(route.path for route in iter_route_contexts(entry.app.routes))\n"
+        "wanted = ['/api/v1/agents/{agent_id}/release/' + decision for decision in ('approve', 'reject')]\n"
+        "assert paths == wanted, paths\n"
+        "assert callable(entry.handler)\n"
+        "print('ok')\n"
+    )
+    result = subprocess.run([sys.executable, "-c", script], cwd=ROOT, capture_output=True, text=True, check=False)  # noqa: S603
+    assert result.returncode == 0 and result.stdout.strip() == "ok", result.stderr
+    copied = next(line for line in (ROOT / "build.sh").read_text().splitlines() if line.startswith("cp handler.py"))
+    assert "release_approver_handler.py" in copied.split()
+    assert "MIT-0" in (ROOT / "release_approver_handler.py").read_text()

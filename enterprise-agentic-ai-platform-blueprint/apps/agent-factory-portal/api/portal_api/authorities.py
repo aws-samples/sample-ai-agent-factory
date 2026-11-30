@@ -15,6 +15,18 @@ REGISTRAR_ROLES = frozenset({"platform", "developer"})
 APPROVER_ROLES = frozenset({"platform", "approver", "security"})
 CONTAIN_ROLES = frozenset({"security", "platform", "sre"})
 RELEASE_ROLES = frozenset({"security", "platform"})
+# The roles that may answer the production approval of a Workload pipeline (release approval):
+# those that decide a registration. Not ``RELEASE_ROLES`` above, which release a contained
+# Runtime. A decision also needs the tenant of the pipeline (``portal_api/release.py``).
+RELEASE_APPROVER_ROLES = APPROVER_ROLES
+# Change proposals: who may propose a change of each kind, and who may decide one. The person
+# who proposes never decides their own proposal, whatever the role, and both need the tenant of
+# the Workstream (``portal_api/proposals.py``). Each list is one line, as a frozenset of role
+# words: the front end's tests read these four lines and hold their own lists equal to them.
+PROPOSE_POLICY_MODE_ROLES = frozenset({"security", "platform"})
+PROPOSE_TOOL_SUBSCRIPTION_ROLES = frozenset({"developer", "platform"})
+DECIDE_POLICY_MODE_ROLES = frozenset({"security", "platform"})
+DECIDE_TOOL_SUBSCRIPTION_ROLES = frozenset({"approver", "security", "platform"})
 # The roles that read the whole fleet. Every other role reads the tenants its groups hold
 # (``portal_api/read_scope.py``). Reading wide gives no authority: each action is still bound to
 # the tenants the caller holds.
@@ -30,7 +42,21 @@ DATA_ACCESS_DETAIL_ROLES = frozenset({"security", "platform", "sre", "approver"}
 # the agents whose registration an approver may decide on. What a caller reads can be wider than
 # that (a second group of the caller can read the fleet), and gives no authority over what it adds.
 DATA_ACCESS_DETAIL_BY_TENANT_ROLES = frozenset({"approver"})
+# The roles that are shown the billed cost of the whole fleet (``/cost/summary``). The billed
+# cost of one agent is not among it: that follows the read scope, like every read of an agent.
+COST_OVERVIEW_ROLES = frozenset({"finops", "platform"})
 ALL_TENANTS = "*"
+
+
+def reads_fleet_cost(role: str, groups: Iterable[str], role_map: Mapping[str, str]) -> bool:
+    """Whether a caller is shown the cost of the fleet: one of its groups gives the finops or the platform role.
+
+    Decided on every group and not on the caller's single highest role, as
+    the read scope is: a member of a ``finops`` group who is also in an
+    ``approver`` group has the role ``approver``, and is still shown what
+    the ``finops`` group gives. It is a read and gives no authority.
+    """
+    return role in COST_OVERVIEW_ROLES or any(role_map.get(group) in COST_OVERVIEW_ROLES for group in groups)
 
 
 def holds_all_tenants(role: str) -> bool:

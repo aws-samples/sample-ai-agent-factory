@@ -999,19 +999,33 @@ def test_no_function_reads_a_history_without_a_bound():
     source = inspect.getsource(audit_reader)
     # The two that read a whole partition are gone, and nothing else took their place.
     assert not hasattr(audit_reader, "query_events") and not hasattr(audit_reader, "query_items")
-    # Its definition, ``read_back``, the attestations, and the look at the one item that claims a sweep.
-    assert source.count("_pages(") == 4
+    # Its definition, ``read_back``, the attestations, the look at the one item that claims a sweep,
+    # and the two reads of the items a change proposal is made of: one item by its key, and the
+    # newest items under one prefix.
+    assert source.count("_pages(") == 6
     claim = inspect.getsource(audit_reader.sweep_claim_id)
     assert "page_size=1" in claim and "break" in claim  # one request, for one item
+    one = inspect.getsource(audit_reader.read_item)
+    assert "page_size=1" in one and "break" in one  # one request, for one item
+    # At most ``limit`` items, asked for one more at a time, and never below the floor it is given.
+    several = inspect.getsource(audit_reader.read_items)
+    assert "page_size=limit + 1" in several and "if len(found) == limit:" in several
+    assert "if floor is not None and sort_key < floor:" in several
     assert "MAX_ATTESTATION_PAGES" in inspect.getsource(audit_reader.query_attestations)
     assert "max_events" in inspect.getsource(audit_reader.read_back)
     assert (audit_reader.MAX_VIEW_EVENTS, audit_reader.MAX_DECISION_EVENTS) == (200, 2000)
     for path in SOURCES:
         text = path.read_text()
         assert "query_events" not in text and "query_items" not in text, path.name
-        if path.name != "audit.py":
+        if path.name not in ("audit.py", "cost_store.py"):
             # Nobody builds a query of the audit table of their own.
             assert 'get_paginator("query")' not in text and ".query(" not in text, path.name
+    # One other module builds a query, and it is of another table: the read of the cost snapshot,
+    # which is one request for one item by its whole key and follows no partition.
+    store = next(path for path in SOURCES if path.name == "cost_store.py").read_text()
+    assert store.count('get_paginator("query")') == 1 and ".query(" not in store
+    assert 'PaginationConfig={"PageSize": 2}' in store and store.count("break") == 1
+    assert "portal_api.aws.audit" not in store and "audit_reader" not in store and "audit_table" not in store
 
 
 # --- S3: a Runtime has one ARN ------------------------------------------------------------------------------

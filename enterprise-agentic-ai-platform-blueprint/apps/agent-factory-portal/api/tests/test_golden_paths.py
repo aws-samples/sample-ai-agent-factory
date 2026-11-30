@@ -1369,6 +1369,10 @@ HANDLERS = (
     "containment_handler.py",
     "sweep_handler.py",
     "authorizer_handler.py",
+    "cost_handler.py",
+    "release_approver_handler.py",
+    "proposer_handler.py",
+    "change_approver_handler.py",
 )
 
 

@@ -1,0 +1,6 @@
+{
+  "status": 404,
+  "body": {
+    "detail": "This proposal has no change descriptor: only an approved proposal has one."
+  }
+}

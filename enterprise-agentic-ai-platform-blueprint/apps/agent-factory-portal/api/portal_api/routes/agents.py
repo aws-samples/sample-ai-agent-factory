@@ -130,8 +130,13 @@ def metrics(
 
 
 @router.get("/{agent_id}/evals/runs", response_model=EvalRuns)
-def eval_runs(agent_id: EntityId, _: CurrentPrincipal, service: Service) -> EvalRuns:
-    return service.eval_runs(agent_id)
+def eval_runs(agent_id: EntityId, principal: CurrentPrincipal, service: Service) -> EvalRuns:
+    """The executions of the agent's Workload pipeline and, with release approval, its production approval.
+
+    Read-only: a decision on an approval that waits is taken by the release approval function,
+    which has a role of its own. What the caller may do about it is said for the page's sake.
+    """
+    return service.eval_runs(agent_id, principal)
 
 
 @router.get("/{agent_id}/containment", response_model=ContainmentView)
