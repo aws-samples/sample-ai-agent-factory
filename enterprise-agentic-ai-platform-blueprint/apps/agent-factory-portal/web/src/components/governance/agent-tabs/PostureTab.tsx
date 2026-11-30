@@ -1,8 +1,10 @@
 // Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 // SPDX-License-Identifier: MIT-0
-import { agentsApi, isNotFound } from '../../../api/client';
+import { agentsApi, isRouteNotServed } from '../../../api/client';
 import type { PostureRuntime } from '../../../api/client';
+import { useUser } from '../../../contexts/UserContext';
 import MaskedCode from '../../shared/MaskedCode';
+import { isScoped } from '../../shared/readScope';
 import { Badge, CARD, EmptyCard, ErrorCard, Field, Loading, TABLE_HEAD, TD, TH, formatDate } from '../../shared/ui';
 import { useAsync } from '../../shared/useAsync';
 import {
@@ -11,6 +13,8 @@ import {
   POSTURE_SCOPE_NOTE,
   POSTURE_STALE_NOTE,
   artifactText,
+  authorizerText,
+  maskImageAddress,
   networkModeText,
   notReadableText,
   resourcePolicyFact,
@@ -25,10 +29,14 @@ import {
 
 const COUNT_TONE = { critical: 'text-rose-800', attention: 'text-amber-900' } as const;
 
-/** What the read knows of the Runtime itself. The role and the image are named only to a role the API sends them to. */
-function RuntimeFacts({ runtime, detailsShown }: { runtime: PostureRuntime; detailsShown: boolean }) {
-  const policy = resourcePolicyFact(runtime.resource_policy_public);
-  const shared = sharedRoleNote(runtime);
+/**
+ * What the read knows of the Runtime itself. The role and the image are named only to a role
+ * the API sends them to. `scoped` is true for a caller who reads by tenant.
+ */
+function RuntimeFacts({ runtime, detailsShown, scoped }: { runtime: PostureRuntime; detailsShown: boolean; scoped: boolean }) {
+  // What a statement for every principal means depends on who authorizes a caller, so the two are read together.
+  const policy = resourcePolicyFact(runtime.resource_policy_public, runtime.inbound_authorizer);
+  const shared = sharedRoleNote(runtime, scoped);
   const role = (runtime.role_arn ?? '').trim();
   const image = (runtime.container_image ?? '').trim();
   const fromImage = sourceKey(runtime.artifact) === 'container';
@@ -44,12 +52,14 @@ function RuntimeFacts({ runtime, detailsShown }: { runtime: PostureRuntime; deta
         <Field label="Network mode">{networkModeText(runtime.network_mode)}</Field>
         {fromImage && (
           <Field className="lg:col-span-2" label="Container image">
-            {/* The registry's address holds an account id: it is masked like every other one. */}
-            {image ? <MaskedCode value={image} copyLabel="container image" /> : <span className="text-slate-600">{withheldText(detailsShown)}</span>}
+            {/* The registry's address holds an account id, which is masked. The tag and the digest are shown as they are. */}
+            {image ? <MaskedCode value={image} copyLabel="container image" mask={maskImageAddress} /> : <span className="text-slate-600">{withheldText(detailsShown)}</span>}
           </Field>
         )}
+        <Field className="lg:col-span-2" label="Caller authentication">{authorizerText(runtime.inbound_authorizer)}</Field>
         <Field className="lg:col-span-2" label="Resource policy">
           <span className={policy.alarming ? 'font-medium text-rose-800' : undefined}>{policy.text}</span>
+          {policy.note && <span className="block text-xs text-slate-600 mt-1">{policy.note}</span>}
         </Field>
       </dl>
     </div>
@@ -71,7 +81,7 @@ function Source({ card }: { card: SourceCard }) {
         ))}
         {card.counts && (
           <>
-            <p className="text-xs font-medium text-slate-700 mt-3">Findings about this agent</p>
+            <p className="text-xs font-medium text-slate-700 mt-3">{card.wording.counts}</p>
             <dl className="mt-1 flex flex-wrap gap-3">
               {card.counts.map((cell) => (
                 <div key={cell.key} className="rounded-lg border border-slate-200 px-3 py-2 min-w-[5.5rem]">
@@ -85,13 +95,13 @@ function Source({ card }: { card: SourceCard }) {
       </div>
       {card.items.length > 0 && (
         // Nothing in this table takes focus, so the region does: it can scroll sideways on a narrow screen.
-        <div className="overflow-x-auto border-t border-slate-100" tabIndex={0} role="region" aria-label={`Findings of ${card.name} about this agent`}>
+        <div className="overflow-x-auto border-t border-slate-100" tabIndex={0} role="region" aria-label={card.wording.items}>
           <table className="w-full text-sm">
-            <caption className="sr-only">Findings of {card.name} about this agent</caption>
+            <caption className="sr-only">{card.wording.items}</caption>
             <thead className={TABLE_HEAD}>
               <tr>
                 <th scope="col" className={TH}>Severity</th>
-                <th scope="col" className={TH}>Finding</th>
+                <th scope="col" className={TH}>{card.wording.column}</th>
                 {withStatus && <th scope="col" className={TH}>Status</th>}
                 <th scope="col" className={TH}>Updated</th>
                 <th scope="col" className={TH}>About</th>
@@ -125,10 +135,12 @@ function Source({ card }: { card: SourceCard }) {
  * service that is off is stated as off, never as clear.
  */
 export default function PostureTab({ agentId }: { agentId: string }) {
+  const { user } = useUser();
   const { data, loading, error, cause, reload } = useAsync(() => agentsApi.posture(agentId), [agentId], 'Failed to load the security posture.');
   if (loading) return <Loading label="Reading the security posture…" />;
-  // The agent itself was found, so a 404 here is an API that does not serve the view.
-  if (isNotFound(cause)) {
+  // Only a 404 for the route itself is an API that does not serve the view. One that names the
+  // agent (it is no longer among what the caller is shown) is a failure, with the API's sentence.
+  if (isRouteNotServed(cause)) {
     return <EmptyCard title="Security posture is not available here" body="The API of this deployment does not serve this view." />;
   }
   if (error || !data) {
@@ -137,7 +149,10 @@ export default function PostureTab({ agentId }: { agentId: string }) {
 
   const detailsShown = showsDetail(data);
   const unreadable = notReadableText(data);
-  const cards = sourceCards(data);
+  // The answer carries no scope of its own. A caller who reads by tenant is sent counts among
+  // what that caller is shown, and the sentences beside them say so.
+  const scoped = isScoped(user);
+  const cards = sourceCards(data, scoped);
 
   return (
     <section aria-labelledby="posture-heading" className="space-y-4">
@@ -157,7 +172,7 @@ export default function PostureTab({ agentId }: { agentId: string }) {
           <p className="text-sm text-slate-800 mt-1">{unreadable}</p>
         </div>
       )}
-      {data.runtime && <RuntimeFacts runtime={data.runtime} detailsShown={detailsShown} />}
+      {data.runtime && <RuntimeFacts runtime={data.runtime} detailsShown={detailsShown} scoped={scoped} />}
       {cards.map((card) => (
         <Source key={card.key} card={card} />
       ))}

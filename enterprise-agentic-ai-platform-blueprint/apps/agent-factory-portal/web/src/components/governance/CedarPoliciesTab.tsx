@@ -3,7 +3,7 @@
 import { useState } from 'react';
 import { mcpServersApi } from '../../api/client';
 import type { CedarPolicyRow, McpServer } from '../../api/client';
-import { enforcementView, policyModeChip, postureWarning, toEnforcementMode } from './cedarPosture';
+import { NO_POLICY_SOURCE, enforcementView, hasPolicySource, policyEffectChip, policyModeChip, postureWarning, toEnforcementMode } from './cedarPosture';
 import { DataNotes } from './agent-tabs/ObsEmptyCard';
 import PromotionCheckCard from './PromotionCheckCard';
 import { offersPromotionCheck } from './promotionView';
@@ -11,15 +11,10 @@ import { maskAccountIds } from '../shared/arnDisplay';
 import { Badge, CARD, ErrorCard, Loading, TABLE_HEAD, TD, TH } from '../shared/ui';
 import { useAsync } from '../shared/useAsync';
 
-function effectBadge(effect: string): { cls: string; label: string } {
-  return effect === 'deny' || effect === 'forbid'
-    ? { cls: 'bg-rose-50 text-rose-700', label: 'Forbid' }
-    : { cls: 'bg-emerald-50 text-emerald-700', label: 'Permit' };
-}
-
 function PolicyRow({ policy }: { policy: CedarPolicyRow }) {
   const [open, setOpen] = useState(false);
-  const effect = effectBadge(policy.effect);
+  // A policy whose effect the API did not say, or whose source it did not send, is not a permit.
+  const effect = policyEffectChip(policy.effect, policy.cedar_text);
   const ownMode = policyModeChip(policy.policy_mode);
   const detailId = `cedar-${policy.policy_id}`;
   return (
@@ -30,7 +25,8 @@ function PolicyRow({ policy }: { policy: CedarPolicyRow }) {
         <td className={`${TD} text-slate-600`}>{policy.tool || 'All tools'}</td>
         <td className={TD}>
           <span className="inline-flex flex-wrap items-center gap-1">
-            <Badge cls={effect.cls} label={effect.label} />
+            <Badge cls={effect.cls} label={effect.label} title={effect.hint} />
+            {effect.hint && <span className="sr-only"> {effect.hint}</span>}
             {ownMode && (
               <>
                 <Badge cls={ownMode.cls} label={ownMode.label} title={ownMode.hint} />
@@ -55,9 +51,13 @@ function PolicyRow({ policy }: { policy: CedarPolicyRow }) {
       {open && (
         <tr id={detailId}>
           <td colSpan={6} className="px-4 pb-3">
-            <pre className="text-xs font-mono bg-slate-50 border border-slate-200 rounded-lg p-3 overflow-x-auto text-slate-700 whitespace-pre-wrap">
-              {maskAccountIds(policy.cedar_text)}
-            </pre>
+            {hasPolicySource(policy.cedar_text) ? (
+              <pre className="text-xs font-mono bg-slate-50 border border-slate-200 rounded-lg p-3 overflow-x-auto text-slate-700 whitespace-pre-wrap">
+                {maskAccountIds(policy.cedar_text)}
+              </pre>
+            ) : (
+              <p className="text-xs text-slate-700 bg-slate-50 border border-slate-200 rounded-lg p-3">{NO_POLICY_SOURCE}</p>
+            )}
           </td>
         </tr>
       )}

@@ -66,7 +66,9 @@ them writes anywhere.
 - **Golden paths** (`GET /catalog/golden-paths`) lists the agent templates the platform
   publishes: each version with its status (supported, deprecated, unsupported), its end of
   support or the words "No end of support published", and the number of agents that declare
-  it. Two adoption figures state their denominators in words (of all agents, and of the
+  it. A version the catalog announces for a later day reads "Not yet released": it is never
+  marked "Latest", the intake does not let it be chosen and neither form offers it first,
+  whatever status the API sent for it. Two adoption figures state their denominators in words (of all agents, and of the
   agents that declare a golden path), and a null figure is never drawn as 0%. Everything is
   counted from what registrations declare and is not verified against the deployed image; the
   page says so under the figures. An agent's page shows the support class of its declared
@@ -95,8 +97,8 @@ them writes anywhere.
     with the same answers. The registration is still saved, submitted and approved there.
 
   The identifiers follow the patterns of `agenticai init`, a version whose support has ended
-  cannot be chosen, and the page says above the form and with the result that nothing is
-  created in any account.
+  or that is not released yet cannot be chosen, and the page says above the form and with
+  the result that nothing is created in any account.
 - The registration form offers the golden path and its version as selects fed by the same
   catalog, with "Other (not in the catalog)" keeping free text, so a record that names
   something else stays editable.
@@ -119,13 +121,20 @@ Both read what a cell's reader role already reads. Neither changes a policy or a
   never "Denied" and never "None" (`src/components/governance/toolAccessView.ts`).
 - **Promotion check**, on a tool gateway's Policies tab, only while its policy engine logs
   without enforcing (`GET /mcp-servers/{id}/promotion-check?days=`): the engine's decision
-  counts for a window of 1, 7 or 14 days, per tool, with the tools that saw no decision. The
-  counts come from the engine's CloudWatch metrics and name no caller, so no result is worded
+  counts for a window of 1, 7 or 14 days, per tool, with the tools that saw no decision. Each
+  tool's row shows its allow decisions, its deny decisions and the requests that were denied
+  because no policy applies, so the tool that enforcing would block by default can be found.
+  The counts come from the engine's CloudWatch metrics and name no caller, so no result is worded
   as safe: a window without denials covers only the calls that were made, and a window with
   denials needs a person to decide (`src/components/governance/promotionView.ts`). A policy
   whose own mode is log-only is marked "Logs only" in the policy list.
+- **The effect of a policy** is shown in three words: "Permit", "Forbid" and "Effect not
+  known". A policy whose effect the API does not state, or whose source it did not send, is
+  never shown as a permit (`src/components/governance/cedarPosture.ts`).
 
-Against an API that does not serve them, the section and the card are simply absent.
+Against an API that does not serve them (it answers 404 for the route), the section and
+the card are simply absent. A 404 that names the agent or the gateway is shown as a failure,
+with the API's sentence and Retry.
 
 ## Security posture, data access and shared accounts
 
@@ -141,9 +150,19 @@ anything, and none of their screens holds a control other than Retry and a copy 
   risk reason; its card says who decides (the owner of the account, or of the cell) and
   offers nothing to press, because the portal enables no service. Above the cards the tab
   shows what is known of the Runtime: the role it runs as, what it is deployed from, its
-  network mode, and whether its resource policy allows every principal. The findings
-  themselves, the role and the image are shown only when the API says the caller's role is
-  sent them (`details_shown`); the tab says once who is. The wording is in
+  network mode, who authorizes its callers, and whether its resource policy allows every
+  principal. That statement is read together with the authorizer (`inbound_authorizer`): it
+  is marked only on a Runtime whose callers AWS IAM authorizes, which is the one case in
+  which the API raises a risk reason for it. On a Runtime whose callers present a token the
+  service requires such a statement and checks the token first, and the tab says so instead
+  of raising an alarm; with an authorizer that was not read it says that it is not known.
+  The findings themselves, the role and the image are shown only when the API says the
+  caller's role is sent them (`details_shown`); the tab says once who is. What AWS Config
+  holds is worded as rule results, because the result of a compliant rule is listed too. A
+  finding's id is shown as it is (only the account id of an ARN is masked), and so are the
+  tag and the digest of the container image. Two numbers are counted by the API among what
+  the caller is shown, and are worded that way for a caller who reads by tenant: the other
+  Runtimes on the same role, and the account's other GuardDuty findings. The wording is in
   `src/components/governance/agent-tabs/postureView.ts`; the names and the states of the
   services, which the fleet page shares, are in `postureSources.ts` beside it.
 - On the agent's **Overview**, a risk reason that comes from these reads links to the tab,
@@ -155,28 +174,57 @@ anything, and none of their screens holds a control other than Retry and a copy 
   and whether it holds a sensitive-information policy), with the differences as findings.
   What is observed is an upper bound read from Allow statements, so the tab lists what was
   not evaluated on every answer, with or without findings. Whether a sensitive-information
-  policy is enough is never judged, an empty list of findings is worded as "nothing was
-  compared" when nothing could be read, and the findings are not part of the risk level.
-  The names of the role and the stores follow `details_shown` too. The wording is in
+  policy is enough is never judged, and the findings are not part of the risk level. What an
+  empty list of findings reads follows the API's own word for the comparison (`comparison`):
+  "No difference was found" only when the comparison is complete; "no finding was raised
+  from what was read" when something was not read or not compared; "nothing was compared"
+  for an agent with no registration and when nothing could be read. The tab also says that
+  what is read of the role is kept for up to 15 minutes, beside the time it was read at, so
+  a finding is not expected to go the moment its cause is removed. The names of the role and
+  the stores follow `details_shown` too. The wording is in
   `src/components/governance/agent-tabs/dataAccessView.ts`.
 - **Posture sources**, a section of the fleet page (`GET /fleet/posture`): for each account
   the portal reads, the state of the five services, GuardDuty AI Protection, and the
-  account's GuardDuty findings split into those that name an agent's role and the others,
-  which are counted against no agent.
+  account's GuardDuty findings split into those that name the role of an agent the caller
+  is shown and those that name no agent's role, which are counted against no agent. Under a
+  service that is off or could not be read the card shows the API's reason, an error code
+  labelled as one. Whether the reads were asked for is worded as what the portal's
+  configuration says, not as what the cell did: when they were asked for and none could be
+  made, the card says that this is how a cell answers whose reader was not deployed with
+  the grant.
 - **Shared accounts**, the next section (`GET /fleet/shared-accounts`): each account several
   tenants share, its tenants, and whether the tenant-tag guard was found on it: verified
-  (with the policy and where it is attached), not found (with what to deploy) or not checked
-  (with the reason). In such an account the `tenant-id` tag on a Runtime decides the
-  tenant, so the Containment tab of an agent there carries one line that says so, with the
-  state of the guard. The state is reported only and changes nothing about who may act.
-  Only the word `verified` is ever shown as verified
-  (`src/components/sharedAccountsView.ts`).
+  (with the policy and where it is attached), not found (with the API's reason, and what to
+  attach where statements are missing) or not checked (with the reason). "Not found" covers
+  an account that no service control policy binds, such as the management account of an
+  organization, so its wording does not say that nothing is attached. In such an account
+  the `tenant-id` tag on a Runtime decides the tenant, so the Containment tab of an agent
+  there carries one line that says so, with the state of the guard. The state is reported
+  only and changes nothing about who may act. Only the word `verified` is ever shown as
+  verified (`src/components/sharedAccountsView.ts`).
 
 Against an API that does not serve one of these reads (it answers 404) the two tabs say
 that the view is not available here, the two fleet sections are absent, and the Overview and
-the Containment tab say nothing of them. Any other failure is shown as a failure with Retry; a failed read of the
-shared accounts says that the state of the guard is not known. Account ids are masked
-everywhere, including one inside a bucket's name or a registry address.
+the Containment tab say nothing of them. For the two tabs, and for the effective access of
+the Tool subscriptions tab, only a 404 for the route itself counts as that: a 404 in which
+the API names the agent ("Agent not found", when the inventory changed after the page was
+loaded) is a failure and is shown with the API's sentence. Any other failure is shown as a
+failure with Retry; a failed read of the shared accounts says that the state of the guard is
+not known. Account ids are masked everywhere, including one inside a bucket's name or a
+registry address.
+
+A link on the Overview that leads to the Security posture tab is removed from the page
+together with the Overview. The selected tab then takes the keyboard focus, so that it is
+not dropped to the top of the page (`movesFocusToSelectedTab` in
+`src/components/governance/agentDetailTabs.ts`).
+
+The API keeps its own answers for these four reads as files
+(`../api/tests/fixtures/wire/*.json`). `src/api/wireFixtures.ts` is a copy of them in which
+each answer carries the type the front end reads it as, written by
+`node scripts/sync-wire-fixtures.mjs`. The view tests run on that copy, and
+`src/api/wireFixtures.test.ts` fails when the copy and the API's files differ, or when a
+field the API sends is missing from the types or from `API_CONTRACT.md`. After the API
+changed an answer: run the script, then the type check and the tests.
 
 ## What a caller is shown
 
@@ -236,7 +284,8 @@ infrastructure next to the bundle, and the application loads it before it render
   requests are made.
 - `onboardingRepository`: optional. The repository that receives onboarding descriptors;
   leave the block out when there is none. `webUrl` is the `https` address of the repository
-  page (an owner and a repository, nothing after them), `branch` defaults to `main`, and
+  page (an owner and a repository, nothing after them, written out plainly: a `?` or `#` at
+  the end, an encoded character or a backslash is refused), `branch` defaults to `main`, and
   `pathTemplate` defaults to `onboarding/{tenantId}/{agentId}.json` and must contain
   `{agentId}`. The values only build a link that a person opens; the portal holds no
   credential for the repository.
@@ -256,11 +305,24 @@ forwards `/api/*` to the API, and `apiBaseUrl` is `/api/v1`. The firewall in fro
 is then in front of every API request too.
 
 - **Caller header.** Each request to a same-origin API carries `X-Portal-Caller` next to the
-  bearer token. Its value is the subject claim of that token (`sub` for Amazon Cognito, `oid`
-  for Microsoft Entra ID), read from the token's payload in `src/auth/callerSubject.ts`. The
-  firewall limits requests per caller by this header, and the API's gateway refuses a request
-  whose header does not match the verified token, so it is a label and not a credential. The
-  retry after a 401 sends the subject of the refreshed token.
+  bearer token, except the profile read. Its value is the caller key: a value the API hands
+  to the signed-in person with their profile (`caller_key` of `GET /users/me`). The firewall
+  limits requests per person by this header. Only the API's gateway can make a person's key,
+  so nobody else can use up that person's allowance, and the gateway refuses a request whose
+  header is not the key of the verified token's subject. The header does not carry the
+  token's subject, and the front end reads no token.
+  - The key is kept in memory by the API client and nowhere else: not in session or local
+    storage, and not in the profile the pages read. A reload reads it again
+    (`src/api/callerKey.ts`, `src/api/client.ts`; the header's name is in
+    `src/auth/callerSubject.ts`).
+  - The profile read carries no caller header, so it works before a key is known, after a
+    key has been retired, and while the firewall is limiting the person's other requests.
+  - When the gateway refuses a key (403 `{"message":"Forbidden"}`), for example after its
+    secret was rotated while the page was open, the front end reads the profile again once
+    and repeats the request once with the new key. If that is refused too, or the key did
+    not change, the sentence in the table below is shown.
+  - An API that hands out no key (`caller_key` absent or `null`: an older API, or one reached
+    without its gateway) is sent no caller header and works as before.
 - **An API on another origin still works.** A deployment made before the API moved behind the
   distribution has an absolute `apiBaseUrl`. The header is not sent there, because that API
   does not use it and its CORS configuration does not allow it. Nothing else differs.
@@ -270,14 +332,15 @@ is then in front of every API request too.
 
   | Answer | Shown |
   |---|---|
-  | 401, any body | a fresh token and one retry, then one reload, then a sign-in configuration message |
-  | 403 `{"message":"Forbidden"}` from the API's gateway | "The portal's gateway refused the request before it reached the API. Reload the page and try again. If it is refused again, ask an administrator to check the portal deployment." |
+  | 401, any body | a fresh token and one retry, then one reload, then "Your session could not be verified. ..." (see "Sign-in"); never a second reload |
+  | 403 `{"message":"Forbidden"}` from the API's gateway | one read of the profile for a new caller key and one repeat, then: "The portal's gateway refused the request before it reached the API. Reload the page and try again. If it is refused again, ask an administrator to check the portal deployment." |
   | 403 with a page instead of JSON, from the firewall | "The request was blocked by the portal's firewall." |
   | 429 with a `detail`, from the firewall's rate limit | that sentence ("Too many requests. Wait a minute and try again.") |
   | 429 without one, from the gateway's request budget | "Too many requests. Wait a moment and try again." |
 
-  A 403 or 429 is not retried, except that the profile read at start repeats a 429 twice as
-  described under "Sign-in".
+  A 403 or 429 is not retried, except the gateway's 403 as described above, and except that
+  the profile read at start repeats a 429 twice as described under "Sign-in". A request that
+  gets no answer at all reads "The portal API could not be reached.".
 
 ### What the host must allow
 
@@ -319,11 +382,42 @@ The provider is chosen by `authProvider`, and only that provider's library is do
 - **Microsoft Entra ID** (MSAL): the access token for `entra.apiScope` is sent to the API.
 
 After sign-in the portal reads the caller's profile (`GET /users/me`) and draws nothing until
-it has answered, because the role in that answer decides what each page offers. A failed read
+it has answered, because the role in that answer decides what each page offers, and because
+the answer carries the caller key every other request needs. A failed read
 is repeated twice without a word (after 1 and 3 seconds, for no response, a 429 or a 5xx).
-If it still fails, the page says "Your profile could not be read" with the API's sentence, a
-Retry button and a Sign out button. No page is shown without a profile, so no page says an
+If it still fails, the page shows one card: "Your profile could not be read", the cause on a
+line of its own (the API's sentence, or "The portal API could not be reached." when no answer
+came), why nothing else is shown, and Retry and Sign out side by side
+(`src/contexts/profileGateView.ts`). No page is shown without a profile, so no page says an
 authority is not held when it is only not known.
+
+**A 401 that persists ends on a sentence, not in a loop.** A request that is answered 401 is
+sent once more with a renewed token. If that is refused too, the page reloads once, so that
+the sign-in provider can start over: a session that has ended then lands on the sign-in
+page. If a 401 survives in the page load that the reload started, the page stays and says
+"Your session could not be verified. The API did not accept it, and neither renewing the
+token nor reloading the page helped. Sign out and sign in again. If that does not help
+either, ask an administrator to check the sign-in configuration: the token audience, the
+requested scope, and the app client or app registration the API trusts." For the profile
+read that is the cause on the profile card, beside Retry and Sign out; for any other request
+it is the message of the page's own error card, and Sign out is in the profile menu. The
+sentence names no single cause, because the page cannot tell them apart: a token the API
+rejects, a deployment that does not pass the request on as the API expects it, or a session
+that can no longer be renewed while its token still has up to a minute to live (the provider
+still counts that session as signed in, so the reload does not lead to the sign-in page).
+
+- What remembers the reload is a count in session storage, written before it
+  (`src/api/authRetry.ts`, `src/api/client.ts`). A page load decides on the count it found at
+  its first request, so a request that succeeds beside the refused one changes nothing.
+- The count is removed when a sign-in is completed (each provider, after the redirect back
+  from the identity provider: `src/auth/cognito/cognitoStartup.ts`,
+  `src/auth/entra/entraStartup.ts`) and when a request with a token succeeds on another route
+  than the profile read. It is not removed by a page start with a session that was already
+  there, nor by a successful profile read: both happen in every page load, also in one where
+  every other request is refused.
+- With Amazon Cognito the address stays `/auth/callback?code=...` until the profile has been
+  read. A page that is loaded again there cannot redeem the code a second time; it uses the
+  session the load before left, when that has not expired, and opens the start page.
 
 Register `https://<site>/auth/callback` as the redirect URL and `https://<site>/` as the sign-out
 URL. The session is kept in session storage and ends with the tab. No token is written to local
@@ -346,13 +440,14 @@ development server forward `/api`:
 AFP_DEV_API_TARGET=http://localhost:8000 npm run dev
 ```
 
-The development server is then the API's origin as far as the browser can tell, so
-`X-Portal-Caller` is sent; a local back end ignores it.
+The development server is then the API's origin as far as the browser can tell. A local back
+end hands out no caller key, so no `X-Portal-Caller` is sent; a deployed API reached this way
+hands one out, and it is sent.
 
 Alternatively set `apiBaseUrl` to the API's full URL (`http` is accepted for `localhost` only)
-and allow the development origin in the API's CORS settings. No caller header is sent that
-way, so this works only against an API that does not require it: a local back end, or a
-deployed API that is still reached directly. A deployed API behind the distribution has no
+and allow the development origin in the API's CORS settings. No caller header is sent to
+another origin, so this works only against an API that does not require it: a local back end,
+or a deployed API that is still reached directly. A deployed API behind the distribution has no
 CORS configuration and requires the header, so a local build can reach it only through the
 forwarding above, with `AFP_DEV_API_TARGET` set to the portal's URL. That path has not been
 tried against a deployment.
@@ -373,6 +468,11 @@ npm run build       # typecheck, then vite build into dist/
 `dist/` is static: upload it to the site bucket and write `/config.json` beside it. The host
 must answer unknown paths with `index.html`. The application calls only the configured API and
 identity provider; it loads no font, script or image from a third party.
+
+The first download holds what every visit needs. The agent page, the access graph, the
+observability screen, the onboarding intake, the Documentation page, the governed actions
+and the sign-in provider's library are fetched when they are first opened (`lazy` in
+`src/App.tsx`). `npm run build` prints an advisory when the entry chunk passes 500 kB.
 
 ## Inventory, risk and hand-off to CloudWatch Omni
 
@@ -398,11 +498,18 @@ identity provider; it loads no font, script or image from a third party.
   `?state=registered_only`), which is how the fleet tiles link to the agents they count.
 - Export fetches the file with the bearer token and saves it under the name the server gave.
   "Download evidence" on an agent page does the same for one JSON document about that agent:
-  its registration and decisions, reviews, containment, risk, tool gateway policy hashes, the
-  latest release, and what could not be read. Every role that can read the agent can download
-  it, with the feature flag on or off. When either download fails, the page shows the API's
-  sentence (for example that the caller could not be verified), as for any other request; an
-  error with no such sentence names the status.
+  the agent, its registration and decisions, reviews, containment, risk, tool gateway policy
+  hashes, the latest release, security posture, data access, and what could not be read. The
+  security posture and data access sections hold what the caller is shown, as those two tabs
+  do: the findings of the security services and the names of the data stores are in the
+  document only if the person who downloads is shown them on the agent's tabs. The role the
+  Runtime runs as and its container image are never in it. The note under the button and
+  the Documentation page say this from one wording (`src/components/governance/evidenceView.ts`),
+  and a test holds its list of sections equal to the API's model of the document. Every role
+  that can read the agent can download it, with the feature flag on or off. When either
+  download fails, the page shows the API's sentence (for example that the caller could not
+  be verified) after its own, as for any other request; an error with no such sentence names
+  the status.
 - "My tenants" on the agents list keeps the agents of the tenants the signed-in person holds.
   It is shown only to someone who holds some tenants and not all of them, is off by default,
   and is remembered for the browser session.
@@ -422,6 +529,8 @@ actions on, at 1280 and 1024 pixels wide, and reported no violation. Things to k
 
 - every control has a visible focus ring (`:focus-visible` in `src/index.css`) and a name;
 - the first Tab stop is a "Skip to main content" link;
+- a link inside a tab of an agent's page that leads to another tab leaves the keyboard focus
+  on the selected tab, not at the top of the page;
 - the access graph has a Table view with the same relationships and the same detail panel;
 - definition lists are `<dl>` with `<div>` groups of one `<dt>` and `<dd>` (use `Field`);
 - text on a light background uses `slate-600` or darker.
@@ -437,12 +546,18 @@ Every request the front end makes, with its response type, is listed in
 src/
   main.tsx                 loads /config.json, selects the sign-in provider, renders
   config/                  runtime configuration loader and the error page
-  auth/                    provider-neutral context, token broker and the caller header
-    cognito/               Amazon Cognito provider (the only importer of oidc-client-ts)
-    entra/                 Microsoft Entra ID provider (the only importer of MSAL)
-  api/                     typed read-only client, 401 handling, wording of refusals in front
-                           of the API
-  contexts/                the caller's profile and the rule for reading it again
+  auth/                    provider-neutral context, token broker, and the caller header's
+                           name with the rule for where it may be sent
+    cognito/               Amazon Cognito provider (the only importer of oidc-client-ts), and
+                           the session a page load starts with (cognitoStartup.ts)
+    entra/                 Microsoft Entra ID provider (the only importer of MSAL), and the
+                           redirect a page load came back from (entraStartup.ts)
+  api/                     typed read-only client, 401 handling (authRetry.ts: one reload,
+                           then a sentence), the caller key, wording of refusals in front of
+                           the API; wireFixtures.ts holds the API's own answers for the
+                           posture reads, for tests only
+  contexts/                the caller's profile, the rule for reading it again, and the
+                           wording of the page shown when it cannot be read
   actions/                 governed actions: registration, approval, review, retirement and
                            containment (loaded only when enabled)
   onboarding/              the onboarding intake: the form, and the pure module that builds
@@ -450,7 +565,13 @@ src/
   components/              screens, grouped as in the navigation; the two fleet sections
                            (posture sources, shared accounts) with their wording rules
     developer/             Golden paths and My agents, with their wording rules
+    governance/            agents and tool gateways; evidenceView.ts says what the evidence
+                           document holds
     governance/agent-tabs/ the tabs of an agent, among them Security posture and Data access
+    shared/                pieces every screen uses; sentence.ts closes a cause that is shown
+                           beside a sentence of the portal's own
+scripts/
+  sync-wire-fixtures.mjs   copies the API's own answers into src/api/wireFixtures.ts
 ```
 
 ## Licence and origin

@@ -9,9 +9,9 @@ import SignInPage from './auth/SignInPage';
 import type { RuntimeConfig } from './config/runtimeConfig';
 import { FeaturesProvider } from './config/features';
 import { UserProvider, useUser } from './contexts/UserContext';
+import { PROFILE_GATE_REASON, PROFILE_GATE_TITLE, profileGateCause } from './contexts/profileGateView';
 import Sidebar from './components/Sidebar';
 import Fleet from './components/Fleet';
-import Documentation from './components/Documentation';
 import ReleaseEvidence from './components/ReleaseEvidence';
 import AgentsList from './components/governance/AgentsList';
 import ToolGateways from './components/governance/ToolGateways';
@@ -20,7 +20,7 @@ import GovernanceCatalog from './components/catalog/GovernanceCatalog';
 import GoldenPaths from './components/developer/GoldenPaths';
 import MyAgents from './components/developer/MyAgents';
 import ScopeNotice from './components/shared/ScopeNotice';
-import { ErrorCard, Loading, Page } from './components/shared/ui';
+import { CARD, Loading, Page } from './components/shared/ui';
 
 // The charting and graph libraries are large; screens that use them load on first visit.
 const Observability = lazy(() => import('./components/Observability'));
@@ -29,6 +29,9 @@ const GovernanceGraph = lazy(() => import('./components/governance/GovernanceGra
 
 // The onboarding intake builds its result in the browser; it is loaded when first opened.
 const Onboarding = lazy(() => import('./onboarding/Onboarding'));
+
+// The in-app guide is text that most visits never open; it is loaded when first opened.
+const Documentation = lazy(() => import('./components/Documentation'));
 
 // Governed registration and approval. These imports run only when a route below renders, and
 // the routes exist only when `features.governedActions` is true.
@@ -55,7 +58,8 @@ function NotFound() {
   );
 }
 
-const SECONDARY = 'mt-3 px-3.5 py-1.5 rounded-lg bg-white border border-slate-300 text-slate-700 text-sm font-medium hover:bg-slate-50';
+const PRIMARY = 'px-3.5 py-1.5 rounded-lg bg-blue-700 text-white text-sm font-medium hover:bg-blue-800';
+const SECONDARY = 'px-3.5 py-1.5 rounded-lg bg-white border border-slate-300 text-slate-700 text-sm font-medium hover:bg-slate-50';
 
 /** Shown while the session or the profile is being read. */
 function StartingUp() {
@@ -70,6 +74,9 @@ function StartingUp() {
  * Renders the portal only once `/users/me` has answered. The role decides what every page
  * offers, so a page drawn without it would say an authority is not held when it is only not
  * known. The provider has already read again twice before `error` is set.
+ *
+ * The failure is one card: why the read failed, on a line of its own, then why nothing else
+ * is shown, then the two ways on, side by side.
  */
 function ProfileGate({ children }: { children: ReactNode }) {
   const { user, isLoading, error, reload } = useUser();
@@ -78,13 +85,14 @@ function ProfileGate({ children }: { children: ReactNode }) {
   if (isLoading) return <StartingUp />;
   return (
     <main className="min-h-screen flex items-center justify-center bg-slate-50 p-6">
-      <div className="max-w-lg w-full">
-        <ErrorCard
-          title="Your profile could not be read"
-          message={`${error ?? 'No data was returned.'} Your role decides what the portal offers you, so nothing is shown until it is known.`}
-          onRetry={reload}
-        />
-        <button type="button" className={SECONDARY} onClick={() => void signOut()}>Sign out</button>
+      <div className={`${CARD} border-red-200/70 p-6 max-w-lg w-full`} role="alert">
+        <h1 className="text-sm font-semibold text-red-700">{PROFILE_GATE_TITLE}</h1>
+        <p className="text-sm text-slate-700 mt-1">{profileGateCause(error)}</p>
+        <p className="text-sm text-slate-600 mt-1">{PROFILE_GATE_REASON}</p>
+        <div className="mt-4 flex flex-wrap items-center gap-2">
+          <button type="button" className={PRIMARY} onClick={reload}>Retry</button>
+          <button type="button" className={SECONDARY} onClick={() => void signOut()}>Sign out</button>
+        </div>
       </div>
     </main>
   );

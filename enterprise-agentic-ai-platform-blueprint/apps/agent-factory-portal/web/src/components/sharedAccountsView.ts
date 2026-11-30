@@ -35,9 +35,17 @@ const ATTACHED_TO: Record<string, string> = {
   root: 'attached to the root of the organization',
 };
 
-export const GUARD_NOT_FOUND_NOTE = 'No service control policy with the statements of the tenant-tag guard was found on this account or above it.';
+/**
+ * `not_found` says that the guard is not there, or that it cannot bind this account: a
+ * statement is missing or was changed, the account is the management account of its
+ * organization (which no service control policy binds), or the statements are attached in a
+ * form that matches nothing in the account's partition. The API's sentence says which. So the
+ * first sentence claims no more than all three have in common, and the one about what to
+ * attach is said for the case it fits.
+ */
+export const GUARD_NOT_FOUND_NOTE = 'The tenant-tag guard was not found in a form that binds this account.';
 export const GUARD_DEPLOY_NOTE =
-  'To guard the tag, attach the blueprint’s tenant-tag guard to this account from the management account of the organization.';
+  'Where statements are missing or were changed, attach the blueprint’s tenant-tag guard to this account from the management account of the organization.';
 export const GUARD_UNKNOWN_NOTE = 'Whether the tenant-tag guard is attached to this account could not be checked.';
 export const GUARD_UNKNOWN_FALLBACK = 'The API did not say why.';
 
@@ -56,8 +64,8 @@ export interface GuardView {
 
 /**
  * The guard of one account. `verified` names the policy and where it is attached; `not_found`
- * says what to deploy; `unknown` says why it could not be checked. A guard the API did not
- * send at all is unknown.
+ * gives the API's reason and what to attach where statements are missing; `unknown` says why
+ * it could not be checked. A guard the API did not send at all is unknown.
  */
 export function guardView(guard: TenantTagGuard | null | undefined): GuardView {
   const state = guardState(guard?.state);
@@ -123,7 +131,7 @@ export const SHARED_ACCOUNT_TENANT_NOTE =
 
 const GUARD_SENTENCE: Record<GuardState, string> = {
   verified: 'The tenant-tag guard was found on this account.',
-  not_found: 'No tenant-tag guard was found on this account, so the portal saw nothing that keeps a principal of another tenant from changing that tag.',
+  not_found: 'The tenant-tag guard was not found in a form that binds this account, so the portal saw nothing that keeps a principal of another tenant from changing that tag.',
   unknown: 'Whether a tenant-tag guard protects that tag on this account could not be checked.',
 };
 

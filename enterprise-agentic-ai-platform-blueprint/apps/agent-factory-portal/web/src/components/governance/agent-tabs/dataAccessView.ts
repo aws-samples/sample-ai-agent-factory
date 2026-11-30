@@ -1,6 +1,6 @@
 // Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 // SPDX-License-Identifier: MIT-0
-import type { AgentDataAccess, DataFinding, DataStore, ObservedGuardrail, ObservedMemory } from '../../../api/client';
+import type { AgentDataAccess, DataComparison, DataFinding, DataStore, ObservedGuardrail, ObservedMemory } from '../../../api/client';
 import { maskAccountIds } from '../../shared/arnDisplay';
 import { reasonText, severityLabel } from '../inventory';
 import { shownNotes } from '../toolAccessView';
@@ -31,7 +31,16 @@ export const DATA_ACCESS_DETAIL_NOTE =
   'The names of the role and of the stores are shown to the security, platform, SRE and approver roles. You are shown what is declared, the findings and how many stores of each kind the role can reach.';
 
 export const DATA_ACCESS_RISK_NOTE =
-  'These findings are worked out when this tab is opened and for the evidence document. They are not part of the agent’s risk level.';
+  'These findings are worked out for this tab and for the evidence document, from what was last read of the role. They are not part of the agent’s risk level.';
+
+/** How long the API keeps what it read of a role, in minutes. It must equal the API's own lifetime of that read. */
+export const DATA_ACCESS_KEPT_MINUTES = 15;
+
+/**
+ * Said beside the time of the answer. That time is when the role was read, not when the tab
+ * was opened: what was read is kept and served again, so the page can lag behind a change.
+ */
+export const DATA_ACCESS_STALE_NOTE = `What is read of the role is kept for up to ${DATA_ACCESS_KEPT_MINUTES} minutes, so a finding whose cause was removed in that time can stay listed, and a new cause may not show yet.`;
 
 export const DATA_ACCESS_NOT_READABLE_HEADING = 'What this agent’s role can reach could not be read';
 export const DATA_ACCESS_NOT_READABLE_FALLBACK = 'The API did not say why.';
@@ -380,10 +389,35 @@ export function findingRows(findings: readonly DataFinding[] | null | undefined)
     }));
 }
 
+/** The heading of the list of what the comparison leaves out, which the sentences below point to. */
+export const LIMITS_HEADING = 'Not covered by this comparison';
+
 export const NO_FINDING_NOTE = 'No difference was found between what the registration declares and what the role’s policies allow.';
 export const NOT_COMPARED_NOTE = 'Nothing was compared, because what the role can reach could not be read.';
+export const NO_REGISTRATION_FINDING_NOTE = 'Nothing was compared, because this agent has no registration to compare with.';
+export const PARTIAL_FINDING_NOTE = `No finding was raised from what was read, but not everything was read or compared. What was left out is listed under “${LIMITS_HEADING}”.`;
+export const UNSTATED_FINDING_NOTE = `No finding was raised from what was read. The API did not say whether everything was compared: what the comparison leaves out is listed under “${LIMITS_HEADING}”.`;
 
-/** What an empty findings list means. Nothing compared is never worded as nothing found. */
-export function noFindingText(document: Pick<AgentDataAccess, 'readable'>): string {
-  return document.readable === false ? NOT_COMPARED_NOTE : NO_FINDING_NOTE;
+/** The API's word for what an empty findings list means, narrowed. Null for a word this build does not know, a missing one included. */
+export function comparisonOf(raw: string | null | undefined): DataComparison | null {
+  const word = text(raw).toLowerCase();
+  return word === 'complete' || word === 'partial' || word === 'not_registered' ? word : null;
+}
+
+/**
+ * What an empty findings list means. Nothing compared, and not everything compared, are never
+ * worded as nothing found: "No difference was found" is said only when the API says that the
+ * comparison is complete, and nothing else in the answer says otherwise.
+ *
+ * An agent with no registration has nothing to be compared with, whichever of the two fields
+ * says so. An API that sends no word (an older one) is taken to have left the question open.
+ */
+export function noFindingText(document: Pick<AgentDataAccess, 'readable' | 'declared' | 'comparison' | 'observed'>): string {
+  if (document.readable === false) return NOT_COMPARED_NOTE;
+  const comparison = comparisonOf(document.comparison);
+  if (comparison === 'not_registered' || document.declared?.registered === false) return NO_REGISTRATION_FINDING_NOTE;
+  if (comparison === 'partial') return PARTIAL_FINDING_NOTE;
+  // An answer that says "complete" beside policies that were not all read contradicts itself.
+  if (comparison === 'complete') return document.observed?.policies_truncated === true ? PARTIAL_FINDING_NOTE : NO_FINDING_NOTE;
+  return UNSTATED_FINDING_NOTE;
 }

@@ -3,7 +3,7 @@
 import { describe, expect, it } from 'vitest';
 import pageSrc from './AgentDetail.tsx?raw';
 import uiSrc from '../shared/ui.tsx?raw';
-import { ALL_TABS, resolveTab, visibleTabs } from './agentDetailTabs';
+import { ALL_TABS, movesFocusToSelectedTab, resolveTab, visibleTabs } from './agentDetailTabs';
 
 describe('agent detail tabs', () => {
   it('lists the read-only tabs in order when governed actions are off', () => {
@@ -70,6 +70,45 @@ describe('agent detail tabs', () => {
       expect(pageSrc).toContain(`activeTab.id === '${tab.id}'`);
     }
     expect(pageSrc).toContain('<EvaluationsTab');
+  });
+});
+
+describe('the keyboard focus after a link inside a tab changed the tab', () => {
+  it('goes to the selected tab when the shown tab changed and nothing holds the focus', () => {
+    // "See Security posture" on the Overview is removed with the Overview, and the focus with it.
+    expect(movesFocusToSelectedTab('overview', 'posture', false)).toBe(true);
+    expect(movesFocusToSelectedTab('posture', 'overview', false)).toBe(true);
+  });
+
+  it('is left where it is while an element holds it: a pressed tab keeps the focus', () => {
+    expect(movesFocusToSelectedTab('overview', 'posture', true)).toBe(false);
+  });
+
+  it('is not moved by a page that loads, by a tab that stays, or while no agent is shown', () => {
+    expect(movesFocusToSelectedTab(null, 'posture', false)).toBe(false);
+    expect(movesFocusToSelectedTab(null, 'overview', false)).toBe(false);
+    expect(movesFocusToSelectedTab('posture', 'posture', false)).toBe(false);
+    expect(movesFocusToSelectedTab('posture', null, false)).toBe(false);
+    expect(movesFocusToSelectedTab(null, null, false)).toBe(false);
+  });
+
+  it('is wired on the agent page: the tab on screen is watched, and the bar hands out the selected tab’s button', () => {
+    expect(pageSrc).toContain("const shownTab = agent ? resolveTab(visibleTabs(agent.origin, { governedActions }), searchParams.get('tab')).id : null;");
+    expect(pageSrc).toContain('const selectedTab = useRef<HTMLButtonElement>(null);');
+    expect(pageSrc).toContain('if (movesFocusToSelectedTab(previous, shownTab, focused !== null && focused !== document.body)) selectedTab.current?.focus();');
+    expect(pageSrc).toContain('}, [shownTab]);');
+    expect(pageSrc).toContain('activeRef={selectedTab}');
+    // The hook runs on every render of the page: it stands before the first early return.
+    expect(pageSrc.indexOf('}, [shownTab]);')).toBeLessThan(pageSrc.indexOf('if (loading && !agent) {'));
+    const bar = uiSrc.slice(uiSrc.indexOf('export function TabBar'));
+    expect(bar).toContain('ref={active === tab.id ? activeRef : undefined}');
+    expect(bar).toContain('activeRef?: Ref<HTMLButtonElement>;');
+  });
+
+  it('covers the two links of the Overview that lead to the Security posture tab', () => {
+    expect(pageSrc.match(/<Link to="\?tab=posture"/g)).toHaveLength(2);
+    // No other link on the page changes the tab: each would rely on the same rule.
+    expect(pageSrc.match(/<Link to="\?tab=/g)).toHaveLength(2);
   });
 });
 

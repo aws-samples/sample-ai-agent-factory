@@ -82,11 +82,33 @@ describe('the profile gate (source text of App.tsx)', () => {
     expect(gate.indexOf('if (user) return')).toBeLessThan(gate.indexOf('if (isLoading)'));
   });
 
-  it('shows the sentence of the failure with Retry and Sign out', () => {
-    expect(gate).toContain('title="Your profile could not be read"');
-    expect(gate).toContain("${error ?? 'No data was returned.'} Your role decides what the portal offers you, so nothing is shown until it is known.");
-    expect(gate).toContain('onRetry={reload}');
-    expect(gate).toContain('onClick={() => void signOut()}>Sign out</button>');
+  it('shows the cause of the failure and the reason on two lines, never run together', () => {
+    expect(gate).toContain('{PROFILE_GATE_TITLE}</h1>');
+    const cause = gate.indexOf('<p className="text-sm text-slate-700 mt-1">{profileGateCause(error)}</p>');
+    const reason = gate.indexOf('<p className="text-sm text-slate-600 mt-1">{PROFILE_GATE_REASON}</p>');
+    expect(cause).toBeGreaterThan(-1);
+    expect(reason).toBeGreaterThan(cause);
+    // No template joins the two, and the fixed sentence is not written into the page a second time.
+    expect(gate).not.toMatch(/\$\{error/);
+    expect(gate).not.toContain('Your role decides');
+    expect(appSrc).not.toContain('ErrorCard');
+  });
+
+  it('offers Retry and Sign out side by side inside the card, Retry first and as the primary one', () => {
+    const card = gate.slice(gate.indexOf('role="alert">'), gate.indexOf('</main>'));
+    const row = card.slice(card.indexOf('<div className="mt-4 flex flex-wrap items-center gap-2">'));
+    const retry = row.indexOf('<button type="button" className={PRIMARY} onClick={reload}>Retry</button>');
+    const signOut = row.indexOf('<button type="button" className={SECONDARY} onClick={() => void signOut()}>Sign out</button>');
+    expect(retry).toBeGreaterThan(-1);
+    expect(signOut).toBeGreaterThan(retry);
+    // Both are in the one row, and the row is in the card: nothing follows the card but its end.
+    expect(signOut).toBeLessThan(row.indexOf('</div>'));
+    expect(gate.match(/<button\b/g)).toHaveLength(2);
+    expect(card.match(/<\/div>/g)).toHaveLength(2);
+    expect(gate.slice(gate.indexOf('role="alert">')).match(/<button\b/g)).toHaveLength(2);
+    // The two buttons differ, and neither carries a margin that would push it under the card.
+    expect(appSrc).toMatch(/const PRIMARY = 'px-3\.5 py-1\.5 rounded-lg bg-blue-700 text-white /);
+    expect(appSrc).toMatch(/const SECONDARY = 'px-3\.5 py-1\.5 rounded-lg bg-white border border-slate-300 /);
   });
 
   it('holds the features, the sidebar and every route inside the gate, under the provider', () => {

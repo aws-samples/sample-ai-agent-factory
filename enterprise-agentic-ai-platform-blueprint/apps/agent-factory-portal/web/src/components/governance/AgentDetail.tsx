@@ -1,12 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
 // Derived from Agentic Governance Platform (Apache-2.0); modified for the Agent Factory Portal.
-import { lazy, Suspense, useEffect, useState, type ReactNode } from 'react';
+import { lazy, Suspense, useEffect, useRef, useState, type ReactNode } from 'react';
 import { useParams, Link, useSearchParams } from 'react-router-dom';
 import { agentsApi, isNotFound } from '../../api/client';
 import type { Agent } from '../../api/client';
 import { useFeatures } from '../../config/features';
 import { useUser } from '../../contexts/UserContext';
-import { resolveTab, visibleTabs } from './agentDetailTabs';
+import { movesFocusToSelectedTab, resolveTab, visibleTabs } from './agentDetailTabs';
 import { identityStatusLabel, inboundAuthorizerLabel, platformLabel, runtimeHandleField } from './platformLabels';
 import { AgentAvatar, BreakableName, lifecycleBadge, tenantBadge } from './agentUi';
 import { AgentChips, AgentRisk, ContainedBadge, InventoryStateBadge } from './InventoryBadges';
@@ -131,6 +131,19 @@ export default function AgentDetail() {
   const settleLater = () => setSettleFor((was) => ({ id, n: (was?.n ?? 0) + 1 }));
   const agent = current ? withVerifiedFields(withVerifiedContainment(current, verified), verifiedFields) : current;
 
+  // The tab on screen, or null while no agent is shown. A link inside a tab that leads to
+  // another tab is removed with its tab, and the keyboard focus with it: the selected tab's
+  // button then takes the focus, so that it is not dropped to the top of the page.
+  const shownTab = agent ? resolveTab(visibleTabs(agent.origin, { governedActions }), searchParams.get('tab')).id : null;
+  const selectedTab = useRef<HTMLButtonElement>(null);
+  const tabBefore = useRef<string | null>(null);
+  useEffect(() => {
+    const previous = tabBefore.current;
+    tabBefore.current = shownTab;
+    const focused = document.activeElement;
+    if (movesFocusToSelectedTab(previous, shownTab, focused !== null && focused !== document.body)) selectedTab.current?.focus();
+  }, [shownTab]);
+
   if (loading && !agent) {
     return (
       <Page>
@@ -197,6 +210,7 @@ export default function AgentDetail() {
         tabs={tabs}
         active={activeTab.id}
         label="Agent sections"
+        activeRef={selectedTab}
         onSelect={(tab) => setSearchParams(tab === tabs[0].id ? {} : { tab }, { replace: true })}
       />
 

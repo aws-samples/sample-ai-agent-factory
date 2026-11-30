@@ -4,6 +4,7 @@ import { fleetApi, isNotFound } from '../api/client';
 import { useUser } from '../contexts/UserContext';
 import { resolveTenantName } from './governance/tenantUi';
 import { SHARED_ACCOUNTS_INTRO, SHARED_ACCOUNTS_UNREAD, sharedAccountRows } from './sharedAccountsView';
+import { withCause } from './shared/sentence';
 import { Badge, CARD, ErrorCard, formatDate } from './shared/ui';
 import { useAsync } from './shared/useAsync';
 
@@ -28,7 +29,7 @@ export default function SharedAccountsCard() {
       <h2 id="fleet-shared-accounts" className="text-base font-semibold text-slate-900">Shared accounts</h2>
       <p className="text-sm text-slate-600 mt-0.5 mb-3">{SHARED_ACCOUNTS_INTRO}</p>
       {error ? (
-        <ErrorCard title="Couldn’t load the shared accounts" message={`${SHARED_ACCOUNTS_UNREAD} ${error}`} onRetry={reload} />
+        <ErrorCard title="Couldn’t load the shared accounts" message={withCause(SHARED_ACCOUNTS_UNREAD, error)} onRetry={reload} />
       ) : (
         <ul className="grid grid-cols-1 lg:grid-cols-2 gap-3">
           {rows.map((row) => (

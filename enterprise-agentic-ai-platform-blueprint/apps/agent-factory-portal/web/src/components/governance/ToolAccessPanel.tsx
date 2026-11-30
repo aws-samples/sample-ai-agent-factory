@@ -1,7 +1,7 @@
 // Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 // SPDX-License-Identifier: MIT-0
 import { Link } from 'react-router-dom';
-import { agentsApi, isNotFound } from '../../api/client';
+import { agentsApi, isRouteNotServed } from '../../api/client';
 import type { GatewayToolAccess } from '../../api/client';
 import { enforcementLabel } from './cedarPosture';
 import { DataNotes } from './agent-tabs/ObsEmptyCard';
@@ -118,12 +118,13 @@ function GatewayTools({ gateway }: { gateway: GatewayToolAccess }) {
 
 /**
  * What the policy engine of each gateway decides for this agent, tool by tool. Read-only. It
- * shows nothing at all against an API that does not serve the analysis (404), so the tab reads
- * as it did before.
+ * shows nothing at all against an API that does not serve the analysis (a 404 for the route),
+ * so the tab reads as it did before. A 404 that names the agent is a failure like any other,
+ * shown with the API's sentence and Retry.
  */
 export default function ToolAccessPanel({ agentId }: { agentId: string }) {
   const { data, loading, error, cause, reload } = useAsync(() => agentsApi.toolAccess(agentId), [agentId], 'Failed to load the effective access.');
-  if (isNotFound(cause)) return null;
+  if (isRouteNotServed(cause)) return null;
 
   return (
     <section aria-labelledby="tool-access" className="space-y-4">

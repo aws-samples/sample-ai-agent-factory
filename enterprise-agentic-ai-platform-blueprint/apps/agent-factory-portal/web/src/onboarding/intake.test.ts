@@ -5,7 +5,7 @@ import { existsSync, readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
 import type { GoldenPathCatalog } from '../api/client';
 import { DATA_CLASSIFICATIONS, LENGTHS, PATTERNS, RISK_CLASSES, draftFromIntake, validateDraft } from '../actions/governanceSchema';
-import { DEFAULT_ONBOARDING_PATH_TEMPLATE, type OnboardingRepository } from '../config/runtimeConfig';
+import { DEFAULT_ONBOARDING_PATH_TEMPLATE, parseOnboardingRepository, type OnboardingRepository } from '../config/runtimeConfig';
 import pageSrc from './Onboarding.tsx?raw';
 import intakeSrc from './intake.ts?raw';
 import {
@@ -108,6 +108,36 @@ describe('validateOnboarding', () => {
       'This version is no longer supported. Choose a supported version.',
     );
     expect(validateOnboarding({ ...DRAFT, goldenPathName: 'agenticai-multi-agent', goldenPathVersion: '1.0.0' }, CATALOG)).toEqual({});
+  });
+
+  it('refuses a version that the catalog announces for a later day, and accepts it from that day on', () => {
+    // What an API that does not look at the release date sends: the announced version is "supported" and "latest".
+    const announced: GoldenPathCatalog = {
+      generated_at: '2026-11-29T10:15:00Z',
+      paths: [
+        {
+          name: 'agenticai-task-agent',
+          kind: 'task',
+          versions: [
+            { version: '1.1.0', released: '2026-09-01', status: 'supported' },
+            { version: '2.0.0', released: '2027-03-01', status: 'supported', latest: true },
+          ],
+        },
+      ],
+    };
+    const ahead = { ...DRAFT, goldenPathVersion: '2.0.0' };
+    expect(validateOnboarding(ahead, announced).goldenPathVersion).toBe('This version is not released yet. Choose a released version.');
+    // The day is the one the catalog was made on, not the browser's.
+    expect(validateOnboarding(ahead, announced, new Date('2031-01-01T00:00:00Z')).goldenPathVersion).toBeDefined();
+    // The twins: the released version of the same path, and the announced one once its day has come.
+    expect(validateOnboarding({ ...DRAFT, goldenPathVersion: '1.1.0' }, announced)).toEqual({});
+    expect(validateOnboarding(ahead, { ...announced, generated_at: '2027-03-01T00:00:00Z' })).toEqual({});
+    // A catalog that names no day is read on the day of the clock given.
+    const undated = { paths: announced.paths };
+    expect(validateOnboarding(ahead, undated, new Date('2026-11-29T10:15:00Z')).goldenPathVersion).toBe(
+      'This version is not released yet. Choose a released version.',
+    );
+    expect(validateOnboarding(ahead, undated, new Date('2027-03-01T00:00:00Z'))).toEqual({});
   });
 
   it('refuses a golden path or a version the catalog does not list', () => {
@@ -296,6 +326,34 @@ describe('the pull request link', () => {
     expect(result.pullRequestUrl).not.toContain(' ');
     expect(result.pullRequestUrl).not.toContain('\n');
     expect(result.pullRequestUrl).not.toContain('"');
+  });
+
+  it('offers no link for a configured address that is not exactly the repository page, and says why', () => {
+    // What a hand-written configuration file can hold. A URL parser reads each as an owner and a
+    // repository, and a link made from the text would open another page than the new-file page.
+    for (const webUrl of [`${REPO.webUrl}?`, `${REPO.webUrl}#`, `${REPO.webUrl}%2f..%2f..`]) {
+      expect(new URL(pullRequestUrl({ ...REPO, webUrl }, 'a.json', '{}')!).pathname).not.toBe('/example-org/agent-onboarding/new/main');
+      const configured = parseOnboardingRepository({ provider: 'github', webUrl });
+      expect(configured.repository).toBeUndefined();
+      const result = build(DRAFT, CATALOG, configured.repository ?? null);
+      expect(result.pullRequestUrl).toBeNull();
+      expect(result.pullRequestLink).toBe('no_repository');
+      const note = pullRequestLinkNote(result.pullRequestLink, configured.problems)!;
+      expect(note).toContain('its configuration cannot be used');
+      expect(note).toContain('onboardingRepository.webUrl');
+    }
+    // The twins: every address the configuration accepts gives the new-file page of that repository.
+    for (const webUrl of [REPO.webUrl, `${REPO.webUrl}/`, 'https://github.example.com:8443/Example_Org/agent.onboarding-2']) {
+      const configured = parseOnboardingRepository({ provider: 'github', webUrl, branch: 'intake/2026-q4' });
+      expect(configured.problems).toEqual([]);
+      const result = build(DRAFT, CATALOG, configured.repository!);
+      expect(result.pullRequestLink).toBeNull();
+      const url = new URL(result.pullRequestUrl!);
+      expect(url.origin + url.pathname).toBe(`${webUrl.replace(/\/$/, '')}/new/intake/2026-q4`);
+      expect([...url.searchParams.keys()]).toEqual(['filename', 'value']);
+      expect(url.searchParams.get('filename')).toBe('onboarding/retail/returns-helper.json');
+      expect(url.hash).toBe('');
+    }
   });
 
   it('keeps a text that looks like a query string inside the one value', () => {

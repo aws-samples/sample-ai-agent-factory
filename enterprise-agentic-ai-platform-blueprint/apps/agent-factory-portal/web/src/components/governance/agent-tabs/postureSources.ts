@@ -1,5 +1,6 @@
 // Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 // SPDX-License-Identifier: MIT-0
+import { maskAccountIds } from '../../shared/arnDisplay';
 
 /**
  * The security services the posture reads draw on, and the states a service can be in: their
@@ -9,6 +10,20 @@
  * A state is about the service, never about what it found. A word this build does not know,
  * a missing one included, reads "Not known": never "Enabled" and never "Not enabled".
  */
+
+const ERROR_CODE = /^[A-Za-z][A-Za-z0-9.:_-]*$/;
+
+/**
+ * Why a source is in its state, as the API sent it and fit to show: an error code alone is
+ * labelled as one, a sentence is shown as sent, and an account id in it is masked. Null when
+ * the API sent nothing.
+ */
+export function stateDetail(detail: string | null | undefined): string | null {
+  const text = typeof detail === 'string' ? maskAccountIds(detail.trim()) : '';
+  if (!text) return null;
+  return ERROR_CODE.test(text) ? `Error code: ${text}.` : text;
+}
+
 export type SourceState = 'enabled' | 'not_enabled' | 'not_granted' | 'not_readable' | 'not_applicable';
 
 const STATES: readonly string[] = ['enabled', 'not_enabled', 'not_granted', 'not_readable', 'not_applicable'];

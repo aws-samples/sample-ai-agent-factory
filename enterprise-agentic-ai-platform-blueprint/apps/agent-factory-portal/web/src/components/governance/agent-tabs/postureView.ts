@@ -1,8 +1,9 @@
 // Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 // SPDX-License-Identifier: MIT-0
 import type { AgentPosture, PostureItem, PostureRuntime, PostureSource } from '../../../api/client';
-import { maskAccountIds } from '../../shared/arnDisplay';
-import { SOURCE_ORDER, sourceKey, sourceName, sourceState, spelledOut, stateBadge, type StateBadge } from './postureSources';
+import { maskAccountIds, maskArn } from '../../shared/arnDisplay';
+import { inboundAuthorizerLabel } from '../platformLabels';
+import { SOURCE_ORDER, sourceKey, sourceName, sourceState, spelledOut, stateBadge, stateDetail, type StateBadge } from './postureSources';
 
 /**
  * Wording for an agent's security posture: what each security service of the agent's account
@@ -47,7 +48,7 @@ const SENTENCES: Record<string, SourceSentences> = {
     off: 'No external-access analyzer was found in this account and Region. An analyzer in another account is not read.',
   },
   config: {
-    reads: 'The results of its rules for this agent’s Runtime. They are shown here and raise no risk reason.',
+    reads: 'The result of every rule that evaluated this agent’s Runtime, the compliant ones included. They are shown here and raise no risk reason.',
     off: 'AWS Config is not recording in this account and Region.',
   },
 };
@@ -69,23 +70,29 @@ export const NOT_GRANTED_DECISION = 'Granting them is a decision for the owner o
 export const NOT_READABLE_NOTE = 'This source could not be read, so nothing is said about this agent from it.';
 export const NOT_APPLICABLE_NOTE = 'This source does not apply to this agent.';
 export const UNKNOWN_STATE_NOTE = 'The API gave a state this portal does not know, so nothing is said about this source.';
-export const TRUNCATED_NOTE = 'More findings exist than were read. The most severe were read first, so the counts and the list can be incomplete.';
+/**
+ * Said for a source that says more exists than was read, or may exist. Nothing is said about
+ * which part was read: the API reads the most severe first for some sources only.
+ */
+export const TRUNCATED_NOTE = 'More findings can exist than were read, so the counts and the list can be incomplete.';
+export const TRUNCATED_RULES_NOTE = 'More rule results can exist than were read, so the count and the list can be incomplete.';
 export const NO_CONTROL_EVALUATED_NOTE = 'No control has evaluated this Runtime, so nothing is known of its controls.';
+export const NO_RULE_EVALUATED_NOTE = 'No rule has evaluated this Runtime, so nothing is known from its rules.';
 export const NOTHING_LISTED_NOTE = 'It lists nothing about this agent.';
+
+/** A value from the API as plain text: trimmed, and empty when it is not a string. */
+function plain(text: string | null | undefined): string {
+  return typeof text === 'string' ? text.trim() : '';
+}
 
 /** A sentence from the API, fit to show: trimmed, with any account id masked. Empty when there is none. */
 function sent(text: string | null | undefined): string {
-  return typeof text === 'string' && text.trim() !== '' ? maskAccountIds(text.trim()) : '';
+  const said = plain(text);
+  return said ? maskAccountIds(said) : '';
 }
-
-const ERROR_CODE = /^[A-Za-z][A-Za-z0-9.:_-]*$/;
 
 /** Why a source could not be read: an error code alone is labelled as one, a sentence is shown as sent. */
-export function unreadableDetail(detail: string | null | undefined): string | null {
-  const text = sent(detail);
-  if (!text) return null;
-  return ERROR_CODE.test(text) ? `Error code: ${text}.` : text;
-}
+export const unreadableDetail = stateDetail;
 
 const AI_PROTECTION_FINDINGS = 'anomalous model invocation, cost harvesting, direct prompt injection';
 
@@ -112,25 +119,46 @@ function wholeNumber(value: unknown): number | null {
   return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? Math.floor(value) : null;
 }
 
-/** The account's findings that are not about this agent. Null when there is none, or the API sent no count. */
-export function notAttributedLine(source: Pick<PostureSource, 'account_findings_not_attributed'>): string | null {
+/** Added for a caller who reads by tenant: the API leaves such findings out of the count. */
+export const NOT_ATTRIBUTED_SCOPED_NOTE = 'A finding about the role of an agent you are not shown is not in this number.';
+
+/**
+ * The other findings of the account and Region, which are not about this agent. Null when
+ * there is none, or the API sent no count. `scoped` is true for a caller who reads by tenant:
+ * the API then counts only among what that caller is shown, so the number is not the
+ * account's, and the sentence says what it leaves out.
+ */
+export function notAttributedLine(source: Pick<PostureSource, 'account_findings_not_attributed'>, scoped = false): string | null {
   const n = wholeNumber(source.account_findings_not_attributed);
   if (n === null || n === 0) return null;
-  return n === 1
-    ? '1 other unarchived finding of this account does not name this agent’s role and is not counted here.'
-    : `${n} other unarchived findings of this account do not name this agent’s role and are not counted here.`;
+  const line =
+    n === 1
+      ? '1 other unarchived finding of this account and Region does not name this agent’s role and is not counted here.'
+      : `${n} other unarchived findings of this account and Region do not name this agent’s role and are not counted here.`;
+  return scoped ? `${line} ${NOT_ATTRIBUTED_SCOPED_NOTE}` : line;
 }
 
-/** How many controls have evaluated the Runtime. Null when the API sent no count. */
-export function evaluatedLine(source: Pick<PostureSource, 'evaluated'>): string | null {
+/**
+ * How many controls (Security Hub CSPM) or rules (AWS Config) have evaluated the Runtime. Null
+ * when the API sent no count, and for any other source: its count has no unit this build knows.
+ */
+export function evaluatedLine(source: Pick<PostureSource, 'source' | 'evaluated'>): string | null {
   const n = wholeNumber(source.evaluated);
   if (n === null) return null;
-  if (n === 0) return NO_CONTROL_EVALUATED_NOTE;
-  return `${n} ${n === 1 ? 'control has' : 'controls have'} evaluated this Runtime.`;
+  const key = sourceKey(source.source);
+  if (key === 'security_hub') {
+    return n === 0 ? NO_CONTROL_EVALUATED_NOTE : `${n} ${n === 1 ? 'control has' : 'controls have'} evaluated this Runtime.`;
+  }
+  if (key === 'config') {
+    return n === 0 ? NO_RULE_EVALUATED_NOTE : `${n} ${n === 1 ? 'rule has' : 'rules have'} evaluated this Runtime.`;
+  }
+  return null;
 }
 
 const SEVERITIES: readonly string[] = ['critical', 'high', 'medium', 'low'];
 const SEVERITY_LABEL: Record<string, string> = { critical: 'Critical', high: 'High', medium: 'Medium', low: 'Low' };
+/** What a count is a count of: a severity, or the one thing IAM Access Analyzer and AWS Config count. */
+const COUNT_LABEL: Record<string, string> = { ...SEVERITY_LABEL, external_access: 'External access', non_compliant: 'Noncompliant' };
 
 export interface CountCell {
   key: string;
@@ -141,9 +169,10 @@ export interface CountCell {
 }
 
 /**
- * The findings of a source about this agent, per severity, most severe first. Only the
- * severities the API counted are listed. Null when nothing was counted: the source is not on,
- * it sent no counts, or no control has evaluated the Runtime. Null is never shown as zero.
+ * What a source holds about this agent, counted: per severity, most severe first, or under
+ * the one key the source counts by. Only what the API counted is listed. Null when nothing was
+ * counted: the source is not on, it sent no counts, or nothing has evaluated the Runtime. Null
+ * is never shown as zero.
  */
 export function countCells(source: Pick<PostureSource, 'state' | 'counts' | 'evaluated'>): CountCell[] | null {
   if (sourceState(source.state) !== 'enabled') return null;
@@ -159,7 +188,7 @@ export function countCells(source: Pick<PostureSource, 'state' | 'counts' | 'eva
     .sort((a, b) => rank(a[0]) - rank(b[0]) || a[0].localeCompare(b[0]))
     .map(([key, value]) => ({
       key,
-      label: own(SEVERITY_LABEL, key) ?? spelledOut(key),
+      label: own(COUNT_LABEL, key) ?? spelledOut(key),
       value,
       tone: value > 0 && (key === 'critical' || key === 'high') ? 'critical' : value > 0 && key === 'medium' ? 'attention' : null,
     }));
@@ -202,23 +231,29 @@ export interface ItemRow {
 /**
  * The findings of a source as table rows. Only for a source that is on, and only when the API
  * says the caller's role is shown detail: the page never lists more than the API says it sent.
+ *
+ * A finding's id is what finds it in the service that raised it, so it is shown as it is. Only
+ * the account id of an ARN is masked: a run of twelve digits inside an id is part of the id,
+ * not an account.
  */
 export function itemRows(source: Pick<PostureSource, 'state' | 'items'>, detailsShown: boolean): ItemRow[] {
   if (!detailsShown || sourceState(source.state) !== 'enabled') return [];
   return (Array.isArray(source.items) ? source.items : [])
     .filter((item): item is PostureItem => typeof item === 'object' && item !== null)
     .map((item, index) => {
+      const rawType = plain(item.type);
+      const rawTitle = plain(item.title);
       const type = sent(item.type);
       const title = sent(item.title) || type || 'Untitled finding';
-      const id = typeof item.id === 'string' && item.id.trim() !== '' ? item.id.trim() : null;
-      const shownId = id ? maskAccountIds(id) : null;
+      const id = plain(item.id) || null;
+      // An id that only repeats the title or the type is not shown a second time.
+      const repeats = id !== null && (id === rawTitle || id === rawType);
       return {
         key: `${id ?? ''}/${index}`,
         severity: itemSeverity(item.severity),
         title,
         type: type && type !== title ? type : null,
-        // An id that only repeats the title or the type is not shown a second time.
-        id: shownId && shownId !== title && shownId !== type ? shownId : null,
+        id: id !== null && !repeats ? maskArn(id) : null,
         status: sent(item.status) || null,
         updatedAt: typeof item.updated_at === 'string' && item.updated_at.trim() !== '' ? item.updated_at : null,
         matchedOn: matchedOnText(item.matched_on),
@@ -231,6 +266,27 @@ export function showsStatus(rows: readonly ItemRow[]): boolean {
   return rows.some((row) => row.status !== null);
 }
 
+/** What the counts and the list of a source are called. */
+export interface ListWording {
+  /** The heading over the counts. */
+  counts: string;
+  /** The name of the list, for its caption and its region. */
+  items: string;
+  /** The heading of the column that names a row. */
+  column: string;
+}
+
+/**
+ * What a source's counts and list are called. AWS Config lists the result of every rule that
+ * evaluated the Runtime, a compliant one too, so they are rule results and not findings.
+ */
+export function listWording(source: string | null | undefined): ListWording {
+  if (sourceKey(source) === 'config') {
+    return { counts: 'Rule results for this Runtime', items: `Rule results of ${sourceName(source)} for this Runtime`, column: 'Rule' };
+  }
+  return { counts: 'Findings about this agent', items: `Findings of ${sourceName(source)} about this agent`, column: 'Finding' };
+}
+
 export interface SourceCard {
   key: string;
   name: string;
@@ -239,28 +295,31 @@ export interface SourceCard {
   lines: string[];
   counts: CountCell[] | null;
   items: ItemRow[];
+  wording: ListWording;
 }
 
 /**
  * The sentences of one source. What a source that is off says never depends on counts or items.
  * `detailsShown` says whether the caller's role is sent the findings: only then can an empty
  * list be read as "nothing", and only when the source sent no counts that say it already.
+ * `scoped` is true for a caller who reads by tenant (see `notAttributedLine`).
  */
-export function sourceLines(source: PostureSource, detailsShown = false): string[] {
-  const info = known(sourceKey(source.source));
+export function sourceLines(source: PostureSource, detailsShown = false, scoped = false): string[] {
+  const key = sourceKey(source.source);
+  const info = known(key);
   const detail = sent(source.detail);
   switch (sourceState(source.state)) {
     case 'enabled': {
       const lines = info ? [info.reads] : [];
       if (detail) lines.push(detail);
-      // The API's own sentence about a Runtime no control has evaluated is not said twice.
+      // The API's own sentence about a Runtime nothing has evaluated is not said twice.
       const evaluated = evaluatedLine(source);
       if (evaluated && !(detail && source.evaluated === 0)) lines.push(evaluated);
       const ai = aiProtectionLine(source);
       if (ai) lines.push(ai);
-      const others = notAttributedLine(source);
+      const others = notAttributedLine(source, scoped);
       if (others) lines.push(others);
-      if (source.truncated === true) lines.push(TRUNCATED_NOTE);
+      if (source.truncated === true) lines.push(key === 'config' ? TRUNCATED_RULES_NOTE : TRUNCATED_NOTE);
       const nothingListed = detailsShown && Array.isArray(source.items) && source.items.length === 0;
       if (nothingListed && source.evaluated !== 0 && countCells(source) === null) lines.push(NOTHING_LISTED_NOTE);
       return lines.length > 0 ? lines : ['This source is on and was read.'];
@@ -281,14 +340,15 @@ export function sourceLines(source: PostureSource, detailsShown = false): string
 }
 
 /** Everything one source card shows. */
-export function sourceCard(source: PostureSource, detailsShown: boolean, index = 0): SourceCard {
+export function sourceCard(source: PostureSource, detailsShown: boolean, index = 0, scoped = false): SourceCard {
   return {
     key: `${sourceKey(source.source) || 'source'}/${index}`,
     name: sourceName(source.source),
     badge: stateBadge(source.state),
-    lines: sourceLines(source, detailsShown),
+    lines: sourceLines(source, detailsShown, scoped),
     counts: countCells(source),
     items: itemRows(source, detailsShown),
+    wording: listWording(source.source),
   };
 }
 
@@ -301,7 +361,7 @@ export function showsDetail(document: { details_shown?: unknown } | null | undef
  * One card per source the API sent: the five known ones in a fixed order, then any other by
  * name. A source the API did not send gets no card, because nothing is known of it.
  */
-export function sourceCards(posture: Pick<AgentPosture, 'sources' | 'details_shown'> | null | undefined): SourceCard[] {
+export function sourceCards(posture: Pick<AgentPosture, 'sources' | 'details_shown'> | null | undefined, scoped = false): SourceCard[] {
   const rank = (source: PostureSource) => {
     const at = SOURCE_ORDER.indexOf(sourceKey(source.source));
     return at === -1 ? SOURCE_ORDER.length : at;
@@ -310,7 +370,7 @@ export function sourceCards(posture: Pick<AgentPosture, 'sources' | 'details_sho
     .filter((source): source is PostureSource => typeof source === 'object' && source !== null && !Array.isArray(source))
     .map((source, index) => ({ source, index }))
     .sort((a, b) => rank(a.source) - rank(b.source) || sourceKey(a.source.source).localeCompare(sourceKey(b.source.source)) || a.index - b.index)
-    .map(({ source, index }) => sourceCard(source, showsDetail(posture), index));
+    .map(({ source, index }) => sourceCard(source, showsDetail(posture), index, scoped));
 }
 
 export const NOT_KNOWN = 'Not known';
@@ -339,25 +399,88 @@ export function networkModeText(mode: string | null | undefined): string {
 }
 
 /**
+ * The address of a container image with its account ids masked: the one the registry's host
+ * name begins with, and one inside the repository's name. The tag and the digest are shown as
+ * they are. They are identifiers, and a run of twelve digits inside a digest is not an account.
+ */
+export function maskImageAddress(value: string): string {
+  const at = value.indexOf('@');
+  const named = at === -1 ? value : value.slice(0, at);
+  // A colon after the last slash opens the tag; one before it belongs to the registry's port.
+  const colon = named.indexOf(':', named.lastIndexOf('/') + 1);
+  const name = colon === -1 ? named : named.slice(0, colon);
+  return `${maskAccountIds(name)}${named.slice(name.length)}${at === -1 ? '' : value.slice(at)}`;
+}
+
+/** The authorizer word as a key: trimmed and in upper case, as the API writes it. */
+function authorizerKey(authorizer: string | null | undefined): string {
+  return typeof authorizer === 'string' ? authorizer.trim().toUpperCase() : '';
+}
+
+/** Who authorizes a caller of the Runtime, in words. Not read is "Not known"; a word this build does not know is shown as recorded. */
+export function authorizerText(authorizer: string | null | undefined): string {
+  const key = authorizerKey(authorizer);
+  if (!key) return NOT_KNOWN;
+  const label = inboundAuthorizerLabel(key);
+  // The label of a word it does not know is the word itself: that one is shown as it was sent.
+  return label === key ? (authorizer ?? '').trim() : label;
+}
+
+export const POLICY_OPEN = 'A statement allows every principal without a condition';
+export const POLICY_NOT_OPEN = 'No statement allows every principal without a condition';
+export const POLICY_NOT_READ = 'Not read';
+/** With AWS IAM the resource policy is what can let a principal of another account in. */
+export const POLICY_OPEN_IAM_NOTE =
+  'AWS IAM authorizes the callers of this Runtime. There the resource policy is what can let a principal of another account in, and this statement names every principal.';
+/** With a token authorizer the service accepts no other principal, and checks the token before the policy. */
+export const POLICY_OPEN_TOKEN_NOTE =
+  'The callers of this Runtime present a JSON Web Token, which is checked before this policy is evaluated. On such a Runtime the service accepts no other principal in a statement, so this one lets in no caller without a valid token.';
+export const POLICY_OPEN_UNKNOWN_NOTE =
+  'How the callers of this Runtime are authorized is not known, so what this statement lets in is not known either.';
+
+export interface ResourcePolicyFact {
+  /** What the check found, as a fact. */
+  text: string;
+  /** What that fact means for this Runtime, given who authorizes its callers. Null when it needs no word. */
+  note: string | null;
+  /** True only where the API's own rule raises a risk reason: the statement, on a Runtime whose callers AWS IAM authorizes. */
+  alarming: boolean;
+}
+
+/**
  * The one check the portal makes itself on the Runtime's resource policy. `false` says only
  * that no statement allows every principal without a condition; it is never worded as safe.
  * A value that was not read is "Not read", never "No".
+ *
+ * What `true` means depends on who authorizes a caller, so it is marked only as the API's own
+ * rule marks it: on a Runtime whose callers AWS IAM authorizes. On a Runtime with a token
+ * authorizer the service requires that statement, and with an authorizer that was not read
+ * nothing is concluded. Neither is drawn as an alarm.
  */
-export function resourcePolicyFact(value: boolean | null | undefined): { text: string; alarming: boolean } {
-  if (value === true) return { text: 'A statement allows every principal without a condition', alarming: true };
-  if (value === false) return { text: 'No statement allows every principal without a condition', alarming: false };
-  return { text: 'Not read', alarming: false };
+export function resourcePolicyFact(value: boolean | null | undefined, authorizer?: string | null): ResourcePolicyFact {
+  if (value === false) return { text: POLICY_NOT_OPEN, note: null, alarming: false };
+  if (value !== true) return { text: POLICY_NOT_READ, note: null, alarming: false };
+  const how = authorizerKey(authorizer);
+  if (how === 'AWS_IAM') return { text: POLICY_OPEN, note: POLICY_OPEN_IAM_NOTE, alarming: true };
+  if (how === 'CUSTOM_JWT') return { text: POLICY_OPEN, note: POLICY_OPEN_TOKEN_NOTE, alarming: false };
+  return { text: POLICY_OPEN, note: POLICY_OPEN_UNKNOWN_NOTE, alarming: false };
 }
 
-/** Said when other Runtimes run as the same role. Null when the role is not shared, or it is not known. */
-export function sharedRoleNote(runtime: Pick<PostureRuntime, 'role_shared_with'> | null | undefined): string | null {
+/**
+ * Said when other Runtimes run as the same role. Null when the role is not shared, or it is not
+ * known. `scoped` is true for a caller who reads by tenant: the API then counts only among the
+ * agents that caller is shown, and the sentence says so.
+ */
+export function sharedRoleNote(runtime: Pick<PostureRuntime, 'role_shared_with'> | null | undefined, scoped = false): string | null {
   const n = wholeNumber(runtime?.role_shared_with);
   if (n === null || n === 0) return null;
-  return `${n === 1 ? '1 other Runtime runs' : `${n} other Runtimes run`} as this role. A finding about the role says that its credentials were used, not which Runtime used them.`;
+  const among = scoped ? ' among the agents you are shown' : '';
+  const others = n === 1 ? `1 other Runtime${among} runs` : `${n} other Runtimes${among} run`;
+  return `${others} as this role. A finding about the role says that its credentials were used, not which Runtime used them.`;
 }
 
 export const POSTURE_SCOPE_NOTE =
-  'What the security services of this agent’s account hold about this agent. The portal only reads them: it enables no service and changes no finding. A finding is cleared in the service that raised it.';
+  'What the security services hold about this agent in the account and Region of its Runtime. The portal only reads them: it enables no service and changes no finding. A finding is cleared in the service that raised it.';
 
 /** The roles the API sends the findings, the role and the image to. It must name the API's own list. */
 export const POSTURE_DETAIL_NOTE =

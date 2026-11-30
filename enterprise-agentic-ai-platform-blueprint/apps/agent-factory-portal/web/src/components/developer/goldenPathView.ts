@@ -113,16 +113,26 @@ export interface AdoptionTile {
 
 export interface AdoptionView {
   tiles: AdoptionTile[];
-  /** One row per class with its count, classes with no agent included. */
+  /**
+   * One row per class with its count, classes with no agent included. When the API counts
+   * agents in a class this build does not know, one more row holds them, so that the rows
+   * still account for every agent.
+   */
   classes: { key: string; label: string; count: number }[];
 }
+
+/** The key of the row for agents in classes this build does not know. Not a class the API sends. */
+export const OTHER_CLASSES_KEY = 'other_classes';
 
 /** The adoption figures with their denominators in words. */
 export function adoptionView(adoption: GoldenPathAdoption | null | undefined): AdoptionView | null {
   if (!adoption) return null;
   const total = count(adoption.agents_total);
   const byClass = adoption.by_class ?? {};
-  const classes = SUPPORT_CLASSES.map((key) => ({ key, label: SUPPORT_CLASS[key].label, count: count(byClass[key]) }));
+  const classes: AdoptionView['classes'] = SUPPORT_CLASSES.map((key) => ({ key, label: SUPPORT_CLASS[key].label, count: count(byClass[key]) }));
+  const known: readonly string[] = SUPPORT_CLASSES;
+  const elsewhere = Object.entries(byClass).reduce((n, [key, value]) => (known.includes(key) ? n : n + count(value)), 0);
+  if (elsewhere > 0) classes.push({ key: OTHER_CLASSES_KEY, label: UNKNOWN_SUPPORT.label, count: elsewhere });
   const declared = total - count(byClass.not_declared);
   const onSupported =
     typeof adoption.on_supported_version === 'number' ? count(adoption.on_supported_version) : count(byClass.supported) + count(byClass.deprecated);
@@ -157,21 +167,132 @@ export function findVersion(path: GoldenPath | null | undefined, version: string
   return (path?.versions ?? []).find((v) => v.version === version) ?? null;
 }
 
-/** True for a version a new agent may start from: anything the catalog does not call unsupported. */
-export function isSelectableVersion(version: Pick<GoldenPathVersion, 'status'>): boolean {
-  return (version.status ?? '').trim().toLowerCase() !== 'unsupported';
+const DAY = /^\d{4}-\d{2}-\d{2}$/;
+
+/**
+ * The day a catalog speaks of, as `YYYY-MM-DD` in UTC: the day the API made its answer, which
+ * is the day it worked the statuses out for. Without a readable `generated_at` it is the day
+ * of the clock given.
+ */
+export function catalogDay(catalog: Pick<GoldenPathCatalog, 'generated_at'> | null | undefined, now: Date = new Date()): string {
+  const stamped = (catalog?.generated_at ?? '').trim().slice(0, 10);
+  return DAY.test(stamped) ? stamped : now.toISOString().slice(0, 10);
 }
 
-/** The version a form offers first: the latest selectable one, else the first selectable one. */
-export function defaultVersion(path: GoldenPath | null | undefined): string {
-  const selectable = (path?.versions ?? []).filter(isSelectableVersion);
-  return (selectable.find((v) => v.latest) ?? selectable[0])?.version ?? '';
+/**
+ * False for a version whose release date is after `today`: the catalog announces it, and it
+ * is not there yet. The release day itself counts as released. A version without a readable
+ * release date counts as released, since nothing says otherwise.
+ */
+export function isReleased(version: Pick<GoldenPathVersion, 'released'>, today: string): boolean {
+  const released = (version.released ?? '').trim();
+  return !DAY.test(released) || released <= today;
 }
 
-/** The label of a version in a select. */
-export function versionOptionLabel(version: GoldenPathVersion): string {
-  const chip = versionStatusChip(version.status);
-  return `${version.version} (${chip.label.toLowerCase()}${version.latest ? ', latest' : ''})`;
+/** The chip of a version that is announced and not yet released. The hint names the date. */
+export function notYetReleasedChip(released: string | null | undefined): Chip {
+  const date = (released ?? '').trim();
+  return {
+    label: 'Not yet released',
+    cls: UNKNOWN_CLS,
+    hint: `The catalog announces this version${date ? ` for ${date}` : ''}. A new agent cannot start from it before then.`,
+  };
+}
+
+/** The chip of one catalog version on a given day: not yet released, else its support status. */
+export function versionChip(version: Pick<GoldenPathVersion, 'status' | 'released'>, today: string): Chip {
+  return isReleased(version, today) ? versionStatusChip(version.status) : notYetReleasedChip(version.released);
+}
+
+/** The release date of a version for display: the date, said to be ahead when it is, or words when there is none. */
+export function releasedText(version: Pick<GoldenPathVersion, 'released'>, today: string): string {
+  const date = (version.released ?? '').trim();
+  if (!date) return 'Not published';
+  return isReleased(version, today) ? date : `Announced for ${date}`;
+}
+
+/**
+ * True for a version a new agent may start from: one that is released and that the catalog
+ * does not call unsupported.
+ */
+export function isSelectableVersion(version: Pick<GoldenPathVersion, 'status' | 'released'>, today: string): boolean {
+  return (version.status ?? '').trim().toLowerCase() !== 'unsupported' && isReleased(version, today);
+}
+
+/** Of the versions given, the one released last; of two released on the same day, the one listed later. Null when none has a date. */
+function releasedLast(versions: readonly GoldenPathVersion[]): GoldenPathVersion | null {
+  let best: GoldenPathVersion | null = null;
+  let bestDay = '';
+  for (const version of versions) {
+    const day = (version.released ?? '').trim();
+    if (!DAY.test(day)) continue;
+    if (best === null || day >= bestDay) {
+      best = version;
+      bestDay = day;
+    }
+  }
+  return best;
+}
+
+/**
+ * The version of a path that the page calls "Latest": the one the API flags. A version that
+ * is not released yet is never it. When the API flags such a version (an API that does not
+ * look at the release date), the label goes to the released version that was released last.
+ * Null when the API flags none.
+ */
+export function latestVersion(path: GoldenPath | null | undefined, today: string): string | null {
+  const versions = path?.versions ?? [];
+  const flagged = versions.find((v) => v.latest);
+  if (!flagged) return null;
+  if (isReleased(flagged, today)) return flagged.version;
+  return releasedLast(versions.filter((v) => isReleased(v, today)))?.version ?? null;
+}
+
+/**
+ * The version a form offers first: the latest when a new agent may start from it, else the
+ * selectable version released last, else the first selectable one. Never a version that is not
+ * released yet, and never an unsupported one.
+ */
+export function defaultVersion(path: GoldenPath | null | undefined, today: string): string {
+  const selectable = (path?.versions ?? []).filter((v) => isSelectableVersion(v, today));
+  const latest = latestVersion(path, today);
+  return (selectable.find((v) => v.version === latest) ?? releasedLast(selectable) ?? selectable[0])?.version ?? '';
+}
+
+export interface VersionOption {
+  version: string;
+  /** The text of the version in a select: the version, its status and whether it is the latest. */
+  label: string;
+  /** The chip of the version in the catalog table. */
+  chip: Chip;
+  /** True for the one version the page calls "Latest". */
+  latest: boolean;
+  /** True for a version a new agent may start from. */
+  selectable: boolean;
+}
+
+/** The versions of a path as a page shows them on a given day, in the catalog's order. */
+export function versionOptions(path: GoldenPath | null | undefined, today: string): VersionOption[] {
+  const latest = latestVersion(path, today);
+  return (path?.versions ?? []).map((version) => {
+    const chip = versionChip(version, today);
+    const isLatest = latest !== null && version.version === latest;
+    return {
+      version: version.version,
+      label: `${version.version} (${chip.label.toLowerCase()}${isLatest ? ', latest' : ''})`,
+      chip,
+      latest: isLatest,
+      selectable: isSelectableVersion(version, today),
+    };
+  });
+}
+
+/** Why a listed version cannot be chosen for a new agent, as the sentence a form shows. Null when it can. */
+export function unselectableReason(version: Pick<GoldenPathVersion, 'status' | 'released'>, today: string): string | null {
+  if (isSelectableVersion(version, today)) return null;
+  return isReleased(version, today)
+    ? 'This version is no longer supported. Choose a supported version.'
+    : 'This version is not released yet. Choose a released version.';
 }
 
 /** The value of the "Other" entry of the two selects. Not a legal golden-path name or version. */

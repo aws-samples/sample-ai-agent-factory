@@ -95,3 +95,42 @@ export function policyModeChip(raw: string | null | undefined): PolicyModeChip |
   if (!mode || mode === 'ACTIVE') return null;
   return mode === 'LOG_ONLY' ? LOG_ONLY_POLICY_CHIP : UNKNOWN_POLICY_MODE_CHIP;
 }
+
+export interface PolicyEffectChip {
+  label: string;
+  cls: string;
+  /** Said with the chip when the effect is not known: why. */
+  hint?: string;
+}
+
+export const PERMIT_CHIP: PolicyEffectChip = { label: 'Permit', cls: 'bg-emerald-50 text-emerald-700' };
+export const FORBID_CHIP: PolicyEffectChip = { label: 'Forbid', cls: 'bg-rose-50 text-rose-700' };
+export const UNKNOWN_EFFECT_CHIP: PolicyEffectChip = {
+  label: 'Effect not known',
+  cls: 'bg-slate-100 text-slate-700',
+  hint: 'The API did not say whether this policy permits or forbids, so the portal does not say either.',
+};
+
+/** Said in place of a policy's source when the API sent none. */
+export const NO_POLICY_SOURCE = 'The source of this policy was not sent, so it cannot be shown here and its effect is not known.';
+
+/** True when a row carries the text of its policy. */
+export function hasPolicySource(cedarText: string | null | undefined): boolean {
+  return (cedarText ?? '').trim() !== '';
+}
+
+/**
+ * The chip for the effect of one policy. `allow` (or Cedar's own `permit`) is a permit, `deny`
+ * (or `forbid`) a forbid. Anything else, such as `unknown` for a policy whose statement the
+ * API could not read, is said to be not known and is never taken for a permit.
+ *
+ * A row that says `allow` and carries no source is not known either: an API that judges the
+ * effect from the statement says `allow` for a policy whose statement it did not find, which
+ * can be a forbid.
+ */
+export function policyEffectChip(effect: string | null | undefined, cedarText?: string | null): PolicyEffectChip {
+  const word = (effect ?? '').trim().toLowerCase();
+  if (word === 'deny' || word === 'forbid') return FORBID_CHIP;
+  if ((word === 'allow' || word === 'permit') && hasPolicySource(cedarText)) return PERMIT_CHIP;
+  return UNKNOWN_EFFECT_CHIP;
+}

@@ -8,7 +8,9 @@
  * layers in front of the API answer without one:
  *
  * - the API's gateway, when its authorizer refuses a request: 403 `{"message":"Forbidden"}`
- *   (401 `{"message":"Unauthorized"}` is handled by the sign-in retry in `client.ts`);
+ *   (401 `{"message":"Unauthorized"}` is handled by the sign-in retry in `client.ts`). The
+ *   sentence is shown only after `client.ts` has read the caller key again and the request
+ *   was refused with the new one too, or the key had not changed;
  * - the gateway's own request budget: 429 `{"message":"Too Many Requests"}`;
  * - the firewall in front of the site, when a rule blocks a request: 403 with a page that is
  *   not JSON. Its rate limit answers 429 with a `detail`, which needs nothing here.
@@ -35,6 +37,15 @@ function hasDetail(body: unknown): boolean {
 }
 
 /**
+ * True for the refusal of the API's gateway itself: 403 with the body `{"message":"Forbidden"}`
+ * and no `detail`. The gateway answers so when its authorizer refuses a request, which is
+ * before any function of the API runs: nothing was read and nothing was done.
+ */
+export function isGatewayForbidden(status: number | undefined, body: unknown): boolean {
+  return status === 403 && isRecord(body) && !hasDetail(body) && body.message === 'Forbidden';
+}
+
+/**
  * The sentence for a refusal whose body carries no `detail`, or `undefined` when there is
  * nothing better to say than the status. `body` is the parsed error body: an object, a string
  * (a page), or `undefined` (empty, unreadable or not JSON).
@@ -47,7 +58,7 @@ export function gatewayErrorMessage(status: number | undefined, body: unknown): 
   if (status === 403) {
     // A JSON object is an answer from the gateway or the API; anything else is a block page.
     if (!isRecord(body)) return FIREWALL_BLOCKED_MESSAGE;
-    if (body.message === 'Forbidden') return GATEWAY_FORBIDDEN_MESSAGE;
+    if (isGatewayForbidden(status, body)) return GATEWAY_FORBIDDEN_MESSAGE;
   }
   return undefined;
 }

@@ -6,7 +6,7 @@ import { nodeContext } from './enrich';
 import type { FlowNode, FlowEdge } from './layout';
 import { governanceGraphApi, mcpServersApi } from '../../../api/client';
 import type { PrincipalDetail, CedarPolicySet, McpServerKind } from '../../../api/client';
-import { enforcementLabel } from '../cedarPosture';
+import { enforcementLabel, policyEffectChip } from '../cedarPosture';
 import { NOT_READABLE, gatewayNotRead, policyCell, policyPanelNotes, referenceNote } from '../gatewayView';
 import { identityStatusLabel, platformLabel } from '../platformLabels';
 import { useAsync } from '../../shared/useAsync';
@@ -355,23 +355,21 @@ function CedarPanel({ mcpRefId }: { mcpRefId: string }) {
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100">
-                  {set.policies.map((p) => (
-                    <tr key={p.policy_id} className="text-slate-700">
-                      <td className="px-2.5 py-1.5">{p.user_label || 'Any authorised caller'}</td>
-                      <td className="px-2.5 py-1.5">{p.tool ?? 'All tools'}</td>
-                      <td className="px-2.5 py-1.5">
-                        <span
-                          className={`inline-flex items-center px-1.5 py-0.5 rounded-full text-[10px] font-medium ${
-                            p.effect === 'deny'
-                              ? 'bg-rose-50 text-rose-700'
-                              : 'bg-emerald-50 text-emerald-700'
-                          }`}
-                        >
-                          {p.effect}
-                        </span>
-                      </td>
-                    </tr>
-                  ))}
+                  {set.policies.map((p) => {
+                    // The same three words as the Policies tab: a policy that is not known to permit is not shown as one.
+                    const effect = policyEffectChip(p.effect, p.cedar_text);
+                    return (
+                      <tr key={p.policy_id} className="text-slate-700">
+                        <td className="px-2.5 py-1.5">{p.user_label || 'Any authorised caller'}</td>
+                        <td className="px-2.5 py-1.5">{p.tool ?? 'All tools'}</td>
+                        <td className="px-2.5 py-1.5">
+                          <span className={`inline-flex items-center px-1.5 py-0.5 rounded-full text-[10px] font-medium ${effect.cls}`} title={effect.hint}>
+                            {effect.label}
+                          </span>
+                        </td>
+                      </tr>
+                    );
+                  })}
                 </tbody>
               </table>
             </div>

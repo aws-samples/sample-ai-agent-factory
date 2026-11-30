@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT-0
 import { describe, expect, it } from 'vitest';
 import type { SharedAccount } from '../api/client';
+import { withCause } from './shared/sentence';
 import cardSrc from './SharedAccountsCard.tsx?raw';
 import {
   GUARD_DEPLOY_NOTE,
@@ -67,6 +68,25 @@ describe('the guard of one account', () => {
     expect(view.lines).toEqual([GUARD_NOT_FOUND_NOTE, 'Statements with the guard’s names were found, but they differ.', GUARD_DEPLOY_NOTE]);
     expect(guardView({ state: 'not_found' }).lines).toEqual([GUARD_NOT_FOUND_NOTE, GUARD_DEPLOY_NOTE]);
     expect(GUARD_DEPLOY_NOTE).toContain('attach the blueprint’s tenant-tag guard to this account from the management account');
+  });
+
+  it('claims no more of a guard that was not found than every reason for that state has in common', () => {
+    // The API answers `not_found` also for an account no service control policy binds, and for
+    // statements attached in a form that matches nothing in the account's partition.
+    const management =
+      'This account is the management account of its organization. A service control policy does not bind the management account, so the guard has no effect here, whatever is attached.';
+    const view = guardView({ state: 'not_found', detail: management });
+    expect(view.lines).toEqual([GUARD_NOT_FOUND_NOTE, management, GUARD_DEPLOY_NOTE]);
+    expect(GUARD_NOT_FOUND_NOTE).toBe('The tenant-tag guard was not found in a form that binds this account.');
+    // Nothing says that no policy is attached: on such an account one can be, to no effect.
+    expect(view.lines.join(' ')).not.toMatch(/No service control policy|was found on this account or above it/);
+    // What to attach is said for the case it fits, not as what would guard this account.
+    expect(GUARD_DEPLOY_NOTE).toMatch(/^Where statements are missing or were changed, attach /);
+    expect(GUARD_DEPLOY_NOTE).not.toMatch(/^To guard the tag/);
+    // The twin: a guard that was found is said to be found, with no such sentence.
+    expect(guardView({ state: 'verified', policy_name: 'Guard', attached_to: 'account' }).lines).toEqual([
+      'The tenant-tag guard was found: the service control policy Guard, attached to this account.',
+    ]);
   });
 
   it('says why the guard could not be checked', () => {
@@ -139,7 +159,12 @@ describe('the "Shared accounts" section of the fleet page', () => {
   it('says that the guard’s state is not known when the read fails, and shows no row then: never verified', () => {
     // A 403 or a 503 is an error, not a 404: `isNotFound` is false for both (see the client test).
     expect(cardSrc).toContain('const rows = error ? [] : sharedAccountRows(data);');
-    expect(cardSrc).toContain('<ErrorCard title="Couldn’t load the shared accounts" message={`${SHARED_ACCOUNTS_UNREAD} ${error}`} onRetry={reload} />');
+    expect(cardSrc).toContain('<ErrorCard title="Couldn’t load the shared accounts" message={withCause(SHARED_ACCOUNTS_UNREAD, error)} onRetry={reload} />');
+    // The cause follows as a sentence of its own: one that is only a status is closed with a full stop.
+    expect(withCause(SHARED_ACCOUNTS_UNREAD, 'Request failed with status code 502')).toBe(`${SHARED_ACCOUNTS_UNREAD} Request failed with status code 502.`);
+    expect(withCause(SHARED_ACCOUNTS_UNREAD, 'The shared accounts are shown to the platform, security and SRE roles.')).toBe(
+      `${SHARED_ACCOUNTS_UNREAD} The shared accounts are shown to the platform, security and SRE roles.`,
+    );
     expect(SHARED_ACCOUNTS_UNREAD).toContain('is not known');
     expect(SHARED_ACCOUNTS_UNREAD).not.toMatch(/verified|was found/i);
     // The rows are rendered only in the branch without an error.
@@ -166,7 +191,7 @@ describe('the line on the Containment tab', () => {
       `${SHARED_ACCOUNT_TENANT_NOTE} The tenant-tag guard was found on this account.`,
     );
     expect(sharedAccountNote({ shared_account: true, tenant_tag_guard: 'not_found' })).toBe(
-      `${SHARED_ACCOUNT_TENANT_NOTE} No tenant-tag guard was found on this account, so the portal saw nothing that keeps a principal of another tenant from changing that tag.`,
+      `${SHARED_ACCOUNT_TENANT_NOTE} The tenant-tag guard was not found in a form that binds this account, so the portal saw nothing that keeps a principal of another tenant from changing that tag.`,
     );
     expect(SHARED_ACCOUNT_TENANT_NOTE).toContain('the tenant-id tag on its Runtime decides which tenant it belongs to');
     expect(SHARED_ACCOUNT_TENANT_NOTE).toContain('who may contain and release it');

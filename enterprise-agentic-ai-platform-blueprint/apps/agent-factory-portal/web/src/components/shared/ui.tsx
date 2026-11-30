@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // Derived from Agentic Governance Platform (Apache-2.0); modified for the Agent Factory Portal.
-import { useState, type ReactNode } from 'react';
+import { useState, type ReactNode, type Ref } from 'react';
 import { maskAccountIds, maskArn } from './arnDisplay';
 
 /** Shared presentational pieces used by every screen. */
@@ -160,13 +160,30 @@ export interface TabDef {
   label: string;
 }
 
-export function TabBar({ tabs, active, onSelect, label }: { tabs: TabDef[]; active: string; onSelect: (id: string) => void; label: string }) {
+/**
+ * `activeRef` is given the button of the selected tab, for a page that moves the keyboard focus
+ * there when something other than the bar itself changed the tab.
+ */
+export function TabBar({
+  tabs,
+  active,
+  onSelect,
+  label,
+  activeRef,
+}: {
+  tabs: TabDef[];
+  active: string;
+  onSelect: (id: string) => void;
+  label: string;
+  activeRef?: Ref<HTMLButtonElement>;
+}) {
   return (
     // The tabs wrap onto a second row when they do not fit, so none is hidden off the side of a narrow window.
     <div className="flex flex-wrap items-center gap-1 mb-6 p-1 bg-slate-100/80 rounded-xl w-fit max-w-full" role="tablist" aria-label={label}>
       {tabs.map((tab) => (
         <button
           key={tab.id}
+          ref={active === tab.id ? activeRef : undefined}
           type="button"
           role="tab"
           aria-selected={active === tab.id}

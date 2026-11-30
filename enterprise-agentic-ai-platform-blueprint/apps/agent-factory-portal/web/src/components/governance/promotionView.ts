@@ -96,15 +96,48 @@ export interface TotalRow {
   alarming: boolean;
 }
 
+/**
+ * The label of the count of requests that were denied because no policy applied to them: the
+ * default denial of an engine that holds permits only. One label for the total and for the
+ * per-tool column, so that the total can be traced to a tool.
+ */
+export const NO_POLICY_LABEL = 'Denied because no policy applies';
+
 /** The four totals of a check, in a fixed order. The labels follow the engine's own metrics. */
 export function totalRows(totals: PromotionCheck['totals']): TotalRow[] {
   const row = (label: string, raw: unknown, bad: boolean): TotalRow => ({ label, value: countText(raw), alarming: bad && isPositive(raw) });
   return [
     row('Allow decisions', totals?.allow, false),
     row('Deny decisions', totals?.deny, true),
-    row('Denied because no policy applies', totals?.no_determining_policy, true),
+    row(NO_POLICY_LABEL, totals?.no_determining_policy, true),
     row('Requests a policy could not evaluate', totals?.mismatch_errors, true),
   ];
+}
+
+export interface ToolCount {
+  /** The count, or "Not known" when the row carries none. A missing count is never shown as 0. */
+  text: string;
+  /** True for a count that speaks against promotion: a denial above zero. */
+  alarming: boolean;
+}
+
+/** The three counts of one row of the per-tool table. Both kinds of denial are marked, never the allow count. */
+export function toolCounts(tool: Pick<PromotionToolRow, 'allow' | 'deny' | 'no_determining_policy'>): {
+  allow: ToolCount;
+  deny: ToolCount;
+  noPolicy: ToolCount;
+} {
+  const cell = (raw: unknown, bad: boolean): ToolCount => ({ text: countText(raw), alarming: bad && isPositive(raw) });
+  return { allow: cell(tool.allow, false), deny: cell(tool.deny, true), noPolicy: cell(tool.no_determining_policy, true) };
+}
+
+/**
+ * True when some row says how many of its requests no policy applied to. The column is left
+ * out otherwise: an API that does not count them per tool sends no such field, and a column
+ * of "Not known" would say nothing.
+ */
+export function showsNoPolicy(tools: readonly PromotionToolRow[] | null | undefined): boolean {
+  return (tools ?? []).some((t) => count(t.no_determining_policy) !== null);
 }
 
 /** Said under the totals: what they are, and why the two denial counts are not added up. */

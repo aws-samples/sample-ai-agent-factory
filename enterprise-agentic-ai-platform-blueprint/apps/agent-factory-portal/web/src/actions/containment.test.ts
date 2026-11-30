@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT-0
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import client from '../api/client';
+import { withCause } from '../components/shared/sentence';
 import tabSrc from './ContainmentTab.tsx?raw';
 import { containmentApi, type ContainmentResult, type ContainmentView } from './containmentClient';
 import viewSrc from './containmentView.ts?raw';
@@ -924,6 +925,22 @@ describe('stateCard', () => {
     expect(stateCard({ state: 'something-new', detail: ' ' }).heading).toBe('Containment state unknown');
   });
 
+  it('closes a reason that is only an error code or a status before the sentence that follows it', () => {
+    const follows = 'Whether the agent can be invoked is therefore not known.';
+    expect(stateCard({ state: 'unknown', runtime_arn: RUNTIME_ARN, detail: 'AccessDeniedException' }).body).toBe(`AccessDeniedException. ${follows}`);
+    expect(stateCard({ state: 'unknown', runtime_arn: RUNTIME_ARN, detail: 'The policy could not be read (AccessDeniedException)' }).body).toBe(
+      `The policy could not be read (AccessDeniedException). ${follows}`,
+    );
+    // The twins: a reason that is a sentence is left as it is, and so is one that ends inside a bracket.
+    expect(stateCard({ state: 'unknown', runtime_arn: RUNTIME_ARN, detail: 'The policy could not be read.' }).body).toBe(`The policy could not be read. ${follows}`);
+    expect(stateCard({ state: 'unknown', runtime_arn: RUNTIME_ARN, detail: 'The policy could not be read (try again later.)' }).body).toBe(
+      `The policy could not be read (try again later.) ${follows}`,
+    );
+    // The view keeps no rule of its own for where a sentence ends.
+    expect(viewSrc).toContain("import { asSentence } from '../components/shared/sentence';");
+    expect(viewSrc).not.toMatch(/const sentence = /);
+  });
+
   it('says there is nothing to contain when the agent has no runtime', () => {
     expect(stateCard({ state: 'unknown', runtime_arn: null, detail: 'This agent has no Runtime.' })).toMatchObject({
       heading: 'No runtime to contain',
@@ -1447,8 +1464,11 @@ describe('the Containment tab', () => {
     expect(card).toContain('{verifiedNote(formatDate(new Date(verified.atMs).toISOString()))}');
     // Every read failed or could not tell: the note, the read's own error, and a Retry that starts the reads over.
     expect(card).toContain("{standing === 'verified' && holdOver && (");
-    expect(card).toContain('{VERIFIED_UNREAD_NOTE}');
-    expect(card).toContain("{error ? ` ${error}` : ''}");
+    expect(card).toContain('{withCause(VERIFIED_UNREAD_NOTE, error)}');
+    // The read's error is a sentence of its own, closed with a full stop when it has none.
+    expect(withCause(VERIFIED_UNREAD_NOTE, 'Request failed with status code 502')).toBe(`${VERIFIED_UNREAD_NOTE} Request failed with status code 502.`);
+    expect(withCause(VERIFIED_UNREAD_NOTE, 'The caller could not be verified.')).toBe(`${VERIFIED_UNREAD_NOTE} The caller could not be verified.`);
+    expect(withCause(VERIFIED_UNREAD_NOTE, null)).toBe(VERIFIED_UNREAD_NOTE);
     expect(card).toContain('onClick={retryRead}');
     expect(tabSrc).toMatch(/const retryRead = \(\) => \{\s*setRereads\(0\);\s*refresh\(\);\s*\};/);
     // A read made after the action says the opposite: amber, and the page's badge follows the read.

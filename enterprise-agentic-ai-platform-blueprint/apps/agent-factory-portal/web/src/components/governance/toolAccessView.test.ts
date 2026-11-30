@@ -238,11 +238,17 @@ describe('account ids in what the API says', () => {
 });
 
 describe('the panel against an API that does not serve the analysis', () => {
-  it('shows nothing at all for a 404, and an error with Retry for any other failure', () => {
-    expect(panelSrc).toContain('if (isNotFound(cause)) return null;');
+  it('shows nothing at all for a 404 of the route, and an error with Retry for any other failure', () => {
+    expect(panelSrc).toContain('if (isRouteNotServed(cause)) return null;');
     expect(panelSrc).toContain('<ErrorCard title="Couldn’t load the effective access"');
     // The 404 is decided before anything is drawn.
-    expect(panelSrc.indexOf('if (isNotFound(cause)) return null;')).toBeLessThan(panelSrc.indexOf('<section'));
+    expect(panelSrc.indexOf('if (isRouteNotServed(cause)) return null;')).toBeLessThan(panelSrc.indexOf('<section'));
+  });
+
+  it('does not hide the panel for a 404 that names the agent: that is a failure, shown with the API’s sentence', () => {
+    // Which 404 is which is decided in one place, and tested there (`isRouteNotServed`).
+    expect(panelSrc).not.toMatch(/\bisNotFound\b/);
+    expect(panelSrc.match(/isRouteNotServed\(/g)).toHaveLength(1);
   });
 
   it('is mounted on the Tool subscriptions tab, below the subscriptions', () => {

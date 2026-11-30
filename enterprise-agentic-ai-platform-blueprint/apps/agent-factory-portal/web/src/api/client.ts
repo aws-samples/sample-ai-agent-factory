@@ -6,14 +6,17 @@ import {
   AUTH_401_HALT_MESSAGE,
   AUTH_401_RELOAD_MESSAGE,
   clearsAuth401Suspicion,
+  coalesceAsync,
+  countAfter401,
   decide401,
+  endAuth401Incident,
   readAttempts,
   safeStorage,
 } from './authRetry';
-import { gatewayErrorMessage } from './gatewayErrors';
-import { CALLER_HEADER, isSameOriginTarget, subjectOf } from '../auth/callerSubject';
+import { PROFILE_PATH, callerKeyOf, isProfileRequest, withoutCallerKey } from './callerKey';
+import { gatewayErrorMessage, isGatewayForbidden } from './gatewayErrors';
+import { CALLER_HEADER, isSameOriginTarget } from '../auth/callerSubject';
 import { currentBearerToken } from '../auth/tokenBroker';
-import type { AuthProviderName } from '../config/runtimeConfig';
 import type {
   ApiError,
   ApiValidationErrorItem,
@@ -41,50 +44,105 @@ const client = axios.create({
   headers: { Accept: 'application/json' },
 });
 
-/** The sign-in provider of this deployment. It decides which claim names the caller. */
-let callerProvider: AuthProviderName | null = null;
+/**
+ * The caller key the API handed out with the profile (`caller_key` of `GET /users/me`), or
+ * null when it sent none: an API reached directly, or an older API. It is held here, in
+ * memory, and nowhere else. It is never written to storage, so a reload reads it again, and
+ * it is not part of the profile the pages are given.
+ */
+let callerKey: string | null = null;
 
 /**
- * Points the client at the API named by the runtime configuration. `authProvider` is needed
- * for the caller header; without it the header is not sent.
+ * Points the client at the API named by the runtime configuration. A caller key held from
+ * before is dropped: a key belongs to the API that issued it.
  */
-export function configureApiClient(apiBaseUrl: string, options?: { authProvider?: AuthProviderName | null }): void {
+export function configureApiClient(apiBaseUrl: string): void {
   client.defaults.baseURL = apiBaseUrl;
-  callerProvider = options?.authProvider ?? null;
+  callerKey = null;
 }
 
-type RetriableConfig = InternalAxiosRequestConfig & { _forceRefreshRetried?: boolean };
+type RetriableConfig = InternalAxiosRequestConfig & {
+  /** Set on the one repeat after a 401, which carries a force-refreshed token. */
+  _forceRefreshRetried?: boolean;
+  /** Set on the one repeat after the gateway refused the caller key, which carries the key read again. */
+  _callerKeyRetried?: boolean;
+};
 
 const ABSOLUTE_URL = /^([a-z][a-z\d+\-.]*:)?\/\//i;
 
 /**
- * Sets or removes `X-Portal-Caller` so that it always names the subject of the token this
- * request carries. It is sent to a same-origin API only (see `isSameOriginTarget`), and left
- * out when the subject cannot be read: a request without it is refused with a 401, which is
- * better than one that names nobody or somebody else.
+ * Whether a request is one that carries the caller key: any request to a same-origin API (see
+ * `isSameOriginTarget`) except the profile read, whose answer is where the key comes from.
  */
-function setCallerHeader(config: InternalAxiosRequestConfig, token: string | null): void {
+function takesCallerKey(config: InternalAxiosRequestConfig): boolean {
+  if (isProfileRequest(config.method, config.url)) return false;
   const target = config.url && ABSOLUTE_URL.test(config.url) ? config.url : (config.baseURL ?? client.defaults.baseURL);
   const pageOrigin = typeof window !== 'undefined' ? window.location?.origin : undefined;
-  const subject = isSameOriginTarget(target, pageOrigin) ? subjectOf(token, callerProvider) : null;
-  // Only this function writes the header, always under this exact name.
-  delete config.headers[CALLER_HEADER];
-  if (subject) config.headers[CALLER_HEADER] = subject;
+  return isSameOriginTarget(target, pageOrigin);
+}
+
+/** The caller key a request went out with, or null when it carried none. */
+function sentCallerKey(config: InternalAxiosRequestConfig): string | null {
+  const value: unknown = config.headers.get(CALLER_HEADER);
+  return typeof value === 'string' && value !== '' ? value : null;
+}
+
+/**
+ * Sets or removes `X-Portal-Caller`, so that a request carries the key held now or no such
+ * header at all. The key goes out only next to a bearer token and only on a request that
+ * takes it. The header never carries anything else: not the token's subject, not an email.
+ *
+ * Without a key no header is sent. An API that does not hand out keys does not ask for one.
+ */
+function setCallerHeader(config: InternalAxiosRequestConfig): void {
+  // Only this function writes the header. Whatever a request carried under that name, in any
+  // spelling, is taken off first: a repeat carries the header of the request it repeats.
+  for (const name of Object.keys(config.headers)) {
+    if (name.toLowerCase() === CALLER_HEADER.toLowerCase()) delete config.headers[name];
+  }
+  if (callerKey !== null && config.headers.has('Authorization') && takesCallerKey(config)) {
+    config.headers.set(CALLER_HEADER, callerKey);
+  }
+}
+
+/**
+ * How many reloads a 401 had caused before this page load: the stored count, read once, when
+ * the page load sends its first request, and not again. 1 means that this page load is the
+ * one reload of an incident, so a 401 that survives here is reported and the page is not
+ * reloaded a second time.
+ *
+ * It is read at the first request and kept, because the stored count can be removed while
+ * the page load runs: a request of another route that succeeds removes it. Read at the
+ * moment of the 401, the count would then be gone, and a page on which one route answers 401
+ * while another answers would reload without end.
+ *
+ * By the first request the sign-in provider has had its say: no request is sent before a
+ * session is known, and a sign-in that this page load completed has removed the count by then.
+ */
+let attemptsAtStart: number | null = null;
+
+function attemptsBeforeThisLoad(): number {
+  attemptsAtStart ??= readAttempts(safeStorage.read(AUTH_401_COUNT_KEY));
+  return attemptsAtStart;
 }
 
 client.interceptors.request.use(async (config: RetriableConfig) => {
-  // A retry already carries the force-refreshed token; do not replace it with a cached one.
-  if (config._forceRefreshRetried) return config;
-  const token = await currentBearerToken();
-  if (token) config.headers.Authorization = `Bearer ${token}`;
-  setCallerHeader(config, token);
+  attemptsBeforeThisLoad();
+  // A repeat after a 401 already carries the force-refreshed token; do not replace it with a cached one.
+  if (!config._forceRefreshRetried) {
+    const token = await currentBearerToken();
+    if (token) config.headers.Authorization = `Bearer ${token}`;
+  }
+  // Every send, a repeat included, takes the key held at that moment.
+  setCallerHeader(config);
   return config;
 });
 
 /**
  * The 401 decision for this page load. A page usually fires several requests at once, so the
  * first 401 decides and the rest of the burst reuse its answer instead of each reading a
- * counter a sibling has just written.
+ * counter a sibling has just written. It stands until the page is loaded again: a page load
+ * reloads for a 401 once at most, and one that has reported a 401 does not reload later.
  */
 let latched401: 'reload' | 'halt' | null = null;
 
@@ -128,6 +186,21 @@ export function isNotFound(err: unknown): boolean {
   return err instanceof ApiRequestError && err.status === 404;
 }
 
+/** The `detail` of the 404 the API's framework gives for a path it has no route for. */
+export const ROUTE_NOT_FOUND_DETAIL = 'Not Found';
+
+/**
+ * True for a 404 that says the API does not serve the route, which is how an older API answers
+ * a read it does not have: the framework's own `{"detail": "Not Found"}`, or a 404 with no
+ * sentence at all (a gateway or a proxy in front of the API). A 404 that carries a sentence of
+ * the API's own, such as "Agent not found", is about the item that was asked for. It is not
+ * one of these, and a view shows it as a failure with that sentence.
+ */
+export function isRouteNotServed(err: unknown): boolean {
+  if (!(err instanceof ApiRequestError) || err.status !== 404) return false;
+  return typeof err.detail !== 'string' || err.detail.trim() === '' || err.detail.trim() === ROUTE_NOT_FOUND_DETAIL;
+}
+
 /** An error body larger than this is not read: the API's own error bodies are far smaller. */
 export const MAX_ERROR_BODY_BYTES = 65536;
 
@@ -146,35 +219,77 @@ export async function errorBodyOf(data: unknown): Promise<unknown> {
   }
 }
 
+/** Said for a request that got no answer at all: offline, a dropped connection, a blocked request. */
+export const API_UNREACHABLE_MESSAGE = 'The portal API could not be reached.';
+
+/**
+ * Reads the profile again to learn the caller key. A burst of refused requests shares one
+ * read. Rejects when the profile cannot be read; the key held is then left as it was.
+ */
+const rereadCallerKey = coalesceAsync(async (): Promise<void> => {
+  await readProfile();
+});
+
+/**
+ * After the gateway refused a request (403 `{"message":"Forbidden"}`): whether the request is
+ * worth repeating, which is when the key held now is another one than the request carried.
+ *
+ * The gateway refuses a key it no longer accepts, for example one that a rotation of its
+ * secret retired while the page was open. The profile is then read again, once, for the key
+ * of today. When a sibling request has already done that, its result is used and nothing is
+ * read. A request is repeated once (`_callerKeyRetried`), and only with another key: with the
+ * same token and the same key it would be the same request, and the gateway answers that from
+ * its record of the refusal.
+ *
+ * Never for a request that carried no key: the refusal is then not about one. That covers the
+ * profile read itself, an API on another origin, and an API that hands out no key.
+ */
+async function hasAnotherCallerKeyFor(config: RetriableConfig): Promise<boolean> {
+  if (config._callerKeyRetried || !takesCallerKey(config)) return false;
+  const sent = sentCallerKey(config);
+  if (sent === null) return false;
+  if (callerKey === sent) {
+    try {
+      await rereadCallerKey();
+    } catch {
+      // The profile could not be read again, so there is no other key to try: the refusal stands.
+      return false;
+    }
+  }
+  return callerKey !== sent;
+}
+
 client.interceptors.response.use(
   (response) => {
-    if (clearsAuth401Suspicion(response.config.headers?.Authorization)) {
-      safeStorage.remove(AUTH_401_COUNT_KEY);
+    // Not once a 401 has been decided in this page load: a reload is then on its way, or the
+    // failure is on the page, and the page load that follows must find the count.
+    const { headers, method, url } = response.config;
+    if (latched401 === null && clearsAuth401Suspicion(headers?.Authorization, isProfileRequest(method, url))) {
+      endAuth401Incident();
     }
     return response;
   },
   async (error: AxiosError<ApiError>) => {
+    const config = error.config as RetriableConfig | undefined;
     if (error.response?.status === 401) {
-      // One retry with a force-refreshed token, capped by a flag on the request.
-      const config = error.config as RetriableConfig | undefined;
+      // One retry with a force-refreshed token, capped by a flag on the request. The request
+      // interceptor leaves that token in place and sets the caller key held now.
       if (config && !config._forceRefreshRetried) {
         const refreshed = await currentBearerToken({ forceRefresh: true });
         if (refreshed) {
           config._forceRefreshRetried = true;
           config.headers.Authorization = `Bearer ${refreshed}`;
-          // The refreshed token can belong to another session; the header follows the token.
-          setCallerHeader(config, refreshed);
           return client(config);
         }
       }
       if (latched401 === null) {
-        const attempts = readAttempts(safeStorage.read(AUTH_401_COUNT_KEY));
+        // What this page load found when it began, not what is stored now.
+        const attempts = attemptsBeforeThisLoad();
         latched401 = decide401(attempts);
-        if (latched401 === 'reload') {
-          // Written before the navigation, which discards everything else on the page.
-          safeStorage.write(AUTH_401_COUNT_KEY, String(attempts + 1));
-          if (typeof window !== 'undefined') window.location.reload();
-        }
+        // Written before the navigation, which discards everything else on the page. When
+        // the page stays, the count is written back as it was found (`countAfter401`).
+        safeStorage.write(AUTH_401_COUNT_KEY, String(countAfter401(latched401, attempts)));
+        if (latched401 === 'reload' && typeof window !== 'undefined') window.location.reload();
       }
       const message = latched401 === 'halt' ? AUTH_401_HALT_MESSAGE : AUTH_401_RELOAD_MESSAGE;
       return Promise.reject(new ApiRequestError(message, 401));
@@ -182,8 +297,16 @@ client.interceptors.response.use(
     // A request that asked for a file (`responseType: 'blob'`) gets its error body as a Blob.
     const body = (await errorBodyOf(error.response?.data)) as ApiError | undefined;
     const status = error.response?.status;
-    // A refusal from the gateway or the firewall carries no `detail`; say what it was.
-    const message = formatApiErrorDetail(body?.detail, gatewayErrorMessage(status, body) ?? error.message);
+    // The gateway refused the request before any function ran, so repeating it repeats nothing
+    // that was done, a write included. One repeat, with the caller key read again.
+    if (config && isGatewayForbidden(status, body) && (await hasAnotherCallerKeyFor(config))) {
+      config._callerKeyRetried = true;
+      return client(config);
+    }
+    // A refusal from the gateway or the firewall carries no `detail`; say what it was. A
+    // request that got no answer has only the transport's own words ("Network Error").
+    const fallback = error.response ? error.message : API_UNREACHABLE_MESSAGE;
+    const message = formatApiErrorDetail(body?.detail, gatewayErrorMessage(status, body) ?? fallback);
     return Promise.reject(new ApiRequestError(message, status, body?.detail, body));
   },
 );
@@ -200,7 +323,11 @@ export interface UserTenant {
   stages: Record<string, unknown>;
 }
 
-/** `GET /users/me`. The back end decides the role; the UI only displays it. */
+/**
+ * `GET /users/me`. The back end decides the role; the UI only displays it. The answer also
+ * carries `caller_key`, which is not part of this type: `readProfile` keeps it and hands the
+ * pages the rest.
+ */
 export interface CurrentUser {
   email: string;
   role: string;
@@ -272,8 +399,23 @@ export interface MyAgents {
   read_scope?: ReadScope | null;
 }
 
+/**
+ * Reads the profile, and keeps the caller key that comes with it for the requests that follow.
+ * An answer without a usable `caller_key` leaves the client without one, so no caller header
+ * is sent: that is an API reached directly, or an older API. The key is taken out of what is
+ * returned, so it is held by this module only.
+ *
+ * The profile read is the one request that carries no caller header (`setCallerHeader`), so it
+ * works before a key is known and after a key has been retired.
+ */
+async function readProfile(): Promise<CurrentUser> {
+  const { data } = await client.get<CurrentUser>(PROFILE_PATH);
+  callerKey = callerKeyOf(data);
+  return withoutCallerKey(data);
+}
+
 export const userApi = {
-  getCurrentUser: async (): Promise<CurrentUser> => (await client.get<CurrentUser>('/users/me')).data,
+  getCurrentUser: readProfile,
   /** Answers 404 on an API that does not serve it; the page then says so. */
   myAgents: async (): Promise<MyAgents> => (await client.get<MyAgents>('/me/agents')).data,
 };
@@ -468,28 +610,36 @@ export const agentsApi = {
     const response = await client.get<Blob>(`/agents/${encodeURIComponent(id)}/evidence`, { responseType: 'blob' });
     return { blob: response.data, ...downloadHeaders(response.headers) };
   },
-  /** Answers 404 on an API that does not serve it, and for an agent the caller is not shown. */
+  /**
+   * Answers 404 on an API that does not serve it (`isRouteNotServed`), and, with a sentence of
+   * the API's own, for an agent the caller is not shown. The two are told apart.
+   */
   toolAccess: async (id: string): Promise<AgentToolAccess> =>
     (await client.get<AgentToolAccess>(`/agents/${encodeURIComponent(id)}/tool-access`)).data,
-  /** Answers 404 on an API that does not serve it, and for an agent the caller is not shown. */
+  /** Answers 404 as `toolAccess` does. */
   posture: async (id: string): Promise<AgentPosture> =>
     (await client.get<AgentPosture>(`/agents/${encodeURIComponent(id)}/posture`)).data,
-  /** Answers 404 on an API that does not serve it, and for an agent the caller is not shown. */
+  /** Answers 404 as `toolAccess` does. */
   dataAccess: async (id: string): Promise<AgentDataAccess> =>
     (await client.get<AgentDataAccess>(`/agents/${encodeURIComponent(id)}/data-access`)).data,
 };
 
 // --- Security posture (what the account's security services hold about one agent) ---
 
-/** One finding a posture source holds about this agent. Sent only to a role that is shown detail. */
+/**
+ * One finding a posture source holds about this agent. Sent only to a role that is shown detail.
+ * For AWS Config an item is the result of one rule, and a compliant one is listed too.
+ */
 export interface PostureItem {
+  /** The source's own id. Shown as it is, with only the account id of an ARN masked: it is what finds the finding in its service. */
   id?: string | null;
-  /** The source's own type of the finding, for example a GuardDuty finding type or a control id. */
+  /** The source's own type of the finding: a GuardDuty finding type, a control id, `ExternalAccess`, `AWS Config rule`. */
   type?: string | null;
+  /** Null where the source has none (IAM Access Analyzer). */
   title?: string | null;
-  /** `critical`, `high`, `medium` or `low`. Another word is shown as recorded; none reads "Not rated". */
+  /** `critical`, `high`, `medium`, `low` or `informational`. Another word is shown as recorded; none reads "Not rated". */
   severity?: string | null;
-  /** The source's own status word where it has one, for example `FAILED` or `NON_COMPLIANT`. Shown as recorded. */
+  /** The source's own status word where it has one, for example `FAILED`, `ACTIVE`, `COMPLIANT` or `NON_COMPLIANT`. Shown as recorded. */
   status?: string | null;
   updated_at?: string | null;
   /** What ties the finding to this agent: `execution_role`, `runtime` or `container_image`. */
@@ -502,17 +652,36 @@ export interface PostureSource {
   source: string;
   /** `enabled`, `not_enabled`, `not_granted`, `not_readable` or `not_applicable`. Another word is shown as not known. */
   state: string;
-  /** Why the state is what it is, as a sentence to show. With `not_readable` it can be an error code alone. */
+  /**
+   * A sentence to show. With `not_readable` it can be an error code alone. With `enabled` it
+   * says what the read covers: for GuardDuty that one Region's detector was read, for IAM
+   * Access Analyzer which zone of trust the analyzer has.
+   */
   detail?: string | null;
   /** Features of the source and their state, for example `{ ai_protection: 'not_enabled' }` for GuardDuty. */
   features?: Record<string, string> | null;
-  /** Findings about this agent per severity. Null when nothing was counted. */
+  /**
+   * What the source holds about this agent, counted. Per severity (`critical`, `high`, `medium`,
+   * `low`; Inspector `critical` and `high`) for GuardDuty, Security Hub CSPM and Inspector;
+   * `external_access` for IAM Access Analyzer; `non_compliant` for AWS Config. Null when nothing
+   * was counted.
+   */
   counts?: Record<string, number> | null;
-  /** True when more findings exist than were read. */
+  /**
+   * True when more exists for this agent than was read, or may exist. It does not say that what
+   * was read is the most severe part.
+   */
   truncated?: boolean;
-  /** Security Hub CSPM: how many controls have evaluated this Runtime. Zero: nothing is known of its controls. */
+  /**
+   * Security Hub CSPM: how many controls hold a finding on this Runtime. AWS Config: how many
+   * rules evaluated it. Null for the other sources. Zero: nothing is known from it.
+   */
   evaluated?: number | null;
-  /** GuardDuty: unarchived findings of the account that do not name this agent's role. */
+  /**
+   * GuardDuty: the other unarchived findings of the account and Region, which do not name this
+   * agent's role. A finding about the role of an agent the caller is not shown is left out, so
+   * for a caller who reads by tenant it is not the account's total.
+   */
   account_findings_not_attributed?: number | null;
   /** Empty for a role that is not shown detail. */
   items?: PostureItem[];
@@ -522,7 +691,10 @@ export interface PostureSource {
 export interface PostureRuntime {
   /** The role the Runtime runs as. Null for a role that is not shown detail. */
   role_arn?: string | null;
-  /** How many other Runtimes run as the same role. A finding about a shared role names the role, not one Runtime. */
+  /**
+   * How many other Runtimes, among the agents the caller is shown, run as the same role. A
+   * finding about a shared role names the role, not one Runtime.
+   */
   role_shared_with?: number | null;
   /** `code` or `container`. */
   artifact?: string | null;
@@ -530,13 +702,24 @@ export interface PostureRuntime {
   container_image?: string | null;
   /** `PUBLIC` or `VPC`. */
   network_mode?: string | null;
-  /** True when a statement of the Runtime's resource policy allows every principal without a condition. Null when not read. */
+  /**
+   * True when a statement of the Runtime's resource policy allows every principal without a
+   * condition. Null when not read. What `true` means depends on `inbound_authorizer`.
+   */
   resource_policy_public?: boolean | null;
+  /**
+   * `AWS_IAM` or `CUSTOM_JWT`: who authorizes a caller of the Runtime. Null when not read, absent
+   * on an API that does not send it. Only with `AWS_IAM` is a statement for every principal a
+   * risk: with `CUSTOM_JWT` the service requires that principal and checks the caller's token
+   * before it evaluates the policy.
+   */
+  inbound_authorizer?: string | null;
 }
 
 /** `GET /agents/{id}/posture`. */
 export interface AgentPosture {
   agent_id: string;
+  /** When the sources were read. A finding cleared since then can still be listed. */
   assessed_at?: string | null;
   /** False when nothing could be read for this agent; `detail` says why. */
   readable: boolean;
@@ -555,7 +738,7 @@ export interface DataStore {
   kind: string;
   /** The store's ARN. Null for a role that is not shown detail. */
   resource?: string | null;
-  /** `read` or `write`. */
+  /** `read`, `write` or `read_write`. */
   access?: string | null;
   /** True when the statement that grants it carries a condition, which is not evaluated. */
   conditional?: boolean;
@@ -574,7 +757,7 @@ export interface ObservedMemory {
   resource?: string | null;
   /** The registration names it. */
   declared?: boolean | null;
-  /** The role's policies grant it. */
+  /** The role's policies grant it. Null when not every policy of the role was read, so that it is not known. */
   granted?: boolean | null;
   /** Encrypted with a customer managed key. Null when the Memory could not be read. */
   customer_managed_key?: boolean | null;
@@ -585,7 +768,10 @@ export interface ObservedMemory {
 
 /** The guardrails the role's policies name, and whether they hold a sensitive-information policy. */
 export interface ObservedGuardrail {
-  /** `named`: the policies name one or more guardrails. `none`: they name none. Another word is explained by `detail`. */
+  /**
+   * `named`: the policies name one or more guardrails. `none`: they name none. Another word
+   * (`inference_gateway`, `not_attributable`, `not_readable`) is explained by `detail`.
+   */
   state: string;
   count?: number | null;
   detail?: string | null;
@@ -605,9 +791,21 @@ export interface DataFinding {
   detail?: string | null;
 }
 
+/**
+ * What an empty list of findings means (`AgentDataAccess.comparison`). `complete`: every
+ * comparison was made and nothing but the standing limits applies. `partial`: something was not
+ * read or not compared, and `limits` says what. `not_registered`: the agent has no registration,
+ * so nothing was compared with one.
+ */
+export type DataComparison = 'complete' | 'partial' | 'not_registered';
+
 /** `GET /agents/{id}/data-access`. */
 export interface AgentDataAccess {
   agent_id: string;
+  /**
+   * When the role's policies, and the tags and settings of what they name, were read. That read
+   * is kept for up to 15 minutes, so it is not the time of the request.
+   */
   assessed_at?: string | null;
   /** False when the role's policies could not be read for this agent; `detail` says why. */
   readable: boolean;
@@ -628,7 +826,10 @@ export interface AgentDataAccess {
     policies_read?: number | null;
     /** True when the role carries more policies than were read. */
     policies_truncated?: boolean;
-    /** The kinds of store the policies do not bound: a kind as a word, or an object that names one. */
+    /**
+     * The kinds of which the policies allow every store: `s3_bucket`, `knowledge_base`, `memory`,
+     * `dynamodb_table`, `secret`. An entry in another form (an object that names a kind) is read too.
+     */
     unbounded?: unknown[];
     stores?: DataStore[];
     /** Stores per kind. Sent to every role; a role that is not shown detail gets no `stores`. */
@@ -637,7 +838,15 @@ export interface AgentDataAccess {
     guardrail?: ObservedGuardrail | null;
   } | null;
   findings?: DataFinding[];
-  /** What the comparison does not cover, as sentences. Always shown. */
+  /**
+   * What an empty `findings` means: see `DataComparison`. Null when nothing was read; absent on
+   * an API that does not send it. Only `complete` is worded as "no difference was found".
+   */
+  comparison?: string | null;
+  /**
+   * What the comparison does not cover, as sentences. Always shown. Whether the comparison is
+   * complete is read from `comparison`, never from how many entries this holds.
+   */
   limits?: string[];
 }
 
@@ -847,11 +1056,15 @@ export interface CedarPolicyRow {
   user_label?: string | null;
   /** Tool the policy covers; null or absent means every tool. */
   tool?: string | null;
-  /** `allow` or `deny`. */
+  /**
+   * `allow` or `deny`, or `unknown` for a policy whose statement the API could not read.
+   * Anything that is not one of the first two is shown as not known, never as a permit.
+   */
   effect: string;
   conditions?: CedarCondition[];
   /** True when the row was generated by tooling rather than authored as Cedar text. */
   managed?: boolean;
+  /** The policy's statement as stored. Empty when the API did not find it: the effect is then not known. */
   cedar_text: string;
   kind?: 'contain' | null;
   agent_app_id?: string | null;
@@ -963,7 +1176,10 @@ export const mcpServersApi = {
     (await client.get<CedarEnforcement>(`/mcp-servers/${encodeURIComponent(id)}/policy-enforcement`)).data,
   connectedAgents: async (id: string): Promise<Grant[]> =>
     (await client.get<Grant[]>(`/mcp-servers/${encodeURIComponent(id)}/grants`)).data,
-  /** `days` is 1 to 14. Answers 404 on an API that does not serve it, and for a gateway the caller is not shown. */
+  /**
+   * `days` is 1 to 14. Answers 404 on an API that does not serve it (`isRouteNotServed`), and,
+   * with a sentence of the API's own, for a gateway the caller is not shown. The two are told apart.
+   */
   promotionCheck: async (id: string, days: number): Promise<PromotionCheck> =>
     (await client.get<PromotionCheck>(`/mcp-servers/${encodeURIComponent(id)}/promotion-check`, { params: { days } })).data,
 };
@@ -976,6 +1192,12 @@ export interface PromotionToolRow {
   operation?: string | null;
   allow?: number | null;
   deny?: number | null;
+  /**
+   * Requests on this tool that were denied because no policy applied to them: the default
+   * denial of an engine that holds permits only. Absent from an API that does not count them
+   * per tool; the table then has no such column.
+   */
+  no_determining_policy?: number | null;
   /** False for a tool name seen in the decisions that the gateway does not list. */
   listed?: boolean | null;
 }
@@ -1200,18 +1422,29 @@ export interface FleetPostureAccount {
   /** Used only to derive a masked label; never shown in full. */
   account_id?: string | null;
   region?: string | null;
-  /** True when the cell granted the portal the posture reads. */
+  /**
+   * True when the portal's configuration says that a cell of this account and Region granted the
+   * posture reads, so that they were asked for. It does not say that the cell's reader holds
+   * them: a cell that has not deployed the grant shows as sources that are `not_readable`.
+   */
   granted?: boolean | null;
   /** The state of each source, as `source -> state` or as a list of `{ source, state }` (see `PostureSource`). */
   sources?: Record<string, string> | { source: string; state: string }[] | null;
+  /**
+   * `source -> why its state is what it is`, for a source that is `not_enabled` or
+   * `not_readable`: a sentence, or the AWS error code alone. Null for a source in another state.
+   * Absent on an API that does not send it.
+   */
+  source_details?: Record<string, string | null> | null;
   /** The state of the GuardDuty AI Protection feature: `enabled` or `not_enabled`. Null when GuardDuty was not read. */
   ai_protection?: string | null;
-  /** Unarchived GuardDuty findings that name the role of an agent's Runtime in this account. */
+  /** Unarchived GuardDuty findings that name the role of an agent the caller is shown in this account and Region. */
   findings_attributed?: number | null;
-  /** Unarchived GuardDuty findings of the account that name no agent's role. */
+  /**
+   * Unarchived GuardDuty findings of this account and Region that name no agent's role. A finding
+   * about the role of an agent the caller is not shown is in neither count.
+   */
   findings_not_attributed?: number | null;
-  /** The same count under the name an agent's posture uses for it. Read when the one above is absent. */
-  account_findings_not_attributed?: number | null;
 }
 
 /** `GET /fleet/posture`. The rows are also accepted as a bare array. */

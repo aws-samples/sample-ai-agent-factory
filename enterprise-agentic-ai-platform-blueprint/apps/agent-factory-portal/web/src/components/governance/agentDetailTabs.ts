@@ -38,3 +38,20 @@ export function visibleTabs(origin: Origin, opts: { governedActions?: boolean } 
 export function resolveTab(tabs: AgentTab[], requested: string | null | undefined): AgentTab {
   return tabs.find((t) => t.id === requested) ?? tabs[0];
 }
+
+/**
+ * Whether the selected tab's button takes the keyboard focus after the shown tab changed.
+ *
+ * A link inside a tab that leads to another tab ("See Security posture" on the Overview) is
+ * removed from the page together with its tab. The focus it held is then nowhere, and the next
+ * Tab key would start again at the top of the page with nothing announced. So when the shown
+ * tab changes and nothing holds the focus, the selected tab takes it, which is where the focus
+ * is after pressing a tab of the bar itself.
+ *
+ * `previousTab` is the tab shown before, or null when the page has only now drawn one: a page
+ * that loads never moves the focus. `focusHeld` is true while an element of the page holds the
+ * focus (a pressed tab button keeps it), and the focus is then left where it is.
+ */
+export function movesFocusToSelectedTab(previousTab: string | null, shownTab: string | null, focusHeld: boolean): boolean {
+  return previousTab !== null && shownTab !== null && previousTab !== shownTab && !focusHeld;
+}

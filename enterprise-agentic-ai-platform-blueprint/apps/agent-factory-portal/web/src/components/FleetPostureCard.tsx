@@ -18,10 +18,11 @@ export default function FleetPostureCard() {
   const { user } = useUser();
   const { data, loading, error, cause, reload } = useAsync(() => fleetApi.posture(), [], 'Failed to load the posture sources.');
   if (loading || isNotFound(cause)) return null;
-  const rows = error ? [] : postureAccountRows(data);
-  if (!error && rows.length === 0) return null;
-  // A document says what it covers; a bare list does not, and the profile stands in.
+  // A document says what it covers; a bare list does not, and the profile stands in. The counts
+  // of a scoped answer are counted among what the caller is shown, and are worded that way.
   const scoped = documentScoped(Array.isArray(data) ? null : data, user);
+  const rows = error ? [] : postureAccountRows(data, scoped);
+  if (!error && rows.length === 0) return null;
 
   return (
     <section aria-labelledby="fleet-posture" className="mb-8">
@@ -46,6 +47,8 @@ export default function FleetPostureCard() {
                     <dd>
                       <Badge cls={`${state.badge.cls} whitespace-nowrap`} label={state.badge.label} />
                     </dd>
+                    {/* Why a source is off or could not be read, as the API says it: an operator needs the error code. */}
+                    {state.detail && <dd className="basis-full text-xs text-slate-600 break-words">{state.detail}</dd>}
                   </div>
                 ))}
               </dl>

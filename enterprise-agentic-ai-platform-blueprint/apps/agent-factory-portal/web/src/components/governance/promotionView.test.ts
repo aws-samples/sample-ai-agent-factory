@@ -1,9 +1,11 @@
 // Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 // SPDX-License-Identifier: MIT-0
 import { describe, expect, it } from 'vitest';
+import { ApiRequestError, isRouteNotServed } from '../../api/client';
 import cardSrc from './PromotionCheckCard.tsx?raw';
 import {
   DEFAULT_PROMOTION_DAYS,
+  NO_POLICY_LABEL,
   OPERATION_NOTE,
   PROMOTION_SCOPE_NOTE,
   PROMOTION_WINDOWS,
@@ -15,8 +17,10 @@ import {
   operationText,
   shortHash,
   showsCounts,
+  showsNoPolicy,
   showsOperation,
   sourcesText,
+  toolCounts,
   totalRows,
   verdictView,
 } from './promotionView';
@@ -124,6 +128,64 @@ describe('the counts', () => {
   });
 });
 
+describe('the counts of one tool', () => {
+  // The rows of a check whose engine holds permits only: what enforcing would block is a default denial.
+  const toolA = { tool_name: 't___tool-a', operation: 'AuthorizeAction', allow: 40, deny: 0, no_determining_policy: 2, listed: true };
+  const toolB = { tool_name: 't___tool-b', operation: 'AuthorizeAction', allow: 0, deny: 0, no_determining_policy: 5, listed: true };
+
+  it('shows how many requests of a tool no policy applied to, and marks them like a denial', () => {
+    expect(toolCounts(toolA)).toEqual({
+      allow: { text: '40', alarming: false },
+      deny: { text: '0', alarming: false },
+      noPolicy: { text: '2', alarming: true },
+    });
+    // The tool that only had default denials is the one that stands out.
+    expect(toolCounts(toolB).noPolicy).toEqual({ text: '5', alarming: true });
+    expect(toolCounts(toolB).deny.alarming).toBe(false);
+    // The total can be traced to its tools: the same label, and the rows add up to it.
+    expect(totalRows({ allow: 40, deny: 0, no_determining_policy: 7, mismatch_errors: 0 })[2]).toEqual({ label: NO_POLICY_LABEL, value: '7', alarming: true });
+    expect(NO_POLICY_LABEL).toBe('Denied because no policy applies');
+  });
+
+  it('marks a deny decision as before, and never an allow count or a zero', () => {
+    expect(toolCounts({ allow: 12, deny: 3, no_determining_policy: 0 })).toEqual({
+      allow: { text: '12', alarming: false },
+      deny: { text: '3', alarming: true },
+      noPolicy: { text: '0', alarming: false },
+    });
+  });
+
+  it('shows a missing count as "Not known", never as 0 and never as a denial', () => {
+    expect(toolCounts({ allow: 1, deny: 0 }).noPolicy).toEqual({ text: 'Not known', alarming: false });
+    expect(toolCounts({ allow: 1, deny: 0, no_determining_policy: null }).noPolicy).toEqual({ text: 'Not known', alarming: false });
+    expect(toolCounts({}).allow.text).toBe('Not known');
+  });
+
+  it('has the column when some row carries the count, and not against an API that does not send it', () => {
+    expect(showsNoPolicy([toolA, toolB])).toBe(true);
+    expect(showsNoPolicy([{ tool_name: 'orders___get', allow: 1, deny: 0 }, toolB])).toBe(true);
+    // A count of zero is a count: the column says that no request was denied by default.
+    expect(showsNoPolicy([{ tool_name: 'orders___get', allow: 1, deny: 0, no_determining_policy: 0 }])).toBe(true);
+    expect(showsNoPolicy([{ tool_name: 'orders___get', allow: 1, deny: 0 }])).toBe(false);
+    expect(showsNoPolicy([{ tool_name: 'orders___get', allow: 1, deny: 0, no_determining_policy: null }])).toBe(false);
+    expect(showsNoPolicy([])).toBe(false);
+    expect(showsNoPolicy(null)).toBe(false);
+  });
+
+  it('is rendered by the card as a column of its own, under the label of the total', () => {
+    expect(cardSrc).toContain('const withNoPolicy = showsNoPolicy(tools);');
+    expect(cardSrc).toContain('{withNoPolicy && <th scope="col" className={TH}>{NO_POLICY_LABEL}</th>}');
+    expect(cardSrc).toContain('{withNoPolicy && <td className={`${TD} ${countCls(counts.noPolicy)}`}>{counts.noPolicy.text}</td>}');
+    expect(cardSrc).toContain('<td className={`${TD} ${countCls(counts.deny)}`}>{counts.deny.text}</td>');
+    expect(cardSrc).toContain("const countCls = (cell: ToolCount) => (cell.alarming ? 'text-rose-800 font-medium' : 'text-slate-700');");
+    // The header cells and the cells of a row come in the same order.
+    const head = cardSrc.slice(cardSrc.indexOf('<thead'), cardSrc.indexOf('</thead>'));
+    const body = cardSrc.slice(cardSrc.indexOf('<tbody'), cardSrc.indexOf('</tbody>'));
+    expect(head.indexOf('Deny decisions')).toBeLessThan(head.indexOf('{NO_POLICY_LABEL}'));
+    expect(body.indexOf('counts.deny.text')).toBeLessThan(body.indexOf('counts.noPolicy.text'));
+  });
+});
+
 describe('the operation of a row', () => {
   it('is shown as the policy engine names it', () => {
     expect(operationText('AuthorizeAction')).toBe('AuthorizeAction');
@@ -170,9 +232,25 @@ describe('shortHash', () => {
 
 describe('the card', () => {
   it('shows nothing at all against an API that does not serve the check, and an error with Retry otherwise', () => {
-    expect(cardSrc).toContain('if (isNotFound(cause)) return null;');
-    expect(cardSrc.indexOf('if (isNotFound(cause)) return null;')).toBeLessThan(cardSrc.indexOf('<section'));
-    expect(cardSrc).toContain('<ErrorCard title="Couldn’t run the promotion check"');
+    expect(cardSrc).toContain('if (isRouteNotServed(cause)) return null;');
+    // The 404 is decided before anything is drawn.
+    expect(cardSrc.indexOf('if (isRouteNotServed(cause)) return null;')).toBeLessThan(cardSrc.indexOf('<section'));
+    expect(cardSrc).toContain('<ErrorCard title="Couldn’t run the promotion check" message={error ?? \'No data was returned.\'} onRetry={reload} />');
+  });
+
+  it('does not hide the card for a 404 that names the gateway: that is a failure, shown with the API’s sentence', () => {
+    // Which 404 is which is decided in one place, and tested there (`isRouteNotServed`).
+    expect(cardSrc).not.toMatch(/\bisNotFound\b/);
+    expect(cardSrc.match(/isRouteNotServed\(/g)).toHaveLength(1);
+    // What the API answers for a gateway that left the inventory while its page was open.
+    const gone = new ApiRequestError('MCP server not found', 404, 'MCP server not found');
+    expect(isRouteNotServed(gone)).toBe(false);
+    expect(gone.message).toBe('MCP server not found');
+    // The twins: an API without the route, and a gateway or a proxy in front of it, are hidden.
+    expect(isRouteNotServed(new ApiRequestError('Not Found', 404, 'Not Found'))).toBe(true);
+    expect(isRouteNotServed(new ApiRequestError('Request failed with status code 404', 404, undefined, { message: 'Not Found' }))).toBe(true);
+    // And no other failure is: a refusal and an outage are shown.
+    for (const status of [400, 403, 500, 503]) expect(isRouteNotServed(new ApiRequestError('Not Found', status, 'Not Found'))).toBe(false);
   });
 
   it('only reads: one request, and its one control chooses the window', () => {

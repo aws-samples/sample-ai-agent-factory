@@ -1,5 +1,6 @@
 // Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 // SPDX-License-Identifier: MIT-0
+import { asSentence } from '../components/shared/sentence';
 import type { ContainmentResult, ContainmentStep, ContainmentView } from './containmentClient';
 import type { AuditEvent } from './registrationsClient';
 
@@ -61,7 +62,7 @@ export function stateCard(
   }
   return {
     heading: STATE_VIEW.unknown.heading,
-    body: `${detail || STATE_VIEW.unknown.body} Whether the agent can be invoked is therefore not known.`,
+    body: `${asSentence(detail || STATE_VIEW.unknown.body)} Whether the agent can be invoked is therefore not known.`,
     cls: STATE_VIEW.unknown.cls,
     note: null,
   };
@@ -484,7 +485,6 @@ export function incompleteWords(result: Pick<ContainmentResult, 'partial' | 'ste
 
 const capitalised = (text: string) => text.charAt(0).toUpperCase() + text.slice(1);
 const plural = (n: number, one: string, many: string) => `${n} ${n === 1 ? one : many}`;
-const sentence = (text: string) => (/[.!?]$/.test(text) ? text : `${text}.`);
 
 /**
  * Where the sessions were found, for example " (3 in logs)" or " (2 in traces, 3 in logs)".
@@ -510,7 +510,7 @@ export function sessionsText(sessions: ContainmentResult['sessions']): string | 
   if (!sessions) return null;
   const discovery = (sessions.discovery ?? '').trim();
   if (!/^ok\b/i.test(discovery)) {
-    return sentence(`Running sessions were not stopped: ${discovery || 'no reason was given'}`);
+    return asSentence(`Running sessions were not stopped: ${discovery || 'no reason was given'}`);
   }
   const found = sessions.found ?? 0;
   let text = 'No recent session was found to stop.';
@@ -523,7 +523,7 @@ export function sessionsText(sessions: ContainmentResult['sessions']): string | 
     text = `${parts.join(', ')}.`;
   }
   const incomplete = discovery.replace(/^ok\s*;?\s*/i, '');
-  return incomplete ? `${text} ${sentence(`Session discovery was incomplete: ${incomplete}`)}` : text;
+  return incomplete ? `${text} ${asSentence(`Session discovery was incomplete: ${incomplete}`)}` : text;
 }
 
 /**

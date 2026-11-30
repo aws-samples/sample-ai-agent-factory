@@ -1,7 +1,7 @@
 // Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 // SPDX-License-Identifier: MIT-0
 import type { GoldenPathCatalog } from '../api/client';
-import { findPath, findVersion, isSelectableVersion } from '../components/developer/goldenPathView';
+import { catalogDay, findPath, findVersion, unselectableReason } from '../components/developer/goldenPathView';
 import { DEFAULT_ONBOARDING_PATH_TEMPLATE, type OnboardingRepository } from '../config/runtimeConfig';
 
 /**
@@ -130,11 +130,16 @@ export function catalogKind(catalog: Pick<GoldenPathCatalog, 'paths'> | null | u
 
 /**
  * Validates the intake. An empty result means valid. With a catalog, the golden path and its
- * version must be listed and the version must not be unsupported. Without one (an API that
- * does not serve the catalog) they are typed by hand, and must still have the form a catalog
+ * version must be listed, and the version must be released and not unsupported on the day the
+ * catalog speaks of (`now` is used only when the catalog names no day). Without a catalog (an
+ * API that does not serve it) they are typed by hand, and must still have the form a catalog
  * entry has, so that a descriptor reads the same whichever way it was made.
  */
-export function validateOnboarding(draft: OnboardingDraft, catalog: Pick<GoldenPathCatalog, 'paths'> | null | undefined): OnboardingErrors {
+export function validateOnboarding(
+  draft: OnboardingDraft,
+  catalog: Pick<GoldenPathCatalog, 'paths' | 'generated_at'> | null | undefined,
+  now: Date = new Date(),
+): OnboardingErrors {
   const errors: OnboardingErrors = {};
   const v = (field: OnboardingField) => draft[field].trim();
 
@@ -163,8 +168,9 @@ export function validateOnboarding(draft: OnboardingDraft, catalog: Pick<GoldenP
     if (!path) errors.goldenPathName = 'Choose a golden path from the catalog.';
     else if (version && !errors.goldenPathVersion) {
       const listed = findVersion(path, version);
+      const refused = listed ? unselectableReason(listed, catalogDay(catalog, now)) : null;
       if (!listed) errors.goldenPathVersion = 'Choose a version the catalog lists for this golden path.';
-      else if (!isSelectableVersion(listed)) errors.goldenPathVersion = 'This version is no longer supported. Choose a supported version.';
+      else if (refused) errors.goldenPathVersion = refused;
     }
   }
   const kind = catalogKind(catalog, name) ?? v('kind');

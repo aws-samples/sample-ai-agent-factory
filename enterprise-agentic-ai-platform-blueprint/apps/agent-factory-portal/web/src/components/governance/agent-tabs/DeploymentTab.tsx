@@ -4,11 +4,15 @@ import { useState } from 'react';
 import { agentOpsApi, isNotFound } from '../../../api/client';
 import type { Agent } from '../../../api/client';
 import { platformLabel } from '../platformLabels';
+import { withCause } from '../../shared/sentence';
 import { Badge, CARD, CodeValue, ErrorCard, Field, Loading, TABLE_HEAD, TD, TH, formatDate } from '../../shared/ui';
 import { useAsync } from '../../shared/useAsync';
 import { agentEnvironments, deploymentActor, outcomeBadge, runtimeStatusBadge, shortSha } from './deploymentView';
 
 const HISTORY_LIMIT = 25;
+/** Said when the runtime status could not be read, before the cause. */
+const RUNTIME_UNAVAILABLE = 'Runtime status is unavailable.';
+const NO_RUNTIME_RECORDED = 'No runtime is recorded for this agent.';
 
 /** Runtime status and deployment history for one agent. Deployments are made by its pipeline. */
 export default function DeploymentTab({ agent }: { agent: Agent }) {
@@ -55,7 +59,7 @@ export default function DeploymentTab({ agent }: { agent: Agent }) {
         {runtime.loading ? (
           <Loading label="Reading runtime status…" />
         ) : runtime.error ? (
-          <p className="text-sm text-slate-600">Runtime status is unavailable. {isNotFound(runtime.cause) ? 'No runtime is recorded for this agent.' : runtime.error}</p>
+          <p className="text-sm text-slate-600">{withCause(RUNTIME_UNAVAILABLE, isNotFound(runtime.cause) ? NO_RUNTIME_RECORDED : runtime.error)}</p>
         ) : (
           <>
           {otherEnvironment && (

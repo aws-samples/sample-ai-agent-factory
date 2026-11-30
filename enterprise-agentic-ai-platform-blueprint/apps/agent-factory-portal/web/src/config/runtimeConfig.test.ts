@@ -241,6 +241,41 @@ describe('the onboarding repository', () => {
     expect(problems({ ...REPO, webUrl: undefined })).toEqual(['onboardingRepository.webUrl: missing or still a placeholder.']);
   });
 
+  it('refuses an address that a URL parser accepts and that is not the repository page as text', () => {
+    const address = 'onboardingRepository.webUrl: must be an https URL without credentials, query or fragment.';
+    const page = 'onboardingRepository.webUrl: must be the address of the repository page, as https://<host>/<owner>/<repository>.';
+    // A "?" or "#" with nothing after it: the parser reports no query and no fragment for these.
+    for (const webUrl of [`${REPO.webUrl}?`, `${REPO.webUrl}#`, `${REPO.webUrl}/?`, `${REPO.webUrl}?#`]) {
+      expect(new URL(webUrl).search + new URL(webUrl).hash).toBe('');
+      expect(parseOnboardingRepository({ ...REPO, webUrl })).toEqual({ problems: [address] });
+    }
+    // Two path segments for the parser, and not an owner and a repository written out.
+    for (const webUrl of [
+      'https://github.example.com/example-org/agent-onboarding%2f..%2f..',
+      'https://github.example.com/example-org/agent%20onboarding',
+      'https://github.example.com\\example-org\\agent-onboarding',
+      'https://github.example.com/x/../example-org/agent-onboarding',
+      'https://github.example.com/example-org/./agent-onboarding',
+      'HTTPS://github.example.com/example-org/agent-onboarding',
+      'https://github.example.com/example-org/agent-onboarding;x=1',
+      'https://github.example.com/example-org/agent-onboarding&x=1',
+      'https://github.example.com/exämple-org/agent-onboarding',
+    ]) {
+      expect(parseOnboardingRepository({ ...REPO, webUrl })).toEqual({ problems: [page] });
+    }
+    // The twins: an address that is exactly a host, an owner and a repository is kept as written.
+    for (const webUrl of [
+      REPO.webUrl,
+      'https://github.example.com:8443/example-org/agent-onboarding',
+      'https://git.internal.example.com/Example_Org/agent.onboarding-2',
+      'https://xn--bcher-kva.example/o/r',
+    ]) {
+      expect(parseOnboardingRepository({ ...REPO, webUrl })).toEqual({ repository: { ...REPO, webUrl }, problems: [] });
+    }
+    // A trailing slash is still dropped, and the rest must then be the page.
+    expect(parseOnboardingRepository({ ...REPO, webUrl: `${REPO.webUrl}//` }).repository?.webUrl).toBe(REPO.webUrl);
+  });
+
   it('knows one provider', () => {
     expect(problems({ ...REPO, provider: 'gitlab' })).toEqual(['onboardingRepository.provider: must be "github".']);
     expect(problems({ ...REPO, provider: undefined })).toEqual(['onboardingRepository.provider: must be "github".']);

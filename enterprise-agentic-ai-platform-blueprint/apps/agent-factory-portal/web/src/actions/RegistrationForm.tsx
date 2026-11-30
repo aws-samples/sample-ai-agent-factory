@@ -7,13 +7,15 @@ import type { Agent, GoldenPathCatalog, UserTenant } from '../api/client';
 import {
   OTHER_CHOICE,
   OTHER_LABEL,
+  catalogDay,
   defaultVersion,
   findPath,
   goldenPathChoice,
-  versionOptionLabel,
+  versionOptions,
 } from '../components/developer/goldenPathView';
 import { useUser } from '../contexts/UserContext';
 import { ONBOARDING_STATE_KEY } from '../onboarding/intake';
+import { withCause } from '../components/shared/sentence';
 import { CARD, ErrorCard, Loading, Page, PageHeader } from '../components/shared/ui';
 import { useAsync } from '../components/shared/useAsync';
 import ActionFailurePanel from './ActionFailurePanel';
@@ -110,12 +112,15 @@ function FieldShell({
 }
 
 const CATALOG_UNREADABLE_HINT = 'The golden-path catalog could not be loaded, so enter the name and the version by hand.';
+/** Said when the tools catalog could not be read, before the cause. */
+const TOOLS_UNREAD = 'The tools catalog could not be loaded.';
 
 /**
  * The golden path and its version as two selects fed by the catalog. "Other" keeps free text,
  * so a record that names something the catalog does not list stays editable and is not
- * rewritten. Every listed version can be chosen here, also one whose support has ended: the
- * form records what is deployed, and the server decides what it accepts.
+ * rewritten. Every listed version can be chosen here, also one whose support has ended or
+ * that the catalog only announces: the form records what is deployed, and the server decides
+ * what it accepts. A version that is not released yet is never the one offered first.
  */
 function GoldenPathFields({
   catalog,
@@ -130,6 +135,8 @@ function GoldenPathFields({
 }) {
   const [choice, setChoice] = useState(() => goldenPathChoice(draft.goldenPathName, draft.goldenPathVersion, catalog));
   const path = choice.path === 'catalog' ? findPath(catalog, draft.goldenPathName.trim()) : null;
+  // The day the catalog speaks of: a version announced for a later day is listed, and is not the one offered first.
+  const today = catalogDay(catalog);
   const freeInput = (field: 'goldenPathName' | 'goldenPathVersion', label: string, describedBy: string | undefined, invalid: boolean) => (
     <input
       type="text"
@@ -168,7 +175,7 @@ function GoldenPathFields({
                 } else {
                   setChoice({ path: 'catalog', version: 'catalog' });
                   set('goldenPathName', value);
-                  set('goldenPathVersion', defaultVersion(findPath(catalog, value)));
+                  set('goldenPathVersion', defaultVersion(findPath(catalog, value), today));
                 }
               }}
             >
@@ -218,8 +225,8 @@ function GoldenPathFields({
                 }}
               >
                 <option value="">Choose…</option>
-                {(path?.versions ?? []).map((v) => (
-                  <option key={v.version} value={v.version}>{versionOptionLabel(v)}</option>
+                {versionOptions(path, today).map((v) => (
+                  <option key={v.version} value={v.version}>{v.label}</option>
                 ))}
                 {choice.path === 'catalog' && <option value={OTHER_CHOICE}>{OTHER_LABEL}</option>}
               </select>
@@ -602,7 +609,7 @@ function RegistrationEditor({
             <Loading label="Loading the tools catalog…" />
           ) : toolIds.length === 0 ? (
             <p className="text-sm text-slate-600">
-              {tools.error ? `The tools catalog could not be loaded. ${tools.error}` : 'The tools catalog is empty.'}
+              {tools.error ? withCause(TOOLS_UNREAD, tools.error) : 'The tools catalog is empty.'}
             </p>
           ) : (
             <ul className="grid grid-cols-1 sm:grid-cols-2 gap-x-6 gap-y-1.5">

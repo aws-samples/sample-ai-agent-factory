@@ -166,6 +166,13 @@ function parseEntra(raw: unknown, errors: string[]): EntraConfig | undefined {
 
 const BRANCH = /^[A-Za-z0-9][A-Za-z0-9._/-]{0,99}$/;
 const PATH_TEMPLATE = /^[A-Za-z0-9._{}-]+(\/[A-Za-z0-9._{}-]+)*$/;
+/**
+ * The address of a repository page and nothing more: a host, an owner and a repository. The
+ * portal stack applies the same pattern when it writes the file. The text itself is matched,
+ * because the link is built from the text: a URL parser accepts and hides what the pattern
+ * refuses, such as a bare `?` or `#` at the end, an encoded slash, or a backslash.
+ */
+const WEB_URL = /^https:\/\/[A-Za-z0-9.-]+(:[0-9]{1,5})?\/[A-Za-z0-9._-]+\/[A-Za-z0-9._-]+$/;
 
 /**
  * The optional repository block. It only feeds a link on the onboarding page, so a block that
@@ -189,10 +196,12 @@ export function parseOnboardingRepository(raw: unknown): { repository?: Onboardi
       url = null;
     }
     // https only, no loopback exception: the link is opened by a person, not called by the page.
-    if (!url || url.protocol !== 'https:' || url.username || url.password || url.search || url.hash) {
+    // A "?" or "#" with nothing after it is a query or a fragment too, and the parser reports neither.
+    if (!url || url.protocol !== 'https:' || url.username || url.password || url.search || url.hash || /[?#]/.test(webUrl)) {
       problems.push('onboardingRepository.webUrl: must be an https URL without credentials, query or fragment.');
-    } else if (url.pathname.split('/').filter(Boolean).length !== 2 || url.pathname.endsWith('.git')) {
-      // The address of the repository's page: an owner and a repository, nothing after them.
+    } else if (url.pathname.split('/').filter(Boolean).length !== 2 || url.pathname.endsWith('.git') || !WEB_URL.test(webUrl)) {
+      // The address of the repository's page: an owner and a repository, nothing after them,
+      // and written out plainly, since the link is this text with a path added.
       problems.push('onboardingRepository.webUrl: must be the address of the repository page, as https://<host>/<owner>/<repository>.');
     }
   }

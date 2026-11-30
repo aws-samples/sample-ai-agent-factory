@@ -4,18 +4,12 @@ import { useCallback, useEffect, useState } from 'react';
 import type { ReactNode } from 'react';
 import { UserManager, WebStorageStateStore, type User } from 'oidc-client-ts';
 import type { CognitoConfig, RuntimeConfig } from '../../config/runtimeConfig';
-import { AUTH_401_COUNT_KEY, safeStorage } from '../../api/authRetry';
 import { AuthStateContext } from '../AuthContext';
 import type { AuthState, AuthUser } from '../authShape';
 import { AUTH_PROVIDER_LABEL, type AuthProviderComponent } from '../providerSelection';
 import { registerTokenSource } from '../tokenBroker';
-import {
-  buildCognitoLogoutUrl,
-  buildCognitoOidcSettings,
-  cognitoGroups,
-  isSignInCallback,
-  safeReturnPath,
-} from './cognitoConfig';
+import { buildCognitoLogoutUrl, buildCognitoOidcSettings, cognitoGroups, safeReturnPath } from './cognitoConfig';
+import { completeSignIn, type Startup } from './cognitoStartup';
 import { createCognitoTokenSource } from './cognitoTokenSource';
 
 function toAuthUser(user: User | null): AuthUser | null {
@@ -30,25 +24,6 @@ function toAuthUser(user: User | null): AuthUser | null {
   };
 }
 
-interface Startup {
-  user: User | null;
-  /** Where the router should go from the callback route. */
-  returnPath: string;
-}
-
-/**
- * Redeems the authorization response if this page load is the sign-in redirect. The address bar
- * is left alone: the router's callback route replaces it with `returnPath`, which also drops the
- * one-time code and state.
- */
-async function completeSignIn(manager: UserManager): Promise<Startup> {
-  if (isSignInCallback(window.location.pathname, window.location.search)) {
-    const user = await manager.signinRedirectCallback();
-    return { user: user ?? null, returnPath: safeReturnPath(user?.state) };
-  }
-  return { user: await manager.getUser(), returnPath: '/' };
-}
-
 function CognitoAuthProvider({
   manager,
   cognito,
@@ -58,7 +33,7 @@ function CognitoAuthProvider({
   manager: UserManager;
   cognito: CognitoConfig;
   /** Shared across renders and remounts: an authorization code can be redeemed only once. */
-  startup: () => Promise<Startup>;
+  startup: () => Promise<Startup<User>>;
   children: ReactNode;
 }) {
   const [user, setUser] = useState<User | null>(null);
@@ -71,9 +46,10 @@ function CognitoAuthProvider({
     startup()
       .then((result) => {
         if (cancelled) return;
+        // What a session that is found here means for the count of reloads after a 401 is
+        // decided where the session is made or found (`completeSignIn`), not here.
         setUser(result.user);
         setPostSignInPath(result.returnPath);
-        if (result.user && !result.user.expired) safeStorage.remove(AUTH_401_COUNT_KEY);
       })
       .catch((err: unknown) => {
         if (cancelled) return;
@@ -133,8 +109,8 @@ export function createAuthProvider(config: RuntimeConfig): AuthProviderComponent
     userStore: new WebStorageStateStore({ store: window.sessionStorage }),
   });
   registerTokenSource(createCognitoTokenSource(manager));
-  let startupPromise: Promise<Startup> | null = null;
-  const startup = () => (startupPromise ??= completeSignIn(manager));
+  let startupPromise: Promise<Startup<User>> | null = null;
+  const startup = () => (startupPromise ??= completeSignIn(manager, window.location));
   return function CognitoProvider({ children }: { children: ReactNode }) {
     return (
       <CognitoAuthProvider manager={manager} cognito={cognito} startup={startup}>

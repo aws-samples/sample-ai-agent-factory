@@ -31,6 +31,7 @@ import { resolveTenantName } from './tenantUi';
 import { platformLabelOr } from './platformLabels';
 import { saveFile } from '../shared/download';
 import { agentsShownLine, downloadScoped, exportSavedMessage, isScoped, scopeWording } from '../shared/readScope';
+import { withCause } from '../shared/sentence';
 import { Badge, CARD, ErrorCard, Page, PageHeader, TABLE_HEAD, errorMessage } from '../shared/ui';
 import { useAsync } from '../shared/useAsync';
 
@@ -41,6 +42,8 @@ const HEAD_CELL = 'text-left font-medium px-3 py-2';
 const CELL = 'px-3 py-2';
 /** Whether the list is narrowed to the caller's own tenants. Kept for the browser session. */
 const MY_TENANTS_KEY = 'afp.agents.myTenants';
+/** Said when the export could not be saved, before the cause. */
+const EXPORT_FAILED = 'The export failed.';
 
 // Below the desktop width the tenant and the lifecycle have no column of their own: the tenant
 // is written under the account and the lifecycle under the state, so nothing wraps into slivers.
@@ -63,7 +66,7 @@ function ExportControl() {
       saveFile(file.blob, filename);
       setMessage({ text: exportSavedMessage(filename, scoped), error: false });
     } catch (err) {
-      setMessage({ text: `The export failed. ${errorMessage(err, '')}`.trim(), error: true });
+      setMessage({ text: withCause(EXPORT_FAILED, errorMessage(err, '')), error: true });
     } finally {
       setBusy(null);
     }

@@ -6,6 +6,7 @@ import { ApiRequestError, isNotFound } from '../api/client';
 import { agentContext, hasRegistration, readerState } from '../components/governance/inventory';
 import { resolveTenantName } from '../components/governance/tenantUi';
 import { sharedAccountNote } from '../components/sharedAccountsView';
+import { withCause } from '../components/shared/sentence';
 import { Badge, CARD, ErrorCard, Loading, TABLE_HEAD, TD, TH, formatDate } from '../components/shared/ui';
 import { useAsync } from '../components/shared/useAsync';
 import { useUser } from '../contexts/UserContext';
@@ -372,8 +373,7 @@ export default function ContainmentTab({
         {standing === 'verified' && holdOver && (
           <div className="mt-2">
             <p className="text-sm font-medium text-amber-900">
-              {VERIFIED_UNREAD_NOTE}
-              {error ? ` ${error}` : ''}
+              {withCause(VERIFIED_UNREAD_NOTE, error)}
             </p>
             <button type="button" className={`${SECONDARY} mt-2`} onClick={retryRead}>
               Retry

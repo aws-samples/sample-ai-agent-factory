@@ -2,6 +2,7 @@
 // Derived from Agentic Governance Platform (Apache-2.0); modified for the Agent Factory Portal.
 import { Link } from 'react-router-dom';
 import { useFeatures } from '../config/features';
+import { EVIDENCE_CONTENTS, EVIDENCE_DATA_ACCESS_NOTE, EVIDENCE_NEVER_NOTE, EVIDENCE_POSTURE_NOTE, EVIDENCE_SHOWN_NOTE } from './governance/evidenceView';
 import { operatingRules } from './operatingRules';
 import { CARD, Page, PageHeader } from './shared/ui';
 
@@ -180,9 +181,11 @@ export default function Documentation() {
           </p>
           <p>
             If you hold some tenants and not all of them, the agents list offers <strong>My tenants</strong>, which keeps the
-            agents of your tenants. <strong>Download evidence</strong> on an agent’s page saves one JSON document about that
-            agent for an auditor: its registration and decisions, reviews, containment, risk, tool gateway policy hashes, the
-            latest release, and what could not be read.
+            agents of your tenants.
+          </p>
+          <p>
+            <strong>Download evidence</strong> on an agent’s page saves one JSON document about that agent for an auditor:{' '}
+            {EVIDENCE_CONTENTS}. {EVIDENCE_POSTURE_NOTE} {EVIDENCE_DATA_ACCESS_NOTE} {EVIDENCE_SHOWN_NOTE} {EVIDENCE_NEVER_NOTE}
           </p>
           <p>
             An agent in an account where the portal has no reader role is still listed, marked <strong>No reader role in this

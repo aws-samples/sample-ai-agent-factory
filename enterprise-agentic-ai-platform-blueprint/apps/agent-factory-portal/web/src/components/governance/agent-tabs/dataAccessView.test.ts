@@ -2,30 +2,43 @@
 // SPDX-License-Identifier: MIT-0
 import { describe, expect, it } from 'vitest';
 import type { AgentDataAccess } from '../../../api/client';
+import {
+  AGENT_DATA_ACCESS_DETAIL,
+  AGENT_DATA_ACCESS_NO_DETAIL,
+  AGENT_DATA_ACCESS_NOT_READABLE,
+  AGENT_DATA_ACCESS_NOT_REGISTERED,
+} from '../../../api/wireFixtures';
 import tabSrc from './DataAccessTab.tsx?raw';
 import viewSrc from './dataAccessView.ts?raw';
 import {
   CODE_ARTIFACT_NOTE,
   CONDITIONAL_NOTE,
   DATA_ACCESS_DETAIL_NOTE,
+  DATA_ACCESS_KEPT_MINUTES,
   DATA_ACCESS_NOT_READABLE_FALLBACK,
   DATA_ACCESS_RISK_NOTE,
   DATA_ACCESS_SCOPE_NOTE,
+  DATA_ACCESS_STALE_NOTE,
   DEFAULT_LIMITS,
   GUARDRAIL_NOT_KNOWN,
+  LIMITS_HEADING,
   NONE_DECLARED,
   NOT_COMPARED,
   NOT_COMPARED_NOTE,
   NOT_JUDGED_NOTE,
   NOT_KNOWN,
   NO_FINDING_NOTE,
+  NO_REGISTRATION_FINDING_NOTE,
   NO_REGISTRATION_NOTE,
   NO_STORE_NAMED,
   NO_TAG_READ,
+  PARTIAL_FINDING_NOTE,
+  UNSTATED_FINDING_NOTE,
   UPPER_BOUND_NOTE,
   accessLabel,
   basisText,
   classificationLabel,
+  comparisonOf,
   declaredView,
   findingRows,
   guardrailLines,
@@ -379,18 +392,94 @@ describe('the findings', () => {
     expect(findingRows([{ code: 'X', severity: 'low', detail: `The role of account ${ACCOUNT} reaches it.` }])[0].text).toBe('The role of account ••••1111 reaches it.');
   });
 
-  it('says that nothing was found only when something was compared', () => {
-    expect(noFindingText({ readable: true })).toBe(NO_FINDING_NOTE);
-    expect(noFindingText({ readable: false })).toBe(NOT_COMPARED_NOTE);
-    expect(NOT_COMPARED_NOTE).toContain('Nothing was compared');
+  it('says that no difference was found only when the API says that the comparison is complete', () => {
+    expect(noFindingText({ readable: true, comparison: 'complete', declared: { registered: true } })).toBe(NO_FINDING_NOTE);
+    expect(noFindingText({ readable: true, comparison: ' Complete ' })).toBe(NO_FINDING_NOTE);
+    expect(NO_FINDING_NOTE).toBe('No difference was found between what the registration declares and what the role’s policies allow.');
     expect(tabSrc).toContain('<p className="text-sm text-slate-600 mt-1">{noFindingText(data)}</p>');
     expect(findingRows(null)).toEqual([]);
     expect(findingRows([])).toEqual([]);
   });
 
-  it('says that the findings are not part of the risk level', () => {
+  it('says that nothing was compared when what the role can reach could not be read, whatever else the answer says', () => {
+    expect(noFindingText({ readable: false })).toBe(NOT_COMPARED_NOTE);
+    expect(noFindingText({ readable: false, comparison: 'complete', declared: { registered: true } })).toBe(NOT_COMPARED_NOTE);
+    expect(noFindingText({ readable: false, comparison: null, declared: { registered: false } })).toBe(NOT_COMPARED_NOTE);
+    expect(NOT_COMPARED_NOTE).toContain('Nothing was compared');
+  });
+
+  it('says that nothing was compared for an agent with no registration: there is nothing to compare with', () => {
+    expect(noFindingText({ readable: true, comparison: 'not_registered', declared: { registered: false } })).toBe(NO_REGISTRATION_FINDING_NOTE);
+    // Either field says it: an API that sends no word for the comparison still says that the agent is not registered.
+    expect(noFindingText({ readable: true, declared: { registered: false } })).toBe(NO_REGISTRATION_FINDING_NOTE);
+    expect(noFindingText({ readable: true, comparison: 'not_registered' })).toBe(NO_REGISTRATION_FINDING_NOTE);
+    // An answer that contradicts itself is never read as "no difference".
+    expect(noFindingText({ readable: true, comparison: 'complete', declared: { registered: false } })).toBe(NO_REGISTRATION_FINDING_NOTE);
+    expect(NO_REGISTRATION_FINDING_NOTE).toBe('Nothing was compared, because this agent has no registration to compare with.');
+    expect(NO_REGISTRATION_FINDING_NOTE).not.toContain('what the registration declares');
+    // The twin: a registered agent whose comparison is complete reads "no difference".
+    expect(noFindingText({ readable: true, comparison: 'complete', declared: { registered: true } })).toBe(NO_FINDING_NOTE);
+  });
+
+  it('says that no finding was raised from what was read when not everything was read or compared', () => {
+    expect(noFindingText({ readable: true, comparison: 'partial', declared: { registered: true } })).toBe(PARTIAL_FINDING_NOTE);
+    expect(PARTIAL_FINDING_NOTE).toBe(
+      'No finding was raised from what was read, but not everything was read or compared. What was left out is listed under “Not covered by this comparison”.',
+    );
+    // "Complete" beside policies that were not all read is a contradiction, and is read as the weaker claim.
+    expect(noFindingText({ readable: true, comparison: 'complete', observed: { policies_truncated: true } })).toBe(PARTIAL_FINDING_NOTE);
+    expect(noFindingText({ readable: true, comparison: 'complete', observed: { policies_truncated: false } })).toBe(NO_FINDING_NOTE);
+    for (const note of [PARTIAL_FINDING_NOTE, UNSTATED_FINDING_NOTE, NO_REGISTRATION_FINDING_NOTE, NOT_COMPARED_NOTE]) {
+      expect(note).not.toMatch(/No difference was found/);
+    }
+  });
+
+  it('leaves the question open against an API that does not say whether the comparison is complete', () => {
+    for (const unsaid of [undefined, null, '', 'done', 'COMPLETED', 'constructor']) {
+      expect(noFindingText({ readable: true, comparison: unsaid, declared: { registered: true } })).toBe(UNSTATED_FINDING_NOTE);
+    }
+    expect(noFindingText({ readable: true })).toBe(UNSTATED_FINDING_NOTE);
+    expect(UNSTATED_FINDING_NOTE).toContain('The API did not say whether everything was compared');
+  });
+
+  it('narrows the word for the comparison, and knows no other word', () => {
+    expect(['complete', 'partial', 'not_registered', ' PARTIAL '].map(comparisonOf)).toEqual(['complete', 'partial', 'not_registered', 'partial']);
+    for (const other of [null, undefined, '', 'full', 'none', 'toString']) {
+      expect(comparisonOf(other)).toBeNull();
+    }
+  });
+
+  it('points to the list of what the comparison leaves out by its heading on the page', () => {
+    expect(LIMITS_HEADING).toBe('Not covered by this comparison');
+    expect(tabSrc).toContain(`<h3 className={H3}>${LIMITS_HEADING}</h3>`);
+    expect(PARTIAL_FINDING_NOTE).toContain(`“${LIMITS_HEADING}”`);
+    expect(UNSTATED_FINDING_NOTE).toContain(`“${LIMITS_HEADING}”`);
+  });
+
+  it('says that the findings are not part of the risk level, and not that they are worked out when the tab is opened', () => {
     expect(DATA_ACCESS_RISK_NOTE).toContain('They are not part of the agent’s risk level.');
+    expect(DATA_ACCESS_RISK_NOTE).toContain('from what was last read of the role');
+    expect(DATA_ACCESS_RISK_NOTE).not.toMatch(/when this tab is opened/);
     expect(tabSrc).toContain('{DATA_ACCESS_RISK_NOTE}');
+  });
+});
+
+describe('how old what the tab shows can be', () => {
+  it('says how long what was read of the role is kept, beside the time it was read at', () => {
+    expect(DATA_ACCESS_KEPT_MINUTES).toBe(15);
+    expect(DATA_ACCESS_STALE_NOTE).toBe(
+      'What is read of the role is kept for up to 15 minutes, so a finding whose cause was removed in that time can stay listed, and a new cause may not show yet.',
+    );
+    expect(tabSrc).toContain('{data.assessed_at && <>Assessed {formatDate(data.assessed_at)}. </>}');
+    expect(tabSrc).toContain('{!unreadable && DATA_ACCESS_STALE_NOTE}');
+  });
+
+  it('says it for every answer that was read, with or without a time, and not for one that could not be read', () => {
+    // The note does not hang on the time: an answer that was read and carries no time still says it.
+    expect(tabSrc).toContain('{(data.assessed_at || !unreadable) && (');
+    expect(tabSrc.indexOf('{(data.assessed_at || !unreadable) && (')).toBeLessThan(tabSrc.indexOf('{!unreadable && DATA_ACCESS_STALE_NOTE}'));
+    // Nothing on the page says that the reads are made now.
+    expect(`${tabSrc}${viewSrc}`).not.toMatch(/worked out when this tab is opened|read (just )?now/i);
   });
 });
 
@@ -424,8 +513,16 @@ describe('an answer in a shape the page does not expect', () => {
 describe('the Data access tab', () => {
   it('says that the view is not available against an API that does not serve it, and shows any other failure with Retry', () => {
     expect(tabSrc).toContain('<EmptyCard title="Data access is not available here" body="The API of this deployment does not serve this view." />');
-    expect(tabSrc.indexOf('if (isNotFound(cause)) {')).toBeLessThan(tabSrc.indexOf('if (error || !data) {'));
+    expect(tabSrc).toContain('if (isRouteNotServed(cause)) {');
+    expect(tabSrc.indexOf('if (isRouteNotServed(cause)) {')).toBeLessThan(tabSrc.indexOf('if (error || !data) {'));
     expect(tabSrc).toContain('<ErrorCard title="Couldn’t load the data access" message={error ?? \'No data was returned.\'} onRetry={reload} />');
+  });
+
+  it('does not take a 404 that names the agent for an API that does not serve the view', () => {
+    // "Agent not found" is the API's own sentence about the agent: it is shown, with Retry.
+    // Which 404 is which is decided in one place, and tested there (`isRouteNotServed`).
+    expect(tabSrc).not.toMatch(/\bisNotFound\b/);
+    expect(tabSrc.match(/isRouteNotServed\(/g)).toHaveLength(1);
   });
 
   it('only reads: one request, and no control of its own', () => {
@@ -452,5 +549,89 @@ describe('the Data access tab', () => {
     expect(tabSrc).toContain('{!detailsShown && <p className="text-sm text-slate-600 mt-2">{DATA_ACCESS_DETAIL_NOTE}</p>}');
     expect(withheldText(false)).toBe('Not shown to your role');
     expect(withheldText(true)).toBe(NOT_KNOWN);
+  });
+});
+
+describe('the answers the API itself gives (its wire fixtures)', () => {
+  it('reads the kinds, the access and the classification of the stores as the API words them', () => {
+    const rows = storeRows(AGENT_DATA_ACCESS_DETAIL.observed, showsDetail(AGENT_DATA_ACCESS_DETAIL));
+    expect(rows.map((row) => [row.kind, row.access, row.classification])).toEqual([
+      ['S3 bucket', 'Read', 'Restricted'],
+      ['S3 bucket', 'Read and write', NO_TAG_READ],
+      ['Knowledge base', 'Read', 'Internal'],
+      ['AgentCore Memory', 'Read and write', 'Confidential'],
+    ]);
+    expect(rows[3].notes).toEqual(['Named by the registration.']);
+    expect(kindCountsText(kindCounts(AGENT_DATA_ACCESS_DETAIL.observed, true))).toBe('2 S3 buckets, 1 knowledge base, 1 AgentCore Memory');
+  });
+
+  it('names a kind the policies do not bound by the API’s own word for it', () => {
+    expect(AGENT_DATA_ACCESS_DETAIL.observed?.unbounded).toEqual(['dynamodb_table']);
+    expect(unboundedText(AGENT_DATA_ACCESS_DETAIL.observed?.unbounded)).toBe(
+      'Not bounded by the role’s policies: DynamoDB tables. The policies allow every one of them, so the stores listed here are not the whole reach.',
+    );
+    // The five words the API has, each read.
+    expect(unboundedKinds(['s3_bucket', 'knowledge_base', 'memory', 'dynamodb_table', 'secret'])).toEqual([
+      'S3 buckets',
+      'knowledge bases',
+      'AgentCore Memory resources',
+      'DynamoDB tables',
+      'secrets',
+    ]);
+  });
+
+  it('shows its findings, and would not word their absence as "no difference": the comparison is partial', () => {
+    expect(findingRows(AGENT_DATA_ACCESS_DETAIL.findings).map((row) => [row.severity, row.code])).toEqual([
+      ['High', 'DATA_CLASSIFICATION_EXCEEDED'],
+      ['Medium', 'MEMORY_WITHOUT_CUSTOMER_KEY'],
+      ['Low', 'DATA_STORE_UNCLASSIFIED'],
+    ]);
+    expect(AGENT_DATA_ACCESS_DETAIL.comparison).toBe('partial');
+    const withoutFindings: AgentDataAccess = { ...AGENT_DATA_ACCESS_DETAIL, findings: [] };
+    expect(noFindingText(withoutFindings)).toBe(PARTIAL_FINDING_NOTE);
+    // What was left out is on the page as the API lists it: its standing entries and the ones of this answer.
+    expect(limitsList(AGENT_DATA_ACCESS_DETAIL.limits)).toHaveLength(7);
+  });
+
+  it('says that nothing was compared for the agent that has no registration, beside the store its role can reach', () => {
+    const answer = AGENT_DATA_ACCESS_NOT_REGISTERED;
+    expect([answer.readable, answer.findings, answer.comparison]).toEqual([true, [], 'not_registered']);
+    expect(noFindingText(answer)).toBe(NO_REGISTRATION_FINDING_NOTE);
+    expect(declaredView(answer.declared)).toEqual({ note: NO_REGISTRATION_NOTE, rows: [] });
+    expect(storeRows(answer.observed, true).map((row) => row.classification)).toEqual(['Restricted']);
+    expect(limitsList(answer.limits)).toContain('The agent has no registration, so nothing is declared to compare with.');
+  });
+
+  it('says that nothing was compared for the agent whose role could not be read, and shows nothing of the observed side', () => {
+    const answer = AGENT_DATA_ACCESS_NOT_READABLE;
+    expect([answer.readable, answer.comparison, answer.observed]).toEqual([false, null, null]);
+    expect(noFindingText(answer)).toBe(NOT_COMPARED_NOTE);
+    expect(notReadableText(answer)).toBe('There is no reader in this agent\'s account, so what its role can reach cannot be read.');
+    expect(limitsList(answer.limits)).toHaveLength(4);
+  });
+
+  it('lists no store and no name to a role the API says is not shown them, and still counts the stores', () => {
+    const answer = AGENT_DATA_ACCESS_NO_DETAIL;
+    expect(showsDetail(answer)).toBe(false);
+    expect(storeRows(answer.observed, showsDetail(answer))).toEqual([]);
+    expect(answer.observed?.role_arn).toBeNull();
+    expect(kindCountsText(kindCounts(answer.observed, false))).toBe('2 S3 buckets, 1 knowledge base, 1 AgentCore Memory');
+    expect(findingRows(answer.findings)).toHaveLength(3);
+  });
+
+  it('states what was read of the Memory and of the guardrail', () => {
+    expect(memoryRows(AGENT_DATA_ACCESS_DETAIL.observed)[0].facts).toEqual([
+      'Named by the registration.',
+      'Granted by the role’s policies.',
+      'Not encrypted with a customer managed key.',
+      'Events expire after 90 days.',
+      '1 strategy.',
+      'Classification tag: Confidential.',
+    ]);
+    expect(guardrailLines(AGENT_DATA_ACCESS_DETAIL.observed?.guardrail)).toEqual([
+      'The role’s policies name 1 guardrail.',
+      'A sensitive-information policy is present: 1 type of personal data (0 blocked, 1 anonymized) and 0 regular expressions.',
+      NOT_JUDGED_NOTE,
+    ]);
   });
 });

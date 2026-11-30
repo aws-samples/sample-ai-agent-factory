@@ -29,6 +29,12 @@ describe('read-only unless governed actions are on', () => {
     expect(production.length).toBeGreaterThan(40);
   });
 
+  it('ships no test data: the copy of the API’s own answers is imported by tests only', () => {
+    // `api/wireFixtures.ts` holds answers of the API's test fleet. Nothing the portal ships reads it.
+    expect(sources['./api/wireFixtures.ts']).toContain('Test data: nothing the portal ships imports this module.');
+    expect(offenders(production, /from '[^']*wireFixtures'/)).toEqual([]);
+  });
+
   it('issues writes from the two action clients only', () => {
     expect(offenders(production, /\.(post|put|patch|delete)\s*[<(]/).sort()).toEqual([...WRITE_CLIENTS].sort());
     expect(offenders(production, /method:\s*['"](post|put|patch|delete)['"]/i)).toEqual([]);
@@ -84,6 +90,14 @@ describe('configuration and credentials', () => {
   it('keeps no token in local storage and sends no identity header', () => {
     expect(offenders(production, /localStorage/)).toEqual([]);
     expect(offenders(production, /x-user-email|auth_token/i)).toEqual([]);
+  });
+
+  it('decodes no token, and writes the caller header in one place', () => {
+    // The caller header carries a key the API hands out, never a claim: nothing decodes a token.
+    expect(offenders(production, /\batob\s*\(/)).toEqual([]);
+    expect(offenders(production, /CALLER_HEADER/).sort()).toEqual(['./api/client.ts', './auth/callerSubject.ts']);
+    // The key itself is named in the API client and its pure rules only, so no page can hold it.
+    expect(offenders(production, /caller_key|callerKey/).sort()).toEqual(['./api/callerKey.ts', './api/client.ts', './auth/callerSubject.ts']);
   });
 
   it('imports an identity provider library only inside its own provider folder', () => {

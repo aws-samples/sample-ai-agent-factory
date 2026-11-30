@@ -1,6 +1,6 @@
 // Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 // SPDX-License-Identifier: MIT-0
-import { agentsApi, isNotFound } from '../../../api/client';
+import { agentsApi, isRouteNotServed } from '../../../api/client';
 import { maskAccountIds } from '../../shared/arnDisplay';
 import MaskedCode from '../../shared/MaskedCode';
 import { CARD, EmptyCard, ErrorCard, Field, Loading, TABLE_HEAD, TD, TH, formatDate } from '../../shared/ui';
@@ -10,6 +10,7 @@ import {
   DATA_ACCESS_NOT_READABLE_HEADING,
   DATA_ACCESS_RISK_NOTE,
   DATA_ACCESS_SCOPE_NOTE,
+  DATA_ACCESS_STALE_NOTE,
   NOT_KNOWN,
   basisText,
   declaredView,
@@ -38,8 +39,9 @@ const H3 = 'text-sm font-semibold text-slate-900';
 export default function DataAccessTab({ agentId }: { agentId: string }) {
   const { data, loading, error, cause, reload } = useAsync(() => agentsApi.dataAccess(agentId), [agentId], 'Failed to load the data access.');
   if (loading) return <Loading label="Reading what this agent’s role can reach…" />;
-  // The agent itself was found, so a 404 here is an API that does not serve the view.
-  if (isNotFound(cause)) {
+  // Only a 404 for the route itself is an API that does not serve the view. One that names the
+  // agent (it is no longer among what the caller is shown) is a failure, with the API's sentence.
+  if (isRouteNotServed(cause)) {
     return <EmptyCard title="Data access is not available here" body="The API of this deployment does not serve this view." />;
   }
   if (error || !data) {
@@ -64,7 +66,13 @@ export default function DataAccessTab({ agentId }: { agentId: string }) {
         <h2 id="data-access-heading" className={H3}>Data access</h2>
         <p className="text-sm text-slate-600 mt-1">{DATA_ACCESS_SCOPE_NOTE}</p>
         {!detailsShown && <p className="text-sm text-slate-600 mt-2">{DATA_ACCESS_DETAIL_NOTE}</p>}
-        {data.assessed_at && <p className="text-xs text-slate-600 mt-2">Assessed {formatDate(data.assessed_at)}.</p>}
+        {/* The time is when the role was read, not when the tab was opened: the page says how far it can lag behind. */}
+        {(data.assessed_at || !unreadable) && (
+          <p className="text-xs text-slate-600 mt-2">
+            {data.assessed_at && <>Assessed {formatDate(data.assessed_at)}. </>}
+            {!unreadable && DATA_ACCESS_STALE_NOTE}
+          </p>
+        )}
       </div>
 
       {unreadable && (

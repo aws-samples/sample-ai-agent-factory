@@ -8,13 +8,15 @@ import { documentScoped } from '../shared/readScope';
 import { Badge, CARD, EmptyCard, ErrorCard, Loading, Page, PageHeader, TABLE_HEAD, TD, TH } from '../shared/ui';
 import { useAsync } from '../shared/useAsync';
 import { useUser } from '../../contexts/UserContext';
-import { adoptionView, basisNote, endOfSupportText, versionStatusChip } from './goldenPathView';
+import { adoptionView, basisNote, catalogDay, endOfSupportText, releasedText, versionOptions } from './goldenPathView';
 
 const SUBTITLE =
   'The agent templates the platform publishes, with their versions and support windows, and how many agents declare each one.';
 
-function PathCard({ path }: { path: GoldenPath }) {
+/** One golden path with its versions as they stand on `today`, the day the catalog speaks of. */
+function PathCard({ path, today }: { path: GoldenPath; today: string }) {
   const headingId = `golden-path-${path.name}`;
+  const options = versionOptions(path, today);
   return (
     <section aria-labelledby={headingId} className={`${CARD} overflow-hidden`}>
       <div className="p-5">
@@ -46,19 +48,20 @@ function PathCard({ path }: { path: GoldenPath }) {
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-100">
-              {path.versions.map((version) => {
-                const chip = versionStatusChip(version.status);
+              {path.versions.map((version, i) => {
+                // A version that is not released yet is said to be so, and is never the latest.
+                const { chip, latest } = options[i];
                 return (
                   <tr key={version.version}>
                     <td className={`${TD} font-mono text-xs text-slate-800`}>
                       {version.version}
-                      {version.latest && <span className="ml-2 font-sans text-slate-600">Latest</span>}
+                      {latest && <span className="ml-2 font-sans text-slate-600">Latest</span>}
                       {version.notes && <span className="block font-sans text-slate-600 mt-0.5">{version.notes}</span>}
                     </td>
                     <td className={TD}>
                       <Badge cls={chip.cls} label={chip.label} title={chip.hint} />
                     </td>
-                    <td className={`${TD} text-slate-600`}>{version.released || 'Not published'}</td>
+                    <td className={`${TD} text-slate-600`}>{releasedText(version, today)}</td>
                     <td className={`${TD} text-slate-600`}>{endOfSupportText(version)}</td>
                     <td className={`${TD} text-slate-600`}>{typeof version.agents === 'number' ? version.agents : 'Not known'}</td>
                   </tr>
@@ -148,7 +151,7 @@ export default function GoldenPaths() {
           {data.paths.length === 0 ? (
             <EmptyCard title="No golden path is published" body="The catalog of this deployment lists no golden path." />
           ) : (
-            data.paths.map((path) => <PathCard key={path.name} path={path} />)
+            data.paths.map((path) => <PathCard key={path.name} path={path} today={catalogDay(data)} />)
           )}
         </div>
       )}

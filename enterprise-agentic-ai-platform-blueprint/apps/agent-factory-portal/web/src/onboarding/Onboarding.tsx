@@ -5,12 +5,13 @@ import { Link } from 'react-router-dom';
 import { catalogApi, isNotFound } from '../api/client';
 import { useAuth } from '../auth/AuthContext';
 import {
+  catalogDay,
   defaultVersion,
   findPath,
-  isSelectableVersion,
-  versionOptionLabel,
+  versionOptions,
 } from '../components/developer/goldenPathView';
 import { saveFile } from '../components/shared/download';
+import { withCause } from '../components/shared/sentence';
 import { CARD, CopyButton, Loading, Page, PageHeader } from '../components/shared/ui';
 import { useAsync } from '../components/shared/useAsync';
 import { userLabel } from '../components/userLabel';
@@ -42,6 +43,8 @@ const SECONDARY = 'px-3.5 py-1.5 rounded-lg bg-white border border-slate-300 tex
 
 const SUBTITLE =
   'Describe the agent you want to onboard. The portal turns your answers into a descriptor file, the command that scaffolds the repository and the text of a pull request.';
+/** Said when the golden-path catalog could not be read, before the cause. */
+const CATALOG_UNREAD = 'The golden-path catalog could not be read, so enter the golden path and its version by hand.';
 
 function FieldShell({
   field,
@@ -306,7 +309,7 @@ export default function Onboarding() {
                 {isNotFound(catalogRead.cause)
                   ? 'The API of this deployment does not serve a golden-path catalog, so enter the golden path and its version by hand.'
                   : catalogRead.error
-                    ? `The golden-path catalog could not be read, so enter the golden path and its version by hand. ${catalogRead.error}`
+                    ? withCause(CATALOG_UNREAD, catalogRead.error)
                     : 'The golden-path catalog lists no golden path, so enter the golden path and its version by hand.'}
               </p>
             )}
@@ -322,7 +325,7 @@ export default function Onboarding() {
                         aria-required
                         aria-invalid={invalid || undefined}
                         aria-describedby={describedBy}
-                        onChange={(e) => set({ goldenPathName: e.target.value, goldenPathVersion: defaultVersion(findPath(catalog, e.target.value)), kind: '' })}
+                        onChange={(e) => set({ goldenPathName: e.target.value, goldenPathVersion: defaultVersion(findPath(catalog, e.target.value), catalogDay(catalog)), kind: '' })}
                       >
                         <option value="">Choose…</option>
                         {catalog.paths.map((p) => (
@@ -331,7 +334,7 @@ export default function Onboarding() {
                       </select>
                     )}
                   </FieldShell>
-                  <FieldShell field="goldenPathVersion" errors={errors} required hint="A version whose support has ended cannot be chosen.">
+                  <FieldShell field="goldenPathVersion" errors={errors} required hint="A version whose support has ended, or that is not released yet, cannot be chosen.">
                     {({ id, describedBy, invalid }) => (
                       <select
                         id={id}
@@ -344,8 +347,8 @@ export default function Onboarding() {
                         onChange={(e) => set({ goldenPathVersion: e.target.value })}
                       >
                         <option value="">Choose…</option>
-                        {(path?.versions ?? []).map((v) => (
-                          <option key={v.version} value={v.version} disabled={!isSelectableVersion(v)}>{versionOptionLabel(v)}</option>
+                        {versionOptions(path, catalogDay(catalog)).map((v) => (
+                          <option key={v.version} value={v.version} disabled={!v.selectable}>{v.label}</option>
                         ))}
                       </select>
                     )}

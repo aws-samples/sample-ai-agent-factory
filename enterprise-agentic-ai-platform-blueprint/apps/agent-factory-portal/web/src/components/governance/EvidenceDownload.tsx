@@ -3,16 +3,16 @@
 import { useState } from 'react';
 import { agentsApi } from '../../api/client';
 import { downloadFilename, evidenceFilename, saveFile } from '../shared/download';
+import { withCause } from '../shared/sentence';
 import { errorMessage } from '../shared/ui';
+import { EVIDENCE_FAILED, EVIDENCE_NOTE } from './evidenceView';
 
 const BTN = 'px-3 py-1.5 rounded-lg bg-white border border-slate-300 text-slate-800 text-sm font-medium hover:bg-slate-50 disabled:opacity-50';
 
-export const EVIDENCE_NOTE =
-  'One JSON document for an auditor: the agent, its registration and decisions, reviews, containment, risk, tool gateway policy hashes and latest release, and what could not be read.';
-
 /**
  * Downloads the evidence document of one agent. The file is fetched with the bearer token like
- * every other read and saved under the name the server gave. Nothing is previewed.
+ * every other read and saved under the name the server gave. Nothing is previewed. What the
+ * note under the button says the document holds is in `evidenceView.ts`.
  */
 export default function EvidenceDownload({ agentId, agentName }: { agentId: string; agentName: string }) {
   const [busy, setBusy] = useState(false);
@@ -28,7 +28,7 @@ export default function EvidenceDownload({ agentId, agentName }: { agentId: stri
       saveFile(file.blob, filename);
       setMessage({ text: `Saved ${filename}.`, error: false });
     } catch (err) {
-      setMessage({ text: `The evidence could not be downloaded. ${errorMessage(err, '')}`.trim(), error: true });
+      setMessage({ text: withCause(EVIDENCE_FAILED, errorMessage(err, '')), error: true });
     } finally {
       setBusy(false);
     }
