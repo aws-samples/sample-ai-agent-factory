@@ -56,6 +56,8 @@ The blueprint treats the Agent Factory as a product with four planes:
 
 The unit of scale is a **workstream cell**, not a manually configured agent. A cell can represent a product, business domain, regulated boundary, or portfolio team. It is created from the same baseline and connected to the same platform contracts, then operated independently to contain blast radius and deployment cadence.
 
+These planes are consumed through code, descriptors, pipelines and AWS consoles. The optional [Agent Factory Portal](docs/AGENT_FACTORY_PORTAL.md) is a product surface over three of them: a golden-path catalog and an onboarding intake for the developer experience plane, a governance catalog for the platform control plane, and one inventory of every agent with its owner, state and risk level for the assurance and operations plane. It is opt-in and read-only by default. It adds no plane and has no surface in the Workstream execution plane: the portal does not change a Workstream cell, with the one exception of incident containment that a cell grants, and every other change remains a pull request that the cell's own pipeline deploys. A deployment without the portal behaves exactly as before. Its validated envelope is narrower than the blueprint's and is recorded separately in [§15](#15-known-limitations-and-support-envelope).
+
 ### 1.1 What the platform solves at enterprise scale
 
 | Enterprise pressure                                      | Platform mechanism                                                                    | Outcome for hundreds of engineers                                                     |
@@ -92,6 +94,8 @@ The Platform team is not in the application deployment loop. It owns the contrac
 | Platform SRE             | Shared Gateway health, fleet telemetry, quotas, rollback tooling, platform incident response                | Business correctness of each product agent                                   |
 | FinOps                   | Allocation taxonomy, shared-cost policy, budgets, portfolio reporting                                       | Individual prompt design or model behavior                                   |
 | Human approvers          | Risk-based production decisions using deployed evidence                                                     | Re-running technical checks by hand                                          |
+
+Where the Agent Factory Portal is deployed, each persona signs in with a portal role mapped from an identity-provider group (`platform`, `security`, `sre`, `finops`, `approver`, `developer`, `readonly`). The role decides what a person reads and, with the opt-ins, which governed decisions that person can take. By default the four central roles read the fleet and every other role reads the tenants its groups hold. Reading wide gives no authority, and the portal moves no ownership in the table above: it records decisions and evidence, and deploys nothing.
 
 ---
 
@@ -154,6 +158,18 @@ The Platform account is operated as an internal product and exposes five version
 | Fleet operations      | Aggregate logs, metrics, traces, security signals, quotas, and cost dimensions                                | Common telemetry and support interfaces without taking application ownership                                          |
 
 Platform capabilities are consumed through code, descriptors, and pipeline interfaces—not bespoke tickets or administrator sessions.
+
+**Optional product surface.** The Agent Factory Portal presents these surfaces to people without adding an administrator session. It is opt-in, and what it shows for each surface is:
+
+| Capability surface | Portal view |
+| --- | --- |
+| Developer enablement | The golden-path catalog with versions, support status and the adoption that registrations declare; "my agents" with the newest run of each cell's Workload pipeline; an onboarding intake whose result is a descriptor and the text of a pull request. Read-only. |
+| Governance catalog | Agent records, tool records, Guardrail profiles and the model allow-list. With governed actions on: registration and approval of agent records, by separate registrar and approver functions and roles. |
+| Software supply chain | Read-only release evidence: executions of a cell's Workload pipeline with the evaluation gate result. |
+| Shared inference | Read-only: Guardrail profiles and the configured model allow-list. |
+| Fleet operations | One inventory of every agent with state, owner and risk level; fleet health, access graph, effective policy and effective access per tool, a check before a policy engine is switched from logging to enforcing, traces and metrics, and a hand-off to CloudWatch Omni. With a cell's grants: security posture and data access for that cell's agents. With containment granted by a cell: incident containment. |
+
+The portal records decisions and evidence. It is not an administration console and it deploys nothing: where a change starts in the portal, the result is a descriptor for a pull request, and the portal holds no repository credential. See [docs/AGENT_FACTORY_PORTAL.md](docs/AGENT_FACTORY_PORTAL.md).
 
 ### 2.3 Repeatable Workstream cell
 
@@ -237,6 +253,8 @@ Retirement reverses the order: Platform grants are removed before Workstream rol
 | Gateway to model             | Model allow-list, mandatory Guardrail, account quotas               | Model and safety policy remain centrally governed                                |
 | Memory                       | Actor-scoped namespace, exact Memory ARN, customer-managed KMS key  | Session and tenant data remain cell scoped                                       |
 | Observability                | OAM source links and scoped sink policy                             | Central operators can read fleet signals without receiving workload write access |
+| Workforce to portal API (opt-in) | Web distribution whose web ACL holds an allow list by default and request limits per person and per source address; an origin secret; a gateway authorizer for the token and the caller key; the token verified again in every function | The API's own endpoint answers nobody who did not pass the distribution; a flood by one person or one source address is limited at the edge, after the delay stated in §15 |
+| Portal to Workstream cell (opt-in) | Read-only fleet reader role that trusts one Platform role with an external id; containment only through roles the cell itself deploys | Central visibility does not become central write access; a cell that grants nothing cannot be changed from the portal |
 
 Resilience principles:
 
@@ -307,6 +325,7 @@ The following services form this repository's deployable and live-tested AWS ref
 | Agent evaluation             | Amazon Bedrock AgentCore Evaluations (built-in, third-party and code-based evaluators), surfaced in CloudWatch Omni or the CloudWatch GenAI Observability console |
 | Security posture             | AWS CloudTrail, AWS Config, Security Hub, GuardDuty, Inspector                             |
 | Cost governance              | AWS Budgets, Cost and Usage Reports, allocation tags                                       |
+| Agent Factory Portal (opt-in) | Amazon CloudFront, AWS WAF, Amazon S3, Amazon API Gateway (HTTP API), AWS Lambda, AWS Secrets Manager, Amazon DynamoDB, Amazon SQS, AWS Agent Registry; sign-in through Amazon Cognito, optionally federated with AWS IAM Identity Center over SAML. Microsoft Entra ID sign-in is implemented and is not validated live ([§15](#15-known-limitations-and-support-envelope)) |
 
 Not every optional construct is part of the Ireland support envelope. See [§15](#15-known-limitations-and-support-envelope).
 
@@ -592,6 +611,33 @@ Live mode fails closed. Missing credentials, probes, resources, or expected deni
 | X-Ray `TRACES` delivery fails with 400 `X-Ray Delivery Destination is supported with CloudWatch Logs` | Transaction Search was switched on in the same deployment and is still `PENDING` | Make the delivery (or the Runtime that owns it) depend on `TransactionSearchConstruct`, or add it in a second update once the destination is `ACTIVE`. |
 | `AWS::XRay::TransactionSearchConfig` is `DELETE_FAILED` and the stack `ROLLBACK_FAILED` | The destination cannot be updated or deleted while `PENDING`                | Wait for `aws xray get-trace-segment-destination` to report `ACTIVE`, then delete the stack again.                              |
 
+### 6.8 Optional: Agent Factory Portal
+
+The portal is not part of the Platform or Workload pipeline, and nothing else in the blueprint depends on its stages. The stages (`agent-factory-portal-edge`, `agent-factory-portal`, `agent-factory-portal-fleet-reader`, `agent-factory-portal-containment`, `agent-factory-portal-external-reader`, `agent-factory-portal-agent-registry`, `agent-factory-portal-discovery-registry`) are deployed one at a time with `npx cdk deploy --context stage=<stage>`, after the Platform control plane exists: the portal reads the Platform Registry, and it reads a cell once that cell has deployed the fleet reader stage. The order, the context keys, each opt-in and the order of an upgrade are in [docs/AGENT_FACTORY_PORTAL.md](docs/AGENT_FACTORY_PORTAL.md).
+
+The stages have execution documents of their own, so the `platform` and `workstream` documents are not widened:
+
+```bash
+python3 pipelines/bootstrap/render-cfn-execution-policy.py portal \
+  --account-id <PLATFORM_ACCOUNT> \
+  --region eu-west-1 \
+  > portal-policy.json
+
+python3 pipelines/bootstrap/render-cfn-execution-policy.py portal-extension \
+  --account-id <PLATFORM_ACCOUNT> \
+  --region eu-west-1 \
+  > portal-extension-policy.json
+
+python3 pipelines/bootstrap/render-cfn-execution-policy.py portal-cell \
+  --account-id <WORKSTREAM_ACCOUNT> \
+  --region eu-west-1 \
+  > portal-cell-policy.json
+```
+
+The `portal` document serves the edge stage in `us-east-1` and the portal stage in the platform Region. It is nearly at the size limit of a managed policy, so what the portal stage needs beyond it, which is creating and reading the origin secrets of the API, is the `portal-extension` document: attach both to the same execution role. `portal-cell` serves the stages a cell deploys. The two Registry stages create a Registry, which is a protected authority, and are deployed by operators with their own credentials.
+
+For an account that several tenants share, the `management` stage can attach the opt-in tenant-tag guard, `AgenticAI-SCP-14-TenantTagGuard`, to exactly the accounts named in `agenticai/tenantTagGuardAccountIds`. Where that stage runs through its scoped execution role, render the `management` document with one `--scp-account-id` for each of those accounts first. The guide states what the guard closes and what it does not. The guard is not validated live, and [§15](#15-known-limitations-and-support-envelope) records a defect that was measured in its statements: read that entry before attaching it.
+
 ---
 
 ## 7. Golden paths for engineering teams
@@ -605,6 +651,8 @@ The blueprints under `blueprints/` are starting points for **versioned enterpris
 | `agenticai-multi-agent`     | Strands   | Supervisor and bounded workers       | Separate identities, explicit delegation, bounded fan-out      |
 | `agenticai-langgraph-agent` | LangGraph | State-machine or graph orchestration | Same Gateway and governance boundaries through an adapter      |
 | `agenticai-crewai-agent`    | CrewAI    | Role-oriented crew orchestration     | Same approved-tool and Guardrail contracts through an adapter  |
+
+The versions and support windows of these golden paths are published in `blueprints/golden-paths.json`, which the optional Agent Factory Portal serves as its golden-path catalog. A conformance test (`tests/conformance/phase-32-portal-developer-experience.test.ts`) keeps that file, this table and the directories under `blueprints/` alike.
 
 A production template should provide:
 
@@ -635,6 +683,8 @@ At scale, platform success is measured by outcomes, not resource count:
 - fleet SLO and incident trends;
 - unallocated spend and tag coverage;
 - time to retire a Workstream cell with zero residual resources.
+
+The optional Agent Factory Portal presents part of this. Its golden-path catalog shows each version with a support status and counts adoption from the golden path each registration declares: that is the declared share of agents on a supported version, and it is not verified against the repository or the deployed image. Its onboarding intake produces the descriptor and the text of the pull request, and "my agents" shows the newest run of each cell's Workload pipeline. The portal holds no repository credential, so repository creation stays with the Platform team's own scaffolding. Cost by allocation tag, budgets and tag coverage are in progress, and the other metrics above are left out of the portal ([docs/AGENT_FACTORY_PORTAL.md](docs/AGENT_FACTORY_PORTAL.md#roadmap)).
 
 ---
 
@@ -713,6 +763,8 @@ Continuous production evaluation runs through Amazon Bedrock AgentCore Evaluatio
 | Missing centralized telemetry    | Platform SRE        | Verify OAM and deliveries, check regional propagation, preserve workload operation while restoring visibility |
 | Unallocated spend                | FinOps + owner      | Find missing tags or shared-cost mapping, cap through quotas/budgets rather than authorization changes        |
 
+Where a cell has deployed the containment stage, "contain the principal" can be carried out from the Agent Factory Portal for an AgentCore Runtime: one deny statement on the Runtime's resource policy refuses every invocation and its running sessions are stopped; a release removes exactly that statement. Contain needs the `security`, `platform` or `sre` portal role for the agent's tenant, a release needs `security` or `platform`, and the person who contained an agent cannot release it. Enforcement is not instant. Measured on a live Runtime, an occasional invocation still succeeded for up to 52 seconds after a contain, and some calls were still refused four and a half minutes after a release, so the portal states about 90 seconds to close and about 5 minutes to reopen. Containment covers the Runtime only: revoking a tool grant, a credential or a Memory permission remains a pipeline change. A cell that has not deployed the stage cannot be contained from the portal.
+
 ### 9.4 Review cadence
 
 Recommended cadence:
@@ -724,6 +776,22 @@ Recommended cadence:
 - Guardrail and adversarial corpus review for every behavior change;
 - representative-cell rollback and failure injection quarterly;
 - teardown rehearsal before widening a Region or portfolio support envelope.
+
+### 9.5 Agent Factory Portal (optional)
+
+The Agent Factory Portal gives the personas of §1.3 one place to see the fleet and to take the decisions the operating model assigns to people. It is the system of record and decision for agents: which agents exist, who owns them, what they can reach, what was approved and by whom. CloudWatch Omni remains the place for telemetry; the portal links to it and does not repeat it.
+
+| Portal capability | What it gives fleet operations | Opt-in |
+| --- | --- | --- |
+| Inventory | Every agent in one of three states (registered and detected, registered only, detected only), five flags and a risk level that lists its reasons; CSV and JSON export | Base. Organization-wide detection adds the discovery Registry stage and one management-account step |
+| Assurance views | Fleet health from CloudWatch alarms, access graph, the deployed AgentCore Policy Engine policies and their mode, effective access per tool, a check before a policy engine is switched from logging to enforcing, release evidence from the Workload pipeline, traces and metrics | Base |
+| Security posture and data access | What Amazon GuardDuty, AWS Security Hub CSPM, Amazon Inspector, IAM Access Analyzer and AWS Config of the cell's account hold about each agent, as inputs to the risk level; what a registration declares about data beside what the role of its Runtime can reach. The portal reads what is on, and enables or changes nothing | Per cell: two grants on that cell's fleet reader |
+| Governance catalog | Agent and tool records, Guardrail profiles, the model allow-list | Base |
+| Developer views | Golden-path catalog, "my agents", onboarding intake | Base |
+| Governed registration and approval | Separate registrar and approver functions and roles, no self-approval, an append-only audit trail, periodic review, retirement, one evidence document per agent | `agenticai/portalGovernedActions=true` and the agent Registry stage |
+| Incident containment | See §9.3 | Per cell: the containment stage in that cell |
+
+The portal keeps the rule this section opens with. Its API role and the reader role in each cell hold read actions only, and synthesis fails if a non-read action is added to the reader. It creates no resource in a Workstream account, and containment is the only write it can perform there; every other change to a cell is a pull request and the cell's pipeline. Reads are scoped by tenant by default, so a product team reads its own tenants and the central roles read the fleet. Every decision is recorded with who and why. Operator guide: [docs/AGENT_FACTORY_PORTAL.md](docs/AGENT_FACTORY_PORTAL.md). Live evidence: `docs/evidence/`. Validated envelope and open items: [§15](#15-known-limitations-and-support-envelope).
 
 ---
 
@@ -744,6 +812,7 @@ Recommended cadence:
 - Human approval after deployed-runtime evaluation.
 - Five allocation tags: `application-id`, `agent-id`, `tenant-id`, `cost-centre`, and `environment`.
 - OAM links for centralized Logs, Metrics, and Traces.
+- Optional Agent Factory Portal: a read-only API role and read-only cell reader roles with an external id; separate registrar, approver, containment and sweeper roles; the API reached only through the web distribution, with an origin secret, a gateway authorizer for the token and the caller key, and request limits per person and per source address; token verification again in every function; reads scoped by tenant by default; and an append-only audit trail.
 
 ### 10.2 Threat and evidence model
 
@@ -803,6 +872,10 @@ The reference defaults below are integrated choices, not universal mandates. A c
 | Rate limiting                | Native Gateway profile                                              | Treat as fail-open shaping; use IAM/policy and provider quotas for hard boundaries                                                                            |
 | Transaction Search           | Off                                                                 | Enable deliberately, account for cost, and verify restoration if temporary                                                                                    |
 | Evaluation thresholds        | Platform defaults                                                   | Teams can tighten; weakening requires explicit risk acceptance                                                                                                |
+| Product surface for people   | None: code, descriptors, pipelines and AWS consoles | Agent Factory Portal (opt-in), or an existing internal portal that keeps the same rules: read-only by default, no write to a Workstream account except containment that a cell grants, decisions separated by role and recorded |
+| Portal sign-in               | Amazon Cognito user pool with TOTP MFA (validated live) | SAML federation into the same user pool, validated live with AWS IAM Identity Center on a second environment. Microsoft Entra ID is implemented, is covered by unit and conformance tests and, by a decision of the blueprint's owner, is not validated live. Any other identity source is a new validation target |
+| Portal read scope            | Scoped by tenant: the central roles read the fleet, every other role reads the tenants its groups hold | `agenticai/portalReadScope=fleet` lets every mapped role read the fleet, for an organization with one tenant or one that wants an open inventory. It changes no authority and is not validated live |
+| Change that starts in the portal | A descriptor to download and, optionally, a pre-filled link that a person opens under their own identity; the change itself is the pull request and the cell's pipeline | A repository credential held by the portal is not built, by a decision of the blueprint's owner |
 
 A choice that changes a trust boundary, ownership model, protocol, or failure behavior requires a documented decision, migration plan, and independent evidence. It is not supported merely because the replacement exposes a similar API.
 
@@ -849,6 +922,8 @@ This is a logical model. Existing landing zones can map these roles differently 
 - Receives cross-account telemetry without receiving workload mutation rights.
 - Defines the allocation, retention, and exception policies used by every cell.
 - Keeps Organizations and explicit-account OAM trust in separate policy statements.
+- Optionally enables trusted access for AWS Agent Registry and registers the Platform account as its delegated administrator, so that the Agent Factory Portal's inventory also lists Runtimes and Gateways detected in accounts where nothing of the portal is deployed.
+- Optionally attaches the tenant-tag guard (`AgenticAI-SCP-14-TenantTagGuard`) to exactly the accounts that several tenants share, and never to an organizational unit. The guard is not validated live (§15).
 
 ### 13.2 Platform environments
 
@@ -857,6 +932,7 @@ This is a logical model. Existing landing zones can map these roles differently 
 - Grant exact aliases to exact Workstream Gateway roles.
 - Publish supported interface and template versions to teams.
 - Cannot invoke serving Workstream Runtimes unless an explicit reviewed path is added.
+- Optionally host the Agent Factory Portal. Its roles read cells through a reader role that each cell deploys, and none of them can invoke a Runtime.
 
 ### 13.3 Workstream fleet
 
@@ -865,6 +941,7 @@ This is a logical model. Existing landing zones can map these roles differently 
 - A team receives no direct infrastructure mutation path; GitHub and the Workload pipeline are the control surface.
 - A cell cannot mutate Registry governance, Platform aliases, or another cell's Runtime, Memory, tools, or data.
 - OAM and common tags make cells fleet-operable without collapsing account isolation.
+- A cell decides whether the Agent Factory Portal can read it (the fleet reader stage), which further reads it grants there (the account's security services, and what an agent's role can reach) and whether it can be contained from the portal (the containment stage). None of these is granted from the Platform side.
 
 ### 13.4 Onboarding factory
 
@@ -882,6 +959,8 @@ A scalable onboarding workflow should automate:
 10. periodic upgrade and eventual zero-residual retirement.
 
 The first cell proves the process. Subsequent cells should require configuration and ownership decisions—not new platform architecture.
+
+The Agent Factory Portal covers the decision and evidence parts of this workflow and none of the account or repository automation. Its onboarding intake serves step 1: it puts the tenant, the golden path, the owner group, the risk class and the data classification into a descriptor for a pull request, and with governed actions on the same answers start the agent's registration. The agent record of step 6 is approved by a person other than its submitter (tool record subscriptions stay with the Platform pipeline). After step 8 the agent appears in the inventory with its release evidence, and step 10 is supported by periodic review and retirement of the registration. Steps 2 to 5, 7 and 9 stay with account vending, the repository workflow and the pipelines. The portal holds no repository credential: it creates no repository and opens no pull request.
 
 ---
 
@@ -908,6 +987,10 @@ The load-bearing decisions are consolidated here so this README remains the sing
 17. **Two production-evaluation options share one catalog and one result contract.** Option A (CloudWatch Omni online evaluations in the hub space) and option B (AgentCore online evaluation configurations deployed in the cell) are both supported; neither replaces the pre-promotion deployed-runtime gate, which stays the promotion decision.
 18. **Span content is a per-version decision.** Prompt and response content enters telemetry only where the cell's data classification allows it for the version under evaluation (`AWS_GENAI_CONTENT_EXTRACTION_OPT_OUT`); declared PII attributes are redacted in-process before export (`AWS_REDACT_SPAN_ATTRIBUTES`). Redaction is irreversible and redacted traces score blank. Data scopes on grants filter rows, not fields, and do not filter DevOps Agent investigation content.
 19. **A Region without CloudWatch Omni fails closed.** Paris (eu-west-3), Milan, Spain and Zurich cannot host a space. A cell there may centralize into another Region's hub only after an explicit, recorded residency and data-transfer decision; the pipeline refuses it otherwise.
+20. **The Agent Factory Portal is read-only by default, and every governed action is an opt-in.** The portal is itself opt-in, and nothing else in the blueprint depends on it. It is a system of record and decision, not an administration console: it shows state and evidence, and with the opt-ins it records decisions about agents (registration, approval, review, retirement). It deploys nothing. Where a change starts in the portal, the result is a descriptor and, optionally, a pre-filled link that a person opens under their own identity; the change itself remains a pull request and the cell's pipeline (ADR-8), and the portal holds no repository credential. Each kind of decision runs in its own function under its own role, so no decision can be taken with the read role, and the role that creates a record cannot approve it. An agent record is decided by a person other than its submitter, in a Registry of its own that operators deploy; automatic approval stays with tool records (ADR-7). Every decision is appended to an audit trail that no function can change or delete. Telemetry stays in CloudWatch Omni (ADR-15); the portal links to it.
+21. **Incident containment is the one change the portal makes in a Workstream cell, and the cell grants it.** Central visibility is not central write access. A cell opts in by deploying roles of its own, each of which trusts exactly one Platform role with an external id. The write is one deny statement on a Runtime's resource policy, followed by stopping its sessions; a release removes exactly that statement. Nothing is deleted or redeployed, and the agent's Gateway, Memory and identities are not touched. The person who contained an agent cannot release it. The background sweeper that stops the remaining sessions runs under a role of its own that cannot write a resource policy. Any further portal write into a cell reopens this decision.
+22. **The portal API is reached only through the web distribution, and a caller key lets the edge limit each person.** The API is a second origin of the distribution, so the allow list and the web ACL stand in front of every request, and the API's own endpoint answers nobody who does not carry the origin secret that the distribution adds. A gateway authorizer runs before a request can use a route budget or reach a function: it checks the origin secret on every route, the token on every route but health, and the caller key on every route but health and the profile read, which is the route that hands the key out. Every function verifies the token again. The caller key is a keyed hash of a person's subject id, handed to that person by the profile read and by nothing else; it exists so that the web ACL, which runs before any portal code, can count requests per person. It is a counting key and never an identity: no function decides anything on it. The stack keeps the origin secret as four generations (three after a first deployment), makes caller keys with the generation after the one the distribution sends, and rotates by exactly one generation in one deployment. Rate limiting is still not authorization (ADR-11): what protects a decision is the token and the role.
+23. **Portal reads are scoped by tenant by default.** Central visibility is for the central personas: `platform`, `security`, `sre` and `finops` read the fleet, and every other role reads the tenants its groups hold in the tenant map. An item of another tenant answers exactly as an id that does not exist. Reading wide gives no authority: every action stays bound to the role and to the tenants a caller's groups hold. `agenticai/portalReadScope=fleet` opts out, for an organization with one tenant or one that wants an open inventory, and a read-only auditors' group can be given the fleet without any authority. In an account that several tenants share, the `tenant-id` tag of a Runtime or Tool Gateway decides whose it is, so the tag is an authority there, and the opt-in tenant-tag guard (SCP-14) exists to protect it; the guard is not validated live (§15).
 
 Reopen a decision when a proposed change alters a trust boundary, ownership model, shared-service failure domain, provider, Region, or compensating control.
 
@@ -932,6 +1015,35 @@ The complete **AWS reference implementation shipped by this repository** is vali
 - Gateway application-log and OTEL span correlation after regional propagation.
 - Dependency-ordered teardown and direct zero-residual inventories across all three account roles.
 
+### Agent Factory Portal envelope (opt-in)
+
+The portal stages have an envelope of their own, and it is narrower than the one above. It is bounded by three evidence records, and nothing outside them is claimed: [the read-only milestone](docs/evidence/agent-factory-portal-read-only-milestone.md) (recorded 2026-11-27), [inventory and containment](docs/evidence/agent-factory-portal-inventory-and-containment.md) (2026-11-27 and 2026-11-28) and [the open items](docs/evidence/agent-factory-portal-open-items.md) (2026-11-29 and 2026-11-30).
+
+What bounds every line below:
+
+- **One nonproduction environment.** `eu-west-1`, with the edge stage in `us-east-1`: one organization management account, one Platform account that also hosts a cell, and one Workstream cell account. No production deployment is on record.
+- **Deployed by operators, not by a pipeline.** Operators deployed the stages one at a time: the portal stage and the stages of the cell account through CloudFormation execution roles that hold only the rendered `portal`, `portal-extension` and `portal-cell` documents, and the two Registry stages with operator credentials. Neither the Platform pipeline nor the Workload pipeline deployed a portal stage.
+- **Amazon Cognito sign-in.** A user pool with local users and TOTP. Workforce sign-in over SAML was validated with AWS IAM Identity Center on a second environment, which was created for the run and removed afterwards. Microsoft Entra ID sign-in stays on unit and conformance tests, by a decision of the blueprint's owner, and is not validated live.
+- **No rollback on record.** The records hold the upgrade of a deployed portal in place and a second environment created from nothing. They hold no rollback and re-run.
+
+**Validated live.** Each line ends with the record and the passage of it that the line rests on. The records pair every refusal with a positive twin.
+
+- **Read-only portal.** Every data route for a signed-in persona; refusal without a token, with a forged token and for a user in no persona group; `GET` routes only; the configured cells read through the fleet reader role, which another Platform principal with the correct external id could not assume. Record: [read-only milestone](docs/evidence/agent-factory-portal-read-only-milestone.md), "Another principal of the Platform account, with the correct external id, is denied".
+- **Governed registration and approval.** Registrar and approver separated in IAM, no self-approval even with the `platform` role, and an audit trail that the functions can append to and none can change or delete. Record: [read-only milestone](docs/evidence/agent-factory-portal-read-only-milestone.md), "the submitter cannot approve their own record, even with the platform role".
+- **Organization-wide inventory.** The discovery Registry detected every Runtime and Gateway of the management account in the Region, with nothing deployed in that account. Record: [inventory and containment](docs/evidence/agent-factory-portal-inventory-and-containment.md), "every Runtime and Gateway of the management account in the Region, with nothing deployed in that account".
+- **Incident containment.** On a validation Runtime: invocation refused for new and running sessions, sessions stopped, release by a second person only, a statement that was in the resource policy before left identical, background sweeps, and the enforcement delay measured in both directions. The background sweeper runs under a role of its own, and the role it assumes in a cell holds no policy write. Record: [inventory and containment](docs/evidence/agent-factory-portal-inventory-and-containment.md), "The portal states 90 seconds for a contain and 5 minutes for a release"; [open items](docs/evidence/agent-factory-portal-open-items.md), "the sweeper runs under a role of its own".
+- **Life after approval and the external inventory reader.** Periodic review, retirement and the evidence document; the external inventory reader created, exercised and deleted. Record: [inventory and containment](docs/evidence/agent-factory-portal-inventory-and-containment.md), "An approver retires a registration".
+- **Request path.** The API's own endpoint answers nobody without the origin secret; the profile read hands a person a caller key of 43 characters; every other route refuses a missing, foreign, guessed or altered key at the gateway; a person in no persona group is handed no key. Record: [open items](docs/evidence/agent-factory-portal-open-items.md), "The API's own endpoint answers nobody: nine variants".
+- **Request flooding.** One person who sent 10 reads a second was first limited by the web ACL after 46.4 seconds, and a second person beside them was served 120 of 120; at 50 a second the first limit came at second 18.2, and until then the second person lost 11 of 90 reads to the shared read budget; the same flood on the contain route cost the second person nothing. Record: [open items](docs/evidence/agent-factory-portal-open-items.md), "The web ACL's first 429 came after 46.4 seconds".
+- **Reads scoped by tenant.** A scoped person lists only the agents of the tenants held; an agent or a registration of another tenant, and a Tool Gateway of another tenant that none of the person's agents links to, answer as an id that does not exist; the exports hold exactly what the person lists. Record: [open items](docs/evidence/agent-factory-portal-open-items.md), "An agent of another tenant is not found on the agent route and on the eight routes under it".
+- **Security posture, data access, policy views, developer views and shared accounts.** Posture in a cell account where the five security services are on, with a cell that did not grant the reads as the twin; data access; effective access per tool for every agent of the fleet; the golden-path catalog and "my agents"; the report on a shared account without the tenant-tag guard, which the portal reported as not found. Record: [open items](docs/evidence/agent-factory-portal-open-items.md), "An agent of the cell that granted the posture reads is told what each service holds".
+- **Workforce sign-in over SAML.** Through AWS IAM Identity Center, on the second environment: roles and tenants follow the group ids, a person whose groups map to no role is answered 403, nobody can write their own groups, and the switch replaced the app client and left the user pool. Record: [open items](docs/evidence/agent-factory-portal-open-items.md), "The switch to SAML replaced the app client and left the user pool".
+- **Regression through the distribution.** The six earlier modules, for the read-only portal, governed actions, inventory, scoped reads, lifecycle and containment, run again through the distribution with the caller key: 88 passed and 2 opt-in checks were skipped. Record: [open items](docs/evidence/agent-factory-portal-open-items.md), "88 passed, 2 opt-in checks skipped, through the distribution and with the caller key".
+- **Browser.** A real browser against the deployed site, signed in as users of the run: 100 of 100 checks for the scope notice, the profile gate, the download error sentences and the containment state card, and 24 of 24 for the new screens. Record: [open items](docs/evidence/agent-factory-portal-open-items.md), "No page error, no console error, no horizontal overflow".
+- **Upgrade, a second environment and teardown.** A deployed portal was upgraded in place through the scoped execution roles, in two steps; a second environment was created from nothing through the same role with the same build; and an earlier second environment was removed with `scripts/agent_factory_portal_teardown.py`, with no difference in `scripts/residue_inventory.py` before and after. Record: [open items](docs/evidence/agent-factory-portal-open-items.md), "Created from nothing through the same scoped role, with the same build"; [inventory and containment](docs/evidence/agent-factory-portal-inventory-and-containment.md), "taken before the create and after the delete, listed no difference".
+
+Of the seven conditions in [§6.6](#66-validation), these records hold the authorized positive call, the adversarial twin with an exact denial, and teardown with a direct inventory. They hold no reviewed pipeline deployment, no live mutation that removes a control, and no rollback and re-run. Role boundaries are instead asserted both ways on the synthesized stacks by the portal conformance suites (`tests/conformance/phase-27` to `phase-32`), and `tests/conformance/portal-published-alignment.test.ts` fails when a line of the list above names something the records do not hold. What is not validated is listed under "Outside the current envelope" below, and every known limit of the portal is in one place in the operator guide ([Known limits](docs/AGENT_FACTORY_PORTAL.md#known-limits)).
+
 ### Outside the current envelope
 
 - Any substituted LLM Gateway, Tool Gateway, runtime, memory, identity, registry, policy, delivery, observability, or safety implementation until its full contract matrix passes.
@@ -942,6 +1054,16 @@ The complete **AWS reference implementation shipped by this repository** is vali
 - Transaction Search enabled by default.
 - CloudWatch Omni: Identity Center user/group grant isolation, the live denial twin of SCP-13 (the Omni telemetry lockdown ships synth-validated), cost measurement and a backup Region are not yet exercised live. Everything else in the hub model has passed live in eu-west-1 (2026-11-06, three accounts, two runs): the organization domain (Identity Center primary Region), a default-mode hub in a member account acting as `observabilityadmin` delegated administrator, the organization centralization rule copying spans, logs, evaluation results and metrics into hub-CMK-encrypted destinations with propagated tags, an Omni telemetry query over the hub Dataset, member-account isolation, **option A** (an online evaluation inside the hub space scoring a live session with built-in judges), **option B** (a cell-side online evaluation through the code-based policy evaluator, including a live `FAIL` verdict), the CMK fail-closed twin, and teardown to zero residue. See `docs/CLOUDWATCH_OMNI_INTEGRATION.md` §5.
 - CloudWatch Omni in Paris (eu-west-3), Milan, Spain or Zurich: no hosting Region exists; cross-Region centralization is a customer residency decision.
+- Agent Factory Portal: a production deployment, any Region other than `eu-west-1`, deployment through the Platform or Workload pipeline, and a rollback. The portal stages were validated in one nonproduction environment, deployed by operators through scoped CloudFormation execution roles.
+- Agent Factory Portal sign-in through Microsoft Entra ID. It is implemented and covered by unit and conformance tests, token verification inside the functions included, and by a decision of the blueprint's owner it is not validated live.
+- Agent Factory Portal workforce sign-in over SAML beyond what was run: any provider other than AWS IAM Identity Center, containment by federated responders, turning the option off again, a person in more than two groups, the limit of 2,048 characters on a person's groups, and group values with spaces or punctuation.
+- Agent Factory Portal containment at scale: a Runtime with thousands of live sessions (the sweeper's reach is calculated, not measured), and two tools changing one Runtime resource policy at the same moment.
+- Agent Factory Portal request flooding before the web ACL acts. It needed 18 to 46 seconds in the validation runs, and until then the route budgets are the bound, so one signed-in person who floods the read routes can make other people's reads fail. Several people behind one source address above its limit were not measured, and neither was a rotation of the origin secret on a deployed stack.
+- Agent Factory Portal in an account that several tenants share. The `tenant-id` tag decides there who reads a Runtime or a Tool Gateway and who may contain a Runtime, so the tag is an authority. The opt-in tenant-tag guard (SCP-14) is not validated live. Its statements were checked in the IAM policy simulator, and a measurement made before the live run found that, as committed, they would refuse a create that carries the tag by a principal without a tenant tag. The run stopped before the guard was attached, and the statements are being corrected: do not attach the guard until the correction and its live run are recorded here.
+- Agent Factory Portal authorities that IAM cannot narrow. The permission that writes the containment statement could write any statement on a Runtime's resource policy in a cell that opted in, so the portal's functions, their code and their roles are protected authorities of the Platform account; and the two-person rule is as strong as the identity provider's guarantee of one subject per person.
+- Agent Factory Portal views and options whose live checks were not run, or had nothing to run against, in the validation environment: the read-scope opt-out, the pre-promotion check on a policy engine that only logs, verdicts of effective access per tool against a Tool Gateway whose policies are known in advance, Amazon Inspector's read of a container image, a GuardDuty finding on a Runtime's role, golden-path adoption for agents that declare a golden path, and the latest pipeline run in "my agents".
+- Agent Factory Portal with SCP-11 attached (the approver role in the protected authority manifest), the agent record step running inside the Workload pipeline, and organization-wide telemetry: the Omni read covers the portal's own account.
+- Agent Factory Portal work in progress: billed cost by allocation tag, release approval with the evidence beside it, and proposals for a policy mode change or for tool subscriptions as change descriptors. None is described here or validated. A pull request opened by the portal is left out by a decision of the blueprint's owner: the portal holds no repository credential.
 - Native Gateway rate limiting as a hard quota or authorization control.
 - Automatic retirement of the Lambda Cedar wrapper.
 - A compliance certification, availability SLA, or guarantee that future AWS changes preserve behavior.
@@ -963,6 +1085,8 @@ Always retire Platform alias grants before deleting Workstream roles:
 3. Verify all current and stale alias policies no longer name a Workstream role principal.
 
 Then use the fail-closed teardown in this order.
+
+Where the Agent Factory Portal is deployed, remove it first. `scripts/final_teardown.py` plans only the stacks the Platform and Workload pipelines deploy. Release every contained agent, then delete the portal stack with `scripts/agent_factory_portal_teardown.py`, then the containment, external reader and fleet reader stacks in each cell, then the edge stack; the two Registries are removed last and deliberately. The order and the reasons are in [docs/AGENT_FACTORY_PORTAL.md](docs/AGENT_FACTORY_PORTAL.md#removal).
 
 ### 16.1 Workstream cell
 

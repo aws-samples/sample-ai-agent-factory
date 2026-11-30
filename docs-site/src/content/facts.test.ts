@@ -219,6 +219,25 @@ describe('content sources', () => {
     }
   });
 
+  it('every README bullet about the Agent Factory Portal outside the envelope is a limitation, word for word', () => {
+    const readme = readRepoFile('enterprise-agentic-ai-platform-blueprint/README.md').split(/\r?\n/);
+    const start = readme.indexOf('### Outside the current envelope');
+    expect(start).toBeGreaterThan(-1);
+    const bullets: string[] = [];
+    for (const line of readme.slice(start + 1)) {
+      if (/^#{1,6} /.test(line)) break;
+      if (line.startsWith('- Agent Factory Portal')) bullets.push(line.slice(2));
+    }
+    const onSite = limitations.limitations.blueprint.filter(item => item.id.startsWith('blueprint-portal-'));
+    expect(bullets.length).toBeGreaterThan(0);
+    expect(onSite.map(item => item.text)).toEqual(bullets);
+    for (const item of onSite) {
+      expect(item.source.heading, item.id).toBe('Outside the current envelope');
+      expect(item.source.quote, item.id).toBeTruthy();
+      expect(item.text.startsWith(item.source.quote ?? ''), `${item.id} quotes the start of its bullet`).toBe(true);
+    }
+  });
+
   it('every site path cites a README source for what you get', () => {
     for (const path of tracks.sitePaths) {
       expect(path.source.file, path.id).toBeTruthy();

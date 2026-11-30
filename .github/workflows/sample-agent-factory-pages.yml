@@ -22,6 +22,7 @@ on:
       - 'workshop-building-agentic-ai-platform/static/img/**'
       - 'enterprise-agentic-ai-platform-blueprint/assets/**'
       - 'enterprise-agentic-ai-platform-blueprint/blueprints/**'
+      - 'enterprise-agentic-ai-platform-blueprint/docs/**'
       - 'enterprise-agentic-ai-platform-blueprint/packages/**'
       - '.github/workflows/sample-agent-factory-pages.yml'
   pull_request:
@@ -43,6 +44,7 @@ on:
       - 'workshop-building-agentic-ai-platform/static/img/**'
       - 'enterprise-agentic-ai-platform-blueprint/assets/**'
       - 'enterprise-agentic-ai-platform-blueprint/blueprints/**'
+      - 'enterprise-agentic-ai-platform-blueprint/docs/**'
       - 'enterprise-agentic-ai-platform-blueprint/packages/**'
       - '.github/workflows/sample-agent-factory-pages.yml'
   workflow_dispatch:

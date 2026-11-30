@@ -46,6 +46,7 @@ const SELF_SERVICE_RBAC_ROLLOUT = 'Agentic-ai-self-service/docs/RBAC_ROLLOUT.md'
 const GATEWAY_README = 'enterprise-mcp-governance-gateway/README.md';
 const BLUEPRINT_README = 'enterprise-agentic-ai-platform-blueprint/README.md';
 const BLUEPRINT_VPC_INDEX = 'enterprise-agentic-ai-platform-blueprint/packages/agentic-vpc/src/index.ts';
+const BLUEPRINT_PORTAL_GUIDE = 'enterprise-agentic-ai-platform-blueprint/docs/AGENT_FACTORY_PORTAL.md';
 
 export const glossary: GlossaryTerm[] = [
   {
@@ -592,6 +593,17 @@ export const glossary: GlossaryTerm[] = [
       heading: '1. Overview',
       quote: 'The unit of scale is a **workstream cell**, not a manually configured agent.',
     },
+  },
+  {
+    id: 'agent-factory-portal',
+    term: 'Agent Factory Portal',
+    definition:
+      'The opt-in product surface of the Blueprint: the system of record and decision for agents (inventory, ownership, registration and approval, incident containment). It is read-only by default and changes a Workstream cell only through incident containment that the cell grants. Telemetry stays in Amazon CloudWatch Omni, which the portal links to.',
+    source: {
+      file: BLUEPRINT_PORTAL_GUIDE,
+      quote: 'The portal is the system of record and decision for agents',
+    },
+    seeAlso: ['registry', 'workstream-cell', 'support-envelope'],
   },
   {
     id: 'capability-contract',

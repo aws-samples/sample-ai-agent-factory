@@ -352,6 +352,12 @@ rule is as strong as the identity provider's guarantee of one subject per
 person; the scoped execution role can read every event source mapping of the
 account and Region and tag any of them.
 
+Later note: each item of this list, and of the list under "What this record
+does not cover" below, is answered one by one in
+`agent-factory-portal-open-items.md`: closed, with the evidence it rests on,
+or still open, with the reason. The findings above are left as they were
+recorded.
+
 ## What this record does not cover
 
 - A production deployment of these stages.
@@ -382,6 +388,9 @@ account and Region and tag any of them.
   verified; that change is not in this release.
 - Cost by allocation tag and findings of the account's security services:
   not built in this release.
+
+Later note: what was validated after this record, and what is still not
+validated, is in `agent-factory-portal-open-items.md`.
 
 ## Residue
 

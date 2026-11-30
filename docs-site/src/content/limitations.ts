@@ -291,6 +291,109 @@ export const limitations: Record<ProjectId, Limitation[]> = {
         quote: 'Do not extrapolate from Ireland.',
       },
     },
+    // The Agent Factory Portal (opt-in). Each text is one README bullet under
+    // "Outside the current envelope", whole. facts.test.ts fails when the README
+    // has a portal bullet that is not here word for word, or the reverse.
+    {
+      id: 'blueprint-portal-scope',
+      title: 'Agent Factory Portal scope',
+      text: 'Agent Factory Portal: a production deployment, any Region other than `eu-west-1`, deployment through the Platform or Workload pipeline, and a rollback. The portal stages were validated in one nonproduction environment, deployed by operators through scoped CloudFormation execution roles.',
+      source: {
+        file: BLUEPRINT_README,
+        heading: BLUEPRINT_OUTSIDE,
+        quote: 'Agent Factory Portal: a production deployment, any Region other than `eu-west-1`',
+      },
+    },
+    {
+      id: 'blueprint-portal-entra-sign-in',
+      title: 'Portal sign-in through Microsoft Entra ID',
+      text: "Agent Factory Portal sign-in through Microsoft Entra ID. It is implemented and covered by unit and conformance tests, token verification inside the functions included, and by a decision of the blueprint's owner it is not validated live.",
+      source: {
+        file: BLUEPRINT_README,
+        heading: BLUEPRINT_OUTSIDE,
+        quote: 'Agent Factory Portal sign-in through Microsoft Entra ID.',
+      },
+    },
+    {
+      id: 'blueprint-portal-saml-sign-in',
+      title: 'Portal workforce sign-in over SAML',
+      text: "Agent Factory Portal workforce sign-in over SAML beyond what was run: any provider other than AWS IAM Identity Center, containment by federated responders, turning the option off again, a person in more than two groups, the limit of 2,048 characters on a person's groups, and group values with spaces or punctuation.",
+      source: {
+        file: BLUEPRINT_README,
+        heading: BLUEPRINT_OUTSIDE,
+        quote: 'Agent Factory Portal workforce sign-in over SAML beyond what was run',
+      },
+    },
+    {
+      id: 'blueprint-portal-containment-scale',
+      title: 'Portal containment at scale',
+      text: "Agent Factory Portal containment at scale: a Runtime with thousands of live sessions (the sweeper's reach is calculated, not measured), and two tools changing one Runtime resource policy at the same moment.",
+      source: {
+        file: BLUEPRINT_README,
+        heading: BLUEPRINT_OUTSIDE,
+        quote: 'Agent Factory Portal containment at scale: a Runtime with thousands of live sessions',
+      },
+    },
+    {
+      id: 'blueprint-portal-request-flooding',
+      title: 'Portal request flooding',
+      text: "Agent Factory Portal request flooding before the web ACL acts. It needed 18 to 46 seconds in the validation runs, and until then the route budgets are the bound, so one signed-in person who floods the read routes can make other people's reads fail. Several people behind one source address above its limit were not measured, and neither was a rotation of the origin secret on a deployed stack.",
+      source: {
+        file: BLUEPRINT_README,
+        heading: BLUEPRINT_OUTSIDE,
+        quote: 'Agent Factory Portal request flooding before the web ACL acts. It needed 18 to 46 seconds in the validation runs',
+      },
+    },
+    {
+      id: 'blueprint-portal-shared-accounts',
+      title: 'Portal in an account shared by several tenants',
+      text: 'Agent Factory Portal in an account that several tenants share. The `tenant-id` tag decides there who reads a Runtime or a Tool Gateway and who may contain a Runtime, so the tag is an authority. The opt-in tenant-tag guard (SCP-14) is not validated live. Its statements were checked in the IAM policy simulator, and a measurement made before the live run found that, as committed, they would refuse a create that carries the tag by a principal without a tenant tag. The run stopped before the guard was attached, and the statements are being corrected: do not attach the guard until the correction and its live run are recorded here.',
+      source: {
+        file: BLUEPRINT_README,
+        heading: BLUEPRINT_OUTSIDE,
+        quote: 'Agent Factory Portal in an account that several tenants share.',
+      },
+    },
+    {
+      id: 'blueprint-portal-authorities',
+      title: 'Portal authorities that IAM cannot narrow',
+      text: "Agent Factory Portal authorities that IAM cannot narrow. The permission that writes the containment statement could write any statement on a Runtime's resource policy in a cell that opted in, so the portal's functions, their code and their roles are protected authorities of the Platform account; and the two-person rule is as strong as the identity provider's guarantee of one subject per person.",
+      source: {
+        file: BLUEPRINT_README,
+        heading: BLUEPRINT_OUTSIDE,
+        quote: 'Agent Factory Portal authorities that IAM cannot narrow.',
+      },
+    },
+    {
+      id: 'blueprint-portal-checks-not-run',
+      title: 'Portal checks that were not run',
+      text: 'Agent Factory Portal views and options whose live checks were not run, or had nothing to run against, in the validation environment: the read-scope opt-out, the pre-promotion check on a policy engine that only logs, verdicts of effective access per tool against a Tool Gateway whose policies are known in advance, Amazon Inspector\'s read of a container image, a GuardDuty finding on a Runtime\'s role, golden-path adoption for agents that declare a golden path, and the latest pipeline run in "my agents".',
+      source: {
+        file: BLUEPRINT_README,
+        heading: BLUEPRINT_OUTSIDE,
+        quote: 'Agent Factory Portal views and options whose live checks were not run, or had nothing to run against',
+      },
+    },
+    {
+      id: 'blueprint-portal-scp-11-and-telemetry',
+      title: 'Portal with SCP-11, the record step and organization telemetry',
+      text: "Agent Factory Portal with SCP-11 attached (the approver role in the protected authority manifest), the agent record step running inside the Workload pipeline, and organization-wide telemetry: the Omni read covers the portal's own account.",
+      source: {
+        file: BLUEPRINT_README,
+        heading: BLUEPRINT_OUTSIDE,
+        quote: 'Agent Factory Portal with SCP-11 attached (the approver role in the protected authority manifest)',
+      },
+    },
+    {
+      id: 'blueprint-portal-work-in-progress',
+      title: 'Portal work in progress',
+      text: "Agent Factory Portal work in progress: billed cost by allocation tag, release approval with the evidence beside it, and proposals for a policy mode change or for tool subscriptions as change descriptors. None is described here or validated. A pull request opened by the portal is left out by a decision of the blueprint's owner: the portal holds no repository credential.",
+      source: {
+        file: BLUEPRINT_README,
+        heading: BLUEPRINT_OUTSIDE,
+        quote: 'Agent Factory Portal work in progress: billed cost by allocation tag, release approval',
+      },
+    },
   ],
 };
 

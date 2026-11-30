@@ -14,7 +14,9 @@ import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
 
 import { projects } from '../data';
+import { docById } from '../docs';
 import * as blueprint from './blueprint-golden-paths';
+import * as portal from './blueprint-portal';
 import * as evidence from './evidence';
 import * as gateway from './mcp-gateway-demo';
 import * as selfService from './self-service-sections';
@@ -24,7 +26,7 @@ import * as workshop from './workshop-modules';
 const DIR = dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = resolve(DIR, '..', '..', '..', '..');
 
-const MODULES: Record<string, unknown> = { blueprint, evidence, gateway, selfService, whatItIs, workshop };
+const MODULES: Record<string, unknown> = { blueprint, evidence, gateway, portal, selfService, whatItIs, workshop };
 
 interface Located {
   path: string;
@@ -132,6 +134,94 @@ describe('blueprint folders', () => {
       expect(existsSync(join(REPO_ROOT, figure.drawio)), figure.drawio).toBe(true);
       expect(existsSync(join(REPO_ROOT, figure.drawio.replace(/\.drawio$/, '.svg')))).toBe(true);
     }
+  });
+});
+
+describe('agent factory portal', () => {
+  it('has an envelope table whose rows each carry a value and a source', () => {
+    const labels = portal.portalFacts.map(row => row.label);
+    expect(new Set(labels).size).toBe(labels.length);
+    for (const label of [
+      'Status',
+      'Validated in',
+      'How it was deployed',
+      'Sign-in validated live',
+      'Writes to a Workstream cell',
+      'Reads',
+      'API exposure',
+      'Live checks',
+      'Completion conditions',
+    ]) {
+      expect(labels, label).toContain(label);
+    }
+    for (const row of portal.portalFacts) {
+      expect(row.fact.value.length, row.label).toBeGreaterThan(20);
+      expect(row.fact.source?.file, row.label).toBeTruthy();
+      expect(row.fact.source?.quote, row.label).toBeTruthy();
+      expect(row.fact.notDocumented, row.label).toBeUndefined();
+    }
+  });
+
+  it('states the bounds of the envelope: where, how deployed, which sign-in', () => {
+    const value = (label: string): string => portal.portalFacts.find(row => row.label === label)?.fact.value ?? '';
+    expect(value('Validated in')).toMatch(/nonproduction/);
+    expect(value('How it was deployed')).toMatch(/operators/);
+    expect(value('How it was deployed')).toMatch(/pipelines deployed no portal stage/);
+    expect(value('Sign-in validated live')).toMatch(/Microsoft Entra ID is covered by unit and conformance tests and is not validated live/);
+    expect(value('Writes to a Workstream cell')).toMatch(/^None, except incident containment/);
+    expect(value('Completion conditions')).toMatch(/no reviewed pipeline deployment/);
+    expect(value('Completion conditions')).toMatch(/no rollback and re-run/);
+  });
+
+  it('rules and not-validated items have unique ids and a quoted source each', () => {
+    for (const list of [portal.portalRules, portal.portalNotValidated]) {
+      const ids = list.map(item => item.id);
+      expect(new Set(ids).size).toBe(ids.length);
+      for (const item of list) {
+        expect(item.sources.length, item.id).toBeGreaterThan(0);
+        for (const source of item.sources) expect(source.quote, item.id).toBeTruthy();
+      }
+    }
+    expect(portal.portalRules.length).toBeGreaterThanOrEqual(6);
+  });
+
+  it('lists what the latest evidence record lists as not validated, item for item and in its order', () => {
+    const record = readRepoFile(portal.PORTAL_EVIDENCE_OPEN_ITEMS).split(/\r?\n/);
+    const start = record.indexOf(`## ${portal.PORTAL_NOT_VALIDATED_HEADING}`);
+    expect(start).toBeGreaterThan(-1);
+    // The first list under the heading: bullets at column zero, wrapped lines indented, until other text.
+    const bullets: string[] = [];
+    for (const line of record.slice(start + 1)) {
+      if (line.startsWith('- ')) bullets.push(line);
+      else if (bullets.length > 0 && line.trim() !== '' && !line.startsWith(' ')) break;
+    }
+    expect(bullets.length).toBeGreaterThan(0);
+    expect(portal.portalNotValidated.map(item => item.id)).toHaveLength(bullets.length);
+    bullets.forEach((bullet, index) => {
+      const item = portal.portalNotValidated[index];
+      const quote = item.sources[0].quote ?? '';
+      expect(item.sources[0].heading, item.id).toBe(portal.PORTAL_NOT_VALIDATED_HEADING);
+      expect(quote.length, item.id).toBeGreaterThan(0);
+      expect(bullet.startsWith(quote), `${item.id} quotes the start of the record's item: ${bullet}`).toBe(true);
+    });
+  });
+
+  it('links pages that the doc index renders', () => {
+    for (const id of [portal.PORTAL_GUIDE_DOC_ID, ...portal.PORTAL_EVIDENCE_DOC_IDS]) {
+      const doc = docById(id);
+      expect(doc, id).toBeDefined();
+      expect(doc?.project, id).toBe('blueprint');
+      expect(existsSync(join(REPO_ROOT, doc?.sourcePath ?? 'missing')), id).toBe(true);
+    }
+    expect(docById(portal.PORTAL_GUIDE_DOC_ID)?.sourcePath).toBe(portal.PORTAL_GUIDE);
+    expect(statSync(join(REPO_ROOT, portal.PORTAL_APPS_DIR)).isDirectory()).toBe(true);
+    // The fragment the page links to is the GitHub-style id of the README heading.
+    expect(portal.PORTAL_ENVELOPE_ANCHOR).toBe(
+      portal.PORTAL_ENVELOPE_HEADING.toLowerCase()
+        .replace(/[^a-z0-9 -]/g, '')
+        .replace(/ /g, '-'),
+    );
+    expect(markdownHeadings(readRepoFile(blueprint.BLUEPRINT_README_PATH))).toContain(portal.PORTAL_ENVELOPE_HEADING);
   });
 });
 

@@ -68,6 +68,8 @@ Raw HTML in Markdown is dropped (no `rehype-raw`). Compiled modules receive `com
 2. Add a matching loader to `src/docs/docModules.ts` (`'path/to/FILE.md': () => import('../../../path/to/FILE.md')`).
 3. Run `npm test` (a test asserts the two lists match) and `npm run build`.
 
+Blueprint docs (the Agent Factory Portal guide and its evidence records) are registered in `blueprintDocEntries` of `src/content/docs.ts`. Unlike the READMEs and the Self-Service docs, they are not listed in `isVerbatimMarkdownRoute` (`tests/browser/routes.ts`), so the browser content gate holds them to the site wording rules: add their routes to `STATIC_ROUTES` there, and keep the source files free of the words the gate forbids. The Pages workflow builds the site when a file under `enterprise-agentic-ai-platform-blueprint/docs/` changes, because the content modules quote those files.
+
 The title comes from the file's first h1 at build time via the `virtual:repo-index` module (`src/vite-plugins/repo-index.ts`), which also exposes the workshop notebooks and the Cedar policy files.
 
 ## Browser tests

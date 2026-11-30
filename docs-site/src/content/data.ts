@@ -268,6 +268,7 @@ export const projects: Project[] = [
       'Evaluation gate in the Runtime/Memory pipeline shape',
       'Fleet observability with CloudWatch OAM',
       'Adversarial evidence model: every negative test needs an authorized positive twin',
+      'Optional Agent Factory Portal: one inventory of every agent, governed registration and approval, and incident containment',
     ],
     prerequisites: [
       'Node.js 20 or later and Python 3.12 or later',
