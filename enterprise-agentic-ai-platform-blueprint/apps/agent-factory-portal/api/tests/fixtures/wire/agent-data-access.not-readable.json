@@ -1,0 +1,21 @@
+{
+  "agent_id": "rogue_agent-RRRRRRRRRR",
+  "assessed_at": "2026-01-01T00:00:00Z",
+  "readable": false,
+  "detail": "There is no reader in this agent's account, so what its role can reach cannot be read.",
+  "details_shown": true,
+  "declared": {
+    "data_classification": null,
+    "memory_id": null,
+    "registered": false
+  },
+  "observed": null,
+  "findings": [],
+  "comparison": null,
+  "limits": [
+    "Deny statements, conditions, permissions boundaries and organization policies were not evaluated.",
+    "The resource policies of the stores and session policies were not evaluated, so a store that grants the role through its own policy is not listed.",
+    "Data reached by a tool behind the Tool Gateway is reached with the tool's identity and is not listed.",
+    "Five kinds of store are recognised: S3 buckets, knowledge bases, AgentCore Memory resources, DynamoDB tables and Secrets Manager secrets. Data the role reaches in any other kind of store is not listed."
+  ]
+}

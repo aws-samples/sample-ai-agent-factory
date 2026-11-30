@@ -19,6 +19,12 @@ _ALARM_TYPES = ["MetricAlarm", "CompositeAlarm"]
 ALLOW_DECISIONS, DENY_DECISIONS = "AllowDecisions", "DenyDecisions"
 NO_DETERMINING_POLICIES, MISMATCH_ERRORS = "NoDeterminingPolicies", "MismatchErrors"
 POLICY_DECISION_METRICS = (ALLOW_DECISIONS, DENY_DECISIONS, NO_DETERMINING_POLICIES, MISMATCH_ERRORS)
+# The three that say how a request was decided. Where one of them is listed for a tool and an
+# operation, the other two are read for that tool and operation as well, listed or not.
+VERDICT_METRICS = (ALLOW_DECISIONS, DENY_DECISIONS, NO_DETERMINING_POLICIES)
+# The status of a ``GetMetricData`` result that holds every data point of the window. The others
+# (``PartialData``, ``InternalError``, ``Forbidden``) hold an incomplete set, or none.
+COMPLETE = "Complete"
 # The one set of dimensions a decision is read under: for one tool, one operation, one gateway
 # and one mode of the engine. A metric is published under narrower sets too (totals of the same
 # requests), which are not added to these.
@@ -85,13 +91,22 @@ def runtime_metric_queries(runtime_arn: str, query_prefix: str, period_seconds: 
 
 
 def get_metric_data(
-    client: Any, queries: list[dict[str, Any]], start: dt.datetime, end: dt.datetime
+    client: Any,
+    queries: list[dict[str, Any]],
+    start: dt.datetime,
+    end: dt.datetime,
+    statuses: dict[str, str] | None = None,
 ) -> dict[str, dict[str, float]]:
     """Run the queries and return ``{query id: {ISO date: value}}``.
 
     A SEARCH can return several series under one id (one per endpoint); their
     values are summed per day, which is exact for counts and an approximation
     for averages.
+
+    ``statuses``, when given, is filled with the status the service gave
+    each query id last (``StatusCode``; empty when it gave none). A result
+    that is ``PartialData`` on one page is completed by a later page, so the
+    last one counts. A query that no page answered has no entry.
     """
     series: dict[str, dict[str, float]] = {}
     counts: dict[str, dict[str, int]] = {}
@@ -102,6 +117,8 @@ def get_metric_data(
             MetricDataQueries=queries[offset : offset + 500], StartTime=start, EndTime=end, ScanBy="TimestampAscending"
         ):
             for result in page.get("MetricDataResults") or []:
+                if statuses is not None:
+                    statuses[result["Id"]] = str(result.get("StatusCode") or "")
                 bucket = series.setdefault(result["Id"], {})
                 seen = counts.setdefault(result["Id"], {})
                 for timestamp, value in zip(result.get("Timestamps") or [], result.get("Values") or [], strict=False):
@@ -158,6 +175,10 @@ class PolicyDecisions:
     unread: dict[str, tuple[str, ...]] = field(default_factory=dict)
     # The metrics whose series were not all listed (MAX_DECISION_SERIES). Their counts are incomplete.
     truncated: tuple[str, ...] = ()
+    # The metrics of which a series was asked for and its data did not come back whole: the
+    # service answered that series with a status other than ``Complete``, or not at all. Their
+    # counts are not known.
+    incomplete: tuple[str, ...] = ()
 
 
 def policy_decision_metrics(
@@ -170,8 +191,7 @@ def policy_decision_metrics(
     name is found that the gateway's own configuration does not list.
     ``ListMetrics`` returns no metric that has reported nothing in the past
     two weeks, and a new metric can take up to 15 minutes to be listed, so
-    the window should be 14 days at most and the newest decisions can be
-    missing.
+    the window should be 14 days at most.
 
     Of those, only the series with exactly ``DECISION_DIMENSIONS`` are read,
     where ``Mode`` is ``LOG_ONLY`` and ``TargetResource`` is one of
@@ -179,10 +199,23 @@ def policy_decision_metrics(
     ``GetMetricData`` request for 500 of them sums each over the window, by
     the hour. ``start`` and ``end`` should be whole hours.
 
+    **A first denial is a new metric.** A tool that has only ever been
+    allowed has an ``AllowDecisions`` series and no other, and its first
+    denial makes one that ``ListMetrics`` may not list for 15 minutes.
+    ``GetMetricData`` returns a metric at once. So for every tool and
+    operation of which one of ``VERDICT_METRICS`` is listed, the other two
+    are asked for too, under the same dimension values: listed or not, a
+    denial of that tool and operation is counted. What stays out is a tool
+    and operation of which nothing is listed yet.
+
     A metric that the engine publishes and that has no series with exactly
     those dimensions cannot be attributed to a gateway, a mode or a tool by
     this read. It is named in ``unread`` and its counts are left out: the
-    caller must not take them for zero. Any failure raises.
+    caller must not take them for zero. The same holds for a metric of
+    which a series was asked for and did not come back whole
+    (``incomplete``): the service answers each series with a status, and
+    only ``Complete`` says that every data point of the window is there.
+    Any failure raises.
     """
     wanted = frozenset(gateway_names)
     series: dict[tuple[str, str, str], dict[str, str]] = {}
@@ -211,6 +244,11 @@ def policy_decision_metrics(
                 # Kept by metric, tool and operation: were the gateway named by its id in one
                 # series and by its ARN in another, the same requests would not be counted twice.
                 series[(metric, dimensions["ToolName"], dimensions["OperationName"])] = dimensions
+    # The other ways the same tool and operation can have been decided, whether they are listed yet or not.
+    for (metric, tool, operation), dimensions in list(series.items()):
+        if metric in VERDICT_METRICS:
+            for other in VERDICT_METRICS:
+                series.setdefault((other, tool, operation), dimensions)
     keys = sorted(series)
     queries = [
         {
@@ -228,11 +266,19 @@ def policy_decision_metrics(
         }
         for index, key in enumerate(keys)
     ]
-    sums = get_metric_data(client, queries, start, end) if queries else {}
+    statuses: dict[str, str] = {}
+    sums = get_metric_data(client, queries, start, end, statuses) if queries else {}
     counts = tuple(
         DecisionCount(
             metric=key[0], tool_name=key[1], operation=key[2], count=round(sum(sums.get(f"d{i}", {}).values()))
         )
         for i, key in enumerate(keys)
     )
-    return PolicyDecisions(counts=counts, unread=unread, truncated=tuple(truncated))
+    # A series whose data did not come back whole has a sum that is too low, or none: never a zero.
+    short = {key[0] for i, key in enumerate(keys) if statuses.get(f"d{i}") != COMPLETE}
+    return PolicyDecisions(
+        counts=counts,
+        unread=unread,
+        truncated=tuple(truncated),
+        incomplete=tuple(metric for metric in POLICY_DECISION_METRICS if metric in short),
+    )

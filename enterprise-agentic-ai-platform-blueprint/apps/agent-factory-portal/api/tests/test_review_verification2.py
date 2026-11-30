@@ -12,10 +12,12 @@ T9  The read API verifies the caller's token itself, so no function takes a role
 
 from __future__ import annotations
 
+import ast
 import datetime as dt
 import inspect
 import json
 import re
+import textwrap
 import time
 import uuid
 from pathlib import Path
@@ -36,6 +38,7 @@ from portal_api.aws import audit as audit_reader
 from portal_api.config import ConfigError, get_settings, load_settings
 from portal_api.identity import deps as identity_deps
 from portal_api.models.portal import AuditEvent
+from portal_api.routes import users as users_routes
 from portal_api.service import HOLDER_NOT_FOUND
 from tests import test_api, test_containment, tokens
 from tests.conftest import (
@@ -1237,18 +1240,78 @@ def test_an_app_only_token_of_microsoft_entra_id_is_no_caller_of_the_read_api(re
         assert reader("/users/me", authorization=token) == (401, {"detail": "Not authenticated"})
 
 
+# The one function that reads something the gateway authorizer put into the event: the caller key
+# of the profile read, which is handed back to the caller and decides nothing. Its statements, in
+# full: one field of one place, and nothing else of the event.
+THE_ONE_READ_OF_THE_AUTHORIZERS_CONTEXT = (
+    'event = request.scope.get("aws.event")',
+    'context = event.get("requestContext") if isinstance(event, Mapping) else None',
+    'accepted = context.get("authorizer") if isinstance(context, Mapping) else None',
+    'passed_on = accepted.get("lambda") if isinstance(accepted, Mapping) else None',
+    'issued = passed_on.get("callerKey") if isinstance(passed_on, Mapping) else None',
+    "return issued if caller_key.well_formed(issued) else None",
+)
+# What a source that took the caller, or anything else, from the event would have to write.
+EVENT_TRACES = ("requestContext", "aws.event", '"authorizer"', "'authorizer'")
+
+
+def statements_of(function: Any) -> tuple[str, ...]:
+    """The statements of a function as they are written, without its signature and its docstring."""
+    tree = ast.parse(textwrap.dedent(inspect.getsource(function)))
+    body = tree.body[0].body  # type: ignore[attr-defined]
+    if (
+        isinstance(body[0], ast.Expr)
+        and isinstance(body[0].value, ast.Constant)
+        and isinstance(body[0].value.value, str)
+    ):
+        body = body[1:]
+    return tuple(ast.unparse(statement) for statement in body)
+
+
 def test_no_source_reads_who_the_caller_is_from_the_event():
+    profile = PACKAGE / "routes" / "users.py"
     for path in SOURCES:
         text = path.read_text()
-        for trace in ('"authorizer"', "jwt_claims", '["claims"]', '.get("claims")'):
+        for trace in ("jwt_claims", '["claims"]', '.get("claims")'):
             assert trace not in text, (path.name, trace)
-        # The event itself is looked at in one place, for one thing that is not about the caller: the
+        # The event itself is looked at in one place for something that is not about the caller: the
         # account the function runs in, and only when the Lambda context, which no caller writes,
         # does not say it.
         # The gateway authorizer is the second place. It runs before there is a caller, its input is
         # the gateway's event, and of the request context it reads the request id, for its log line.
+        # The profile read is the third, and the only one that reads what the authorizer wrote: see below.
+        if path == profile:
+            continue
+        assert '"authorizer"' not in text and "'authorizer'" not in text, path.name
         if path.name not in ("omni.py", "gateway_authorizer.py"):
             assert "requestContext" not in text and "aws.event" not in text, path.name
+        # What the authorizer names its context fields is its own business: nothing else spells them.
+        if path.name != "gateway_authorizer.py":
+            assert "callerKey" not in text and "issued_caller_key" not in text, path.name
+
+    # The profile read: exactly one read of the authorizer's context, of exactly one field of it.
+    users = profile.read_text()
+    assert statements_of(users_routes.issued_caller_key) == tuple(
+        ast.unparse(ast.parse(statement)) for statement in THE_ONE_READ_OF_THE_AUTHORIZERS_CONTEXT
+    )
+    for statement in THE_ONE_READ_OF_THE_AUTHORIZERS_CONTEXT:
+        assert users.count(statement) == 1, statement
+    # Outside that function the module holds no trace of the event at all, in code or in a comment.
+    reader = inspect.getsource(users_routes.issued_caller_key)
+    assert users.count(reader) == 1
+    rest = users.replace(reader, "")
+    for trace in (*EVENT_TRACES, "callerKey", ".scope", '"lambda"', '"subject"'):
+        assert trace not in rest, trace
+    # The function reads no other field: not the subject the authorizer wrote beside the key.
+    for field in ("subject", "claims", "principalId", "jwt", "iam"):
+        assert f'"{field}"' not in reader, field
+    # What it returns goes into the answer of the profile read, and nowhere else: it is called once.
+    assert rest.count("issued_caller_key(") == 1 and "caller_key=issued_caller_key(request)," in rest
+    assert sum(path.read_text().count("issued_caller_key") for path in SOURCES) == 2
+    # It is not a way to say who the caller is: the function that does that never sees it.
+    for name in ("identity/deps.py", "identity/provider.py", "deps.py", "read_scope.py", "authorities.py"):
+        assert "caller_key" not in source(name) and "users" not in source(name).split("import", 1)[0], name
+
     authorizer = source("identity/gateway_authorizer.py")
     assert authorizer.count("requestContext") == 1 and "aws.event" not in authorizer
     assert 'context = event.get("requestContext")' in authorizer

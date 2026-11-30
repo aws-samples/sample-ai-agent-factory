@@ -30,6 +30,7 @@ import re
 from dataclasses import dataclass
 from typing import Any
 
+from portal_api.aws.agentcore import CEDAR_FORM
 from portal_api.mappers.agents import GatewayLink
 from portal_api.mappers.common import arn_resource_id
 from portal_api.mappers.mcp import NOT_READ, READER_NONE, UNKNOWN_MODE, GatewayEntry, qualified_tool_name
@@ -249,7 +250,9 @@ def read_engine(policies: CedarPolicySet) -> Engine:
             logged += 1
             continue
         enforced = row.status == POLICY_ACTIVE and row.policy_mode in (None, POLICY_ACTIVE)
-        parsed = parse_permit(row.cedar_text) if enforced else None
+        # Only a statement that is stored as Cedar is read as one. The service's own policy language
+        # has clauses Cedar does not, and a statement in it is not analysed, whatever it looks like.
+        parsed = parse_permit(row.cedar_text) if enforced and row.definition_form == CEDAR_FORM else None
         if parsed is None:
             unread.append(row)
         else:

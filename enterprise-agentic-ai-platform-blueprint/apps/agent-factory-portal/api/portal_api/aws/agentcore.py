@@ -198,12 +198,39 @@ def list_gateways(client: Any) -> list[dict[str, Any]]:
     return bundles
 
 
+# The members of a policy's definition that hold a statement, in the order they are looked at.
+# The service models a definition as one of three: ``cedar`` (a Cedar statement), ``policy`` (a
+# statement in the service's own policy language, which adds clauses such as ``when guardrails``
+# to Cedar's) and ``policyGeneration`` (a reference to a generated policy, with no statement).
+CEDAR_FORM, POLICY_FORM = "cedar", "policy"
+STATEMENT_FORMS = (CEDAR_FORM, POLICY_FORM)
+
+
+def policy_statement(policy: Any) -> tuple[str | None, str]:
+    """The form a policy's statement is stored in, and the statement. ``(None, "")`` when it holds none.
+
+    Read from ``definition.cedar.statement``, else from
+    ``definition.policy.statement``. Nothing else is taken for a statement.
+    """
+    definition = policy.get("definition") if isinstance(policy, dict) else None
+    for form in STATEMENT_FORMS:
+        held = definition.get(form) if isinstance(definition, dict) else None
+        statement = held.get("statement") if isinstance(held, dict) else None
+        if isinstance(statement, str) and statement:
+            return form, statement
+    return None, ""
+
+
 def list_policies(client: Any, policy_engine_id: str) -> list[dict[str, Any]]:
-    """Policies of one policy engine, each with its Cedar statement."""
+    """Policies of one policy engine, each with its statement in whichever form it is stored.
+
+    A policy whose list entry holds no statement, in either form, is read
+    on its own for it.
+    """
     policies = paginate(client, "list_policies", "policies", policyEngineId=policy_engine_id)
     complete: list[dict[str, Any]] = []
     for policy in policies:
-        if not ((policy.get("definition") or {}).get("cedar") or {}).get("statement"):
+        if policy_statement(policy)[0] is None:
             detail = client.get_policy(policyEngineId=policy_engine_id, policyId=policy["policyId"])
             detail.pop("ResponseMetadata", None)
             policy = {**policy, **detail}

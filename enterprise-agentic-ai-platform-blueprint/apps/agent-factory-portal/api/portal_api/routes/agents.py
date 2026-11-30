@@ -182,6 +182,7 @@ def data_access(agent_id: EntityId, principal: CurrentPrincipal, service: Servic
 
     The observed side is an upper bound read from the role's identity policies; ``limits`` in the
     answer says what was not evaluated. The names of the role and of the stores are sent only to
-    the roles that are shown them (``details_shown``).
+    the roles that are shown them (``details_shown``), and to an approver only for an agent of the
+    tenants the approver's groups hold.
     """
-    return service.agent_data_access(agent_id, principal.role)
+    return service.agent_data_access(agent_id, principal.role, principal.groups)

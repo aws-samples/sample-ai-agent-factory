@@ -5,25 +5,65 @@
 An HTTP API has no firewall and no resource policy of its own. The one hook
 that runs before a route is a Lambda authorizer, so this function is where
 the API is tied to the distribution in front of it. For each request it
-answers three questions, in this order:
+answers up to three questions, in this order:
 
 1. **Did the request come through the distribution?** The distribution adds
    the origin secret in the ``x-origin-verify`` header. The value must equal
-   one of the accepted generations of that secret (the current one, the one
-   before and the one after, so a rotation needs no ordering). If not:
-   ``{"isAuthorized": false}``, which the gateway answers with 403.
+   one of the accepted generations of that secret (the one the distribution
+   sends, the one before it and the two after it, so a rotation needs no
+   ordering). If not: ``{"isAuthorized": false}``, which the gateway answers
+   with 403.
 2. **Is the token good?** Verified with ``portal_api/identity/verify.py``,
    the same code every function behind it runs again. If not:
    ``{"errorMessage": "Unauthorized"}``, which the gateway answers with 401.
-   The health route needs the origin secret and no token.
-3. **Does ``x-portal-caller`` name the token's subject?** The firewall counts
-   requests per person on that header, and it runs before any code of the
-   portal, so it cannot check the header. This function does: a header that
-   differs from the subject is refused (403) before a route budget is used.
+3. **Is ``x-portal-caller`` the caller key of the token's subject?** The
+   firewall counts requests per person on that header, and it runs before
+   any code of the portal, so it cannot check the header. This function
+   does. The header must be, byte for byte as it was received, the caller
+   key of the token's subject under one of the generations this function
+   holds (``portal_api/identity/caller_key.py``). Anything else is refused
+   (403) before a route budget is used. Nothing is trimmed and no case is
+   folded: one person is one value for each generation, and no other.
+
+Which of them a request is asked follows from its route key, which Amazon
+API Gateway states, and from nothing a client sends. API Gateway has an
+authorizer for each of the three, all of them this function:
+
+- ``PortalOrigin``, the health route (``PORTAL_HEALTH_ROUTE_KEY``):
+  question 1 alone;
+- ``PortalSession``, the session route (``PORTAL_SESSION_ROUTE_KEY``, by
+  default ``GET /api/v1/users/me``): questions 1 and 2. No caller header is
+  asked for or looked at, because this is the route that hands a person the
+  key: the answer's context holds ``callerKey``, made with the first
+  generation of ``PORTAL_ORIGIN_SECRET_ARNS`` this function has read. The
+  stack orders the list: the generation after the one the distribution
+  sends, the one after that, the one the distribution sends, the one
+  before;
+- ``PortalCaller``, every other route, and a request whose route key is
+  not known: all three.
 
 It decides nothing about roles and nothing about what a caller may see. The
-functions behind it ignore what it puts into the event (``subject``) and
-build the caller from the token themselves.
+functions behind it build the caller from the token themselves and ignore
+the ``subject`` it puts into the event. The read function hands ``callerKey``
+back to the person it was made for, and decides nothing on it.
+
+**One person, and how many keys.** A key is the keyed hash of a subject
+under one generation, so a person has one key for each generation that is
+held, and is handed a new one after a rotation, which makes another
+generation the first of the list. A key is accepted for as long as its
+generation is listed. Whoever reads a generation can work out the key of
+any subject they know under it; nobody else can, and the subject alone is
+not enough.
+
+**Which generation a key is made with.** The first of the list, where the
+stack puts the generation after the one the distribution sends. That
+generation is not in the distribution's configuration. The execution
+environments of the configuration before a rotation hold it already (it
+was the second of their list), so a key handed out while a rotation is
+being deployed is accepted by old and new environments alike. When the
+first of the list is not read, one more attempt is made to read it before
+a key is made with the next listed one that is read: during a rotation an
+environment of the old configuration does not hold that one.
 
 **The gateway caches every answer**, a failure included, under the values of
 the authorizer's identity sources, for the authorizer's result TTL (measured:
@@ -44,12 +84,19 @@ decide:
   every generation is read, or known not to exist, and none equals the
   header. While a generation is still unread, a header that matches a read
   one is accepted, and one that matches none makes one more read attempt.
+- A caller key is refused by the same rule: when it is not 43 characters of
+  the base64url alphabet (certain without a read), or when every generation
+  is read or known not to exist and it is the subject's key under none of
+  them. While a generation is still unread, a key made with it by another
+  execution environment cannot be told from a wrong one.
 - Only when the function holds nothing to decide with (a generation that
-  might be the one presented could not be read; no key of the issuer at
-  all) does it raise ``DependencyUnavailable``. The gateway answers 500.
-  That is the one case left, and the reason to keep the result TTL short.
+  might be the one presented, or the one a caller key was made with, could
+  not be read; no key of the issuer at all) does it raise
+  ``DependencyUnavailable``. The gateway answers 500. That is the one case
+  left, and the reason to keep the result TTL short.
 
-Nothing here logs the origin header, a secret value or a token.
+Nothing here logs the origin header, a secret value, a token or a caller
+key: neither the one a client sent nor the one made for a person.
 """
 
 from __future__ import annotations
@@ -61,6 +108,7 @@ from collections.abc import Callable, Mapping
 from typing import Any
 
 from portal_api.config import AuthorizerSettings, ConfigError, load_authorizer_settings
+from portal_api.identity import caller_key as caller_keys
 from portal_api.identity import verify as tokens
 
 logger = logging.getLogger(__name__)
@@ -74,6 +122,12 @@ DENY: dict[str, Any] = {"isAuthorized": False}
 UNAUTHORIZED: dict[str, Any] = {"errorMessage": "Unauthorized"}
 # The subject in the context of a request that needs no token (the health route).
 NO_SUBJECT = "-"
+# The names of what an accepted request's context holds. API Gateway hands the context on to the
+# function behind the route, in its event, and offers it to the access log. The access log takes
+# the subject. The read function takes the caller key on the session route, to hand it to the
+# person (``portal_api/routes/users.py``), and no function takes anything else.
+SUBJECT_FIELD = "subject"
+CALLER_KEY_FIELD = "callerKey"  # only in the answer for the session route
 
 # A value shorter than this is never accepted as the origin secret, whatever a secret holds: an empty
 # header counts as present for the gateway, and must never equal anything.
@@ -133,6 +187,13 @@ class OriginSecrets:
     cannot be a secret; asked for again once a minute) or **unread** (the
     read failed for a reason that can pass: no connection, a throttle, a
     permission that has not spread yet).
+
+    ``arns`` is in the order the stack hands over: the generation after the
+    one the distribution sends, the one after that, the one the distribution
+    sends, the one before. The order plays no part in what is accepted. It
+    says which generation a caller key is made with: the first listed one
+    that is read (``caller_key``). A key made with any generation that is
+    read is accepted (``names``).
     """
 
     def __init__(
@@ -146,6 +207,8 @@ class OriginSecrets:
         self._client: Any = None
         self._clock = clock
         self._values: dict[str, bytes] = {}
+        # For each generation that is read: the key its caller keys are made with, derived once.
+        self._derived: dict[str, bytes] = {}
         self._missing: dict[str, float] = {}  # ARN -> when it is asked for again
         self._attempted_at: float | None = None
 
@@ -200,7 +263,9 @@ class OriginSecrets:
             )
             return
         self._missing.pop(arn, None)
-        self._values[arn] = value.encode("ascii")
+        secret = value.encode("ascii")
+        self._values[arn] = secret
+        self._derived[arn] = caller_keys.derive(secret)
 
     def _matches(self, presented: bytes) -> bool:
         # Every held value is compared, each in constant time: which generation matched is not timed.
@@ -208,6 +273,35 @@ class OriginSecrets:
         for value in self._values.values():
             found = hmac.compare_digest(presented, value) or found
         return found
+
+    def _is_key_of(self, presented: bytes, subject: str) -> bool:
+        # The subject's key under every held generation is made and compared, each in constant time.
+        found = False
+        for derived in self._derived.values():
+            expected = caller_keys.caller_key(derived, subject).encode("ascii")
+            found = hmac.compare_digest(presented, expected) or found
+        return found
+
+    def _certain(self, matches: Callable[[], bool]) -> bool:
+        """Whether ``matches`` holds for a generation that is held. ``False`` only when that is certain.
+
+        Before a refusal, one more attempt is made to read what is unread, or
+        due to be asked for again: at most one every ``RELOAD_EVERY_SECONDS``.
+        ``DependencyUnavailable`` when a generation is then still unread: it
+        could be the one that matches.
+        """
+        if matches():
+            return True
+        if self.settled() and not self._due():
+            return False
+        now = self._clock()
+        if self._attempted_at is None or now - self._attempted_at >= RELOAD_EVERY_SECONDS:
+            self.load(RELOAD_SECONDS)
+            if matches():
+                return True
+        if self.settled():
+            return False
+        raise DependencyUnavailable("a generation of the origin secret could not be read")
 
     def accepts(self, presented: Any) -> bool:
         """Whether the header value is one of the accepted generations.
@@ -219,18 +313,52 @@ class OriginSecrets:
         if not _usable(presented):
             return False  # empty, too short, or not a value any secret can hold: certain without a read
         candidate = presented.encode("ascii")
-        if self._matches(candidate):
-            return True
-        if self.settled() and not self._due():
-            return False
-        now = self._clock()
-        if self._attempted_at is None or now - self._attempted_at >= RELOAD_EVERY_SECONDS:
-            self.load(RELOAD_SECONDS)
-            if self._matches(candidate):
-                return True
-        if self.settled():
-            return False
-        raise DependencyUnavailable("a generation of the origin secret could not be read")
+        return self._certain(lambda: self._matches(candidate))
+
+    def names(self, presented: Any, subject: str) -> bool:
+        """Whether the header value is the caller key of ``subject`` under a generation that is held.
+
+        Compared as it was received: nothing is trimmed and no case is
+        folded, so one person has one value for each generation and no
+        other. ``False`` only when that is certain, as for ``accepts``.
+        ``DependencyUnavailable`` when a generation is still unread after one
+        more attempt: another execution environment may have made the key
+        with it.
+        """
+        if not caller_keys.well_formed(presented):
+            return False  # not 43 characters of the key's alphabet: certain without a read
+        candidate = presented.encode("ascii")
+        return self._certain(lambda: self._is_key_of(candidate, subject))
+
+    def caller_key(self, subject: str) -> str:
+        """The caller key of ``subject`` under the first listed generation that is read.
+
+        The first of the list is the generation keys are meant to be made
+        with: the execution environments of the configuration before a
+        rotation hold it too. When it is not read, one more attempt is made
+        to read it before a key is made with the next listed one that is
+        read. Such attempts are limited as they are before a refusal: at
+        most one every ``RELOAD_EVERY_SECONDS``, and a generation that does
+        not exist is asked for again once a minute. A key is accepted
+        wherever its generation is held.
+
+        A request gets here after its origin header matched a generation, so
+        one is held. ``DependencyUnavailable`` otherwise: there is nothing to
+        make a key with.
+        """
+        if self._arns and self._asked_for_now(self._arns[0]):
+            now = self._clock()
+            if self._attempted_at is None or now - self._attempted_at >= RELOAD_EVERY_SECONDS:
+                self.load(RELOAD_SECONDS)
+        for arn in self._arns:
+            derived = self._derived.get(arn)
+            if derived is not None:
+                return caller_keys.caller_key(derived, subject)
+        raise DependencyUnavailable("no generation of the origin secret is read")
+
+    def _asked_for_now(self, arn: str) -> bool:
+        """Whether an attempt made now would ask for this generation: it is unread, or missing and due again."""
+        return arn not in self._values and self._missing.get(arn, 0.0) <= self._clock()
 
     def _due(self) -> bool:
         """Whether a missing generation is due to be asked for again."""
@@ -254,7 +382,13 @@ class GatewayAuthorizer:
             logger.warning("The issuer's signing keys are not read yet. The next requests try again")
 
     def authorize(self, event: Any) -> dict[str, Any]:
-        """The answer for an HTTP API authorizer event (payload format 2.0, simple responses)."""
+        """The answer for an HTTP API authorizer event (payload format 2.0, simple responses).
+
+        What a request is asked follows from its route key alone: the health
+        route the origin secret, the session route the origin secret and the
+        token, and every other route (one with no route key included) those
+        two and the caller key.
+        """
         event = event if isinstance(event, Mapping) else {}
         headers = _headers(event)
         route = event.get("routeKey")
@@ -280,15 +414,27 @@ class GatewayAuthorizer:
         except tokens.KeysUnavailable as exc:
             raise DependencyUnavailable("the issuer's signing keys are not available") from exc
 
-        subject = claims.get(tokens.SUBJECT_CLAIM[self.settings.identity_provider])
-        if not isinstance(subject, str) or not subject:
-            logger.warning("Refused (401): the token's subject is not a string. route=%s request=%s", route, request_id)
-            return dict(UNAUTHORIZED)
-        caller = headers.get(CALLER_HEADER)
-        if not isinstance(caller, str) or not hmac.compare_digest(caller.strip().encode(), subject.encode()):
-            # The header's value is the client's to choose, so it is not logged. The subject is the token's.
+        subject = _subject(claims.get(tokens.SUBJECT_CLAIM[self.settings.identity_provider]))
+        if subject is None:
             logger.warning(
-                "Refused (403): %s does not name the token's subject. subject=%s route=%s request=%s",
+                "Refused (401): the token's subject is not text that names a person. route=%s request=%s",
+                route,
+                request_id,
+            )
+            return dict(UNAUTHORIZED)
+
+        if route == self.settings.session_route_key:
+            # The route that hands a person the caller key cannot ask for it: no caller header is
+            # looked at. The key is made with the first listed generation that is read (one more
+            # attempt is made to read it when it is not), and is never logged.
+            issued = self.secrets.caller_key(subject)
+            logger.info("Accepted, and a caller key made. subject=%s route=%s request=%s", subject, route, request_id)
+            return _allow(subject, issued)
+
+        if not self.secrets.names(headers.get(CALLER_HEADER), subject):
+            # Neither the value a client sent nor the key it should have been is logged. The subject is the token's.
+            logger.warning(
+                "Refused (403): %s is not the caller key of the token's subject. subject=%s route=%s request=%s",
                 CALLER_HEADER,
                 subject,
                 route,
@@ -299,8 +445,23 @@ class GatewayAuthorizer:
         return _allow(subject)
 
 
-def _allow(subject: str) -> dict[str, Any]:
-    return {"isAuthorized": True, "context": {"subject": subject}}
+def _allow(subject: str, issued: str | None = None) -> dict[str, Any]:
+    """The accepting answer. ``issued`` is the caller key made for the subject, on the session route only."""
+    context = {SUBJECT_FIELD: subject}
+    if issued is not None:
+        context[CALLER_KEY_FIELD] = issued
+    return {"isAuthorized": True, "context": context}
+
+
+def _subject(value: Any) -> str | None:
+    """A token's subject when it names a person a key can be made for: a string, not empty, that is valid text."""
+    if not isinstance(value, str) or not value:
+        return None
+    try:
+        value.encode("utf-8")
+    except UnicodeEncodeError:  # a lone surrogate: JSON can carry one, and nothing can be keyed on it
+        return None
+    return value
 
 
 def _headers(event: Mapping[str, Any]) -> dict[str, Any]:

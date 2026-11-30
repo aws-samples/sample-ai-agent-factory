@@ -16,8 +16,9 @@ states counts; a person decides.
 The verdict, in this order:
 
 1. ``not_applicable`` unless the gateway's mode is ``log_only``.
-2. ``not_readable`` when the decisions could not be read, or not in a way
-   that lets them be counted for this gateway. A warning says why.
+2. ``not_readable`` when the decisions could not be read, not in a way
+   that lets them be counted for this gateway, or not completely. A warning
+   says why.
 3. ``no_traffic`` when the window holds no decision of the operation
    ``AuthorizeAction``, which decides a single action. The other operation,
    ``PartiallyAuthorizeActions``, decides several tools in one request: its
@@ -26,6 +27,11 @@ The verdict, in this order:
 4. ``would_deny`` when any decision of the window was a denial, of either
    operation: a ``DenyDecisions`` or a ``NoDeterminingPolicies`` count.
 5. ``clean`` otherwise.
+
+``clean`` and ``no_traffic`` both say that something was not seen, and both
+carry the same caveat (``LISTED_LATE``): a tool and operation that was
+decided on for the first time in the last 15 minutes may not be among the
+metrics the read finds, with whatever was decided, a denial included.
 """
 
 from __future__ import annotations
@@ -76,7 +82,11 @@ NOT_ALL_LISTED = (
     f"More than {MAX_DECISION_SERIES} series of {{metric}} are published for this policy engine "
     "and not all of them were read"
 )
-LISTED_LATE = "A tool that was called for the first time in the last 15 minutes may not be in the metrics yet."
+NOT_COMPLETE = "Amazon CloudWatch did not return all the data of {metric} for the window"
+LISTED_LATE = (
+    "A tool that was decided on for the first time in the last 15 minutes may not be in the metrics yet: its "
+    "decisions, a denial included, are then not counted here."
+)
 PARTIAL_ONLY = (
     "Denials were counted only where several tools are decided in one request (PartiallyAuthorizeActions). "
     "No decision on a single action (AuthorizeAction) was counted."
@@ -158,6 +168,8 @@ def _unreadable(metric: str, decisions: PolicyDecisions) -> str | None:
         return NOT_ATTRIBUTABLE.format(
             metric=metric, found=", ".join(decisions.unread[metric]), wanted=", ".join(sorted(DECISION_DIMENSIONS))
         )
+    if metric in decisions.incomplete:
+        return NOT_COMPLETE.format(metric=metric)
     return None
 
 
@@ -167,10 +179,11 @@ def check(
     """The check of a gateway whose engine only logs, from the decisions that were read for the window.
 
     A decision metric whose counts are not known for this gateway (it is
-    published in a way the read cannot attribute, or not all of its series
-    were listed) gives ``not_readable``: a count that was not read is never
-    taken for zero. The same for ``MismatchErrors`` only leaves that one
-    total null, with a warning.
+    published in a way the read cannot attribute, not all of its series
+    were listed, or the data of one of them did not come back whole) gives
+    ``not_readable``: a count that was not read is never taken for zero.
+    The same for ``MismatchErrors`` only leaves that one total null, with a
+    warning.
 
     A tool name that the gateway's targets do not list is counted like any
     other, with ``listed: false``. ``tools_not_exercised`` holds the listed
@@ -217,9 +230,10 @@ def check(
         warnings.append(
             f"{_counted(mismatched, 'request', 'requests')} could not be evaluated against at least one policy."
         )
-    if verdict == NO_TRAFFIC:
-        if denials > 0:
-            warnings.append(PARTIAL_ONLY)
+    if verdict == NO_TRAFFIC and denials > 0:
+        warnings.append(PARTIAL_ONLY)
+    if verdict in (NO_TRAFFIC, CLEAN):
+        # Both say that something was not seen, and what is not listed yet is not seen either.
         warnings.append(LISTED_LATE)
     not_exercised = [name for name in listed if name not in decided]
     if not_exercised:

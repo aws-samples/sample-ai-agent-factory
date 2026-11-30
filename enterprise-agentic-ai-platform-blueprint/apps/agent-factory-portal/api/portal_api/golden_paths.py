@@ -37,10 +37,15 @@ BASIS = "declared"
 SUPPORTED = "supported"
 DEPRECATED = "deprecated"
 UNSUPPORTED = "unsupported"
+# A version the catalog announces for a later day. It is listed, and it is not there yet: nobody can
+# start from it, it is never the latest, and an agent that declares it is not on a supported version.
+NOT_RELEASED = "not_released"
 NOT_IN_CATALOG = "not_in_catalog"
 NOT_DECLARED = "not_declared"
+# The status of a version on a day.
+VERSION_STATUSES = (SUPPORTED, DEPRECATED, UNSUPPORTED, NOT_RELEASED)
 # The class of an agent, in the order they are reported.
-SUPPORT_CLASSES = (SUPPORTED, DEPRECATED, UNSUPPORTED, NOT_IN_CATALOG, NOT_DECLARED)
+SUPPORT_CLASSES = (SUPPORTED, DEPRECATED, UNSUPPORTED, NOT_RELEASED, NOT_IN_CATALOG, NOT_DECLARED)
 
 # The kinds ``agenticai init --kind`` accepts (``packages/developer-cli/src/init.ts``, ``ScaffoldKind``).
 KINDS = ("task", "chatbot", "langgraph", "crewai", "multi-agent")
@@ -99,12 +104,19 @@ class GoldenPath:
     def version(self, version: str) -> Version | None:
         return next((v for v in self.versions if v.version == version), None)
 
-    @property
-    def latest(self) -> Version:
-        """The version released last. Of two released on the same day, the one listed later."""
-        best = self.versions[0]
-        for candidate in self.versions[1:]:
-            if candidate.released >= best.released:
+    def latest(self, today: dt.date) -> Version | None:
+        """The version released last, as of ``today``. Of two released on the same day, the one listed later.
+
+        A version whose release date is after ``today`` is announced and
+        not released, and is never the latest: a form that offers the
+        latest version first must not offer one that does not exist yet.
+        ``None`` when the path has no version that is released.
+        """
+        best: Version | None = None
+        for candidate in self.versions:
+            if candidate.released > today:
+                continue
+            if best is None or candidate.released >= best.released:
                 best = candidate
         return best
 
@@ -281,18 +293,28 @@ def parse_catalog(document: Any) -> Catalog:
 
 
 def support_status(version: Version, today: dt.date) -> str:
-    """``unsupported`` once the end of support has passed; else ``deprecated`` when flagged; else ``supported``.
+    """The status of a version on a day.
 
-    The last day of support is still supported. No published end means supported.
+    ``not_released`` before its release date: the catalog announces it, and
+    it is not there yet, whatever else the catalog says of it. From its
+    release day on: ``unsupported`` once the end of support has passed;
+    else ``deprecated`` when flagged; else ``supported``. The last day of
+    support is still supported. No published end means supported.
     """
+    if version.released > today:
+        return NOT_RELEASED
     if version.supported_until is not None and version.supported_until < today:
         return UNSUPPORTED
     return DEPRECATED if version.deprecated else SUPPORTED
 
 
 def days_left(version: Version, today: dt.date) -> int | None:
-    """Days until the end of support, 0 on its last day. None when no end is published, or it has passed."""
-    if version.supported_until is None or version.supported_until < today:
+    """Days until the end of support, 0 on its last day.
+
+    None when no end is published, when it has passed, and for a version
+    that is not released yet: its support has not begun.
+    """
+    if version.released > today or version.supported_until is None or version.supported_until < today:
         return None
     return (version.supported_until - today).days
 
@@ -311,7 +333,10 @@ def classify(golden_path: Mapping[str, Any] | None, catalog: Catalog, today: dt.
 
     ``not_declared``: no registration, or one without a golden path.
     ``not_in_catalog``: the name or the version is not listed. Names and
-    versions are compared as written, letter for letter.
+    versions are compared as written, letter for letter. Otherwise the
+    status of the declared version today, ``not_released`` included: a
+    registration that declares a version the catalog only announces is
+    not on a supported version.
     """
     stated = declared(golden_path)
     if stated is None:
@@ -370,7 +395,7 @@ def catalog_view(catalog: Catalog, agents: Iterable[Declaration], today: dt.date
         )
     paths = []
     for path in catalog.paths:
-        latest = path.latest
+        latest = path.latest(today)
         paths.append(
             {
                 "name": path.name,

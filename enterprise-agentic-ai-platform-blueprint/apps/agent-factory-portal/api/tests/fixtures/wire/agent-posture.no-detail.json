@@ -1,0 +1,92 @@
+{
+  "agent_id": "recAlpha0001",
+  "assessed_at": "2026-01-01T00:00:00Z",
+  "readable": true,
+  "detail": null,
+  "details_shown": false,
+  "runtime": {
+    "role_arn": null,
+    "role_shared_with": 0,
+    "artifact": "container",
+    "container_image": null,
+    "network_mode": "PUBLIC",
+    "resource_policy_public": true,
+    "inbound_authorizer": "CUSTOM_JWT"
+  },
+  "sources": [
+    {
+      "source": "guardduty",
+      "state": "enabled",
+      "detail": "The detector of the Runtime's Region was read. A finding that Amazon GuardDuty raised in another Region is not listed here.",
+      "features": {
+        "ai_protection": "not_enabled"
+      },
+      "counts": {
+        "critical": 1,
+        "high": 1,
+        "medium": 0,
+        "low": 0
+      },
+      "truncated": false,
+      "evaluated": null,
+      "account_findings_not_attributed": null,
+      "items": []
+    },
+    {
+      "source": "security_hub",
+      "state": "enabled",
+      "detail": null,
+      "features": null,
+      "counts": {
+        "critical": 0,
+        "high": 1,
+        "medium": 0,
+        "low": 0
+      },
+      "truncated": false,
+      "evaluated": 1,
+      "account_findings_not_attributed": null,
+      "items": []
+    },
+    {
+      "source": "inspector",
+      "state": "enabled",
+      "detail": null,
+      "features": null,
+      "counts": {
+        "critical": 0,
+        "high": 1
+      },
+      "truncated": false,
+      "evaluated": null,
+      "account_findings_not_attributed": null,
+      "items": []
+    },
+    {
+      "source": "access_analyzer",
+      "state": "enabled",
+      "detail": "The analyzer that was read trusts this account alone.",
+      "features": null,
+      "counts": {
+        "external_access": 1
+      },
+      "truncated": false,
+      "evaluated": null,
+      "account_findings_not_attributed": null,
+      "items": []
+    },
+    {
+      "source": "config",
+      "state": "enabled",
+      "detail": null,
+      "features": null,
+      "counts": {
+        "non_compliant": 1
+      },
+      "truncated": false,
+      "evaluated": 2,
+      "account_findings_not_attributed": null,
+      "items": []
+    }
+  ]
+}

@@ -1,0 +1,34 @@
+{
+  "generated_at": "2026-01-01T00:00:00Z",
+  "accounts": [
+    {
+      "account_alias": "place-one",
+      "account_id": "222222222222",
+      "region": "eu-west-1",
+      "granted": true,
+      "sources": {
+        "guardduty": "enabled",
+        "security_hub": "enabled",
+        "inspector": "enabled",
+        "access_analyzer": "enabled",
+        "config": "enabled"
+      },
+      "source_details": {
+        "guardduty": null,
+        "security_hub": null,
+        "inspector": null,
+        "access_analyzer": null,
+        "config": null
+      },
+      "ai_protection": "not_enabled",
+      "findings_attributed": 2,
+      "findings_not_attributed": null
+    }
+  ],
+  "read_scope": {
+    "mode": "tenants",
+    "tenants": [
+      "ws1"
+    ]
+  }
+}

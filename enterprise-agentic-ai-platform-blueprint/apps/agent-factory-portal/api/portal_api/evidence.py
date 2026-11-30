@@ -287,6 +287,7 @@ def _data_access(answer: AgentDataAccess | None) -> EvidenceDataAccess:
         if answer.observed is not None
         else None,
         findings=list(answer.findings),
+        comparison=answer.comparison,
         limits=list(answer.limits),
     )
 

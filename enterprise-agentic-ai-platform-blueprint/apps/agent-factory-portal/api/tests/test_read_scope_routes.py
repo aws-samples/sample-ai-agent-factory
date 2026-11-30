@@ -28,6 +28,7 @@ from fastapi.routing import APIRoute, iter_route_contexts
 from portal_api import deps
 from portal_api.app import API_PREFIX, create_app
 from tests import read_scope_world as w
+from tests.fakes import control_finding, threat
 from tests.read_scope_world import ROUTE_SCOPE, World, all_urls, sample_urls
 
 ROUTES_DIR = Path(deps.__file__).resolve().parent / "routes"
@@ -133,6 +134,34 @@ def _stable(value: Any) -> Any:
     return value
 
 
+# The counts that are of an account and not of an agent the caller reads. A caller who reads by
+# tenant is sent null for them, wherever its tenant runs.
+ACCOUNT_COUNTS = ("findings_not_attributed", "account_findings_not_attributed")
+
+
+def _without_account_counts(value: Any) -> Any:
+    """A body with the counts of the account set to null, as a caller who reads by tenant is sent them."""
+    if isinstance(value, dict):
+        return {k: None if k in ACCOUNT_COUNTS else _without_account_counts(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_without_account_counts(v) for v in value]
+    return value
+
+
+def _account_counts(value: Any) -> list[Any]:
+    """Every value that some answers carry under one of ``ACCOUNT_COUNTS``, for a source that was read."""
+    if isinstance(value, dict):
+        found = []
+        for key, inner in value.items():
+            if key == "account_findings_not_attributed" and value.get("source") != "guardduty":
+                continue  # every source carries the field, and only GuardDuty has such a count
+            found += [inner] if key in ACCOUNT_COUNTS else _account_counts(inner)
+        return found
+    if isinstance(value, (list, tuple)):
+        return [count for inner in value for count in _account_counts(inner)]
+    return []
+
+
 def _answers(
     world: World, claims: dict[str, str], kind: str | None = "tenant"
 ) -> dict[tuple[str, str], tuple[int, Any]]:
@@ -201,11 +230,68 @@ def test_a_scoped_answer_equals_the_answer_of_a_fleet_that_holds_only_the_caller
     )
     unscoped = _answers(alone, claims)
     for key in scoped:
-        assert scoped[key] == unscoped[key], key
+        status, body = unscoped[key]
+        assert scoped[key] == (status, _without_account_counts(body)), key
+    # The one difference between the two: a count that is of the account and not of an agent. It
+    # is sent to a caller who reads the fleet, which this caller is in the fleet of its own, and
+    # to no caller who reads by tenant (``PortalService._account_counts_shown``).
+    assert set(_account_counts(scoped)) == {None} and len(_account_counts(scoped)) >= 2
+    assert None not in _account_counts(unscoped) and len(_account_counts(unscoped)) == len(_account_counts(scoped))
     # The reduced fleet is not empty, and the caller is told how each answer was scoped.
     assert len(scoped[("/agents", "")][1]) >= 1
     assert World(monkeypatch).get("/fleet/summary", claims)[1]["read_scope"] == {"mode": "tenants", "tenants": [tenant]}
     assert alone.get("/fleet/summary", claims)[1]["read_scope"] == {"mode": "fleet", "tenants": []}
+
+
+HUBRT_ARN = w._arn(w.PLACE_ONE, "runtime", "hubrt_agent-HHHHHHHHHH")
+
+
+def _shared_account(monkeypatch: pytest.MonkeyPatch, neighbour: str) -> World:
+    """The fleet, with a finding in the shared account about a role that a Runtime of hub9 can run as.
+
+    ``neighbour``: ``absent`` (no Runtime runs as that role: the finding names no agent's role),
+    ``present`` (hub9 runs a Runtime as it) or ``loud`` (and that Runtime holds more findings,
+    control results and images than one shared list is read to).
+    """
+    world = World(monkeypatch, foreign_link=False, cross=False)
+    world.cell_one.threats.append(threat("finding-about-hubrt", "hubrt-runtime-role", 9.5, account=w.PLACE_ONE))
+    if neighbour == "absent":
+        return world
+    world.one.runtimes.append(w._runtime(HUBRT_ARN, w._tags("hub9", "hub-agent", "nonprod")))
+    if neighbour == "loud":
+        world.cell_one.threats += [
+            threat(f"hubrt-{n:03}", "hubrt-runtime-role", 9.5, account=w.PLACE_ONE) for n in range(230)
+        ]
+        world.cell_one.controls += [control_finding(f"Control.{n}", HUBRT_ARN, "FAILED") for n in range(520)]
+        registry = f"{w.PLACE_ONE}.dkr.ecr.{w.REGION}.amazonaws.com"
+        for n in range(25):
+            arn = w._arn(w.PLACE_ONE, "runtime", f"hubimg{n:02}_agent-IIIIIIII{n:02}")
+            bundle = w._runtime(arn, w._tags("hub9", f"hub-image-{n:02}", "nonprod"))
+            bundle["detail"].update(artifactKind="container", containerUri=f"{registry}/hub/agent-{n:02}:v1")
+            world.one.runtimes.append(bundle)
+    return world
+
+
+@pytest.mark.parametrize("claims", [w.DEV1, w.APPROVER1, w.READER1], ids=["developer", "approver", "readonly"])
+def test_no_answer_to_a_caller_of_one_tenant_changes_with_what_another_tenant_runs_in_its_account(monkeypatch, claims):
+    """TS-3 and TS-4, on every route. The foreign Runtime comes and goes, and the finding about its role stays.
+
+    The properties above remove a foreign Runtime together with everything about it. An account's
+    security services do not: a finding about a role outlives the Runtime that ran as it, and a
+    bound on what is read is of the account.
+    """
+    absent = _answers(_shared_account(monkeypatch, "absent"), claims)
+    assert len(absent) > 60
+    for neighbour in ("present", "loud"):
+        there = _answers(_shared_account(monkeypatch, neighbour), claims)
+        assert there.keys() == absent.keys()
+        for key in absent:
+            assert there[key] == absent[key], (neighbour, key)
+    # Twin: a caller who reads the fleet is told the difference, so the fleets are not the same fleet.
+    fleet = [_answers(_shared_account(monkeypatch, kind), w.SECURITY) for kind in ("absent", "present", "loud")]
+    assert fleet[0] != fleet[1] != fleet[2]
+    posture_of_the_fleet = [answers[("/fleet/posture", "")][1]["accounts"][0] for answers in fleet]
+    assert [row["findings_not_attributed"] for row in posture_of_the_fleet[:2]] == [3, 2]
 
 
 # --- 3. canary --------------------------------------------------------------------------------------

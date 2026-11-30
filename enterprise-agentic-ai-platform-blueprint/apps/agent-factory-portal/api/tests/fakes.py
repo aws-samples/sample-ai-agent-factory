@@ -370,7 +370,20 @@ class FakeDecisionMetrics:
     service does: the metrics of that name whose dimensions include every
     dimension asked for, a page at a time, and no more than ``MaxItems``.
     ``GetMetricData`` answers a query for one metric with the data points of
-    the series that has exactly its dimensions, inside the window asked for.
+    the series that has exactly its dimensions, inside the window asked for,
+    and with the status of the result, as the service does: ``Complete`` for
+    a series it returned whole, also one that holds no data point.
+
+    ``not_yet_listed``: series the account has published that ``ListMetrics``
+    does not return yet (the service takes up to 15 minutes to list a new
+    metric). ``GetMetricData`` returns their data at once.
+
+    ``status``: a metric name to the status its results carry in place of
+    ``Complete`` (``InternalError``, ``PartialData``, ``Forbidden``); such a
+    result holds no data point. ``unanswered``: the metrics whose queries get
+    no result at all. ``data_pages``: with 2, the data of a request comes
+    in two pages: the first holds the older half of each series and says
+    ``PartialData``, the second holds the rest and says ``Complete``.
 
     Every other request is answered by ``other`` (a ``FakeClient``), so the
     reads the inventory makes with the same client still work. ``fail``: an
@@ -379,6 +392,10 @@ class FakeDecisionMetrics:
 
     def __init__(self, series: Any = (), other: Any = None, page_size: int = 500) -> None:
         self.series: list[tuple[str, dict[str, str], dict[dt.datetime, float]]] = list(series)
+        self.not_yet_listed: list[tuple[str, dict[str, str], dict[dt.datetime, float]]] = []
+        self.status: dict[str, str] = {}
+        self.unanswered: set[str] = set()
+        self.data_pages = 1
         self.other = other
         self.page_size = page_size
         self.fail: dict[str, Exception] = {}
@@ -435,19 +452,34 @@ class FakeDecisionMetrics:
                 fake.read.append((queries, start, end))
                 if "get_metric_data" in fake.fail:
                     raise fake.fail["get_metric_data"]
-                results = []
+                pages: list[list[dict[str, Any]]] = [[] for _ in range(fake.data_pages)]
                 for query in queries:
                     metric = query["MetricStat"]["Metric"]
+                    if metric["MetricName"] in fake.unanswered:
+                        continue
                     asked = {d["Name"]: d["Value"] for d in metric["Dimensions"]}
                     points: dict[dt.datetime, float] = {}
-                    for name, dimensions, values in fake.series:
+                    for name, dimensions, values in (*fake.series, *fake.not_yet_listed):
                         if name == metric["MetricName"] and dimensions == asked:
                             for at, value in values.items():
                                 if start <= at < end:
                                     points[at] = points.get(at, 0.0) + value
                     ordered = sorted(points)
-                    results.append({"Id": query["Id"], "Timestamps": ordered, "Values": [points[at] for at in ordered]})
-                return [{"MetricDataResults": results}]
+                    status = fake.status.get(metric["MetricName"], "Complete")
+                    if status != "Complete":
+                        ordered = []  # a result that is not whole: here, with nothing in it
+                    cut = len(ordered) // 2 if fake.data_pages == 2 else len(ordered)
+                    for number, part in enumerate([ordered[:cut], ordered[cut:]][: fake.data_pages]):
+                        last = number == fake.data_pages - 1
+                        pages[number].append(
+                            {
+                                "Id": query["Id"],
+                                "Timestamps": part,
+                                "Values": [points[at] for at in part],
+                                "StatusCode": status if last else "PartialData",
+                            }
+                        )
+                return [{"MetricDataResults": results} for results in pages]
 
         if operation == "list_metrics":
             return ListMetrics()
@@ -490,6 +522,83 @@ def threat(
             "AccessKeyDetails": {"UserName": role, "UserType": user_type, "PrincipalId": f"AROAEXAMPLE:{role}"},
         },
         "Service": {"Archived": archived},
+    }
+
+
+def attack_sequence(
+    finding_id: str,
+    *roles: str,
+    account: str,
+    severity: float = 9.0,
+    finding_type: str = "AttackSequence:IAM/CompromisedCredentials",
+    user_type: str = "AssumedRole",
+    actor_account: str | None = None,
+    actors: bool = True,
+    archived: bool = False,
+    updated: dt.datetime | None = None,
+) -> dict[str, Any]:
+    """One Amazon GuardDuty attack sequence as ``GetFindings`` returns it, cut to the fields the portal reads.
+
+    Such a finding has no access key of its own: its resource is the
+    sequence, and the identities are inside it, as actors (each with the
+    account it belongs to) and as the access keys among its resources.
+    ``roles`` are the user names of those identities. ``actors=False``
+    gives a sequence that lists none, and names them among its resources
+    alone.
+    """
+    updated = updated or dt.datetime.now(dt.UTC)
+    owner = actor_account or account
+    return {
+        "Id": finding_id,
+        "AccountId": account,
+        "Type": finding_type,
+        "Title": f"Potential credential compromise of {user_type}/{'/'.join(roles)}.",
+        "Severity": severity,
+        "UpdatedAt": updated.isoformat(timespec="milliseconds").replace("+00:00", "Z"),
+        "Resource": {"ResourceType": "AttackSequence"},
+        "Service": {
+            "Archived": archived,
+            "Detection": {
+                "Sequence": {
+                    "Uid": f"sequence-{finding_id}",
+                    "Description": "A sequence of actions that indicates a potential credential compromise.",
+                    "Actors": [
+                        {
+                            "Id": f"actor-{role}",
+                            "User": {
+                                "Name": role,
+                                "Uid": f"AROAEXAMPLE:{role}",
+                                "Type": user_type,
+                                "Account": {"Uid": owner},
+                            },
+                        }
+                        for role in (roles if actors else ())
+                    ],
+                    "Resources": [
+                        {
+                            "Uid": f"AROAEXAMPLE:{role}",
+                            "ResourceType": "ACCESS_KEY",
+                            "AccountId": owner,
+                            "Data": {
+                                "AccessKey": {
+                                    "PrincipalId": f"AROAEXAMPLE:{role}",
+                                    "UserName": role,
+                                    "UserType": user_type,
+                                }
+                            },
+                        }
+                        for role in roles
+                    ],
+                    "Signals": [
+                        {
+                            "Uid": f"signal-{finding_id}",
+                            "Type": "FINDING",
+                            "Name": "Discovery:IAMUser/AnomalousBehavior",
+                        }
+                    ],
+                }
+            },
+        },
     }
 
 
@@ -546,7 +655,8 @@ class FakeCellServices:
         # AWS Security Hub: whether the account is subscribed, and its findings.
         self.security_hub = True
         self.controls: list[dict[str, Any]] = []
-        # Amazon Inspector: what it covers, and its findings.
+        # Amazon Inspector: what it covers, and its findings. An entry with an "account" is of a
+        # member account, which the delegated administrator of an organization also lists.
         self.coverage: list[dict[str, Any]] = []
         self.vulnerabilities: list[dict[str, Any]] = []
         # IAM Access Analyzer: the analyzers of this account and Region, and the findings of the first.
@@ -598,12 +708,30 @@ class FakeCellServices:
 
     def _threats_matching(self, criterion: dict[str, Any]) -> list[dict[str, Any]]:
         def field(finding: dict[str, Any], name: str) -> Any:
-            key = finding["Resource"]["AccessKeyDetails"]
+            """The value a criterion reads, by its place in the finding. A finding without it has none.
+
+            Only attributes ``ListFindings`` documents are known here. Nothing
+            inside a sequence is among them: the service cannot be asked by
+            an identity of an attack sequence, and neither can this.
+            """
+            key = finding["Resource"].get("AccessKeyDetails") or {}
+            if name not in (
+                "accountId",
+                "service.archived",
+                "resource.accessKeyDetails.userName",
+                "resource.accessKeyDetails.userType",
+                "resource.resourceType",
+                "type",
+                "updatedAt",
+            ):
+                raise client_error("BadRequestException", "ListFindings", 400)
             return {
                 "accountId": finding["AccountId"],
                 "service.archived": "true" if finding["Service"]["Archived"] else "false",
-                "resource.accessKeyDetails.userName": key["UserName"],
-                "resource.accessKeyDetails.userType": key["UserType"],
+                "resource.accessKeyDetails.userName": key.get("UserName"),
+                "resource.accessKeyDetails.userType": key.get("UserType"),
+                "resource.resourceType": finding["Resource"].get("ResourceType"),
+                "type": finding["Type"],
                 "updatedAt": int(dt.datetime.fromisoformat(finding["UpdatedAt"]).timestamp() * 1000),
             }[name]
 
@@ -674,16 +802,23 @@ class FakeCellServices:
         self._enter("list_coverage", kwargs)
         criteria = kwargs["filterCriteria"]
         repositories, tags = self._wanted(criteria, "ecrRepositoryName"), self._wanted(criteria, "ecrImageTags")
+        accounts = self._wanted(criteria, "accountId")
         found = [
             covered
             for covered in self.coverage
-            if covered["repository"] in repositories and (not tags or set(tags) & set(covered["tags"]))
+            if covered["repository"] in repositories
+            and (not tags or set(tags) & set(covered["tags"]))
+            and (not accounts or covered.get("account", self.account_id) in accounts)
         ]
         page, token = self._page(found, kwargs["maxResults"], kwargs.get("nextToken"))
         resources = [
             {
                 "resourceType": "AWS_ECR_CONTAINER_IMAGE",
-                "resourceId": f"arn:aws:ecr:{self.region}:{self.account_id}:repository/{c['repository']}/{c['digest']}",
+                "accountId": c.get("account", self.account_id),
+                "resourceId": (
+                    f"arn:aws:ecr:{self.region}:{c.get('account', self.account_id)}:"
+                    f"repository/{c['repository']}/{c['digest']}"
+                ),
                 "scanStatus": {"statusCode": c.get("status", "ACTIVE"), "reason": c.get("reason", "SUCCESSFUL")},
             }
             for c in page
@@ -696,6 +831,7 @@ class FakeCellServices:
         repositories = self._wanted(criteria, "ecrImageRepositoryName")
         tags, digests = self._wanted(criteria, "ecrImageTags"), self._wanted(criteria, "ecrImageHash")
         severities, statuses = self._wanted(criteria, "severity"), self._wanted(criteria, "findingStatus")
+        accounts = self._wanted(criteria, "awsAccountId")
         found = [
             finding
             for finding in self.vulnerabilities
@@ -704,6 +840,7 @@ class FakeCellServices:
             and (not digests or finding.get("digest") in digests)
             and finding["severity"] in severities
             and finding.get("status", "ACTIVE") in statuses
+            and (not accounts or finding.get("account", self.account_id) in accounts)
         ]
         page, token = self._page(found, kwargs["maxResults"], kwargs.get("nextToken"))
         findings = [
@@ -743,9 +880,23 @@ class FakeCellServices:
         raise AssertionError(f"unexpected paginator {operation}")
 
     def list_findings_v2(self, **kwargs: Any) -> dict[str, Any]:
+        """The active findings about roles, and with a ``resource`` criterion only those about its ARNs.
+
+        ``resource`` is a filter key of the operation (IAM User Guide, "IAM
+        Access Analyzer filter keys"), and a criterion takes up to 20 values.
+        ``refuses_resource``: an analyzer that answers such a request with a
+        validation error.
+        """
         self._enter("list_findings_v2", kwargs)
-        assert kwargs["filter"] == {"resourceType": {"eq": ["AWS::IAM::Role"]}, "status": {"eq": ["ACTIVE"]}}  # noqa: S101
+        criteria = dict(kwargs["filter"])
+        resources = criteria.pop("resource", None)
+        assert criteria == {"resourceType": {"eq": ["AWS::IAM::Role"]}, "status": {"eq": ["ACTIVE"]}}  # noqa: S101
         active = [f for f in self.access_findings if f.get("status", "ACTIVE") == "ACTIVE"]
+        if resources is not None:
+            assert set(resources) == {"eq"} and 1 <= len(resources["eq"]) <= 20  # noqa: S101
+            if getattr(self, "refuses_resource", False):
+                raise client_error("ValidationException", "ListFindingsV2", 400)
+            active = [f for f in active if f.get("resource") in resources["eq"]]
         page, token = self._page(active, kwargs["maxResults"], kwargs.get("nextToken"))
         return {"findings": page, **({"nextToken": token} if token else {})}
 
@@ -791,13 +942,27 @@ class FakeCellServices:
         return {"TagSet": [{"Key": key, "Value": value} for key, value in tags.items()]}
 
     def list_tags_for_resource(self, **kwargs: Any) -> dict[str, Any]:
-        if "resourceARN" in kwargs:  # Amazon Bedrock: a list of tags
+        """The three operations of this name, told apart as the SDK does: by the parameter and by the ARN.
+
+        The control plane of Amazon Bedrock takes ``resourceARN`` and serves
+        models, guardrails and jobs. It does not serve a knowledge base:
+        the ARN is outside what the operation accepts, and the answer is a
+        validation error. A knowledge base's tags are read from Agents for
+        Amazon Bedrock, which takes ``resourceArn`` and answers a map, as
+        the control plane of Amazon Bedrock AgentCore does for a Memory.
+        """
+        if "resourceARN" in kwargs:
             arn = kwargs["resourceARN"]
-            self._enter("bedrock.list_tags_for_resource", kwargs)
+            self._enter("bedrock.control.list_tags_for_resource", kwargs)
+            if ":knowledge-base/" in arn:
+                raise client_error("ValidationException", "ListTagsForResource", 400)
+            raise self._not_here("ListTagsForResource")  # this account holds no model, guardrail or job tags
+        arn = kwargs["resourceArn"]
+        if ":knowledge-base/" in arn:
+            self._enter("bedrock_agent.list_tags_for_resource", kwargs)
             if arn not in self.knowledge_bases:
                 raise self._not_here("ListTagsForResource")
-            return {"tags": [{"key": key, "value": value} for key, value in self.knowledge_bases[arn].items()]}
-        arn = kwargs["resourceArn"]  # Amazon Bedrock AgentCore: a map of tags
+            return {"tags": dict(self.knowledge_bases[arn])}
         memory = next((m for m in self.memories.values() if m["arn"] == arn), None)
         self._enter("memory.list_tags_for_resource", kwargs)
         if memory is None:
@@ -822,14 +987,27 @@ class FakeCellServices:
 
 
 class FakeOrganization:
-    """The part of an organization that the portal reads: targets, their parents, and the policies on them."""
+    """The part of an organization that the portal reads: targets, their parents, and the policies on them.
 
-    def __init__(self, *accounts: str) -> None:
+    Every policy the organization owns carries its ARN, as the service
+    returns it: the account in that ARN is the organization's management
+    account (``management``). The management account itself is a target
+    too, directly under the root.
+    """
+
+    ORGANIZATION = "o-ab12cd34ef"
+
+    def __init__(self, *accounts: str, management: str = "666666666666") -> None:
         """An organization whose accounts sit in one organizational unit under the root."""
-        self.parents: dict[str, tuple[str, str]] = {"ou-ab12-workloads": ("r-ab12", "ROOT")}
+        self.management = management
+        self.parents: dict[str, tuple[str, str]] = {
+            "ou-ab12-workloads": ("r-ab12", "ROOT"),
+            management: ("r-ab12", "ROOT"),
+        }
         self.attached: dict[str, list[dict[str, Any]]] = {
             "ou-ab12-workloads": [self.full_access()],
             "r-ab12": [self.full_access()],
+            management: [self.full_access()],
         }
         for account in accounts:
             self.parents[account] = ("ou-ab12-workloads", "ORGANIZATIONAL_UNIT")
@@ -840,10 +1018,17 @@ class FakeOrganization:
 
     @staticmethod
     def full_access() -> dict[str, Any]:
-        return {"Id": "p-FullAWSAccess", "Name": "FullAWSAccess", "Type": "SERVICE_CONTROL_POLICY", "AwsManaged": True}
+        return {
+            "Id": "p-FullAWSAccess",
+            "Arn": "arn:aws:organizations::aws:policy/service_control_policy/p-FullAWSAccess",
+            "Name": "FullAWSAccess",
+            "Type": "SERVICE_CONTROL_POLICY",
+            "AwsManaged": True,
+        }
 
     def attach(self, target: str, policy_id: str, name: str, content: str) -> None:
-        summary = {"Id": policy_id, "Name": name, "Type": "SERVICE_CONTROL_POLICY", "AwsManaged": False}
+        arn = f"arn:aws:organizations::{self.management}:policy/{self.ORGANIZATION}/service_control_policy/{policy_id}"
+        summary = {"Id": policy_id, "Arn": arn, "Name": name, "Type": "SERVICE_CONTROL_POLICY", "AwsManaged": False}
         self.attached.setdefault(target, []).append(summary)
         self.contents[policy_id] = content
 

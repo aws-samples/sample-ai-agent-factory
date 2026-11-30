@@ -4,9 +4,11 @@
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 from typing import Any
 
+from portal_api.aws.agentcore import policy_statement
 from portal_api.config import Cell
 from portal_api.mappers import registry as registry_mapper
 from portal_api.mappers.agents import TAG_AGENT, TAG_ENVIRONMENT, TAG_TENANT
@@ -238,22 +240,88 @@ def gateway_from_detection(detection: Any, reader_status: str) -> GatewayEntry:
     )
 
 
+EFFECT_ALLOW, EFFECT_DENY, EFFECT_UNKNOWN = "allow", "deny", "unknown"
+# What one statement begins with, behind its annotations: ``permit`` or ``forbid``.
+_STATEMENT = re.compile(r'(?:@[A-Za-z_][A-Za-z0-9_]*(?:\s*\(\s*""\s*\))?\s*)*(permit|forbid)\b', re.IGNORECASE)
+
+
+def _code(statement: str) -> str:
+    """A statement without its comments, and with every string literal emptied.
+
+    So a ``;`` or the word ``forbid`` inside a string or a comment is not
+    taken for the end of a statement or for its effect.
+    """
+    kept: list[str] = []
+    index, end = 0, len(statement)
+    while index < end:
+        if statement[index] == '"':
+            index += 1
+            while index < end and statement[index] != '"':
+                index += 2 if statement[index] == "\\" else 1
+            index += 1
+            kept.append('""')
+        elif statement.startswith("//", index):
+            while index < end and statement[index] != "\n":
+                index += 1
+        else:
+            kept.append(statement[index])
+            index += 1
+    return "".join(kept)
+
+
+def _statements(statement: str) -> list[str]:
+    """The statements a policy's text holds: what stands between the ``;`` that are outside every bracket."""
+    code = _code(statement)
+    parts: list[str] = []
+    start = depth = 0
+    for index, character in enumerate(code):
+        if character in "([{":
+            depth += 1
+        elif character in ")]}":
+            depth -= 1
+        elif character == ";" and depth <= 0:
+            parts.append(code[start:index])
+            start, depth = index + 1, 0
+    parts.append(code[start:])
+    return [part.strip() for part in parts if part.strip()]
+
+
 def _effect(statement: str) -> str:
-    for line in statement.splitlines():
-        stripped = line.strip()
-        if not stripped or stripped.startswith("//") or stripped.startswith("@"):
-            continue
-        return "deny" if stripped.lower().startswith("forbid") else "allow"
-    return "allow"
+    """What a policy does, read from its statement: ``allow``, ``deny`` or ``unknown``.
+
+    A policy's text can hold several statements. ``deny`` when one of them
+    is a forbid: such a policy forbids something, whatever else it permits.
+    ``allow`` when every one of them is a permit. ``unknown`` for a policy
+    of which no statement was read, and for text that is not made of permit
+    and forbid statements. Never ``allow`` for what was not read: a policy
+    whose statement was not found can be a forbid.
+
+    The two words are Cedar's, which writes them in lower case. A forbid in
+    another case is still shown as one, as it always was; a permit in
+    another case is not taken for a permit.
+    """
+    kinds: list[str | None] = []
+    for part in _statements(statement):
+        found = _STATEMENT.match(part)
+        kinds.append(found.group(1) if found else None)
+    if any(kind is not None and kind.lower() == "forbid" for kind in kinds):
+        return EFFECT_DENY
+    return EFFECT_ALLOW if kinds and all(kind == "permit" for kind in kinds) else EFFECT_UNKNOWN
 
 
 def policy_set(
     entry: GatewayEntry, policies: list[dict[str, Any]], warnings: list[str] | None = None
 ) -> CedarPolicySet:
-    """The gateway's Cedar policies exactly as stored, marked not editable."""
+    """The gateway's policies exactly as stored, marked not editable.
+
+    A policy's statement is taken from the form its definition holds it in
+    (``definition_form``): ``cedar``, or ``policy``, the service's own
+    policy language. A definition that holds no statement gives an empty
+    text and the effect ``unknown``.
+    """
     rows = []
     for policy in policies:
-        statement = str(((policy.get("definition") or {}).get("cedar") or {}).get("statement") or "")
+        form, statement = policy_statement(policy)
         rows.append(
             CedarPolicyRow(
                 policy_id=str(policy.get("policyId")),
@@ -264,6 +332,7 @@ def policy_set(
                 name=text(policy.get("name")),
                 status=text(policy.get("status")),
                 policy_mode=text(policy.get("enforcementMode")),
+                definition_form=form,
             )
         )
     return CedarPolicySet(

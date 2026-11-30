@@ -26,6 +26,10 @@ POSTURE_DETAIL_ROLES = frozenset({"security", "platform", "sre"})
 # The roles that are shown the names of the role and of the data stores it can reach. An
 # approver decides on a registration's data classification, so the approver is among them.
 DATA_ACCESS_DETAIL_ROLES = frozenset({"security", "platform", "sre", "approver"})
+# Of those, the roles that are shown the names only for the agents of the tenants the caller holds:
+# the agents whose registration an approver may decide on. What a caller reads can be wider than
+# that (a second group of the caller can read the fleet), and gives no authority over what it adds.
+DATA_ACCESS_DETAIL_BY_TENANT_ROLES = frozenset({"approver"})
 ALL_TENANTS = "*"
 
 

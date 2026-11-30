@@ -35,6 +35,8 @@ class PostureSource(BaseModel):
     source: str  # guardduty | security_hub | inspector | access_analyzer | config
     state: str  # enabled | not_enabled | not_granted | not_readable | not_applicable
     # Why the state is what it is. With not_readable it is the error code alone, or a sentence.
+    # With enabled it says what the read covers: for guardduty that one Region was read, for
+    # access_analyzer which zone of trust the analyzer has.
     detail: str | None = None
     # guardduty: {"ai_protection": "enabled" | "not_enabled"}. Null for the other sources.
     features: dict[str, str] | None = None
@@ -42,8 +44,12 @@ class PostureSource(BaseModel):
     # included; "external_access" for access_analyzer; "non_compliant" for config. Null when
     # nothing was counted: the source is not enabled, or no control or rule has evaluated the Runtime.
     counts: dict[str, int] | None = None
-    truncated: bool = False  # more exists for this agent than was read
-    # security_hub: how many controls hold a finding on the Runtime. config: how many rules evaluated it.
+    # More exists for this agent than was read, or may exist: the counts and the list can be
+    # incomplete. Nothing here says that what was read is the most severe part: that holds for
+    # inspector, and for guardduty only when the agent's role was among those that were asked for.
+    truncated: bool = False
+    # security_hub: how many controls hold a finding on the Runtime. config: how many rules
+    # evaluated it (its items are the result of every one of them, the compliant ones too).
     evaluated: int | None = None
     # guardduty: the account's other unarchived findings of the window, which do not name this
     # agent's role. A finding about the role of an agent the caller does not read is not counted.
@@ -88,8 +94,16 @@ class FleetPostureAccount(BaseModel):
     account_alias: str | None = None
     account_id: str
     region: str
-    granted: bool = False  # a cell of this account and Region declares the posture reads
+    # The portal's configuration says that a cell of this account and Region granted the posture
+    # reads, so they were asked for. It does not say that the cell's reader holds them: a cell
+    # that has not deployed the grant shows as sources that are not_readable, with the error code
+    # in source_details.
+    granted: bool = False
     sources: dict[str, str] = Field(default_factory=dict)  # source -> state
+    # source -> why its state is what it is, for a source that is not_enabled or not_readable: a
+    # sentence, or the AWS error code alone. Null for every other state, and for inspector unless
+    # none of its reads could be made (its state is otherwise worked out image by image).
+    source_details: dict[str, str | None] = Field(default_factory=dict)
     ai_protection: str | None = None  # enabled | not_enabled; null when GuardDuty was not read
     # Unarchived GuardDuty findings of the window that name the role of an agent the caller reads here.
     findings_attributed: int | None = None
@@ -170,6 +184,9 @@ class DataFindingModel(BaseModel):
 
 class AgentDataAccess(BaseModel):
     agent_id: str
+    # When the role's policies, and the tags and settings of what they name, were read. That read
+    # is kept for up to 900 seconds, so this is not the time of the request. With readable false:
+    # when the answer was made.
     assessed_at: str | None = None
     readable: bool = False  # false: what the role can reach could not be read, and detail says why
     detail: str | None = None
@@ -177,6 +194,13 @@ class AgentDataAccess(BaseModel):
     declared: DeclaredData = Field(default_factory=DeclaredData)
     observed: ObservedData | None = None  # null when nothing was read
     findings: list[DataFindingModel] = Field(default_factory=list)
+    # What an empty findings list means. Null with readable false: nothing was read.
+    #   complete        every comparison was made, and nothing but the standing limits applies
+    #   partial         something was not read or not compared, and limits says what: no finding
+    #                   was raised from what was read, which is not "no difference"
+    #   not_registered  the agent has no registration, so nothing was compared with one; only a
+    #                   reach that the role's policies do not bound is reported
+    comparison: str | None = None
     limits: list[str] = Field(default_factory=list)  # what the comparison does not cover; on every answer
 
 
@@ -184,6 +208,10 @@ class AgentDataAccess(BaseModel):
 
 
 class TenantTagGuard(BaseModel):
+    # verified: every statement of the guard is attached where it binds this account. It says that
+    # and no more: what the guard itself does not close is in the API's README.
+    # not_found: the policies were read and the guard is not there, or cannot bind this account.
+    # unknown: it could not be checked.
     state: str  # verified | not_found | unknown
     checked_at: str
     policy_name: str | None = None  # with verified

@@ -5,13 +5,19 @@ running sessions. Releasing it lifts the block. Both are governed actions with
 an audit trail, served by a function of their own.
 
 All paths are under `/api/v1`. Requests carry `Authorization: Bearer <token>`.
-Through the portal's distribution every request except `GET /health` also
-carries `X-Portal-Caller`, equal to the subject of that token (`sub` for
-Cognito, `oid` for Entra). It is checked by the gateway authorizer before a
-function runs, not by the function: missing, the gateway answers `401`
-`{"message":"Unauthorized"}`; different from the token's subject, `403`
-`{"message":"Forbidden"}`. Neither body has a `detail`
-(README, "The gateway authorizer").
+Through the portal's distribution every request except `GET /health` and
+`GET /users/me` also carries `X-Portal-Caller`, the caller key that
+`GET /users/me` handed to the person in `caller_key`: 43 characters, sent
+exactly as they were received. It is not the token's subject and does not
+contain it. It is checked by the gateway authorizer before a function runs,
+not by the function: missing, the gateway answers `401`
+`{"message":"Unauthorized"}`; anything but the caller key of the token's
+subject, `403` `{"message":"Forbidden"}`. Neither body has a `detail`.
+After that `403` a client reads `/users/me` again and, when it is handed
+another key, repeats the request once with it: a contain or a release is
+then sent a second time by the client, and the action's own rules decide
+it as they decide any request
+(README, "The gateway authorizer" and "The caller key").
 `{id}` is the agent's `id` as returned by `GET /agents`.
 
 ## Who may do what
@@ -778,9 +784,9 @@ there:
 
 | `tenant_tag_guard` | Meaning | What to show |
 | --- | --- | --- |
-| `verified` | Every statement of the guard was found in a service control policy on the account or on one of its parents | "The tenant tag of this account is guarded." |
-| `not_found` | The policies were read and at least one statement of the guard is not among them | "Several tenants share this account and the guard of the tenant tag was not found. Whoever can tag a Runtime here can change which tenant it belongs to." |
-| `unknown` | The policies could not be read | "Whether the tenant tag of this account is guarded could not be checked." Never the sentence for `not_found` |
+| `verified` | Every statement of the guard was found in a service control policy on the account or on one of its parents, in the form that binds this account. It says that the guard is attached, not that nothing can get past it (API README, "Accounts that several tenants share") | "The tenant tag of this account is guarded." |
+| `not_found` | The policies were read and at least one statement of the guard is not among them, or the guard cannot have an effect on this account: it is the management account of its organization, which no service control policy binds, or the statements name resources of another partition | "Several tenants share this account and the guard of the tenant tag was not found. Whoever can tag a Runtime here can change which tenant it belongs to." |
+| `unknown` | The policies could not be read, or the portal's package holds no usable copy of the guard's statements | "Whether the tenant tag of this account is guarded could not be checked." Never the sentence for `not_found` |
 | `null` | `shared_account` is false | Nothing |
 
 - **Both fields are sent to every mapped role**, with the same values: they

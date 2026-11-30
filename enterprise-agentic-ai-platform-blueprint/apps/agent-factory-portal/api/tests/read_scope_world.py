@@ -29,13 +29,12 @@ from __future__ import annotations
 
 import datetime as dt
 import json
-from pathlib import Path
 from typing import Any
 
 import pytest
 from mangum import Mangum
 
-from portal_api import config, deps
+from portal_api import config, deps, tenant_guard
 from portal_api.actions import audit_writer
 from portal_api.app import create_app
 from portal_api.aws import agentcore, omni, registry
@@ -73,9 +72,23 @@ TABLE = BASE_ENV["PORTAL_AUDIT_TABLE"]
 DISCOVERY = "DISCOVERYREG0001"
 SECURITY_SERVICES = ("guardduty", "securityhub", "inspector2", "accessanalyzer", "config")
 GUARD_POLICY = "AgenticAI-SCP-14-TenantTagGuard"
-GUARD_STATEMENTS = json.loads((Path(__file__).resolve().parent / "fixtures" / "tenant-tag-guard.json").read_text())[
-    "statements"
+# The statements of the guard as this checkout holds them: whatever the infrastructure package renders.
+# The API keeps no copy. In a copy of the API without the blueprint around it there is none: the fleet
+# then attaches a guard of one statement, and its service is given that one to look for.
+STAND_IN_GUARD = [
+    {
+        "Sid": "TheTenantTagStaysWithItsTenant",
+        "Effect": "Deny",
+        "Action": ["bedrock-agentcore:TagResource", "bedrock-agentcore:UntagResource"],
+        "Resource": "arn:aws:bedrock-agentcore:*:*:runtime/*",
+        "Condition": {
+            "ForAnyValue:StringEquals": {"aws:TagKeys": ["tenant-id"]},
+            "StringNotEquals": {"aws:ResourceTag/tenant-id": "${aws:PrincipalTag/tenant-id}"},
+        },
+    }
 ]
+GUARD = tenant_guard.load_guard() or tenant_guard.parse_guard(STAND_IN_GUARD)
+GUARD_STATEMENTS = list(GUARD.statements)
 OMNI_URL = "https://d-a1b2c3d4e5.cloudwatch-omni.global.app.aws"
 
 
@@ -352,6 +365,8 @@ class World:
         roles: bool = True,
     ) -> None:
         patch_aws(monkeypatch)
+        if tenant_guard.load_guard() is None:
+            monkeypatch.setattr(tenant_guard, "load_guard", lambda: GUARD)
         cells = [dict(CELLS[t]) for t in tenants]
         for cell in cells:
             if cell["tenantId"] not in granted:
@@ -555,7 +570,7 @@ class World:
         cell_services = {
             (services.account_id, name): services
             for services in (self.cell_one, self.cell_two)
-            for name in (*SECURITY_SERVICES, "iam", "s3", "bedrock")
+            for name in (*SECURITY_SERVICES, "iam", "s3", "bedrock", "bedrock-agent")
         }
         self.clients = FakeClients(
             {

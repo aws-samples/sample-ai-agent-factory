@@ -1,0 +1,18 @@
+[
+  {
+    "account_id": "222222222222",
+    "account_alias": "place-one",
+    "region": "eu-west-1",
+    "tenants": [
+      "hub9",
+      "ws1"
+    ],
+    "tenant_tag_guard": {
+      "state": "verified",
+      "checked_at": "2026-01-01T00:00:00Z",
+      "policy_name": "AgenticAI-SCP-14-TenantTagGuard",
+      "attached_to": "account",
+      "detail": null
+    }
+  }
+]

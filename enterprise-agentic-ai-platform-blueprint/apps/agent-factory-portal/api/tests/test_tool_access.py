@@ -28,6 +28,7 @@ from portal_api.mappers import tool_access
 from portal_api.mappers.agents import GatewayLink
 from portal_api.mappers.mcp import REFERENCE_NOTE, GatewayEntry
 from portal_api.mappers.tool_access import IAM_ROLE, OAUTH_USER, Permit, assumed_role_principal, parse_permit
+from portal_api.models.wire import CedarPolicyRow, CedarPolicySet
 from portal_api.read_scope import as_reference
 from tests import read_scope_world as w
 from tests.conftest import BASE_ENV, CELL_ACCOUNT, ENGINE_ARN, GATEWAY_ARN, GATEWAY_URL, T0, tool_record
@@ -407,6 +408,11 @@ def test_an_engine_of_permits_is_read_as_its_permits_by_policy():
         ("a policy with no status", {**policy("p9", for_role(PING)), "status": None}),
         ("a policy in a mode this analysis does not know", policy("p9", for_role(PING), mode="SHADOW")),
         ("a policy that is not written in Cedar", policy("p9", for_role(PING), form="policy")),
+        ("a forbid that is not written in Cedar", policy("p9", NOT_PERMITS["a forbid"], form="policy")),
+        (
+            "a policy whose definition is a generated one",
+            {**policy("p9", ""), "definition": {"policyGeneration": {"policyGenerationId": "gen-abcdefghij"}}},
+        ),
         ("a policy with no statement", {**policy("p9", ""), "definition": {}}),
     ],
 )
@@ -426,6 +432,33 @@ def test_one_policy_that_is_not_read_as_a_permit_leaves_no_verdict_for_any_tool(
     )
     # Twin: without it the engine is read.
     assert engine(policy("p1", for_role(ECHO))).blocked is None
+
+
+def test_a_statement_in_the_services_own_policy_language_is_shown_and_still_not_analysed():
+    """POLICY-1. Its statement is now in the row, and reads like a permit the blueprint compiles. It is not Cedar."""
+    stored = policy("p9", for_role(PING), form="policy")
+    (row,) = mcp_mapper.policy_set(gateway(), [stored]).policies
+    assert (row.cedar_text, row.effect, row.definition_form) == (for_role(PING), "allow", "policy")
+    assert tool_access.parse_permit(row.cedar_text) is not None  # as text it is one of the three forms
+    read = engine(policy("p1", for_role(ECHO)), stored)
+    assert read.permits == () and read.blocked is not None and read.blocked.code == "POLICY_NOT_ANALYSED"
+    tools = tools_of(access(gateway(), policy("p1", for_role(ECHO)), stored))
+    assert [verdict(tool) for tool in tools.values()] == [("not_analysed", "unknown", "unknown", None)] * 2
+    # Twin: the same statement stored as Cedar is a permit, and the tool is decided.
+    as_cedar = policy("p9", for_role(PING))
+    assert engine(policy("p1", for_role(ECHO)), as_cedar).blocked is None
+    decided = tools_of(access(gateway(), policy("p1", for_role(ECHO)), as_cedar))
+    assert verdict(decided["tool-ping"]) == ("permit", "runtime_role", "allowed", None)
+    # A row that does not say which form its statement has is not read as Cedar either.
+    unsaid = CedarPolicySet(
+        enforcement_mode="enforce",
+        policies=[
+            CedarPolicyRow(
+                policy_id="p1", effect="allow", cedar_text=for_role(ECHO), status="ACTIVE", policy_mode="ACTIVE"
+            )
+        ],
+    )
+    assert tool_access.read_engine(unsaid).blocked is not None
 
 
 def test_a_policy_that_is_only_logged_is_left_out_whatever_it_says():

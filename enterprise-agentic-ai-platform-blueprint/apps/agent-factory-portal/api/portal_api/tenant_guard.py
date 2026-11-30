@@ -1,6 +1,11 @@
 # Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 # SPDX-License-Identifier: MIT-0
-"""Whether the tenant-tag guard is attached to an account that several tenants share. Pure rules, no AWS call.
+"""Whether the tenant-tag guard is attached to an account that several tenants share.
+
+Pure rules and one file read. No AWS call, no environment variable, and the
+standard library only: ``build.sh`` and the blueprint's conformance suite
+run this module on its own, with whatever interpreter they have, to check
+the file of the guard's statements before it is shipped.
 
 In an account and Region for which the cells name more than one tenant, the
 account does not say whose a Runtime is: the portal takes the tenant from
@@ -14,29 +19,55 @@ else: who may contain an agent, and who reads it, do not depend on the
 answer.
 
 - ``verified``: every statement of the guard was found in a service control
-  policy attached to the account or to one of its parents. A ``Deny`` in a
-  policy on any of them applies to the account, so the statements may be
-  spread over several policies.
+  policy attached to the account or to one of its parents, in a form that
+  matches resources of the account's partition, and the account is one a
+  service control policy binds. A ``Deny`` in a policy on any of them
+  applies to the account, so the statements may be spread over several
+  policies. It says that the statements are attached, and no more: what
+  the guard itself leaves open is said where the guard is defined
+  (``packages/organizations``, ``scp-14-tenant-tag-guard.ts``).
 - ``not_found``: the policies were read and one statement or more is not
-  among them. A statement counts only when it is equal to the guard's:
-  the same effect, actions, resources and conditions. One that carries the
-  guard's name and differs (an exemption that was added, another tag key)
-  is not the guard's, and the detail says so.
+  among them, or the guard cannot have an effect on this account. A
+  statement counts only when it is equal to the guard's: the same effect,
+  actions, resources and conditions. One that carries the guard's name and
+  differs (an exemption that was added, another tag key) is not the
+  guard's, and the detail says so.
 - ``unknown``: the policies could not be read
-  (``portal_api/aws/organizations.py``).
+  (``portal_api/aws/organizations.py``), or this package holds no usable
+  copy of the guard's statements.
 
-``STATEMENTS`` are the guard's statements as ``packages/organizations``
-renders them. The file ``tests/fixtures/tenant-tag-guard.json`` is written
-from that TypeScript by the blueprint's conformance suite, and a test here
-holds this module equal to the file, so the two cannot drift apart.
+**Where the statements come from.** Not from this module: it holds no copy
+of them. They are one file, written from the TypeScript that renders the
+policy (``tenantTagGuardStatements()`` in ``packages/organizations``) by the
+blueprint's conformance suite, which also holds the file equal to that
+TypeScript. ``build.sh`` puts the file in the package as
+``guard/tenant-tag-guard.json``. In a source checkout the blueprint's own
+file is read. So a change of the policy reaches the portal with the next
+build, and the two cannot drift apart. The file is either the vector the
+conformance suite writes::
+
+    {"schema": "agenticai.tenant-tag-guard/1.0", "statements": [ ... ], ...}
+
+or the statements alone, as a JSON array. Besides ``statements`` the object
+form may hold scalars and lists of scalars (a description, the policy's
+name, the tag key, the names of the statements). A file that holds any
+other object, a statement that is not a ``Deny``, or two statements that
+are equal is refused, and the state is then ``unknown``: this module never
+reports ``verified`` from a file it does not wholly understand.
 """
 
 from __future__ import annotations
 
+import functools
 import json
+import logging
+import re
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
+
+logger = logging.getLogger(__name__)
 
 VERIFIED = "verified"
 NOT_FOUND = "not_found"
@@ -47,90 +78,37 @@ ON_ACCOUNT = "account"
 ON_UNIT = "ou"
 ON_ROOT = "root"
 
+# The tag the portal reads the tenant of a Runtime from. The guard's file is written for this key.
 TAG_KEY = "tenant-id"
-_RUNTIMES = "arn:aws:bedrock-agentcore:*:*:runtime/*"
-_TAG_ACTIONS = ["bedrock-agentcore:TagResource", "bedrock-agentcore:UntagResource"]
-_NAMES_THE_TAG = {"aws:TagKeys": [TAG_KEY]}
-_OWN_TENANT = "${aws:PrincipalTag/tenant-id}"
 
-# The statements of the tenant-tag guard, in the order the policy carries them.
-STATEMENTS: tuple[dict[str, Any], ...] = (
-    {
-        "Sid": "TheTenantTagStaysWithItsTenant",
-        "Effect": "Deny",
-        "Action": _TAG_ACTIONS,
-        "Resource": _RUNTIMES,
-        "Condition": {
-            "ForAnyValue:StringEquals": _NAMES_THE_TAG,
-            "StringNotEquals": {"aws:ResourceTag/tenant-id": _OWN_TENANT},
-        },
-    },
-    {
-        "Sid": "TheTenantTagIsSetToItsOwnTenant",
-        "Effect": "Deny",
-        "Action": "bedrock-agentcore:TagResource",
-        "Resource": _RUNTIMES,
-        "Condition": {
-            "Null": {"aws:RequestTag/tenant-id": "false"},
-            "StringNotEquals": {"aws:RequestTag/tenant-id": _OWN_TENANT},
-        },
-    },
-    {
-        "Sid": "OnlyATenantPrincipalChangesTheTenantTag",
-        "Effect": "Deny",
-        "Action": _TAG_ACTIONS,
-        "Resource": _RUNTIMES,
-        "Condition": {
-            "ForAnyValue:StringEquals": _NAMES_THE_TAG,
-            "Null": {"aws:PrincipalTag/tenant-id": "true"},
-        },
-    },
-    {
-        "Sid": "TheTenantTagHasOneSpelling",
-        "Effect": "Deny",
-        "Action": _TAG_ACTIONS,
-        "Resource": _RUNTIMES,
-        "Condition": {
-            "ForAnyValue:StringEqualsIgnoreCase": _NAMES_THE_TAG,
-            "ForAllValues:StringNotEquals": _NAMES_THE_TAG,
-        },
-    },
-    {
-        "Sid": "ATenantPrincipalNamesOnlyItsOwnTenant",
-        "Effect": "Deny",
-        "Action": ["iam:TagRole", "iam:TagUser", "sts:TagSession"],
-        "Resource": "*",
-        "Condition": {
-            "Null": {"aws:PrincipalTag/tenant-id": "false", "aws:RequestTag/tenant-id": "false"},
-            "StringNotEquals": {"aws:RequestTag/tenant-id": _OWN_TENANT},
-        },
-    },
-    {
-        "Sid": "ATenantPrincipalDoesNotRemoveATenant",
-        "Effect": "Deny",
-        "Action": ["iam:UntagRole", "iam:UntagUser"],
-        "Resource": "*",
-        "Condition": {
-            "ForAnyValue:StringEqualsIgnoreCase": _NAMES_THE_TAG,
-            "Null": {"aws:PrincipalTag/tenant-id": "false"},
-        },
-    },
-    {
-        "Sid": "WhatATenantPrincipalCreatesIsItsTenants",
-        "Effect": "Deny",
-        "Action": ["iam:CreateRole", "iam:CreateUser"],
-        "Resource": "*",
-        "Condition": {
-            "Null": {"aws:PrincipalTag/tenant-id": "false"},
-            "StringNotEquals": {"aws:RequestTag/tenant-id": _OWN_TENANT},
-        },
-    },
+# The file of the guard's statements: its name in the package, and what it may be.
+PACKAGED_FILE = ("guard", "tenant-tag-guard.json")
+# In a source checkout: what the infrastructure package exports, or else the conformance suite's vector.
+SOURCE_FILES = (
+    ("packages", "organizations", "src", "scps", "scp-14-tenant-tag-guard.statements.json"),
+    ("tests", "conformance", "fixtures", "tenant-tag-guard.json"),
+)
+SCHEMA = "agenticai.tenant-tag-guard/1."  # any 1.x: a later minor version adds scalars only
+MAX_FILE_BYTES = 64 * 1024
+MAX_STATEMENTS = 50
+
+NO_STATEMENTS = (
+    "The portal's package holds no usable copy of the guard's statements, so whether the guard is attached "
+    "could not be checked."
+)
+MANAGEMENT_ACCOUNT = (
+    "This account is the management account of its organization. A service control policy does not bind "
+    "the management account, so the guard has no effect here, whatever is attached."
 )
 
-# The elements a statement of the guard has. One with any other element is not the guard's.
-_ELEMENTS = frozenset({"Sid", "Effect", "Action", "Resource", "Condition"})
+# The elements a policy statement can have. One with any other element cannot be compared.
+_ELEMENTS = frozenset(
+    {"Sid", "Effect", "Action", "NotAction", "Resource", "NotResource", "Condition", "Principal", "NotPrincipal"}
+)
 
-Normalised = tuple[str, tuple[str, ...], tuple[str, ...], str]
+# A statement without its name and in one spelling: the effect, which of Action and NotAction it has
+# and the actions, which of Resource and NotResource and the resources, the condition, the principal.
+Normalised = tuple[str, str, tuple[str, ...], str, tuple[str, ...], str, str]
 
 
 def _values(value: Any, lower: bool = False) -> tuple[str, ...] | None:
@@ -162,28 +140,204 @@ def _condition(condition: Any) -> str | None:
     return json.dumps(canonical, sort_keys=True, separators=(",", ":"))
 
 
+def _one_of(statement: dict[str, Any], plain: str, negated: str, lower: bool = False) -> tuple[str, tuple[str, ...]]:
+    """Which of an element and its negation a statement has, and its values. Raises unless it has exactly one."""
+    if (plain in statement) == (negated in statement):
+        raise ValueError(f"a statement has exactly one of {plain} and {negated}")
+    name = plain if plain in statement else negated
+    values = _values(statement[name], lower=lower)
+    if values is None:
+        raise ValueError(f"{name} is neither a string nor a list of strings")
+    return name, values
+
+
 def normalise(statement: Any) -> Normalised | None:
-    """A statement without its name and in one spelling, or ``None`` when it cannot be one of the guard's.
+    """A statement without its name and in one spelling, or ``None`` when it is not a statement that can be compared.
 
     The name (``Sid``) is not part of it. Action names are compared in any
     case, as IAM compares them. An action or a resource given once or as a
-    list of one is the same, and so is the order of a list.
+    list of one is the same, and so is the order of a list. A condition
+    that is absent and one that is empty are the same. Everything else is
+    compared as it is written: a resource, a condition key and a value in
+    another spelling make another statement.
     """
     if not isinstance(statement, dict) or not set(statement) <= _ELEMENTS:
         return None
     effect = statement.get("Effect")
-    actions = _values(statement.get("Action"), lower=True)
-    resources = _values(statement.get("Resource"))
-    condition = _condition(statement.get("Condition"))
-    if not isinstance(effect, str) or actions is None or resources is None or condition is None:
+    if not isinstance(effect, str):
         return None
-    return effect, actions, resources, condition
+    try:
+        action_element, actions = _one_of(statement, "Action", "NotAction", lower=True)
+        resource_element, resources = _one_of(statement, "Resource", "NotResource")
+    except ValueError:
+        return None
+    condition = _condition(statement.get("Condition", {}))
+    if condition is None:
+        return None
+    if "Principal" in statement and "NotPrincipal" in statement:
+        return None
+    principal = ""
+    for element in ("Principal", "NotPrincipal"):
+        if element in statement:
+            principal = f"{element}={json.dumps(statement[element], sort_keys=True, separators=(',', ':'))}"
+    return effect, action_element, actions, resource_element, resources, condition, principal
 
 
-# Each statement of the guard by its name, as the comparison holds it.
-REQUIRED: tuple[tuple[str, Normalised], ...] = tuple(
-    (statement["Sid"], normalised) for statement in STATEMENTS if (normalised := normalise(statement)) is not None
-)
+# --- the guard's statements, from the file the infrastructure package writes ---------------------------
+
+
+class GuardFileError(ValueError):
+    """The file of the guard's statements cannot be used. The message says why, and names no statement's content."""
+
+
+@dataclass(frozen=True)
+class Guard:
+    """The statements of the tenant-tag guard, in the order the policy carries them."""
+
+    statements: tuple[dict[str, Any], ...]
+    sids: tuple[str, ...]  # the name of each statement, or "statement <n>" for one that has none
+    tag_key: str | None = None  # the tag key the file says it was written for; None when it does not say
+    policy_name: str | None = None  # the name the management stage gives the policy; None when the file does not say
+
+
+def _could_hold(value: Any) -> bool:
+    """Whether a value of the file could hold statements: an object, or a list with an object or a list in it."""
+    if isinstance(value, dict):
+        return True
+    return isinstance(value, list) and any(isinstance(item, (dict, list)) for item in value)
+
+
+def parse_guard(document: Any) -> Guard:
+    """The guard a document states. Raises ``GuardFileError`` for one this module does not wholly understand."""
+    tag_key = policy_name = None
+    if isinstance(document, dict):
+        schema = document.get("schema")
+        if not isinstance(schema, str) or not schema.startswith(SCHEMA):
+            raise GuardFileError(f"its schema is not {SCHEMA}x")
+        structured = sorted(key for key, value in document.items() if key != "statements" and _could_hold(value))
+        if structured:
+            # A part that could hold more of the guard (statements of another policy type, say)
+            # is not skipped: reporting on the rest would report on half a guard.
+            raise GuardFileError(f"it holds a part this build does not know ({', '.join(structured)})")
+        statements = document.get("statements")
+        tag_key = document.get("tagKey") if isinstance(document.get("tagKey"), str) else None
+        policy_name = document.get("policyName") if isinstance(document.get("policyName"), str) else None
+    else:
+        statements = document
+    if not isinstance(statements, list) or not statements:
+        raise GuardFileError("it holds no list of statements")
+    if len(statements) > MAX_STATEMENTS:
+        raise GuardFileError(f"it holds more than {MAX_STATEMENTS} statements")
+    sids: list[str] = []
+    seen: set[Normalised] = set()
+    for index, statement in enumerate(statements, start=1):
+        normalised = normalise(statement)
+        if normalised is None:
+            raise GuardFileError(f"statement {index} is not a policy statement that can be compared")
+        if normalised[0] != "Deny":
+            # Only a Deny on a parent applies to the account whatever else is attached.
+            raise GuardFileError(f"statement {index} is not a Deny")
+        if normalised in seen:
+            raise GuardFileError(f"statement {index} is equal to an earlier one")
+        seen.add(normalised)
+        sid = statement.get("Sid")
+        sids.append(sid if isinstance(sid, str) and sid else f"statement {index}")
+    if len(set(sids)) != len(sids):
+        raise GuardFileError("two statements carry the same name")
+    if tag_key is not None and tag_key != TAG_KEY:
+        raise GuardFileError(f"it was written for another tag key than {TAG_KEY}")
+    return Guard(statements=tuple(statements), sids=tuple(sids), tag_key=tag_key, policy_name=policy_name)
+
+
+def guard_file() -> Path | None:
+    """Where the guard's statements are: in the package, or, in a source checkout, the blueprint's own file."""
+    here = Path(__file__).resolve()
+    candidates = [here.parent.parent.joinpath(*PACKAGED_FILE)]
+    if len(here.parents) > 4:  # api/portal_api/tenant_guard.py inside <blueprint>/apps/agent-factory-portal
+        candidates.extend(here.parents[4].joinpath(*parts) for parts in SOURCE_FILES)
+    return next((path for path in candidates if path.is_file()), None)
+
+
+def load_file(path: str | Path) -> Guard:
+    """The guard a file states. Raises ``GuardFileError`` when it cannot be read, or is not one this module understands.
+
+    ``build.sh`` checks the file it puts in the package with this.
+    """
+    try:
+        raw = Path(path).read_bytes()
+    except OSError as exc:
+        raise GuardFileError(f"it could not be read ({type(exc).__name__})") from exc
+    if len(raw) > MAX_FILE_BYTES:
+        raise GuardFileError(f"it is larger than {MAX_FILE_BYTES} bytes")
+    try:
+        document = json.loads(raw.decode("utf-8"))
+    except (ValueError, RecursionError) as exc:
+        raise GuardFileError("it is not valid JSON") from exc
+    return parse_guard(document)
+
+
+@functools.lru_cache(maxsize=1)
+def load_guard() -> Guard | None:
+    """The guard of this package, read once. ``None`` when the package holds no file, or one that cannot be used.
+
+    Never raises: without the statements the state of every shared account
+    is ``unknown``, and everything else the portal does is unaffected.
+    """
+    path = guard_file()
+    if path is None:
+        logger.error("The statements of the tenant-tag guard are not in the package. Build the API with build.sh")
+        return None
+    try:
+        return load_file(path)
+    except GuardFileError as exc:
+        logger.error("The file of the tenant-tag guard's statements cannot be used: %s", exc)
+        return None
+
+
+# --- the form a statement must have to match anything in a partition -----------------------------------
+
+_SEGMENT = re.compile(r"[A-Za-z0-9*?-]*", re.ASCII)
+
+
+def _covers(pattern: str, value: str) -> bool:
+    """Whether one segment of an ARN pattern (``*`` and ``?`` are wildcards) covers a value."""
+    expression = "".join(".*" if char == "*" else "." if char == "?" else re.escape(char) for char in pattern)
+    return re.fullmatch(expression, value) is not None
+
+
+def _in_partition(resource: str, partition: str) -> str:
+    """A resource as it must read to name resources of ``partition``.
+
+    An ARN whose partition segment does not cover the partition names
+    nothing there. It is given the partition, and every other value is
+    returned as it is.
+    """
+    parts = resource.split(":", 2)
+    if len(parts) != 3 or parts[0] != "arn" or not _SEGMENT.fullmatch(parts[1]) or _covers(parts[1], partition):
+        return resource
+    return f"arn:{partition}:{parts[2]}"
+
+
+def in_partition(statement: dict[str, Any], partition: str) -> dict[str, Any]:
+    """A statement of the guard as it must be attached in ``partition`` for its resources to match anything there.
+
+    The statements are rendered for the ``aws`` partition: a resource such
+    as ``arn:aws:bedrock-agentcore:*:*:runtime/*`` names no Runtime of
+    another partition, so the same statement attached there refuses
+    nothing. In the partition the statements were rendered for, and for a
+    statement on ``*``, this is the statement itself.
+    """
+    local = dict(statement)
+    for element in ("Resource", "NotResource"):
+        value = statement.get(element)
+        if isinstance(value, str):
+            local[element] = _in_partition(value, partition)
+        elif isinstance(value, list):
+            local[element] = [_in_partition(item, partition) if isinstance(item, str) else item for item in value]
+    return local
+
+
+# --- which accounts are shared ------------------------------------------------------------------------
 
 
 @dataclass(frozen=True)
@@ -222,6 +376,9 @@ def shared_accounts(cells: Iterable[Any]) -> list[SharedPlace]:
     ]
 
 
+# --- whether the guard is there -----------------------------------------------------------------------
+
+
 @dataclass(frozen=True)
 class AttachedPolicy:
     """A service control policy on an account or on one of its parents."""
@@ -246,6 +403,11 @@ def unknown(checked_at: str, detail: str) -> Status:
     return Status(state=UNKNOWN, checked_at=checked_at, detail=detail)
 
 
+def not_bound(checked_at: str) -> Status:
+    """The state of the guard on the management account of an organization, which no service control policy binds."""
+    return Status(state=NOT_FOUND, checked_at=checked_at, detail=MANAGEMENT_ACCOUNT)
+
+
 def _statements(content: str) -> list[Any] | None:
     try:
         document = json.loads(content)
@@ -255,8 +417,23 @@ def _statements(content: str) -> list[Any] | None:
     return found if isinstance(found, list) else [found] if isinstance(found, dict) else []
 
 
-def evaluate(policies: Sequence[AttachedPolicy], checked_at: str) -> Status:
-    """``verified`` or ``not_found`` for the policies on an account and on its parents, nearest first."""
+def _listed(names: Sequence[str]) -> str:
+    return ", ".join(names)
+
+
+def evaluate(
+    policies: Sequence[AttachedPolicy], checked_at: str, *, guard: Guard | None = None, partition: str = "aws"
+) -> Status:
+    """``verified`` or ``not_found`` for the policies on an account and on its parents, nearest first.
+
+    ``guard`` is the guard to look for, by default the one of this package.
+    Without one the state is ``unknown``. ``partition`` is the partition of
+    the account: a statement counts when it is attached in the form that
+    matches resources there (``in_partition``).
+    """
+    guard = guard if guard is not None else load_guard()
+    if guard is None:
+        return unknown(checked_at, NO_STATEMENTS)
     held: list[set[Normalised]] = []
     named: set[str] = set()
     unparsed = 0
@@ -269,11 +446,17 @@ def evaluate(policies: Sequence[AttachedPolicy], checked_at: str) -> Status:
         held.append({normalised for statement in statements if (normalised := normalise(statement)) is not None})
         named.update(s.get("Sid") for s in statements if isinstance(s, dict) and isinstance(s.get("Sid"), str))
     found_in: dict[str, int] = {}
-    for sid, required in REQUIRED:
+    elsewhere: list[str] = []  # attached as rendered, in a form that matches nothing in this partition
+    for position, sid in enumerate(guard.sids):
+        statement = guard.statements[position]
+        as_rendered = normalise(statement)
+        required = normalise(in_partition(statement, partition))
         index = next((i for i, statements in enumerate(held) if required in statements), None)
         if index is not None:
             found_in[sid] = index
-    missing = [sid for sid, _ in REQUIRED if sid not in found_in]
+        elif as_rendered != required and any(as_rendered in statements for statements in held):
+            elsewhere.append(sid)
+    missing = [sid for sid in guard.sids if sid not in found_in]
     if not missing:
         indexes = list(found_in.values())
         most = max(sorted(set(indexes)), key=indexes.count)  # the policy with most statements; the nearest on a tie
@@ -285,19 +468,24 @@ def evaluate(policies: Sequence[AttachedPolicy], checked_at: str) -> Status:
             attached_to=policies[most].attached_to,
             detail=None if spread == 1 else f"The guard's statements are spread over {spread} policies.",
         )
-    differing = [sid for sid in missing if sid in named]
-    absent = [sid for sid in missing if sid not in named]
-    total = len(REQUIRED)
+    differing = [sid for sid in missing if sid in named and sid not in elsewhere]
+    absent = [sid for sid in missing if sid not in named and sid not in elsewhere]
+    total = len(guard.sids)
     read = "policy that was read" if len(policies) == 1 else "policies that were read"
     parts = [
         f"{len(found_in)} of the guard's {total} statements were found in the {len(policies)} service control {read}."
     ]
     if absent:
-        parts.append(f"Not found: {', '.join(absent)}.")
+        parts.append(f"Not found: {_listed(absent)}.")
     if differing:
         parts.append(
-            f"Found under the guard's name but not equal to the guard's statement: {', '.join(differing)}. "
+            f"Found under the guard's name but not equal to the guard's statement: {_listed(differing)}. "
             "A statement that was changed is not counted."
+        )
+    if elsewhere:
+        parts.append(
+            f"Attached, and naming resources of another partition than this account's ({partition}), where they "
+            f"match nothing: {_listed(elsewhere)}."
         )
     if unparsed:
         parts.append(f"{unparsed} of the policies could not be parsed.")

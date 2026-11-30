@@ -9,7 +9,7 @@ import datetime as dt
 import boto3
 from botocore.stub import Stubber
 
-from portal_api.aws import cloudwatch, guardrails, registry
+from portal_api.aws import agentcore, cloudwatch, guardrails, registry
 from portal_api.aws.cache import TTLCache
 from portal_api.aws.session import AwsClients, error_code
 from portal_api.config import load_settings
@@ -20,6 +20,72 @@ CREDS = {"aws_access_key_id": "test", "aws_secret_access_key": "test"}
 
 def _client(service: str):
     return boto3.client(service, region_name=REGION, **CREDS)
+
+
+def test_the_policies_of_an_engine_are_read_with_their_statement_in_whichever_form_it_is_stored():
+    """POLICY-1. The pinned SDK models a policy's definition as one of cedar, policy and policyGeneration."""
+    client = _client("bedrock-agentcore-control")
+    definition = client.meta.service_model.shape_for("PolicyDefinition")
+    assert sorted(definition.members) == ["cedar", "policy", "policyGeneration"]
+    assert list(definition.members["cedar"].members) == list(definition.members["policy"].members) == ["statement"]
+    assert "statement" not in definition.members["policyGeneration"].members
+    assert agentcore.STATEMENT_FORMS == ("cedar", "policy")
+    engine = "ws1_engine-klmnopqrst"
+    permit = 'permit(principal, action == AgentCore::Action::"tool-echo", resource);'
+    forbid = 'forbid (principal, action == AgentCore::Action::"tool-echo", resource) when guardrails { "pii" };'
+
+    def stored(name: str, definition: dict) -> dict:
+        policy_id = f"{name}-abcdefghij"
+        arn = f"arn:aws:bedrock-agentcore:{REGION}:{CELL_ACCOUNT}:policy-engine/{engine}/policy/{policy_id}"
+        return {
+            "policyId": policy_id,
+            "name": name,
+            "policyEngineId": engine,
+            "createdAt": T0,
+            "updatedAt": T0,
+            "policyArn": arn,
+            "status": "ACTIVE",
+            "definition": definition,
+            "statusReasons": [],
+        }
+
+    listed = [
+        stored("as_cedar", {"cedar": {"statement": permit}}),
+        stored("as_policy", {"policy": {"statement": forbid}}),
+        stored(
+            "generated",
+            {
+                "policyGeneration": {
+                    "policyGenerationId": "gen-abcdefghij",
+                    "policyGenerationAssetId": "asset-abcdefghij",
+                }
+            },
+        ),
+    ]
+    with Stubber(client) as stub:
+        stub.add_response("list_policies", {"policies": listed}, {"policyEngineId": engine})
+        # Only the one whose list entry holds no statement is read on its own.
+        stub.add_response(
+            "get_policy",
+            stored("generated", {"policy": {"statement": forbid}}),
+            {"policyEngineId": engine, "policyId": "generated-abcdefghij"},
+        )
+        policies = agentcore.list_policies(client, engine)
+        stub.assert_no_pending_responses()
+    assert [agentcore.policy_statement(policy) for policy in policies] == [
+        ("cedar", permit),
+        ("policy", forbid),
+        ("policy", forbid),
+    ]
+    # What holds no statement says so, whatever form it is in.
+    for odd in (
+        None,
+        {},
+        {"definition": None},
+        {"definition": {"policyGeneration": {}}},
+        {"definition": {"cedar": {}}},
+    ):
+        assert agentcore.policy_statement(odd) == (None, "")
 
 
 def test_registry_service_is_available_in_the_pinned_sdk():

@@ -15,7 +15,7 @@ a sweep role:
 | Approver | `approver_handler.handler` | approver role | A registry record's status (approve, reject, retire); appends audit events, and keeps the latest review attestation of a record |
 | Containment | `containment_handler.handler` | containment function role, and each opted-in cell's containment role | One deny statement in a Runtime's resource policy; stops Runtime sessions; appends audit events; sends sweep messages |
 | Sweeper | `sweep_handler.handler` | sweeper function role, and each opted-in cell's sweep role | Stops the sessions of a Runtime that is contained; appends its own audit events, in a partition of its own. It serves no route and cannot write a resource policy |
-| Gateway authorizer | `authorizer_handler.handler` | gateway authorizer role (section 11) | Nothing. It reads the origin secret and answers Amazon API Gateway; it serves no route and assumes no role |
+| Gateway authorizer | `authorizer_handler.handler` | gateway authorizer role (section 11) | Nothing. It reads the generations of the origin secret, makes the caller keys from them and answers Amazon API Gateway; it serves no route and assumes no role |
 
 The read API has no code path that creates, updates, deletes, tags or invokes
 anything, and it does not import the action code at all.
@@ -120,6 +120,24 @@ is reported and changes no authority.
 - An AWS managed policy (`FullAWSAccess`) has no organization in its ARN and
   is not covered by the pattern above. The reader skips every policy the
   list marks as AWS managed, so it never asks for one.
+- **The management account needs no further read.** A service control
+  policy has no effect on the users and roles of the organization's
+  management account, so the guard attached there guards nothing and the
+  account is reported as `not_found`. Which account is the management
+  account is taken from the ARN of each policy in the answer of
+  `ListPoliciesForTarget`
+  (`arn:aws:organizations::<management account>:policy/o-.../service_control_policy/p-...`).
+  `organizations:DescribeOrganization` would say the same and is not
+  called, so the role does not hold it.
+- **What is looked for is not in this document.** The statements of the
+  guard are a file the infrastructure package writes, which `build.sh`
+  puts in the package (API README, "Accounts that several tenants share").
+  The three reads are the same whatever statements it holds. Should the
+  guard ever include a policy of another type (a resource control policy),
+  the `Filter` of `ListPoliciesForTarget` and the policy type in the
+  resource of `DescribePolicy` would both have to name it: the reader asks
+  for service control policies only, and refuses a statements file that
+  holds anything else.
 - The client is made for the Region the organization's one endpoint is
   signed for (`us-east-1` in the `aws` partition).
 - The reads are kept in the process for 15 minutes for each account, and an
@@ -146,7 +164,7 @@ cell sets `externalId`. Session duration used by the code is 900 seconds.
 | `bedrock-agentcore:GetGatewayTarget` | `arn:aws:bedrock-agentcore:REGION:CELL:gateway/*` | Same as `ListGateways` (tool schemas) |
 | `bedrock-agentcore:ListTagsForResource` | `arn:aws:bedrock-agentcore:REGION:CELL:runtime/*` and `arn:aws:bedrock-agentcore:REGION:CELL:gateway/*` | Same as `ListAgentRuntimes` and `ListGateways` (tenant, agent and environment tags). Optional: without it, tags read as empty. In an account several tenants share, the `tenant-id` tag also decides who reads a Runtime or a Tool Gateway while reads are scoped by tenant: without this action every one of them there is read only by a caller who holds every tenant of the account, and by the fleet readers |
 | `bedrock-agentcore:ListPolicies` | `arn:aws:bedrock-agentcore:REGION:CELL:policy-engine/*` | `/mcp-servers/{id}/policies`, `/agents/{id}/tool-access`, `/agents/{id}/evidence` |
-| `bedrock-agentcore:GetPolicy` | `arn:aws:bedrock-agentcore:REGION:CELL:policy-engine/*/policy/*` | Same as `ListPolicies` (only when the list response omits the Cedar statement) |
+| `bedrock-agentcore:GetPolicy` | `arn:aws:bedrock-agentcore:REGION:CELL:policy-engine/*/policy/*` | Same as `ListPolicies` (only for a policy whose list entry holds no statement, neither under `cedar` nor under `policy`) |
 | `cloudwatch:DescribeAlarms` | `arn:aws:cloudwatch:REGION:CELL:alarm:*` | `/fleet/health`; also every endpoint that returns agents with their risk (`/agents*`, `/agents/export`, `/fleet/summary`, `/governance-graph`), because the cell's health state is a risk fact |
 | `cloudwatch:DescribeAlarmHistory` | `arn:aws:cloudwatch:REGION:CELL:alarm:<alarm name prefix>*` | Same as `DescribeAlarms` (only for alarms whose state changed in the last 24 hours) |
 | `cloudwatch:GetMetricData` | `*` (no resource-level permissions) | `/agents/{id}/metrics`, `/observability/metrics`, `/mcp-servers/{id}/promotion-check` (the decision counts of the window); also every endpoint that returns agents (the `inactive` flag: one request per cell account covers all of its Runtimes) |
@@ -207,14 +225,14 @@ action is a read: the portal enables no service and changes no finding.
 | --- | --- | --- |
 | `guardduty:ListDetectors` | `*` (no resource type); the cell's Region with `aws:RequestedRegion` | Every endpoint that returns agents with their risk, `/agents/{id}/posture`, `/fleet/posture`: whether the account has a detector |
 | `guardduty:GetDetector` | `arn:aws:guardduty:REGION:CELL:detector/*` | Same: whether the detector is enabled, and whether its feature `AI_PROTECTION` is |
-| `guardduty:ListFindings` | `*` (no resource type); the cell's Region with `aws:RequestedRegion` | Same: the ids of the unarchived findings of the last 30 days whose identity is an assumed role with the name of a Runtime's role, most severe first. One request for each 50 role names |
-| `guardduty:GetFindings` | `*` (no resource type); the cell's Region with `aws:RequestedRegion` | Same: those findings, 50 to a request, at most 200 |
+| `guardduty:ListFindings` | `*` (no resource type); the cell's Region with `aws:RequestedRegion` | Same: the ids of the unarchived findings of the last 30 days that can name a Runtime's role, most severe first. One request for the attack sequences, by their five finding types, then one for each 50 role names, for the findings whose identity is an assumed role with that name, each read to 200 ids. Where more match a list of role names than that, the roles that hold no more than 20 of what was listed are each listed once more on their own, so that the findings of one role never leave another's unread |
+| `guardduty:GetFindings` | `*` (no resource type); the cell's Region with `aws:RequestedRegion` | Same: those findings, 50 to a request, each once. At most 20 are kept for one role, its most severe. An attack sequence is kept when an identity inside it is a Runtime's role |
 | `guardduty:GetFindingsStatistics` | `*` (no resource type); the cell's Region with `aws:RequestedRegion` | Same: how many unarchived findings the account holds in the same window, whoever they name. Without it that one count is not known and the source stays readable |
-| `securityhub:GetFindings` | `arn:aws:securityhub:REGION:CELL:hub/default` | Same: the active findings whose resource is a Runtime's ARN, 20 ARNs to a request. With no Runtime, one request for one finding, which says whether the service is on |
-| `inspector2:ListCoverage` | `*` (no resource type); the cell's Region with `aws:RequestedRegion` | Same, for a Runtime that is deployed from a container image in the cell's own registry: whether Amazon Inspector scans that image. One request for each distinct image, at most 20 images |
-| `inspector2:ListFindings` | `*` (no resource type); the cell's Region with `aws:RequestedRegion` | Same: the active critical and high findings of that image, at most 100, and one more request when there are more |
+| `securityhub:GetFindings` | `arn:aws:securityhub:REGION:CELL:hub/default` | Same: the active findings whose resource is a Runtime's ARN, 20 ARNs to a request and five pages of each. Where that is cut, each of those Runtimes is asked for on its own. With no Runtime, one request for one finding, which says whether the service is on |
+| `inspector2:ListCoverage` | `*` (no resource type); the cell's Region with `aws:RequestedRegion` | Same, for a Runtime that is deployed from a container image in the cell's own registry: whether Amazon Inspector scans that image. One request for each distinct image, at most 20 images for the Runtimes of one tenant. The request names the cell account (`accountId`) |
+| `inspector2:ListFindings` | `*` (no resource type); the cell's Region with `aws:RequestedRegion` | Same: the active critical and high findings of that image, at most 100, and one more request when there are more. The request names the cell account (`awsAccountId`) |
 | `access-analyzer:ListAnalyzers` | `*` (no resource type); the cell's Region with `aws:RequestedRegion` | Same: whether an external access analyzer of the account or of the organization is active in this account and Region |
-| `access-analyzer:ListFindings` | `arn:aws:access-analyzer:REGION:CELL:analyzer/*` | Same: that analyzer's active findings on IAM roles, at most ten pages of 100. The code calls `ListFindingsV2`, which this action authorizes |
+| `access-analyzer:ListFindings` | `arn:aws:access-analyzer:REGION:CELL:analyzer/*` | Same: that analyzer's active findings on IAM roles, at most ten pages of 100. Where the account holds more, the roles of the Runtimes are asked for by their ARNs, 20 to a request (the filter key `resource`). The code calls `ListFindingsV2`, which this action authorizes |
 | `config:DescribeConfigurationRecorderStatus` | `*`; the cell's Region with `aws:RequestedRegion`. See the note on the recorder below | Same: whether AWS Config is recording |
 | `config:GetComplianceDetailsByResource` | `*` (no resource type); the cell's Region with `aws:RequestedRegion` | `/agents/{id}/posture` and `/agents/{id}/evidence` only, and only where AWS Config is recording: the results of its rules for that one Runtime |
 
@@ -224,17 +242,48 @@ Notes for the policy author:
   API reference says that `ListFindings` and `ListFindingsV2` both use
   `access-analyzer:ListFindings`. A policy that names
   `access-analyzer:ListFindingsV2` grants nothing.
-- **What the grant exposes.** IAM cannot limit a GuardDuty or an Amazon
-  Inspector read to the findings about one resource, so with this policy the
-  reader role can read every finding of the account. The code asks only for
-  findings that name a Runtime's role or image, and returns of a finding its
-  id, type, title, severity, status and time. The read function's role is
-  the one that may assume the reader, and is a protected authority of the
-  Platform account.
+- **What the grant exposes.** IAM cannot limit any of the five services to
+  what they hold about one resource, so with this policy the reader role
+  can read more than the code asks for. A cell owner decides on the opt-in
+  with this in view:
+  - **Amazon GuardDuty**: every finding of the detector in the cell's
+    Region. Where the cell account is a GuardDuty administrator account,
+    also the findings of its member accounts.
+  - **AWS Security Hub CSPM**: `securityhub:GetFindings` on `hub/default`
+    reads every finding the hub holds, of every integrated product, not
+    only of Security Hub's own controls. Where the cell account is the
+    administrator account, also the findings of its member accounts, and
+    in the aggregation Region those of the linked Regions.
+  - **Amazon Inspector**: the coverage and the findings of every resource
+    of the account. Where the cell account is the delegated administrator,
+    also those of its member accounts.
+  - **IAM Access Analyzer**: `access-analyzer:ListFindings` on `analyzer/*`
+    reads the findings of every analyzer of the account in the Region, of
+    every type. An analyzer whose zone of trust is the organization, which
+    only the management account or a delegated administrator can hold,
+    reports on resources of every account of the organization.
+  - **AWS Config**: `config:GetComplianceDetailsByResource` reads the rule
+    results of any resource the account records, of any type.
+
+  The code asks only for what names a Runtime's role, ARN, id or image, in
+  the cell account, and returns of a finding its id, type, title, severity,
+  status and time. The read function's role is the one that may assume the
+  reader, and is a protected authority of the Platform account. Neither
+  grant holds an action that reads the content of a data store, changes a
+  finding or enables a service.
+- **One Region.** Every statement is held to the cell's Region. GuardDuty
+  is a Regional service: a finding about a Runtime's role whose credentials
+  were used in another Region is in that Region's detector, which this
+  grant does not reach and the portal does not read. Reading other Regions
+  would widen the grant, and is not done.
+- **The attack sequences need no action of their own.** They are listed
+  with `guardduty:ListFindings` by their finding type and fetched with
+  `guardduty:GetFindings`, as every other finding is: one more list request
+  for an account and Region.
 - **`GetFindingsStatistics` is called with `groupBy`.** The request
   parameter `findingStatisticTypes` is documented as deprecated.
 - **One snapshot for an account and Region**, kept in the process for 300
-  seconds: about eight requests for an account whose Runtimes are deployed
+  seconds: about nine requests for an account whose Runtimes are deployed
   from code, with every service on. It is read when the inventory is loaded,
   beside the Runtimes, and is not read again when a decision in the portal
   makes a request load the inventory afresh.
@@ -281,10 +330,10 @@ document, no memory event and no secret.
 | `iam:ListAttachedRolePolicies` | Same roles | Same: the managed policies attached to that role |
 | `iam:GetPolicy` | `arn:aws:iam::CELL:policy/*` and `arn:aws:iam::aws:policy/*` | Same: the default version of each attached policy |
 | `iam:GetPolicyVersion` | Same policies | Same: that version's document. At most 20 documents are read for a role |
-| `bedrock-agentcore:GetMemory` | `arn:aws:bedrock-agentcore:REGION:CELL:memory/*` | Same: the settings of each AgentCore Memory the role's policies name, and of the one the registration names: whether it is encrypted with a customer managed key, its event expiry and the number of its strategies. At most 10 |
+| `bedrock-agentcore:GetMemory` | `arn:aws:bedrock-agentcore:REGION:CELL:memory/*` | Same: the settings of each AgentCore Memory the role's policies grant: whether it is encrypted with a customer managed key, its event expiry and the number of its strategies. At most 10. A Memory that the policies name by its family (`memory/<name>-*`), or reach with every Memory, is read when it is the one the registration names. A Memory that a registration names and the role is not granted is never asked for: the statement cannot hold the reader to one tenant's Memory resources, so the code does |
 | `bedrock-agentcore:ListTagsForResource` | `arn:aws:bedrock-agentcore:REGION:CELL:memory/*` | Same: the classification tag of each of those Memory resources |
 | `bedrock:GetGuardrail` | `arn:aws:bedrock:REGION:CELL:guardrail/*` | Same: the sensitive-information policy of each guardrail that a `bedrock:ApplyGuardrail` statement names by ARN (which types of personal data, and how many patterns). At most 5 |
-| `bedrock:ListTagsForResource` | `arn:aws:bedrock:REGION:CELL:knowledge-base/*` | Same: the classification tag of each knowledge base the role's policies name. At most 25 |
+| `bedrock:ListTagsForResource` | `arn:aws:bedrock:REGION:CELL:knowledge-base/*` | Same: the classification tag of each knowledge base the role's policies name. At most 25. Read through the Agents for Amazon Bedrock API (SDK client `bedrock-agent`), which this action authorizes |
 | `s3:GetBucketTagging` | `arn:aws:s3:::*`, with `s3:ResourceAccount` equal to the cell account | Same: the classification tag of each bucket the role's policies name. At most 25. The request names the cell account as the expected bucket owner, so a bucket of another account is refused |
 
 Notes for the policy author:
@@ -293,7 +342,21 @@ Notes for the policy author:
   roles that Amazon Bedrock AgentCore may assume. With `role/*` the reader
   can read the policies of every role of the cell account. The code reads
   only the role a Runtime names. A cell whose Runtime roles follow a naming
-  convention can narrow the first three actions to it.
+  convention can narrow the first three actions to it. The other reads
+  reach the settings and tags of every Memory, guardrail, knowledge base
+  and bucket of the cell account, and never what a store holds.
+- **A knowledge base's tags are held by the Agents for Amazon Bedrock API.**
+  Amazon Bedrock has two sets of tagging operations, and a resource is
+  served by the one of the API that made it. The code calls
+  `ListTagsForResource` of the SDK client `bedrock-agent` with
+  `resourceArn`. The operation of the same name of the control plane
+  (client `bedrock`, `resourceARN`) does not serve a knowledge base. The
+  Service Authorization Reference lists one IAM action for both,
+  `bedrock:ListTagsForResource`, with `knowledge-base` among its resource
+  types, so the statement is the same. The reference also lists
+  `bedrock:CallWithBearerToken` beside it: that is the permission to call
+  with an Amazon Bedrock API key, which the reader, signing with its
+  role's credentials, does not use and does not hold.
 - **A Memory that is encrypted with a customer managed key** can refuse a
   reader that may not use the key. The read is then made once more with
   `view=without_decryption`. If that is refused too, the Memory reads as
@@ -772,7 +835,7 @@ holds one action besides writing its own log:
 
 | Action | Resource | Used for |
 | --- | --- | --- |
-| `secretsmanager:GetSecretValue` | The exact ARNs listed in `PORTAL_ORIGIN_SECRET_ARNS` and no other (`arn:aws:secretsmanager:REGION:PLATFORM:secret:agenticai-portal-ENV/origin-verify/g<generation>-<suffix>`), one per accepted generation | Reading each accepted generation of the origin secret, once per execution environment |
+| `secretsmanager:GetSecretValue` | The exact ARNs listed in `PORTAL_ORIGIN_SECRET_ARNS` and no other (`arn:aws:secretsmanager:REGION:PLATFORM:secret:agenticai-portal-ENV/origin-verify/g<generation>-<suffix>`), one per accepted generation | Reading each accepted generation of the origin secret, once per execution environment. The function compares the origin header with them, and makes the caller keys from them |
 
 What it does not hold, on purpose:
 
@@ -790,12 +853,30 @@ What it does not hold, on purpose:
 - Verifying the token needs no IAM action, as for the other functions
   (section 9). It needs outbound HTTPS to the issuer's key set.
 
+**The caller key needs nothing more.** The value a client sends in
+`X-Portal-Caller` is a keyed hash of the token's subject under a key
+derived from one generation of the origin secret (README, "The caller
+key"). No new secret and no new permission: the function reads the same
+secrets with the same action, derives the key in memory, and never writes
+it anywhere. The read function, which hands a person their key in the
+answer of `GET /users/me`, takes it from the event Amazon API Gateway
+gives it and holds no action for it.
+
 Who can read the secret can go around the distribution's firewall and is
 then where every caller was before it: still in need of a valid token, and
-still held to the route budgets. Treat `secretsmanager:GetSecretValue` on
-these secrets, and `cloudfront:GetDistributionConfig` on the portal's
-distribution (the value is an origin custom header there), as protected
-authorities of the Platform account.
+still held to the route budgets. Who can read a generation can also work
+out, under that generation, the caller key of any person whose subject id
+they know, and send requests that the firewall counts against that
+person. Caller keys are made with the first listed generation, which the
+stack keeps one ahead of the one the distribution sends: the generation in
+the distribution's configuration is not the one a key is handed out with
+at that time. After the next rotation it is the one the keys from before
+that rotation were made with, so such a key, while a person still uses it,
+can be worked out from the distribution's configuration. Treat
+`secretsmanager:GetSecretValue` on these secrets, and
+`cloudfront:GetDistributionConfig` on the portal's distribution (the value
+is an origin custom header there), as protected authorities of the
+Platform account.
 
 API Gateway invokes the function through a resource-based permission on the
 function (`lambda:InvokeFunction` for `apigateway.amazonaws.com`, limited to

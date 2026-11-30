@@ -480,10 +480,14 @@ class GoldenPathVersionInfo(BaseModel):
     version: str
     released: str  # YYYY-MM-DD
     supported_until: str | None = None  # YYYY-MM-DD, the last day of support; null: no end of support is published
-    # "unsupported" once supported_until has passed; else "deprecated" when the catalog flags it; else "supported".
-    status: Literal["supported", "deprecated", "unsupported"]
-    latest: bool = False  # the version of this path that was released last
-    # Days until the end of support, 0 on its last day. Null when no end is published, or it has passed.
+    # "not_released" before the release date. From then on: "unsupported" once supported_until has
+    # passed; else "deprecated" when the catalog flags it; else "supported".
+    status: Literal["supported", "deprecated", "unsupported", "not_released"]
+    # The version of this path that was released last. Never one that is not released yet, so a
+    # path whose versions are all announced for later has none.
+    latest: bool = False
+    # Days until the end of support, 0 on its last day. Null when no end is published, when it
+    # has passed, and for a version that is not released yet.
     days_left: int | None = None
     notes: str = ""
     agents: int = 0  # agents the caller reads that declare this version
@@ -520,7 +524,7 @@ class GoldenPathAdoption(BaseModel):
     """
 
     agents_total: int = 0
-    # supported, deprecated, unsupported, not_in_catalog, not_declared: every class is present.
+    # supported, deprecated, unsupported, not_released, not_in_catalog, not_declared: every class is present.
     by_class: dict[str, int] = Field(default_factory=dict)
     on_supported_version: int = 0  # supported + deprecated
     share_of_all_pct: float | None = None  # of agents_total, one decimal; null when there is no agent

@@ -26,9 +26,11 @@ How a finding is tied to an agent:
 
 - GuardDuty names the IAM identity that acted. A finding is the agent's when
   its user type is ``AssumedRole`` and its user name is the name of the role
-  the agent's Runtime runs as. A role that several Runtimes share ties one
-  finding to each of them: the finding says that the role's credentials were
-  used, not which Runtime used them.
+  the agent's Runtime runs as. An attack sequence names its identities in
+  the sequence, and is the agent's when one of them is that role. A role
+  that several Runtimes share ties one finding to each of them: the finding
+  says that the role's credentials were used, not which Runtime used them.
+  One Region's detector is read, the Runtime's own.
 - Security Hub names the Runtime by its ARN among the finding's resources.
 - Inspector names the container image the Runtime is deployed from.
 - IAM Access Analyzer names the role by its ARN.
@@ -93,9 +95,18 @@ CODE_ARTIFACT = "The Runtime is deployed from code, not from a container image."
 ARTIFACT_NOT_KNOWN = "What the Runtime is deployed from is not known."
 IMAGE_ELSEWHERE = "The image is in a registry the portal has no reader in."
 IMAGE_NOT_COVERED = "This image is not covered by Amazon Inspector."
-IMAGE_NOT_READ = "More container images run in this account than are read in one pass, so this image was not read."
+# The bound is of one tenant's Runtimes (``portal_api/aws/posture.py``), so the sentence says nothing
+# about what else runs in the account.
+IMAGE_NOT_READ = (
+    "This image is beyond the container images that are read in one pass for one tenant, so it was not read."
+)
 NO_CONTROL_EVALUATED = "No control has evaluated this Runtime."
 NO_RULE_EVALUATED = "No AWS Config rule has evaluated this Runtime."
+# Said of GuardDuty whenever it was read: it is a Regional service, and one Region was read.
+ONE_REGION = (
+    "The detector of the Runtime's Region was read. A finding that Amazon GuardDuty raised in another Region "
+    "is not listed here."
+)
 TRUST_ACCOUNT = "The analyzer that was read trusts this account alone."
 TRUST_ORGANIZATION = "The analyzer that was read trusts the whole organization."
 
@@ -348,7 +359,7 @@ def guardduty_view(snapshot: Snapshot, runtime: Runtime) -> SourceView:
     return SourceView(
         source=GUARDDUTY,
         state=ENABLED,
-        detail=read.detail,
+        detail=read.detail or ONE_REGION,
         counts=_counts(findings),
         truncated=read.cut_for(name),
         features=features,
@@ -512,6 +523,20 @@ def facts(agent_views: Mapping[str, SourceView]) -> PostureFacts:
 def states(agent_views: Mapping[str, SourceView]) -> dict[str, str]:
     """The state of each source for one agent, in the order of ``SOURCES``."""
     return {source: agent_views[source].state for source in SOURCES}
+
+
+def account_details(snapshot: Snapshot) -> dict[str, str | None]:
+    """Why each source of an account is off or could not be read: a sentence, or the error code alone.
+
+    Null for a source in any other state. Amazon Inspector is read image by
+    image, and what it says of one image is not of the account: it has an
+    entry only when none of its reads could be made.
+    """
+    details: dict[str, str | None] = {}
+    for source in SOURCES:
+        read = snapshot.inspector_state if source == INSPECTOR else snapshot.account_level(source)
+        details[source] = read.detail if read is not None and read.state in (NOT_ENABLED, NOT_READABLE) else None
+    return details
 
 
 def account_states(snapshot: Snapshot, runtimes: Iterable[Runtime]) -> dict[str, str]:

@@ -77,7 +77,19 @@ def decisions(fake: FakeDecisionMetrics, gateway_names: tuple[str, ...] = (GATEW
 
 
 def counts(found: PolicyDecisions) -> dict[tuple[str, str, str], int]:
-    return {(c.metric, c.tool_name, c.operation): c.count for c in found.counts}
+    """What was counted, by metric, tool and operation. A series that counted nothing is left out."""
+    return {(c.metric, c.tool_name, c.operation): c.count for c in found.counts if c.count}
+
+
+def queried(fake: FakeDecisionMetrics) -> set[tuple[str, str, str]]:
+    """The series whose data was asked for, by metric, tool and operation."""
+    found = set()
+    for queries, _, _ in fake.read:
+        for query in queries:
+            metric = query["MetricStat"]["Metric"]
+            named = {dimension["Name"]: dimension["Value"] for dimension in metric["Dimensions"]}
+            found.add((metric["MetricName"], named["ToolName"], named["OperationName"]))
+    return found
 
 
 # --- 1. the read ---------------------------------------------------------------------------------------
@@ -126,7 +138,7 @@ def test_the_decisions_of_one_gateway_are_found_by_its_engine_and_summed_by_tool
         (NO_DETERMINING_POLICIES, PING, CALL): 2,
         (MISMATCH_ERRORS, ECHO, CALL): 4,
     }
-    assert (found.unread, found.truncated) == ({}, ())
+    assert (found.unread, found.truncated, found.incomplete) == ({}, (), ())
     # One list for each metric, asked of the engine alone, and bounded.
     assert [(asked["Namespace"], asked["MetricName"]) for asked in fake.listed] == [
         ("AWS/Bedrock-AgentCore", name)
@@ -136,9 +148,18 @@ def test_the_decisions_of_one_gateway_are_found_by_its_engine_and_summed_by_tool
         assert asked["Dimensions"] == [{"Name": "PolicyEngine", "Value": ENGINE_ID}]
         assert asked["PaginationConfig"] == {"MaxItems": cloudwatch.MAX_DECISION_SERIES}
     # One request for the data of every series that is counted: its sum by the hour, in the window.
+    # The six that are listed, and for each tool and operation among them the ways it can have been
+    # decided that are not listed (four here): a first denial is a metric that is not listed yet.
     ((queries, start, end),) = fake.read
-    assert (start, end, len(queries)) == (START, END, 6)
-    assert [query["Id"] for query in queries] == [f"d{i}" for i in range(6)]
+    assert (start, end, len(queries)) == (START, END, 10)
+    assert [query["Id"] for query in queries] == [f"d{i}" for i in range(10)]
+    assert queried(fake) == {
+        *((metric, ECHO, CALL) for metric in cloudwatch.VERDICT_METRICS),
+        *((metric, ECHO, FILTER) for metric in cloudwatch.VERDICT_METRICS),
+        *((metric, PING, CALL) for metric in cloudwatch.VERDICT_METRICS),
+        (MISMATCH_ERRORS, ECHO, CALL),  # not a decision: asked for where it is listed, and nowhere else
+    }
+    assert len(found.counts) == 10 and sum(1 for c in found.counts if c.count == 0) == 4
     for query in queries:
         stat = query["MetricStat"]
         assert (stat["Period"], stat["Stat"], query["ReturnData"]) == (3600, "Sum", True)
@@ -209,7 +230,7 @@ def test_a_list_that_was_cut_short_is_said(monkeypatch):
         [series(ALLOW_DECISIONS, f"target-t{i}___t{i}") for i in range(4)] + [series(DENY_DECISIONS)], page_size=2
     )
     found = decisions(fake)
-    assert found.truncated == (ALLOW_DECISIONS,) and len(found.counts) == 4
+    assert found.truncated == (ALLOW_DECISIONS,) and len(counts(found)) == 4
     # Twin: one series fewer, and the list is whole.
     fake.series.pop(0)
     assert decisions(fake).truncated == ()
@@ -218,8 +239,10 @@ def test_a_list_that_was_cut_short_is_said(monkeypatch):
 def test_more_series_than_one_request_takes_are_read_in_several():
     fake = FakeDecisionMetrics([series(ALLOW_DECISIONS, f"target-t{i:03d}___t{i:03d}", 2.0) for i in range(620)])
     found = decisions(fake)
-    assert len(found.counts) == 620 and {c.count for c in found.counts} == {2}
-    assert [len(queries) for queries, _, _ in fake.read] == [500, 120]
+    assert len(counts(found)) == 620 and set(counts(found).values()) == {2}
+    # Three series for each tool: the one that is listed, and the two ways it can have been denied.
+    assert len(found.counts) == 3 * 620 and found.incomplete == ()
+    assert [len(queries) for queries, _, _ in fake.read] == [500, 500, 500, 360]
 
 
 def test_the_requests_are_ones_the_sdk_accepts_and_every_page_of_a_list_is_read():
@@ -241,29 +264,177 @@ def test_the_requests_are_ones_the_sdk_accepts_and_every_page_of_a_list_is_read(
         stub.add_response("list_metrics", {"Metrics": [listed]}, asked(ALLOW_DECISIONS, "page-2"))
         for metric in (DENY_DECISIONS, NO_DETERMINING_POLICIES, MISMATCH_ERRORS):
             stub.add_response("list_metrics", {"Metrics": []}, asked(metric))
+        # The series that is listed, and the two other ways the same tool and operation can have been
+        # decided: asked for by the same dimensions, although nothing lists them.
+        metrics = [{**listed, "MetricName": name} for name in cloudwatch.VERDICT_METRICS]
+        request = {
+            "MetricDataQueries": [
+                {"Id": f"d{i}", "MetricStat": {"Metric": metric, "Period": 3600, "Stat": "Sum"}, "ReturnData": True}
+                for i, metric in enumerate(metrics)
+            ],
+            "StartTime": START,
+            "EndTime": END,
+            "ScanBy": "TimestampAscending",
+        }
+        # The data comes in two pages. A result that is partial on the first is whole with the second.
         stub.add_response(
             "get_metric_data",
-            {"MetricDataResults": [{"Id": "d0", "Timestamps": [START, START + HOUR], "Values": [2.0, 3.0]}]},
             {
-                "MetricDataQueries": [
-                    {
-                        "Id": "d0",
-                        "MetricStat": {
-                            "Metric": listed,
-                            "Period": 3600,
-                            "Stat": "Sum",
-                        },
-                        "ReturnData": True,
-                    }
+                "MetricDataResults": [
+                    {"Id": "d0", "Timestamps": [START], "Values": [2.0], "StatusCode": "PartialData"},
+                    {"Id": "d1", "Timestamps": [], "Values": [], "StatusCode": "Complete"},
+                    {"Id": "d2", "Timestamps": [], "Values": [], "StatusCode": "Complete"},
                 ],
-                "StartTime": START,
-                "EndTime": END,
-                "ScanBy": "TimestampAscending",
+                "NextToken": "data-2",
             },
+            request,
+        )
+        stub.add_response(
+            "get_metric_data",
+            {
+                "MetricDataResults": [
+                    {"Id": "d0", "Timestamps": [START + HOUR], "Values": [3.0], "StatusCode": "Complete"}
+                ]
+            },
+            {**request, "NextToken": "data-2"},
         )
         found = cloudwatch.policy_decision_metrics(client, ENGINE_ID, (GATEWAY_ID,), START, END)
         stub.assert_no_pending_responses()
-    assert found == PolicyDecisions(counts=(DecisionCount(ALLOW_DECISIONS, ECHO, CALL, 5),))
+    assert found == PolicyDecisions(
+        counts=(
+            DecisionCount(ALLOW_DECISIONS, ECHO, CALL, 5),
+            DecisionCount(DENY_DECISIONS, ECHO, CALL, 0),
+            DecisionCount(NO_DETERMINING_POLICIES, ECHO, CALL, 0),
+        )
+    )
+    # The statuses the code tells apart are the ones the pinned SDK's own model of the result names.
+    shape = client.meta.service_model.operation_model("GetMetricData").output_shape
+    result = shape.members["MetricDataResults"].member
+    assert result.members["StatusCode"].enum == ["Complete", "InternalError", "PartialData", "Forbidden"]
+    assert cloudwatch.COMPLETE == "Complete"
+
+
+# PROMO-1: a tool's first denial is a metric that ListMetrics may not list for 15 minutes.
+
+
+@pytest.mark.parametrize("denial", [DENY_DECISIONS, NO_DETERMINING_POLICIES])
+def test_a_denial_whose_metric_is_not_listed_yet_is_read_all_the_same(denial):
+    """The tool has been allowed for days. Its first denial is a new metric: held by the service, and not listed."""
+    fake = FakeDecisionMetrics([series(ALLOW_DECISIONS, ECHO, 40.0), series(ALLOW_DECISIONS, PING, 5.0)])
+    fake.not_yet_listed = [series(denial, ECHO, 3.0)]
+    found = decisions(fake)
+    # Nothing lists it, and it is asked for by the dimensions of the series that is listed.
+    assert not any(name == denial for name, _, _ in fake.series)
+    assert (denial, ECHO, CALL) in queried(fake)
+    assert counts(found) == {
+        (ALLOW_DECISIONS, ECHO, CALL): 40,
+        (ALLOW_DECISIONS, PING, CALL): 5,
+        (denial, ECHO, CALL): 3,
+    }
+    body = promotion.check(LOGGING, START, END, 7, found).model_dump()
+    assert (body["verdict"], body["totals"]["deny"] + body["totals"]["no_determining_policy"]) == ("would_deny", 3)
+    assert ECHO not in body["tools_not_exercised"] and body["warnings"] == []
+    # Twin: the same window without that denial is clean, and says what it cannot see.
+    fake.not_yet_listed = []
+    clean = promotion.check(LOGGING, START, END, 7, decisions(fake)).model_dump()
+    assert (clean["verdict"], clean["warnings"]) == ("clean", [promotion.LISTED_LATE])
+
+
+def test_the_other_ways_a_tool_can_have_been_decided_are_asked_for_under_the_dimensions_that_were_seen():
+    by_arn = FakeDecisionMetrics([series(ALLOW_DECISIONS, ECHO, 9.0, gateway=GATEWAY_ARN, operation=FILTER)])
+    by_arn.not_yet_listed = [
+        series(DENY_DECISIONS, ECHO, 2.0, gateway=GATEWAY_ARN, operation=FILTER),
+        # Not of this tool and operation, this gateway or this mode: never asked for.
+        series(DENY_DECISIONS, ECHO, 50.0, gateway=GATEWAY_ARN, operation=CALL),
+        series(DENY_DECISIONS, ECHO, 60.0, gateway=GATEWAY_ID, operation=FILTER),
+        series(DENY_DECISIONS, ECHO, 70.0, gateway=GATEWAY_ARN, operation=FILTER, mode="ENFORCE"),
+        series(DENY_DECISIONS, PING, 80.0, gateway=GATEWAY_ARN, operation=FILTER),
+    ]
+    found = decisions(by_arn)
+    assert counts(found) == {(ALLOW_DECISIONS, ECHO, FILTER): 9, (DENY_DECISIONS, ECHO, FILTER): 2}
+    assert queried(by_arn) == {(metric, ECHO, FILTER) for metric in cloudwatch.VERDICT_METRICS}
+    ((queries, _, _),) = by_arn.read
+    for query in queries:
+        named = {d["Name"]: d["Value"] for d in query["MetricStat"]["Metric"]["Dimensions"]}
+        assert (named["TargetResource"], named["Mode"], named["PolicyEngine"]) == (GATEWAY_ARN, "LOG_ONLY", ENGINE_ID)
+    # Requests that could not be evaluated say nothing about how a tool was decided: nothing is added for them.
+    only = FakeDecisionMetrics([series(MISMATCH_ERRORS, ECHO, 4.0)])
+    assert queried(only) == set() and counts(decisions(only)) == {(MISMATCH_ERRORS, ECHO, CALL): 4}
+    assert queried(only) == {(MISMATCH_ERRORS, ECHO, CALL)}
+
+
+def test_a_tool_and_operation_of_which_nothing_is_listed_yet_is_not_found_and_the_clean_verdict_says_so():
+    """What the read cannot cure: the first decision of any kind, on a tool and operation nothing lists yet."""
+    fake = FakeDecisionMetrics([series(ALLOW_DECISIONS, ECHO, 40.0, operation=FILTER), series(ALLOW_DECISIONS, PING)])
+    fake.not_yet_listed = [series(DENY_DECISIONS, ECHO, 3.0, operation=CALL)]  # its first single-action decision
+    found = decisions(fake)
+    assert (DENY_DECISIONS, ECHO, CALL) not in queried(fake) and counts(found).get((DENY_DECISIONS, ECHO, CALL)) is None
+    body = promotion.check(LOGGING, START, END, 7, found).model_dump()
+    assert body["verdict"] == "clean" and promotion.LISTED_LATE in body["warnings"]
+    assert "a denial included" in promotion.LISTED_LATE and "last 15 minutes" in promotion.LISTED_LATE
+    # Twin: once it is listed, it is counted.
+    fake.series += fake.not_yet_listed
+    assert promotion.check(LOGGING, START, END, 7, decisions(fake)).verdict == "would_deny"
+
+
+# PROMO-2: a series whose data did not come back whole is not a series that counted nothing.
+
+
+@pytest.mark.parametrize("status", ["InternalError", "PartialData", "Forbidden", "", "SomethingNew"])
+@pytest.mark.parametrize("metric", cloudwatch.POLICY_DECISION_METRICS)
+def test_a_series_whose_data_did_not_come_back_whole_is_named_and_not_taken_for_zero(metric, status):
+    published = [series(ALLOW_DECISIONS, ECHO, 40.0), series(DENY_DECISIONS, ECHO, 3.0), series(MISMATCH_ERRORS)]
+    fake = FakeDecisionMetrics(published)
+    fake.status[metric] = status
+    found = decisions(fake)
+    assert found.incomplete == (metric,) and (found.unread, found.truncated) == ({}, ())
+    # Twin: the same series, each returned whole.
+    whole = decisions(FakeDecisionMetrics(published))
+    assert whole.incomplete == () and counts(whole)[(DENY_DECISIONS, ECHO, CALL)] == 3
+
+
+def test_a_series_that_gets_no_result_at_all_is_not_taken_for_zero():
+    fake = FakeDecisionMetrics([series(ALLOW_DECISIONS, ECHO, 40.0), series(DENY_DECISIONS, ECHO, 3.0)])
+    fake.unanswered = {DENY_DECISIONS}
+    found = decisions(fake)
+    assert found.incomplete == (DENY_DECISIONS,) and counts(found) == {(ALLOW_DECISIONS, ECHO, CALL): 40}
+    fake.unanswered = {ALLOW_DECISIONS, NO_DETERMINING_POLICIES}
+    assert decisions(fake).incomplete == (ALLOW_DECISIONS, NO_DETERMINING_POLICIES)  # in the metrics' own order
+    fake.unanswered = set()
+    assert decisions(fake).incomplete == ()  # the twin
+
+
+def test_a_result_that_is_partial_on_one_page_and_whole_with_the_next_is_whole():
+    hours = {START + n * HOUR: 1.0 for n in range(6)}
+    fake = FakeDecisionMetrics([series(ALLOW_DECISIONS, ECHO, hours), series(DENY_DECISIONS, ECHO, {START: 2.0})])
+    fake.data_pages = 2
+    found = decisions(fake)
+    assert found.incomplete == ()
+    assert counts(found) == {(ALLOW_DECISIONS, ECHO, CALL): 6, (DENY_DECISIONS, ECHO, CALL): 2}  # both pages are summed
+    # Twin: the same data when the last page still says that it is partial.
+    fake.data_pages = 1
+    fake.status[ALLOW_DECISIONS] = "PartialData"
+    assert decisions(fake).incomplete == (ALLOW_DECISIONS,)
+
+
+def test_the_status_of_a_result_is_read_only_where_it_is_asked_for():
+    """The other reads of metric data (an agent's metrics, the fleet's activity) are as they were."""
+    pages = [{"MetricDataResults": [{"Id": "m_invocations", "Timestamps": [START], "Values": [5.0]}]}]
+
+    class Client:
+        def get_paginator(self, operation: str) -> Any:
+            class Pages:
+                def paginate(self, **kwargs: Any) -> list[dict[str, Any]]:
+                    return pages
+
+            return Pages()
+
+    assert cloudwatch.get_metric_data(Client(), [{"Id": "m_invocations"}], START, END) == {
+        "m_invocations": {START.date().isoformat(): 5.0}
+    }
+    statuses: dict[str, str] = {}
+    cloudwatch.get_metric_data(Client(), [{"Id": "m_invocations"}], START, END, statuses)
+    assert statuses == {"m_invocations": ""}  # the service said nothing: that is not "Complete"
 
 
 def test_a_read_that_is_refused_raises():
@@ -306,7 +477,8 @@ def test_a_window_in_which_every_decision_was_an_allow_is_clean():
         "tools_not_exercised": [],
         "sources": {"metrics": "ok", "spans": "none"},
         "check_sha256": body["check_sha256"],
-        "warnings": [],
+        # What "clean" cannot see: a tool whose first decision is not among the listed metrics yet.
+        "warnings": [promotion.LISTED_LATE],
     }
     assert re.fullmatch(r"[0-9a-f]{64}", body["check_sha256"])
 
@@ -336,7 +508,8 @@ def test_a_window_with_no_decision_on_a_single_action_says_nothing():
     assert (quiet["verdict"], quiet["tools"], quiet["tools_not_exercised"]) == ("no_traffic", [], [ECHO, PING])
     assert quiet["totals"] == {"allow": 0, "deny": 0, "no_determining_policy": 0, "mismatch_errors": 0}
     assert quiet["warnings"] == [
-        "A tool that was called for the first time in the last 15 minutes may not be in the metrics yet.",
+        "A tool that was decided on for the first time in the last 15 minutes may not be in the metrics yet: its "
+        "decisions, a denial included, are then not counted here.",
         "2 tools that this gateway lists had no decision in the window. The check says nothing about them.",
     ]
     assert quiet["sources"] == {"metrics": "ok", "spans": "none"} and quiet["check_sha256"]
@@ -350,7 +523,7 @@ def test_a_window_with_no_decision_on_a_single_action_says_nothing():
     assert filtered["warnings"] == [
         "Denials were counted only where several tools are decided in one request (PartiallyAuthorizeActions). "
         "No decision on a single action (AuthorizeAction) was counted.",
-        "A tool that was called for the first time in the last 15 minutes may not be in the metrics yet.",
+        promotion.LISTED_LATE,
     ]
     # Twins: one decision on a single action, whichever way.
     assert check(count(ALLOW_DECISIONS))["verdict"] == "clean"
@@ -363,7 +536,8 @@ def test_a_series_that_counted_nothing_in_the_window_makes_no_row():
     assert [tool["tool_name"] for tool in body["tools"]] == [ECHO]
     assert (body["verdict"], body["tools_not_exercised"]) == ("clean", [PING])
     assert body["warnings"] == [
-        "1 tool that this gateway lists had no decision in the window. The check says nothing about it."
+        promotion.LISTED_LATE,
+        "1 tool that this gateway lists had no decision in the window. The check says nothing about it.",
     ]
 
 
@@ -386,12 +560,12 @@ def test_a_tool_the_gateway_does_not_list_is_counted_and_marked():
 def test_requests_that_a_policy_could_not_be_evaluated_for_are_a_warning_and_change_no_verdict():
     body = check(count(ALLOW_DECISIONS, ECHO, 5), count(ALLOW_DECISIONS, PING, 5), count(MISMATCH_ERRORS, ECHO, 3))
     assert (body["verdict"], body["totals"]["mismatch_errors"]) == ("clean", 3)
-    assert body["warnings"] == ["3 requests could not be evaluated against at least one policy."]
+    assert body["warnings"] == ["3 requests could not be evaluated against at least one policy.", promotion.LISTED_LATE]
     assert [tool["tool_name"] for tool in body["tools"]] == [ECHO, PING]  # the metric makes no row of its own
     one = check(count(ALLOW_DECISIONS, ECHO), count(ALLOW_DECISIONS, PING), count(MISMATCH_ERRORS))
-    assert one["warnings"] == ["1 request could not be evaluated against at least one policy."]
+    assert one["warnings"][0] == "1 request could not be evaluated against at least one policy."
     # Twin: none.
-    assert check(count(ALLOW_DECISIONS, ECHO), count(ALLOW_DECISIONS, PING))["warnings"] == []
+    assert check(count(ALLOW_DECISIONS, ECHO), count(ALLOW_DECISIONS, PING))["warnings"] == [promotion.LISTED_LATE]
 
 
 @pytest.mark.parametrize("metric", [ALLOW_DECISIONS, DENY_DECISIONS, NO_DETERMINING_POLICIES])
@@ -418,6 +592,36 @@ def test_a_decision_metric_whose_counts_are_not_known_gives_no_result_and_never_
     assert check(*seen)["verdict"] == "clean"
 
 
+@pytest.mark.parametrize("metric", [ALLOW_DECISIONS, DENY_DECISIONS, NO_DETERMINING_POLICIES])
+def test_a_decision_metric_whose_data_did_not_come_back_whole_gives_no_result_and_never_a_clean_one(metric):
+    """PROMO-2. The data held allow 40 and deny 3; the denials came back as an error, and were counted as none."""
+    seen = [count(ALLOW_DECISIONS, ECHO, 40), count(ALLOW_DECISIONS, PING, 2), count(DENY_DECISIONS, ECHO, 0)]
+    body = check(*seen, incomplete=(metric,))
+    assert body["verdict"] == "not_readable"
+    assert (body["totals"], body["tools"], body["check_sha256"]) == (None, [], None)
+    assert body["sources"] == {"metrics": "not_readable", "spans": "none"}
+    assert body["warnings"] == [
+        f"Amazon CloudWatch did not return all the data of {metric} for the window, so the check has no result."
+    ]
+    # Twin: the same counts, every series returned whole.
+    assert check(*seen)["verdict"] == "clean"
+
+
+def test_a_window_that_shows_no_denial_says_that_a_first_decision_may_not_be_listed_yet():
+    """PROMO-1. "clean" and "no traffic" both rest on what was not seen, and what is not listed yet is not seen."""
+    clean = check(count(ALLOW_DECISIONS, ECHO, 40), count(ALLOW_DECISIONS, PING, 5))
+    assert (clean["verdict"], clean["warnings"]) == ("clean", [promotion.LISTED_LATE])
+    assert check()["warnings"][0] == promotion.LISTED_LATE  # no traffic, as before
+    # Twin: a window that already shows a denial is not made any safer by one that is missing.
+    denied = check(count(ALLOW_DECISIONS, ECHO, 40), count(ALLOW_DECISIONS, PING, 5), count(DENY_DECISIONS, PING, 1))
+    assert (denied["verdict"], denied["warnings"]) == ("would_deny", [])
+    assert (
+        promotion.LISTED_LATE
+        == "A tool that was decided on for the first time in the last 15 minutes may not be in the metrics yet: its "
+        "decisions, a denial included, are then not counted here."
+    )
+
+
 def test_the_number_of_unevaluated_requests_can_be_unknown_without_costing_the_verdict():
     seen = [count(ALLOW_DECISIONS, ECHO, 40), count(ALLOW_DECISIONS, PING, 2), count(MISMATCH_ERRORS, ECHO, 9)]
     body = check(*seen, unread={MISMATCH_ERRORS: ("PolicyEngine", "PolicyEnforcementMode")})
@@ -425,11 +629,18 @@ def test_the_number_of_unevaluated_requests_can_be_unknown_without_costing_the_v
     assert body["warnings"] == [
         "MismatchErrors is published for this policy engine with the dimensions PolicyEngine, PolicyEnforcementMode, "
         f"and by no series with exactly {FIVE}. Its counts cannot be told apart by gateway, mode and tool, "
-        "so the number of requests that a policy could not be evaluated for is not known."
+        "so the number of requests that a policy could not be evaluated for is not known.",
+        promotion.LISTED_LATE,
     ]
     cut = check(*seen, truncated=(MISMATCH_ERRORS,))
     assert (cut["verdict"], cut["totals"]["mismatch_errors"]) == ("clean", None)
     assert "so the number of requests that a policy could not be evaluated for is not known." in cut["warnings"][0]
+    short = check(*seen, incomplete=(MISMATCH_ERRORS,))
+    assert (short["verdict"], short["totals"]["mismatch_errors"], short["totals"]["allow"]) == ("clean", None, 42)
+    assert short["warnings"][0] == (
+        "Amazon CloudWatch did not return all the data of MismatchErrors for the window, "
+        "so the number of requests that a policy could not be evaluated for is not known."
+    )
     # Twin: read, it is a number.
     assert check(*seen)["totals"]["mismatch_errors"] == 9
 
@@ -662,6 +873,57 @@ def test_a_check_is_kept_for_the_caches_lifetime_and_a_failed_read_is_not(monkey
     )
 
 
+def test_a_first_denial_that_is_not_listed_yet_makes_the_check_say_would_deny(monkeypatch):
+    """PROMO-1 through the route: the tool was allowed for days, and a caller no permit names has just called it."""
+    world = fleet(monkeypatch, own(ALLOW_DECISIONS, 40.0))
+    world.metrics.not_yet_listed = [own(NO_DETERMINING_POLICIES, 3.0)]
+    body = read(world, w.G1_ID, w.DEV1)
+    assert (body["verdict"], body["totals"]) == (
+        "would_deny",
+        {"allow": 40, "deny": 0, "no_determining_policy": 3, "mismatch_errors": 0},
+    )
+    assert body["tools"] == [
+        {
+            "tool_name": WORLD_ECHO,
+            "operation": CALL,
+            "allow": 40,
+            "deny": 0,
+            "no_determining_policy": 3,
+            "listed": True,
+        }
+    ]
+    # Twin: without it the window is clean, and the answer says what a clean window cannot see.
+    quiet = read(fleet(monkeypatch, own(ALLOW_DECISIONS, 40.0)), w.G1_ID, w.DEV1)
+    assert (quiet["verdict"], quiet["warnings"]) == ("clean", [promotion.LISTED_LATE])
+
+
+@pytest.mark.parametrize("status", ["InternalError", "PartialData", "Forbidden"])
+def test_data_that_did_not_come_back_whole_gives_no_result_and_is_asked_for_again(monkeypatch, status):
+    """PROMO-2 through the route: allow 40 and deny 3 are held, and the denials come back as an error."""
+    world = fleet(monkeypatch, own(ALLOW_DECISIONS, 40.0), own(DENY_DECISIONS, 3.0))
+    world.metrics.status[DENY_DECISIONS] = status
+    body = read(world, w.G1_ID, w.DEV1)
+    assert (body["verdict"], body["totals"], body["tools"], body["check_sha256"]) == ("not_readable", None, [], None)
+    assert body["warnings"] == [
+        "Amazon CloudWatch did not return all the data of DenyDecisions for the window, so the check has no result."
+    ]
+    assert body["sources"] == {"metrics": "not_readable", "spans": "none"}
+    # Such a read is not kept: the next request asks again, and when the data comes back whole it has a result.
+    lists = len(world.metrics.listed)
+    assert read(world, w.G1_ID, w.SECURITY)["verdict"] == "not_readable" and len(world.metrics.listed) == 2 * lists
+    del world.metrics.status[DENY_DECISIONS]
+    whole = read(world, w.G1_ID, w.DEV1)
+    assert (whole["verdict"], whole["totals"]["deny"]) == ("would_deny", 3) and len(world.metrics.listed) == 3 * lists
+    # Twin: a read that came back whole is kept.
+    assert read(world, w.G1_ID, w.SECURITY) == whole and len(world.metrics.listed) == 3 * lists
+    # The number of requests that could not be evaluated can be unknown without costing the verdict.
+    world.service.cache.clear()
+    world.metrics.status[MISMATCH_ERRORS] = status
+    world.metrics.series.append(own(MISMATCH_ERRORS, 2.0))
+    partly = read(world, w.G1_ID, w.DEV1)
+    assert (partly["verdict"], partly["totals"]["mismatch_errors"], partly["totals"]["deny"]) == ("would_deny", None, 3)
+
+
 def test_two_gateways_that_share_an_engine_each_get_their_own_decisions(monkeypatch):
     """One policy engine can be attached to several gateways. Its metrics tell them apart, and so does what is kept."""
     world = fleet(
@@ -776,6 +1038,19 @@ def test_the_documents_say_what_the_check_does():
     assert f"last `days` days ({promotion.MIN_DAYS} to {promotion.MAX_DAYS})" in section
     assert f'"{promotion.REFERENCE}"' in section
     assert "`sources.spans` is always `none`" in section
+    # What a window that shows no denial cannot see, and what a series that did not come back whole is not.
+    assert f'"{promotion.LISTED_LATE}"' in section
+    assert (
+        "So `clean` and `no_traffic`, the two verdicts that rest on what was not seen, both carry the warning"
+        in section
+    )
+    assert (
+        "the other two are read as well, under the same dimension values, whether `ListMetrics` lists them or not"
+        in (section)
+    )
+    assert f'"{promotion.NOT_COMPLETE.format(metric="DenyDecisions")}, so the check has no result."' in section
+    assert "a status other than `Complete`" in section and "Such a read is not kept" in section
+    assert "`no_traffic` carries a warning that says so" not in section  # it was the only verdict that did
     assert "| `/mcp-servers/{id}/promotion-check` |" in readme
     # The one action the check adds is in the cell reader's table, with what happens without it.
     row = next(

@@ -43,6 +43,10 @@ class UserInfo(BaseModel):
     # What the caller reads: the whole fleet, or only the tenants listed. ``tenants`` above (the
     # name list) holds the same tenants for a caller who reads by tenant.
     read_scope: ReadScopeInfo = Field(default_factory=ReadScopeInfo)
+    # The caller's own caller key: what to send in ``X-Portal-Caller`` on every other request. It
+    # is the one the gateway authorizer made for this request. Null where no such authorizer
+    # stands in front of the function (a local run): no header is then sent, and none is asked for.
+    caller_key: str | None = None
 
 
 # --- Agents ------------------------------------------------------------------
@@ -435,10 +439,12 @@ class CedarPolicyRow(BaseModel):
     user_oid: str | None = None
     user_label: str | None = None
     tool: str | None = None
-    effect: str  # "allow" | "deny"
+    # "allow": every statement of the policy is a permit. "deny": one of them is a forbid.
+    # "unknown": no statement was read, or the text is not permit and forbid statements.
+    effect: str
     conditions: list[dict[str, Any]] = Field(default_factory=list)
     managed: bool = False
-    cedar_text: str
+    cedar_text: str  # the policy's statement as stored; empty when its definition holds none
     kind: str | None = None
     agent_app_id: str | None = None
     # portal additions
@@ -449,6 +455,10 @@ class CedarPolicyRow(BaseModel):
     # policy whose decision is logged and never enforced, whatever the gateway's mode. Null when
     # the service did not say; a policy is ACTIVE unless it was created otherwise.
     policy_mode: str | None = None
+    # The member of the policy's definition that holds the statement, as the service names it:
+    # "cedar", or "policy" (the service's own policy language, with clauses Cedar does not have).
+    # Null when the definition holds no statement.
+    definition_form: str | None = None
 
 
 class CedarPolicySet(BaseModel):

@@ -11,17 +11,19 @@ reads make is checked against the pinned SDK's model of its operation.
 from __future__ import annotations
 
 import json
+import re
 import urllib.parse
 from typing import Any
 
 import pytest
+from botocore.exceptions import ClientError
 
 from portal_api import data_reach as d
 from portal_api.aws import datastores
 from portal_api.data_reach import Declared, GuardrailRead, MemoryRead, Observation, TagRead
 from tests.conftest import CELL_ACCOUNT, OTHER_ACCOUNT, REGION
 from tests.fakes import FakeCellServices, client_error
-from tests.test_posture import accepted_by_the_sdk
+from tests.test_posture import accepted_by_the_sdk, model_of
 
 BUCKET = "arn:aws:s3:::travel-documents"
 KB = f"arn:aws:bedrock:{REGION}:{CELL_ACCOUNT}:knowledge-base/KB12345678"
@@ -30,6 +32,9 @@ MEMORY = f"arn:aws:bedrock-agentcore:{REGION}:{CELL_ACCOUNT}:memory/{MEMORY_ID}"
 GUARDRAIL = f"arn:aws:bedrock:{REGION}:{CELL_ACCOUNT}:guardrail/gr1a2b3c4d"
 TABLE = f"arn:aws:dynamodb:{REGION}:{CELL_ACCOUNT}:table/bookings"
 SECRET = f"arn:aws:secretsmanager:{REGION}:{CELL_ACCOUNT}:secret:partner-api-key"
+# How a role that is made before its Memory names it: the id ends in ten characters the service adds.
+FAMILY = f"arn:aws:bedrock-agentcore:{REGION}:{CELL_ACCOUNT}:memory/travel_memory-*"
+EVENTS = ["bedrock-agentcore:CreateEvent", "bedrock-agentcore:GetEvent"]
 
 
 def allow(action: Any, resource: Any, **more: Any) -> dict[str, Any]:
@@ -40,8 +45,8 @@ def policy(*statements: dict[str, Any]) -> dict[str, Any]:
     return {"Version": "2012-10-17", "Statement": list(statements)}
 
 
-def reach(*statements: dict[str, Any]) -> d.Reach:
-    return d.reach([policy(*statements)], CELL_ACCOUNT, REGION)
+def reach(*statements: dict[str, Any], **more: Any) -> d.Reach:
+    return d.reach([policy(*statements)], CELL_ACCOUNT, REGION, **more)
 
 
 def kinds(found: d.Reach) -> list[tuple[str, str, str]]:
@@ -118,6 +123,22 @@ def test_an_action_that_reads_no_data_of_a_bucket_lists_nothing(action):
     assert (found.stores, found.unbounded) == ((), ())
 
 
+def test_an_action_that_takes_no_resource_says_nothing_about_which_knowledge_bases_are_reached():
+    """``bedrock:RetrieveAndGenerate`` can only be allowed on "*". ``bedrock:Retrieve`` names the knowledge base."""
+    as_documented = reach(allow("bedrock:RetrieveAndGenerate", "*"), allow("bedrock:Retrieve", KB))
+    assert as_documented.unbounded == () and kinds(as_documented) == [("knowledge_base", KB, "read")]
+    assert reach(allow("bedrock:RetrieveAndGenerate", "*")) == d.Reach()
+    assert reach(allow(["bedrock:RetrieveAndGenerate", "bedrock:GetDocumentContent"], "*")) == d.Reach()
+    observation = Observation(reach=as_documented, policies_read=1, tags={KB: TagRead(True, "internal")})
+    assessment = d.assess(REGISTERED, observation)
+    assert (codes(assessment), assessment.unbounded, assessment.comparison) == ([], (), d.COMPLETE)
+    # Twins: an action that does take a knowledge base, allowed on every resource, is every knowledge base.
+    for action in ("bedrock:Retrieve", "bedrock:Retrieve*", "bedrock:*", "*"):
+        assert "knowledge_base" in reach(allow(action, "*")).unbounded, action
+    every = d.assess(REGISTERED, observed(allow("bedrock:Retrieve", "*")))
+    assert codes(every) == ["DATA_REACH_UNBOUNDED"]
+
+
 def test_a_statement_that_is_not_an_allow_is_not_read():
     found = reach(
         {"Effect": "Deny", "Action": "s3:*", "Resource": "*"},
@@ -157,6 +178,91 @@ def test_a_statement_that_is_not_an_allow_is_not_read():
 def test_every_store_of_a_kind_is_unbounded(statement, unbounded):
     found = reach(statement)
     assert found.unbounded == unbounded and found.stores == () and found.patterns == 0
+
+
+@pytest.mark.parametrize(
+    ("action", "resource"),
+    [
+        ("s3:GetObject", "arn:aws:s3:::portal-*"),
+        ("s3:GetObject", "arn:aws:s3:::portal-*/*"),
+        ("s3:GetObject", "arn:aws:s3:::p*"),
+        ("s3:GetObject", "arn:aws:s3:::a*"),
+        ("s3:GetObject", "arn:aws:s3:::*9"),
+        ("s3:GetObject", "arn:aws:s3:::*-logs/*"),
+        ("s3:GetObject", "arn:aws:s3:::????*"),  # no bucket whose name has three characters
+        ("bedrock-agentcore:ListEvents", f"arn:aws:bedrock-agentcore:{REGION}:{CELL_ACCOUNT}:memory/portal*"),
+        ("bedrock-agentcore:ListEvents", f"arn:aws:bedrock-agentcore:{REGION}:{CELL_ACCOUNT}:memory/a*"),
+        ("bedrock:Retrieve", f"arn:aws:bedrock:{REGION}:{CELL_ACCOUNT}:knowledge-base/PORTAL*"),
+        ("dynamodb:GetItem", f"arn:aws:dynamodb:{REGION}:{CELL_ACCOUNT}:table/portal*"),
+        ("secretsmanager:GetSecretValue", f"arn:aws:secretsmanager:{REGION}:{CELL_ACCOUNT}:secret:portal/*"),
+    ],
+)
+def test_a_name_family_is_a_pattern_whatever_names_it_happens_to_cover(action, resource):
+    """Once "every store" was decided from two fixed names, and a family that covered both read as every store."""
+    found = reach(allow(action, resource))
+    assert (found.stores, found.unbounded, found.patterns) == ((), (), 1)
+    assessment = d.assess(REGISTERED, Observation(reach=found, policies_read=1))
+    assert "DATA_REACH_UNBOUNDED" not in codes(assessment) and assessment.comparison == d.PARTIAL
+
+
+@pytest.mark.parametrize(
+    ("action", "resource", "kind"),
+    [
+        ("s3:GetObject", "arn:aws:s3:::*/reports/*", "s3_bucket"),  # every bucket, whatever keys are named
+        ("s3:GetObject", "arn:aws:s3:::*/probe/*", "s3_bucket"),
+        ("s3:GetObject", "arn:aws:s3:::???*", "s3_bucket"),  # a bucket's name has three characters or more
+        ("s3:GetObject", "arn:aws:s3:*", "s3_bucket"),
+        ("dynamodb:Query", f"arn:aws:dynamodb:{REGION}:{CELL_ACCOUNT}:table/*/index/*", "dynamodb_table"),
+        ("secretsmanager:GetSecretValue", f"arn:aws:secretsmanager:{REGION}:{CELL_ACCOUNT}:secret:*-??????", "secret"),
+        ("bedrock-agentcore:GetEvent", f"arn:aws:bedrock-agentcore:{REGION}:{CELL_ACCOUNT}:memory/*-*", "memory"),
+        ("bedrock:Retrieve", f"arn:aws:bedrock:{REGION}:{CELL_ACCOUNT}:knowledge-base/??????????", "knowledge_base"),
+    ],
+)
+def test_every_store_is_decided_from_the_part_that_names_the_store_and_from_nothing_behind_it(action, resource, kind):
+    found = reach(allow(action, resource))
+    assert (found.stores, found.unbounded, found.patterns) == ((), (kind,), 0)
+
+
+def test_the_two_names_every_is_decided_with_share_nothing_a_family_could_cover():
+    for kind, (one, two) in d._PROBE_NAMES.items():
+        shared = set(one.lower()) & set(two.lower())
+        assert shared <= {"-"}, kind  # the hyphen every Memory id and every secret's ARN has
+        first, second = d._probes(kind, "aws", REGION, CELL_ACCOUNT)
+        assert first.endswith(one) and second.endswith(two) and first != second
+    assert not set(d._GUARDRAIL_PROBE_NAMES[0]) & set(d._GUARDRAIL_PROBE_NAMES[1])
+    # A bucket's name is 3 to 63 characters, a table's 3 to 255, a knowledge base's id is 10.
+    assert [len(name) for name in d._PROBE_NAMES[d.S3_BUCKET]] == [3, 63]
+    assert [len(name) for name in d._PROBE_NAMES[d.DYNAMODB_TABLE]] == [3, 255]
+    assert [len(name) for name in d._PROBE_NAMES[d.KNOWLEDGE_BASE]] == [10, 10]
+
+
+def test_an_s3_access_point_is_counted_and_what_is_behind_it_is_said_not_to_be_listed():
+    point = f"arn:aws:s3:{REGION}:{CELL_ACCOUNT}:accesspoint/travel-point"
+    found = reach(allow("s3:GetObject", [f"{point}/object/*", point]), allow("s3:GetObject", BUCKET))
+    assert (found.access_points, found.patterns, kinds(found)) == (2, 0, [("s3_bucket", BUCKET, "read")])
+    observation = Observation(reach=found, policies_read=1, tags={BUCKET: TagRead(True, "internal")})
+    assessment = d.assess(REGISTERED, observation)
+    assert (codes(assessment), assessment.comparison) == ([], d.PARTIAL)
+    assert assessment.limits[-1] == (
+        "2 resources name an S3 access point. The bucket behind an access point is not listed or compared."
+    )
+    # Twins: an access point under an action that reads no object, and the bucket alone.
+    assert reach(allow("s3:GetAccessPoint", point)) == d.Reach()
+    alone = d.assess(REGISTERED, observed(allow("s3:GetObject", BUCKET), tags={BUCKET: TagRead(True, "internal")}))
+    assert (alone.limits, alone.comparison) == (d.ALWAYS_LIMITS, d.COMPLETE)
+
+
+@pytest.mark.parametrize(
+    "action", ["aoss:APIAccessAll", "rds-data:ExecuteStatement", "s3vectors:QueryVectors", "kendra:Retrieve"]
+)
+def test_a_store_of_a_kind_that_is_not_recognised_is_not_listed_and_every_answer_says_which_kinds_are(action):
+    assessment = d.assess(REGISTERED, observed(allow(action, "*")))
+    assert (assessment.stores, assessment.unbounded, assessment.counts, codes(assessment)) == ((), (), {}, [])
+    recognised = d.ALWAYS_LIMITS[3]
+    assert recognised in assessment.limits and "any other kind of store is not listed" in recognised
+    for word in ("S3 buckets", "knowledge bases", "AgentCore Memory resources", "DynamoDB tables", "secrets"):
+        assert word in recognised
+    assert recognised.startswith("Five kinds") and len(d.KINDS) == 5
 
 
 def test_not_action_on_one_bucket_is_that_bucket_and_not_every_bucket():
@@ -241,8 +347,9 @@ def codes(assessment: d.Assessment) -> list[str]:
 def test_nothing_to_report_still_says_what_was_not_evaluated():
     assessment = d.assess(REGISTERED, observed(allow("bedrock:InvokeModel", "*")))
     assert assessment.findings == () and assessment.stores == () and assessment.counts == {}
-    assert assessment.limits == d.ALWAYS_LIMITS and len(d.ALWAYS_LIMITS) == 3
+    assert assessment.limits == d.ALWAYS_LIMITS and len(d.ALWAYS_LIMITS) == 4
     assert assessment.guardrail == d.GuardrailView(state="none", count=0)
+    assert assessment.comparison == d.COMPLETE
     for sentence in d.ALWAYS_LIMITS:
         assert sentence.endswith(".") and "\u2014" not in sentence  # no dash of that kind in a sentence
 
@@ -393,6 +500,126 @@ def test_a_memory_the_registration_names_and_the_role_is_not_granted():
         assert granted.memory[0].granted is True
 
 
+def test_a_memory_granted_by_its_name_family_is_compared_like_one_named_by_its_arn():
+    """The blueprint's own Runtime role names the family. Once that read as "not granted" and compared nothing."""
+    by_family = reach(allow(EVENTS, FAMILY), declared_memory_id=MEMORY_ID)
+    by_arn = reach(allow(EVENTS, MEMORY), declared_memory_id=MEMORY_ID)
+    assert kinds(by_family) == kinds(by_arn) == [("memory", MEMORY, "read_write")]
+    assert (by_family.patterns, by_family.memory_patterns, by_family.declared_memory_by_pattern) == (1, 0, True)
+    assert (by_arn.patterns, by_arn.memory_patterns, by_arn.declared_memory_by_pattern) == (0, 0, False)
+    declared = Declared(True, "confidential", MEMORY_ID)
+    plain = {MEMORY_ID: memory_read(customer_managed_key=False, tag=TagRead(True, "restricted"))}
+    for found in (by_family, by_arn):
+        assessment = d.assess(declared, Observation(reach=found, policies_read=1, memories=plain))
+        assert codes(assessment) == ["DATA_CLASSIFICATION_EXCEEDED", "MEMORY_WITHOUT_CUSTOMER_KEY"]
+        (view,) = assessment.memory
+        assert (view.declared, view.granted, view.customer_managed_key, view.classification) == (
+            True,
+            True,
+            False,
+            "restricted",
+        )
+        assert assessment.stores[0].declared is True and assessment.counts == {"memory": 1}
+    # As the blueprint deploys it: a customer managed key, and no classification tag.
+    deployed = {MEMORY_ID: memory_read(tag=TagRead(True))}
+    assessment = d.assess(declared, Observation(reach=by_family, policies_read=1, memories=deployed))
+    assert codes(assessment) == ["DATA_STORE_UNCLASSIFIED"] and assessment.memory[0].granted is True
+    assert assessment.limits[-1] == f"1 resource is named by a pattern. {d.PATTERNS_BUT_THE_DECLARED_MEMORY}"
+    # A condition on the statement marks the Memory, as it marks a store named by its ARN.
+    condition = {"StringEquals": {"aws:ResourceTag/team": "travel"}}
+    conditional = reach(allow(EVENTS, FAMILY, Condition=condition), declared_memory_id=MEMORY_ID)
+    assert [store.conditional for store in conditional.stores] == [True]
+    # Without the declared id nothing is listed: the same call as before this was added.
+    assert reach(allow(EVENTS, FAMILY)).stores == ()
+
+
+@pytest.mark.parametrize(
+    "statement",
+    [
+        allow(EVENTS, FAMILY.replace("travel_memory", "claims_memory")),
+        allow(EVENTS, FAMILY.replace(REGION, "us-east-1")),
+        allow(EVENTS, FAMILY.replace(CELL_ACCOUNT, OTHER_ACCOUNT)),
+        allow("bedrock-agentcore:GetMemory", FAMILY),  # the settings of a Memory, and nothing of its data
+        {"Effect": "Deny", "Action": EVENTS, "Resource": FAMILY},
+    ],
+    ids=["another family", "another Region", "another account", "an action that reaches no data", "a Deny"],
+)
+def test_a_family_that_does_not_cover_the_declared_memory_does_not_grant_it(statement):
+    found = reach(statement, declared_memory_id=MEMORY_ID)
+    assert found.stores == () and found.declared_memory_by_pattern is False
+    assessment = d.assess(Declared(True, "internal", MEMORY_ID), Observation(reach=found, policies_read=1))
+    assert codes(assessment) == ["MEMORY_DECLARED_NOT_GRANTED"]
+    assert (assessment.memory[0].declared, assessment.memory[0].granted) == (True, False)
+    # What a registration writes is free text: only the form of a Memory id is ever compared with a pattern.
+    wide = allow(EVENTS, f"arn:aws:bedrock-agentcore:{REGION}:{CELL_ACCOUNT}:memory/tra*")
+    for text in ("travel/../other", "travel memory", "tra", "arn:aws:s3:::bucket"):
+        assert reach(wide, declared_memory_id=text).stores == (), text
+    assert kinds(reach(wide, declared_memory_id=MEMORY_ID)) == [("memory", MEMORY, "read_write")]
+
+
+def test_a_family_with_no_memory_declared_raises_nothing_and_says_that_it_cannot_tell():
+    found = reach(allow(EVENTS, FAMILY))
+    assert (found.stores, found.patterns, found.memory_patterns) == ((), 1, 1)
+    assessment = d.assess(REGISTERED, Observation(reach=found, policies_read=1))
+    assert codes(assessment) == [] and assessment.memory == ()
+    assert assessment.limits[-2:] == (f"1 resource is named by a pattern. {d.PATTERNS}", d.MEMORY_BY_PATTERN)
+    assert assessment.comparison == d.PARTIAL  # which is never worded as "no difference was found"
+    # Twin: the same Memory named by its ARN is known to be one the registration does not name.
+    named = d.assess(REGISTERED, observed(allow(EVENTS, MEMORY), memories={MEMORY_ID: memory_read()}))
+    assert codes(named) == ["MEMORY_NOT_DECLARED"]
+    # An agent with no registration is told nothing about a declaration it does not have.
+    unregistered = d.assess(Declared(registered=False), Observation(reach=found, policies_read=1))
+    assert d.MEMORY_BY_PATTERN not in unregistered.limits and unregistered.comparison == d.NOT_REGISTERED
+
+
+@pytest.mark.parametrize(
+    "not_read",
+    [{"policies_unread": ("Throttling",)}, {"policies_truncated": True}],
+    ids=["a policy that could not be read", "more policies than are read"],
+)
+def test_what_the_policies_do_not_name_is_concluded_only_when_every_policy_was_read(not_read):
+    declared = Declared(True, "restricted", MEMORY_ID)
+    statements = (allow("bedrock:ApplyGuardrail", GUARDRAIL), allow("s3:GetObject", BUCKET))
+    reads = {"guardrails": guardrail_read(), "tags": {BUCKET: TagRead(True, "restricted")}}
+    whole = d.assess(declared, observed(*statements, **reads))
+    assert codes(whole) == ["SENSITIVE_DATA_WITHOUT_PII_POLICY", "MEMORY_DECLARED_NOT_GRANTED"]
+    assert whole.memory[0].granted is False and d.ABSENCE_NOT_CONCLUDED not in whole.limits
+    # The policy that was not read can name the declared Memory, and a guardrail that holds such a policy.
+    partial = d.assess(declared, observed(*statements, **reads, **not_read))
+    assert codes(partial) == [] and partial.memory[0].granted is None
+    assert d.ABSENCE_NOT_CONCLUDED in partial.limits and partial.comparison == d.PARTIAL
+    # What is concluded from what was read still is: such a finding needs no policy that was not read.
+    present = d.assess(Declared(True, "internal", None), observed(*statements, **reads, **not_read))
+    assert codes(present) == ["DATA_CLASSIFICATION_EXCEEDED"]
+    # And a Memory that the policies that were read do grant is granted, whatever was not read.
+    granted = d.assess(declared, observed(allow(EVENTS, MEMORY), memories={MEMORY_ID: memory_read()}, **not_read))
+    assert granted.memory[0].granted is True
+
+
+def test_what_an_empty_list_of_findings_means():
+    clean = observed(allow("s3:GetObject", BUCKET), tags={BUCKET: TagRead(True, "internal")})
+    assessment = d.assess(REGISTERED, clean)
+    assert (codes(assessment), assessment.comparison, assessment.limits) == ([], d.COMPLETE, d.ALWAYS_LIMITS)
+    # Something was not read or not compared: no finding is then not "no difference".
+    for observation in (
+        observed(allow("s3:GetObject", BUCKET), tags={BUCKET: TagRead(error="AccessDenied")}),
+        observed(allow("s3:GetObject", "arn:aws:s3:::team-*")),
+        observed(allow("s3:GetObject", BUCKET)),  # a store that was not asked about
+        observed(allow("dynamodb:GetItem", TABLE)),  # a kind that is never compared
+        observed(allow("bedrock:ApplyGuardrail", "*")),  # a guardrail that cannot be attributed
+    ):
+        partial = d.assess(REGISTERED, observation)
+        assert (codes(partial), partial.comparison) == ([], d.PARTIAL)
+        assert len(partial.limits) > len(d.ALWAYS_LIMITS)
+    assert d.assess(Declared(True, None), clean).comparison == d.PARTIAL  # no classification to compare with
+    # No registration: nothing was compared with one, whatever was read.
+    assert d.assess(Declared(registered=False), clean).comparison == d.NOT_REGISTERED
+    # With findings the word says the same of what was compared.
+    exceeded = d.assess(Declared(True, "public"), clean)
+    assert (codes(exceeded), exceeded.comparison) == (["DATA_CLASSIFICATION_EXCEEDED"], d.COMPLETE)
+    assert {d.COMPLETE, d.PARTIAL, d.NOT_REGISTERED} == {"complete", "partial", "not_registered"}
+
+
 def test_a_memory_without_a_customer_managed_key_matters_for_sensitive_data_only():
     statement = allow("bedrock-agentcore:ListEvents", MEMORY)
     plain = {"memories": {MEMORY_ID: memory_read(customer_managed_key=False)}}
@@ -519,12 +746,13 @@ def test_what_was_not_read_of_the_policies_is_said():
         ),
         max_policies=20,
     )
-    assert assessment.limits[3:] == (
+    assert assessment.limits[len(d.ALWAYS_LIMITS) :] == (
         "The role carries more policies than the 20 that were read.",
         "2 policies of the role could not be read (AccessDenied), so what is listed can be incomplete.",
+        d.ABSENCE_NOT_CONCLUDED,
         "1 resource is named by a pattern. What a pattern covers was not listed or compared.",
     )
-    assert codes(assessment) == []
+    assert codes(assessment) == [] and assessment.comparison == d.PARTIAL
     # A registration that declares no classification compares nothing, and says so.
     undeclared = d.assess(Declared(True, None), untagged_observation())
     assert codes(undeclared) == []
@@ -569,7 +797,7 @@ STORE_OPERATIONS = {
     "iam.get_policy": ("iam", "GetPolicy"),
     "get_policy_version": ("iam", "GetPolicyVersion"),
     "get_bucket_tagging": ("s3", "GetBucketTagging"),
-    "bedrock.list_tags_for_resource": ("bedrock", "ListTagsForResource"),
+    "bedrock_agent.list_tags_for_resource": ("bedrock-agent", "ListTagsForResource"),
     "memory.list_tags_for_resource": ("bedrock-agentcore-control", "ListTagsForResource"),
     "get_memory": ("bedrock-agentcore-control", "GetMemory"),
     "cell.get_guardrail": ("bedrock", "GetGuardrail"),
@@ -656,6 +884,82 @@ def test_what_is_read_for_one_role():
     assessment = d.assess(Declared(True, "confidential", MEMORY_ID), observation)
     assert codes(assessment) == ["DATA_CLASSIFICATION_EXCEEDED"]
     assert [s.classification for s in assessment.stores] == ["internal", "confidential", "restricted"]
+
+
+def test_a_knowledge_bases_tag_is_read_from_the_api_that_made_the_knowledge_base():
+    """Two sets of tagging operations: a knowledge base's is the one of Agents for Amazon Bedrock.
+
+    Once the control plane's was asked. It does not serve a knowledge base,
+    so no tag of one was ever read and no finding could rest on one.
+    """
+    fake = cell()
+    asked: list[str] = []
+
+    def client_of(service: str) -> Any:
+        asked.append(service)
+        return fake
+
+    observation = datastores.observe(
+        client_of,
+        account_id=CELL_ACCOUNT,
+        region=REGION,
+        partition="aws",
+        role_name=ROLE,
+        declared_memory_id=None,
+        tag_key="data-classification",
+    )
+    assert observation.tags[KB] == TagRead(True, "confidential") and observation.complete
+    assert sorted(set(asked)) == ["bedrock", "bedrock-agent", "bedrock-agentcore-control", "iam", "s3"]
+    (request,) = [arguments for label, arguments in fake.calls if label == "bedrock_agent.list_tags_for_resource"]
+    assert request == {"resourceArn": KB}
+    assert "bedrock.control.list_tags_for_resource" not in fake.operations()
+    # The tag is then compared: a knowledge base classified above the declared classification is a finding.
+    assessment = d.assess(Declared(True, "internal", MEMORY_ID), observation)
+    assert codes(assessment)[0] == "DATA_CLASSIFICATION_EXCEEDED" and "2 stores" in assessment.findings[0].detail
+    # Twin: asked of the control plane, a knowledge base's ARN is a validation error, as the service answers.
+    with pytest.raises(ClientError, match="ValidationException"):
+        fake.list_tags_for_resource(resourceARN=KB)
+    # A knowledge base with no such tag, one that is gone, and a failure are told apart.
+    fake.knowledge_bases[KB] = {"team": "travel"}
+    assert datastores.knowledge_base_tag(fake, KB, "data-classification") == TagRead(read=True)
+    del fake.knowledge_bases[KB]
+    assert datastores.knowledge_base_tag(fake, KB, "data-classification") == TagRead(error="ResourceNotFoundException")
+
+
+def test_the_pinned_sdk_says_which_api_holds_the_tags_of_a_knowledge_base():
+    control = model_of("bedrock").operation_model("ListTagsForResource")
+    agents = model_of("bedrock-agent").operation_model("ListTagsForResource")
+    assert list(control.input_shape.members) == ["resourceARN"] and list(agents.input_shape.members) == ["resourceArn"]
+    assert control.output_shape.members["tags"].type_name == "list"
+    assert agents.output_shape.members["tags"].type_name == "map"
+    # What each accepts as the resource: a knowledge base is among the second's and not the first's.
+    accepted = control.input_shape.members["resourceARN"].metadata["pattern"]
+    assert re.search(accepted, KB) is None and re.search(accepted, GUARDRAIL) is not None
+    assert "knowledge-base" not in accepted
+    assert "knowledge-base" in agents.input_shape.members["resourceArn"].metadata["pattern"]
+    assert (datastores.BEDROCK_AGENT, datastores.BEDROCK) == ("bedrock-agent", "bedrock")
+
+
+def test_the_declared_memory_behind_a_family_grant_is_read_once_and_free_text_is_put_in_no_request():
+    managed = f"arn:aws:iam::{CELL_ACCOUNT}:policy/travel-data"
+    fake = cell()
+    fake.attached[ROLE] = {managed: policy(allow(EVENTS, FAMILY))}
+    observation = observe(fake, MEMORY_ID)
+    assert [(s.resource, s.access) for s in observation.reach.stores if s.kind == "memory"] == [(MEMORY, "read_write")]
+    assert observation.memories[MEMORY_ID].read and fake.operations().count("get_memory") == 1
+    assessment = d.assess(Declared(True, "confidential", MEMORY_ID), observation)
+    assert assessment.memory[0].granted is True and codes(assessment) == ["DATA_CLASSIFICATION_EXCEEDED"]
+    # Twin: with no Memory declared nothing of the family is read.
+    fake = cell()
+    fake.attached[ROLE] = {managed: policy(allow(EVENTS, FAMILY))}
+    assert observe(fake).memories == {} and "get_memory" not in fake.operations()
+    # What a registration can write there is free text, also when it begins as the family does.
+    for value in ("travel_memory-../../other", "travel_memory-short"):
+        fake = cell()
+        fake.attached[ROLE] = {managed: policy(allow(EVENTS, FAMILY))}
+        observation = observe(fake, value)
+        assert observation.memories == {value: MemoryRead(value, None, error=d.NOT_A_MEMORY_ID)}
+        assert "get_memory" not in fake.operations() and observation.reach.declared_memory_by_pattern is False
 
 
 def test_a_policy_document_is_read_as_the_sdk_or_the_service_returns_it():
@@ -757,12 +1061,86 @@ def test_a_memory_behind_a_customer_managed_key_is_read_without_decryption():
     assert fake.operations().count("get_memory") == 1
 
 
-def test_the_memory_a_registration_names_is_read_and_a_value_that_is_no_memory_id_is_put_in_no_request():
+def test_the_memory_a_registration_names_is_asked_nothing_unless_the_roles_policies_grant_it():
+    """TS-1. A registration is written by the people it governs: what it names is not the reader's to look up.
+
+    The reader can read the settings of every Memory of its account, which in a shared account are
+    another tenant's too. So a Memory that is declared and not granted is put in no request.
+    """
+    managed = f"arn:aws:iam::{CELL_ACCOUNT}:policy/travel-data"
     fake = cell()
     fake.attached[ROLE] = {}
     declared = observe(fake, MEMORY_ID)
-    assert declared.memories[MEMORY_ID].read and MEMORY_ID not in [s.name for s in declared.reach.stores]
-    # Twin: what a registration can write there is free text.
+    assert declared.memories == {} and MEMORY_ID not in [s.name for s in declared.reach.stores]
+    assert not [operation for operation in fake.operations() if "memory" in operation]
+    assert declared.complete  # nothing that was asked for failed
+    assessment = d.assess(Declared(True, "restricted", MEMORY_ID), declared)
+    (view,) = assessment.memory
+    assert (view.memory_id, view.resource, view.declared, view.granted) == (MEMORY_ID, None, True, False)
+    assert (view.customer_managed_key, view.event_expiry_days, view.strategies, view.classification) == (None,) * 4
+    assert "MEMORY_DECLARED_NOT_GRANTED" in codes(assessment) and "MEMORY_WITHOUT_CUSTOMER_KEY" not in codes(assessment)
+    assert d.DECLARED_MEMORY_NOT_GRANTED in assessment.limits
+    assert not [limit for limit in assessment.limits if "could not be read" in limit or "another account" in limit]
+    # What is observed is the same whatever that Memory is, and whether there is one: nothing says which.
+    altered, gone = cell(), cell()
+    altered.memories[MEMORY_ID].update(encryptionKeyArn=None, eventExpiryDuration=365, strategies=[], tags={})
+    del gone.memories[MEMORY_ID]
+    for other in (altered, gone):
+        other.attached[ROLE] = {}
+        assert observe(other, MEMORY_ID) == declared
+        assert not [operation for operation in other.operations() if "memory" in operation]
+    # Twins: the role is granted that Memory, by its ARN, by its family, or with every Memory. It is read.
+    every = f"arn:aws:bedrock-agentcore:{REGION}:{CELL_ACCOUNT}:memory/*"
+    for resource in (MEMORY, FAMILY, every, "*"):
+        fake = cell()
+        fake.attached[ROLE] = {managed: policy(allow(EVENTS, resource))}
+        granted = observe(fake, MEMORY_ID)
+        assert granted.memories[MEMORY_ID].read and fake.operations().count("get_memory") == 1, resource
+        view = d.assess(Declared(True, "restricted", MEMORY_ID), granted).memory[0]
+        assert (view.granted, view.resource, view.customer_managed_key, view.classification) == (
+            True,
+            MEMORY,
+            True,
+            "restricted",
+        )
+    # A grant that does not cover it grants nothing: every Memory of another Region or account, another
+    # family, and an action that reaches no data of a Memory.
+    for statement in (
+        allow(EVENTS, every.replace(REGION, "us-east-1")),
+        allow(EVENTS, every.replace(CELL_ACCOUNT, OTHER_ACCOUNT)),
+        allow(EVENTS, FAMILY.replace("travel_memory", "claims_memory")),
+        allow("bedrock-agentcore:GetMemory", "*"),
+        {"Effect": "Deny", "Action": EVENTS, "Resource": "*"},
+    ):
+        fake = cell()
+        fake.attached[ROLE] = {managed: policy(statement)}
+        assert observe(fake, MEMORY_ID).memories == {} and "get_memory" not in fake.operations(), statement
+
+
+def test_a_declared_memory_whose_grant_is_not_known_is_not_read_either():
+    """Not every policy of the role was read: one that was not could grant it. That is said, and it is not read."""
+    fake = cell()
+    fake.attached[ROLE] = {}
+    fake.fail["get_role_policy"] = client_error("Throttling", "GetRolePolicy")
+    observation = observe(fake, MEMORY_ID)
+    assert observation.policies_unread == ("Throttling",) and observation.memories == {}
+    assert "get_memory" not in fake.operations()
+    assessment = d.assess(Declared(True, "restricted", MEMORY_ID), observation)
+    (view,) = assessment.memory
+    assert (view.declared, view.granted, view.resource, view.customer_managed_key) == (True, None, None, None)
+    assert d.DECLARED_MEMORY_NOT_KNOWN_GRANTED in assessment.limits
+    assert d.DECLARED_MEMORY_NOT_GRANTED not in assessment.limits and d.ABSENCE_NOT_CONCLUDED in assessment.limits
+    assert "MEMORY_DECLARED_NOT_GRANTED" not in codes(assessment) and assessment.comparison == d.PARTIAL
+    # Twin: every policy read, and the sentence says that the policies do not grant it.
+    whole = cell()
+    whole.attached[ROLE] = {}
+    assessment = d.assess(Declared(True, "restricted", MEMORY_ID), observe(whole, MEMORY_ID))
+    assert d.DECLARED_MEMORY_NOT_GRANTED in assessment.limits
+    assert d.DECLARED_MEMORY_NOT_KNOWN_GRANTED not in assessment.limits
+
+
+def test_a_value_that_is_no_memory_id_is_put_in_no_request():
+    # What a registration can write there is free text.
     for value in ("mem-0001", "../../other", "arn:aws:s3:::bucket", "a" * 130):
         fake = cell()
         fake.attached[ROLE] = {}

@@ -24,7 +24,7 @@ from portal_api.config import load_settings
 from portal_api.mappers.agents import Runtime
 from portal_api.posture import ENABLED, NOT_APPLICABLE, NOT_ENABLED, NOT_GRANTED, NOT_READABLE
 from tests.conftest import BASE_ENV, CELL_ACCOUNT, OTHER_ACCOUNT, REGION, RUNTIME_ARN
-from tests.fakes import FakeCellServices, client_error, control_finding, threat
+from tests.fakes import FakeCellServices, attack_sequence, client_error, control_finding, threat
 
 NOW = dt.datetime.now(dt.UTC)
 CELL = load_settings(BASE_ENV).cells[0]
@@ -52,15 +52,33 @@ OPERATIONS = {
 _MODELS: dict[str, Any] = {}
 
 
+def model_of(service: str) -> Any:
+    """The pinned SDK's model of one service. Made without a request: no credentials, no network."""
+    if service not in _MODELS:
+        client = boto3.client(service, region_name=REGION, aws_access_key_id="x", aws_secret_access_key="x")
+        _MODELS[service] = client.meta.service_model
+    return _MODELS[service]
+
+
 def accepted_by_the_sdk(calls: list[tuple[str, dict[str, Any]]], operations: dict[str, tuple[str, str]]) -> int:
     """Check every recorded request against the pinned SDK's model of its operation. Returns how many were checked."""
     for label, arguments in calls:
         service, operation = operations[label]
-        if service not in _MODELS:
-            client = boto3.client(service, region_name=REGION, aws_access_key_id="x", aws_secret_access_key="x")
-            _MODELS[service] = client.meta.service_model
-        validate_parameters(arguments, _MODELS[service].operation_model(operation).input_shape)
+        validate_parameters(arguments, model_of(service).operation_model(operation).input_shape)
     return len(calls)
+
+
+def not_in_the_sdk(value: Any, shape: Any, path: str = "") -> list[str]:
+    """The fields of a response-shaped value that the pinned SDK's model of that response does not have."""
+    if shape.type_name == "structure" and isinstance(value, dict):
+        unknown = [f"{path}.{key}" for key in value if key not in shape.members]
+        for key, inner in value.items():
+            if key in shape.members:
+                unknown += not_in_the_sdk(inner, shape.members[key], f"{path}.{key}")
+        return unknown
+    if shape.type_name == "list" and isinstance(value, list):
+        return [field for item in value for field in not_in_the_sdk(item, shape.member, f"{path}[]")]
+    return []
 
 
 def runtime(arn: str = RUNTIME_ARN, role: str | None = ROLE, **fields: Any) -> Runtime:
@@ -99,6 +117,18 @@ def snapshot_of(fake: FakeCellServices, *runtimes: Runtime) -> posture.Snapshot:
 
 def facts_of(fake: FakeCellServices, subject: Runtime, *others: Runtime) -> posture.PostureFacts:
     return posture.facts(posture.views(snapshot_of(fake, subject, *others), subject))
+
+
+ROLE_NAME = "resource.accessKeyDetails.userName"
+
+
+def listed_by(fake: FakeCellServices, attribute: str) -> list[dict[str, Any]]:
+    """The lists of GuardDuty findings that were asked for by one attribute: a role's name, or the finding's type."""
+    return [
+        arguments
+        for label, arguments in fake.calls
+        if label == "guardduty.list_findings" and attribute in arguments["FindingCriteria"]["Criterion"]
+    ]
 
 
 # --- the pure helpers ---------------------------------------------------------------------------------
@@ -246,8 +276,8 @@ def test_a_role_that_two_runtimes_share_ties_one_finding_to_both():
     # Twin: a Runtime on another role is not touched by it.
     assert posture.views(snapshot, third)[posture.GUARDDUTY].fact == posture.NONE
     # One request names both roles once: a role is asked about once however many Runtimes run as it.
-    (listed,) = [arguments for label, arguments in fake.calls if label == "guardduty.list_findings"]
-    names = listed["FindingCriteria"]["Criterion"]["resource.accessKeyDetails.userName"]["Equals"]
+    (listed,) = listed_by(fake, ROLE_NAME)
+    names = listed["FindingCriteria"]["Criterion"][ROLE_NAME]["Equals"]
     assert names == ["claims-runtime-role", "travel-runtime-role"]
 
 
@@ -258,11 +288,12 @@ def test_what_is_asked_of_guardduty():
     assert [label for label in fake.operations() if "guardduty" in label or label.startswith(("list_d", "get_"))] == [
         "list_detectors",
         "get_detector",
-        "guardduty.list_findings",
+        "guardduty.list_findings",  # the attack sequences, by their type
+        "guardduty.list_findings",  # the findings about one identity, by the roles' names
         "guardduty.get_findings",
         "get_findings_statistics",
     ]
-    (listed,) = [arguments for label, arguments in fake.calls if label == "guardduty.list_findings"]
+    (listed,) = listed_by(fake, ROLE_NAME)
     criterion = listed["FindingCriteria"]["Criterion"]
     assert criterion["service.archived"] == {"Equals": ["false"]}
     assert criterion["accountId"] == {"Equals": [CELL_ACCOUNT]}
@@ -270,6 +301,18 @@ def test_what_is_asked_of_guardduty():
     since = criterion["updatedAt"]["GreaterThanOrEqual"]
     assert since == int((NOW - dt.timedelta(days=30)).timestamp() * 1000) and posture.GUARDDUTY_WINDOW_DAYS == 30
     assert listed["SortCriteria"] == {"AttributeName": "severity", "OrderBy": "DESC"} and listed["MaxResults"] == 50
+    # The attack sequences are asked for in the same window and account, by the five types the service documents.
+    (sequences,) = listed_by(fake, "type")
+    assert sequences["FindingCriteria"]["Criterion"] == {
+        "accountId": {"Equals": [CELL_ACCOUNT]},
+        "service.archived": {"Equals": ["false"]},
+        "updatedAt": {"GreaterThanOrEqual": since},
+        "type": {"Equals": list(reader.ATTACK_SEQUENCE_TYPES)},
+    }
+    assert sequences["SortCriteria"] == listed["SortCriteria"] and sequences["MaxResults"] == 50
+    assert len(reader.ATTACK_SEQUENCE_TYPES) == 5 and all(
+        t.startswith("AttackSequence:") for t in reader.ATTACK_SEQUENCE_TYPES
+    )
     # The account's count is asked for the same window and account, with no role named.
     (counted,) = [arguments for label, arguments in fake.calls if label == "get_findings_statistics"]
     assert set(counted["FindingCriteria"]["Criterion"]) == {"accountId", "service.archived", "updatedAt"}
@@ -359,28 +402,116 @@ def test_a_runtime_whose_role_is_not_known_gets_no_fact_from_a_source_that_names
     assert "guardduty.list_findings" not in fake.operations()
 
 
-def test_guardduty_reads_at_most_two_hundred_findings_and_says_what_it_did_not_read():
+BUSY_ROLE = f"arn:aws:iam::{CELL_ACCOUNT}:role/busy-role"
+
+
+def names_asked(fake: FakeCellServices) -> list[list[str]]:
+    """The role names of every list of findings that was asked for by name, in the order they were asked."""
+    return [arguments["FindingCriteria"]["Criterion"][ROLE_NAME]["Equals"] for arguments in listed_by(fake, ROLE_NAME)]
+
+
+def test_each_role_has_a_share_of_its_own_whatever_another_role_holds():
+    """TS-4. One list asks for both roles, and 230 findings about one of them fill it. The other is still read.
+
+    In an account two tenants share, the busy role is another tenant's. Once its findings left this
+    role with nothing read, no fact and "more exists": the agent lost its risk reason.
+    """
     fake = services()
-    # 230 findings about one role, the most severe last: read most severe first, 200 of them.
-    fake.threats = [threat(f"f-{n:03}", "busy-role", 5.0, account=CELL_ACCOUNT) for n in range(229)]
-    fake.threats.append(threat("f-critical", "busy-role", 9.5, account=CELL_ACCOUNT))
-    busy = runtime(OTHER_ARN, f"arn:aws:iam::{CELL_ACCOUNT}:role/busy-role")
-    quiet = runtime()
+    mine = threat("f-mine", "travel-runtime-role", 9.0, account=CELL_ACCOUNT)
+    fake.threats = [threat(f"f-{n:03}", "busy-role", 9.5, account=CELL_ACCOUNT) for n in range(230)]
+    fake.threats.append(mine)
+    busy, quiet = runtime(OTHER_ARN, BUSY_ROLE), runtime()
     snapshot = snapshot_of(fake, busy, quiet)
-    read = snapshot.guardduty
-    assert len(read.of("busy-role")) == reader.MAX_GUARDDUTY_FINDINGS == 200
-    assert read.incomplete == frozenset({"busy-role", "travel-runtime-role"})  # both were in the request that was cut
-    assert [label for label in fake.operations() if label == "guardduty.get_findings"] == ["guardduty.get_findings"] * 4
-    busy_view = posture.views(snapshot, busy)[posture.GUARDDUTY]
-    assert (busy_view.fact, busy_view.truncated) == ("critical", True)  # the most severe were read first
-    # A role with nothing among what was read is not known to be clear: no fact, never "none".
+    # The list of both was read to its bound, four pages, and cut. Then the role that did not hold
+    # its share among what was listed was listed on its own.
+    both = ["busy-role", "travel-runtime-role"]
+    assert names_asked(fake) == [both] * 4 + [["travel-runtime-role"]]
+    assert listed_by(fake, ROLE_NAME)[-1]["MaxResults"] == reader.GUARDDUTY_ROLE_SHARE == 20
     quiet_view = posture.views(snapshot, quiet)[posture.GUARDDUTY]
-    assert (quiet_view.fact, quiet_view.truncated, quiet_view.items) == (None, True, ())
-    # Twin: with fewer findings than the bound, the same quiet role is clear.
-    fake.threats = fake.threats[:150]
-    snapshot = snapshot_of(fake, busy, quiet)
-    assert snapshot.guardduty.incomplete == frozenset()
-    assert posture.views(snapshot, quiet)[posture.GUARDDUTY].fact == posture.NONE
+    assert (quiet_view.fact, quiet_view.truncated, [item.id for item in quiet_view.items]) == (
+        "critical",
+        False,
+        ["f-mine"],
+    )
+    assert quiet_view.counts == {"critical": 1, "high": 0, "medium": 0, "low": 0}
+    assert "THREAT_FINDING_CRITICAL" in [
+        reason.code for reason in risk.assess(risk.RiskFacts(threat_finding_severity=quiet_view.fact)).reasons
+    ]
+    # The busy role keeps its share, its most severe, and says that more exists.
+    busy_view = posture.views(snapshot, busy)[posture.GUARDDUTY]
+    assert (busy_view.fact, busy_view.truncated, len(busy_view.items)) == ("critical", True, 20)
+    assert snapshot.guardduty.incomplete == frozenset({"busy-role"})
+    # What this role is shown is what it is shown when the other role holds nothing at all.
+    for others in (0, 150, 199, 200, 5000):
+        fake.threats = [threat(f"f-{n:04}", "busy-role", 9.5, account=CELL_ACCOUNT) for n in range(others)]
+        fake.threats.append(mine)
+        assert posture.views(snapshot_of(fake, busy, quiet), quiet)[posture.GUARDDUTY] == quiet_view, others
+    # A role with no finding is known to be clear, however full the list it was asked for in.
+    fake.threats = [threat(f"f-{n:03}", "busy-role", 9.5, account=CELL_ACCOUNT) for n in range(230)]
+    clear = posture.views(snapshot_of(fake, busy, quiet), quiet)[posture.GUARDDUTY]
+    assert (clear.fact, clear.truncated, clear.items) == (posture.NONE, False, ())
+
+
+@pytest.mark.parametrize(("own", "truncated"), [(19, False), (20, False), (21, True), (30, True)])
+def test_what_a_role_is_shown_is_the_same_whether_the_list_it_was_asked_for_in_was_cut_or_not(own, truncated):
+    """At most its share is kept for a role, its most severe, by that rule alone: so no other role decides it."""
+    mine = [
+        threat(f"m-{n:02}", "travel-runtime-role", 8.0 if n < 12 else 5.0, account=CELL_ACCOUNT) for n in range(own)
+    ]
+    busy, subject = runtime(OTHER_ARN, BUSY_ROLE), runtime()
+    seen = []
+    # The other role holds nothing; enough to cut the list while this role's findings are the most
+    # severe of it; and enough to cut it while this role's findings are the least severe.
+    for others, severity in ((0, 9.5), (230, 2.0), (230, 9.5)):
+        fake = services()
+        fake.threats = [
+            *mine,
+            *(threat(f"b-{n:03}", "busy-role", severity, account=CELL_ACCOUNT) for n in range(others)),
+        ]
+        view = posture.views(snapshot_of(fake, busy, subject), subject)[posture.GUARDDUTY]
+        seen.append((view.fact, view.truncated, view.counts, len(view.items)))
+    assert seen[0] == seen[1] == seen[2]
+    kept = min(own, reader.GUARDDUTY_ROLE_SHARE)
+    assert seen[0] == ("high", truncated, {"critical": 0, "high": 12, "medium": kept - 12, "low": 0}, kept)
+
+
+def test_a_role_whose_own_list_fails_keeps_what_was_read_of_it_and_is_not_called_clear():
+    fake = services()
+    fake.threats = [threat(f"f-{n:03}", "busy-role", 9.5, account=CELL_ACCOUNT) for n in range(230)]
+    fake.threats.append(threat("f-other", "claims-runtime-role", 8.0, account=CELL_ACCOUNT))
+    real = fake.list_findings
+
+    def failing_for_one(**kwargs: Any) -> dict[str, Any]:
+        named = kwargs.get("FindingCriteria", {}).get("Criterion", {}).get(ROLE_NAME, {}).get("Equals")
+        if named == ["travel-runtime-role"]:
+            raise client_error("ThrottlingException", "ListFindings")
+        return real(**kwargs)
+
+    fake.list_findings = failing_for_one  # type: ignore[method-assign]
+    busy, unlucky, other = runtime(OTHER_ARN, BUSY_ROLE), runtime(), runtime(f"{OTHER_ARN}2", OTHER_ROLE)
+    snapshot = snapshot_of(fake, busy, unlucky, other)
+    assert snapshot.guardduty.state == ENABLED  # one role that could not be listed does not fail the source
+    view = posture.views(snapshot, unlucky)[posture.GUARDDUTY]
+    assert (view.fact, view.truncated, view.items) == (None, True, ())  # not known, never "none"
+    # Twin: the role beside it, whose own list worked.
+    fine = posture.views(snapshot, other)[posture.GUARDDUTY]
+    assert (fine.fact, fine.truncated, [item.id for item in fine.items]) == ("high", False, ["f-other"])
+
+
+def test_every_list_of_role_names_has_a_bound_of_its_own():
+    """Sixty roles are two lists. Once the first list's findings left nothing for the second to be asked."""
+    fake = services()
+    many = [runtime(f"{OTHER_ARN}{n:02}", f"arn:aws:iam::{CELL_ACCOUNT}:role/role-{n:02}") for n in range(60)]
+    fake.threats = [threat(f"f-{n:03}", "role-00", 9.5, account=CELL_ACCOUNT) for n in range(230)]
+    fake.threats.append(threat("f-last", "role-59", 8.0, account=CELL_ACCOUNT))
+    snapshot = snapshot_of(fake, *many)
+    last = posture.views(snapshot, many[59])[posture.GUARDDUTY]
+    assert (last.fact, last.truncated) == ("high", False)
+    assert snapshot.guardduty.incomplete == frozenset({"role-00"})
+    # The first list was cut: its 49 other roles were each listed alone. The second was read whole.
+    sizes = [len(names) for names in names_asked(fake)]
+    assert sizes == [50] * 4 + [1] * 49 + [10]
+    assert posture.views(snapshot, many[1])[posture.GUARDDUTY].fact == posture.NONE
 
 
 def test_role_names_are_asked_for_fifty_at_a_time():
@@ -388,11 +519,182 @@ def test_role_names_are_asked_for_fifty_at_a_time():
     many = [runtime(f"{OTHER_ARN}{n}", f"arn:aws:iam::{CELL_ACCOUNT}:role/role-{n:03}") for n in range(120)]
     fake.threats = [threat("f-last", "role-119", 8.0, account=CELL_ACCOUNT)]
     snapshot = snapshot_of(fake, *many)
-    listed = [arguments for label, arguments in fake.calls if label == "guardduty.list_findings"]
-    sizes = [len(a["FindingCriteria"]["Criterion"]["resource.accessKeyDetails.userName"]["Equals"]) for a in listed]
-    assert sizes == [50, 50, 20]
+    sizes = [len(a["FindingCriteria"]["Criterion"][ROLE_NAME]["Equals"]) for a in listed_by(fake, ROLE_NAME)]
+    assert sizes == [50, 50, 20] and len(listed_by(fake, "type")) == 1
     assert posture.views(snapshot, many[119])[posture.GUARDDUTY].fact == "high"
     assert posture.views(snapshot, many[0])[posture.GUARDDUTY].fact == posture.NONE
+
+
+def test_guardduty_says_that_one_region_was_read():
+    """GuardDuty is a Regional service: a finding raised where credentials were used is in that Region's detector."""
+    subject = runtime()
+    view = posture.views(snapshot_of(services(), subject), subject)[posture.GUARDDUTY]
+    assert (view.state, view.detail) == (ENABLED, posture.ONE_REGION)
+    assert "Region" in posture.ONE_REGION and "account" not in posture.ONE_REGION
+    # Twin: a source that is off says why it is off, and nothing of a Region that was read.
+    fake = services()
+    fake.detector = None
+    off = posture.views(snapshot_of(fake, subject), subject)[posture.GUARDDUTY]
+    assert (off.state, off.detail) == (NOT_ENABLED, reader.GUARDDUTY_OFF)
+
+
+# --- Amazon GuardDuty: attack sequences ---------------------------------------------------------------------
+
+
+def guardduty_view(fake: FakeCellServices, subject: Runtime, *others: Runtime) -> posture.SourceView:
+    return posture.views(snapshot_of(fake, subject, *others), subject)[posture.GUARDDUTY]
+
+
+def test_an_attack_sequence_fixture_has_the_shape_the_sdk_gives_a_finding():
+    """The identities of a sequence are inside it, and it has no access key of its own."""
+    finding_shape = model_of("guardduty").operation_model("GetFindings").output_shape.members["Findings"].member
+    for fixture in (
+        attack_sequence("seq-1", "travel-runtime-role", "claims-runtime-role", account=CELL_ACCOUNT),
+        attack_sequence("seq-2", "travel-runtime-role", account=CELL_ACCOUNT, actors=False),
+        threat("f-1", "travel-runtime-role", 8.0, account=CELL_ACCOUNT),
+    ):
+        assert not_in_the_sdk(fixture, finding_shape) == []
+    sequence = attack_sequence("seq-1", "travel-runtime-role", account=CELL_ACCOUNT)
+    assert sequence["Resource"] == {"ResourceType": "AttackSequence"}
+    assert "AccessKeyDetails" in finding_shape.members["Resource"].members  # which a sequence does not carry
+    # Twin: a field the SDK does not know is found by the same check.
+    assert not_in_the_sdk({"Resource": {"NoSuchField": 1}}, finding_shape) == [".Resource.NoSuchField"]
+
+
+def test_an_attack_sequence_about_the_runtimes_role_is_the_agents_and_is_critical():
+    """The most severe findings GuardDuty has. Once they were listed by nothing and matched by nothing."""
+    fake = services()
+    fake.threats = [attack_sequence("seq-1", "travel-runtime-role", account=CELL_ACCOUNT)]
+    subject = runtime()
+    snapshot = snapshot_of(fake, subject)
+    view = posture.views(snapshot, subject)[posture.GUARDDUTY]
+    assert (view.state, view.fact, view.matched_on, view.truncated) == (ENABLED, "critical", posture.MATCH_ROLE, False)
+    assert view.counts == {"critical": 1, "high": 0, "medium": 0, "low": 0}
+    (item,) = view.items
+    assert (item.id, item.type, item.severity) == ("seq-1", "AttackSequence:IAM/CompromisedCredentials", "critical")
+    assert [r.code for r in risk.assess(risk.RiskFacts(threat_finding_severity=view.fact)).reasons] == [
+        "THREAT_FINDING_CRITICAL"
+    ]
+    # It is the account's one finding, and it is this agent's: none is left that names no agent.
+    assert (snapshot.guardduty.account_findings, len(snapshot.guardduty.of("travel-runtime-role"))) == (1, 1)
+    # It was found by its type: the list by the role's name was asked too, and holds no such finding.
+    assert len(listed_by(fake, "type")) == len(listed_by(fake, ROLE_NAME)) == 1
+
+
+@pytest.mark.parametrize(
+    "other",
+    [
+        {"roles": ("another-role",)},
+        {"user_type": "IAMUser"},  # a user that carries the role's name
+        {"archived": True},
+        {"updated": NOW - dt.timedelta(days=31)},
+        {"account": OTHER_ACCOUNT},  # a member account's finding in an administrator's detector
+        {"actor_account": OTHER_ACCOUNT},  # a role of that name in another account acted in this one
+        {"finding_type": "Backdoor:EC2/C&CActivity.B"},  # not a type that is listed, whatever it holds
+    ],
+    ids=["another role", "a user", "archived", "old", "a member account", "another account's role", "another type"],
+)
+def test_an_attack_sequence_that_does_not_name_the_runtimes_role_is_not_the_agents(other):
+    values = {"roles": ("travel-runtime-role",), "account": CELL_ACCOUNT, **other}
+    fake = services()
+    fake.threats = [attack_sequence("seq-other", *values.pop("roles"), **values)]
+    subject = runtime()
+    view = guardduty_view(fake, subject)
+    assert (view.state, view.fact, view.items) == (ENABLED, posture.NONE, ())
+    assert risk.assess(risk.RiskFacts(threat_finding_severity=view.fact)).reasons == ()
+    # Twin: the same account with the sequence about the Runtime's role.
+    fake.threats = [attack_sequence("seq-mine", "travel-runtime-role", account=CELL_ACCOUNT)]
+    assert guardduty_view(fake, subject).fact == "critical"
+
+
+def test_a_sequence_names_its_actors_and_its_access_keys_only_when_it_lists_no_actor():
+    subject = runtime()
+    fake = services()
+    # No actor is listed: the role is read from the access keys among the sequence's resources.
+    fake.threats = [attack_sequence("seq-keys", "travel-runtime-role", account=CELL_ACCOUNT, actors=False)]
+    assert guardduty_view(fake, subject).fact == "critical"
+    # The same when the actors are processes, as in a sequence about a cluster: none of them is an identity.
+    processes = attack_sequence("seq-processes", "travel-runtime-role", account=CELL_ACCOUNT, actors=False)
+    processes["Service"]["Detection"]["Sequence"]["Actors"] = [{"Id": "actor-1", "Process": {"Name": "xmrig"}}]
+    fake.threats = [processes]
+    assert guardduty_view(fake, subject).fact == "critical"
+    # An actor is listed, and it is another role: an access key of this role among the resources is
+    # something the sequence touched, not the identity that acted.
+    touched = attack_sequence("seq-touched", "another-role", account=CELL_ACCOUNT)
+    touched["Service"]["Detection"]["Sequence"]["Resources"][0]["Data"]["AccessKey"]["UserName"] = "travel-runtime-role"
+    fake.threats = [touched]
+    assert guardduty_view(fake, subject).fact == posture.NONE
+    # A resource of another account is not this account's role, also with no actor listed.
+    foreign = attack_sequence("seq-foreign", "travel-runtime-role", account=CELL_ACCOUNT, actors=False)
+    foreign["Service"]["Detection"]["Sequence"]["Resources"][0]["AccountId"] = OTHER_ACCOUNT
+    fake.threats = [foreign]
+    assert guardduty_view(fake, subject).fact == posture.NONE
+    # A finding that names the role both ways is one finding of the role.
+    both = attack_sequence("seq-both", "travel-runtime-role", account=CELL_ACCOUNT)
+    both["Resource"]["AccessKeyDetails"] = {"UserName": "travel-runtime-role", "UserType": "AssumedRole"}
+    fake.threats = [both]
+    fake.calls.clear()
+    view = guardduty_view(fake, subject)
+    assert [item.id for item in view.items] == ["seq-both"] and view.counts["critical"] == 1
+    assert fake.operations().count("guardduty.get_findings") == 1  # listed twice, fetched once
+
+
+def test_one_sequence_that_names_two_roles_is_a_finding_of_each():
+    fake = services()
+    fake.threats = [attack_sequence("seq-two", "travel-runtime-role", "claims-runtime-role", account=CELL_ACCOUNT)]
+    first, second, third = (
+        runtime(),
+        runtime(OTHER_ARN, OTHER_ROLE),
+        runtime(OTHER_ARN + "x", ROLE.replace("travel", "quiet")),
+    )
+    snapshot = snapshot_of(fake, first, second, third)
+    for subject in (first, second):
+        assert [item.id for item in posture.views(snapshot, subject)[posture.GUARDDUTY].items] == ["seq-two"]
+    assert posture.views(snapshot, third)[posture.GUARDDUTY].fact == posture.NONE
+    # One finding in the account, listed under two roles.
+    assert snapshot.guardduty.account_findings == 1
+    assert sorted(snapshot.guardduty.findings) == ["claims-runtime-role", "travel-runtime-role"]
+
+
+def test_the_attack_sequences_are_read_first_so_the_bound_never_leaves_them_out():
+    fake = services()
+    # 230 findings about one role fill the bound. The sequence is about another role.
+    fake.threats = [threat(f"f-{n:03}", "busy-role", 8.5, account=CELL_ACCOUNT) for n in range(230)]
+    fake.threats.append(attack_sequence("seq-quiet", "travel-runtime-role", account=CELL_ACCOUNT))
+    busy, quiet = runtime(OTHER_ARN, f"arn:aws:iam::{CELL_ACCOUNT}:role/busy-role"), runtime()
+    snapshot = snapshot_of(fake, busy, quiet)
+    read = snapshot.guardduty
+    assert len(read.of("busy-role")) == reader.GUARDDUTY_ROLE_SHARE and len(read.of("travel-runtime-role")) == 1
+    quiet_view = posture.views(snapshot, quiet)[posture.GUARDDUTY]
+    # Read, although the list by name was cut. And complete: this role was then listed on its own.
+    assert (quiet_view.fact, quiet_view.truncated) == ("critical", False)
+    # The sequences have a list of their own: the findings about one identity take no room from them.
+    assert len(listed_by(fake, "type")) == 1 and listed_by(fake, "type")[0]["MaxResults"] == 50
+    # Twin: more sequences than the bound. A sequence names its identities inside the finding, so
+    # one that was not read can name any role: that much stays shared, and is said for each role.
+    fake.threats = [attack_sequence(f"seq-{n:03}", "busy-role", account=CELL_ACCOUNT) for n in range(201)]
+    fake.calls.clear()
+    snapshot = snapshot_of(fake, busy, quiet)
+    assert snapshot.guardduty.incomplete == frozenset({"busy-role", "travel-runtime-role"})
+    assert len(listed_by(fake, "type")) == 4 and len(listed_by(fake, ROLE_NAME)) == 1  # the roles are still asked for
+    quiet_view = posture.views(snapshot, quiet)[posture.GUARDDUTY]
+    assert (quiet_view.fact, quiet_view.truncated, quiet_view.items) == (None, True, ())
+    assert posture.views(snapshot, busy)[posture.GUARDDUTY].fact == "critical"
+
+
+def test_guardduty_cannot_be_asked_by_what_is_inside_a_sequence():
+    """Why the sequences are listed by type: no documented attribute of ``ListFindings`` reads an actor."""
+    fake = services()
+    fake.threats = [attack_sequence("seq-1", "travel-runtime-role", account=CELL_ACCOUNT)]
+    request = {"DetectorId": fake.detector, "MaxResults": 50}
+    by_actor = {"service.detection.sequence.actors.user.name": {"Equals": ["travel-runtime-role"]}}
+    with pytest.raises(Exception, match="BadRequestException"):
+        fake.list_findings(**request, FindingCriteria={"Criterion": by_actor})
+    # Twins: by the role's name it is not found, by its type it is.
+    by_name = {ROLE_NAME: {"Equals": ["travel-runtime-role"]}}
+    assert fake.list_findings(**request, FindingCriteria={"Criterion": by_name})["FindingIds"] == []
+    by_type = {"type": {"Equals": list(reader.ATTACK_SEQUENCE_TYPES)}}
+    assert fake.list_findings(**request, FindingCriteria={"Criterion": by_type})["FindingIds"] == ["seq-1"]
 
 
 # --- AWS Security Hub -------------------------------------------------------------------------------------
@@ -544,6 +846,43 @@ def test_runtime_arns_are_asked_for_twenty_at_a_time_and_a_cut_list_says_so():
     assert (view.truncated, view.fact) == (False, posture.NONE)
 
 
+def test_the_findings_on_one_runtime_never_leave_another_runtimes_unread():
+    """TS-4. Twenty Runtimes are one request, read to five pages. One of them holds more than that alone."""
+    fake = services()
+    busy, mine = runtime(OTHER_ARN, None), runtime()
+    pages = reader.SECURITY_HUB_PAGE * reader.MAX_SECURITY_HUB_PAGES
+    fake.controls = [control_finding(f"Control.{n}", OTHER_ARN, "PASSED") for n in range(pages + 1)]
+    fake.controls.append(control_finding("BedrockAgentCore.1", RUNTIME_ARN, "FAILED"))  # the last that is listed
+    snapshot = snapshot_of(fake, busy, mine)
+    view = posture.views(snapshot, mine)[posture.SECURITY_HUB]
+    assert (view.fact, view.truncated, view.evaluated, [item.type for item in view.items]) == (
+        "high",
+        False,
+        1,
+        ["BedrockAgentCore.1"],
+    )
+    assert snapshot.security_hub.incomplete == frozenset({OTHER_ARN})  # the one that holds more than is read
+    assert posture.views(snapshot, busy)[posture.SECURITY_HUB].evaluated == pages  # counted once, not twice
+    # How it was asked: both together, five pages; then each on its own.
+    asked = [
+        [f["Value"] for f in arguments["Filters"]["ResourceId"]]
+        for label, arguments in fake.calls
+        if label == "securityhub.get_findings"
+    ]
+    together = sorted([OTHER_ARN, RUNTIME_ARN])
+    assert asked[:5] == [together] * 5 and sorted(map(tuple, asked[5:])) == sorted(
+        [(OTHER_ARN,)] * 5 + [(RUNTIME_ARN,)]
+    )
+    # What this Runtime is shown is what it is shown when the other holds nothing.
+    alone = services()
+    alone.controls = [control_finding("BedrockAgentCore.1", RUNTIME_ARN, "FAILED")]
+    assert posture.views(snapshot_of(alone, busy, mine), mine)[posture.SECURITY_HUB] == view
+    # A Runtime no control looked at is still said so, and not as one whose findings were cut.
+    fake.controls.pop()
+    unseen = posture.views(snapshot_of(fake, busy, mine), mine)[posture.SECURITY_HUB]
+    assert (unseen.evaluated, unseen.truncated, unseen.detail) == (0, False, posture.NO_CONTROL_EVALUATED)
+
+
 def test_with_no_runtime_one_request_still_says_whether_security_hub_is_on():
     fake = services()
     assert snapshot_of(fake).security_hub.state == ENABLED
@@ -655,6 +994,32 @@ def test_an_image_that_inspector_does_not_cover_is_not_enabled_and_not_clear():
     assert (stale.state, stale.fact) == (NOT_ENABLED, None) and "SCAN_ELIGIBILITY_EXPIRED" in (stale.detail or "")
 
 
+def test_an_image_of_another_account_with_the_same_name_is_not_this_runtimes_image():
+    """The delegated administrator of an organization also lists what its member accounts hold."""
+    fake = services()
+    member = {"account": OTHER_ACCOUNT}
+    fake.coverage = [covered(**member)]
+    fake.vulnerabilities = [vulnerability("CVE-2026-0001", "CRITICAL", tag="v7", **member)]
+    subject = container(f"{REGISTRY}/travel:v7")
+    view = image_view(fake, subject)
+    # The cell's own image is not covered, and the member's critical finding is not this agent's.
+    assert (view.state, view.detail, view.fact, view.counts) == (NOT_ENABLED, posture.IMAGE_NOT_COVERED, None, None)
+    assert "inspector2.list_findings" not in fake.operations()
+    (asked,) = [arguments for label, arguments in fake.calls if label == "list_coverage"]
+    assert asked["filterCriteria"]["accountId"] == [{"comparison": "EQUALS", "value": CELL_ACCOUNT}]
+    # Twin: the cell's own image is covered and has a high finding. The member's critical one stays out.
+    fake.coverage.append(covered())
+    fake.vulnerabilities.append(vulnerability("CVE-2026-0002", "HIGH", tag="v7"))
+    view = image_view(fake, subject)
+    assert (view.state, view.fact, view.counts) == (ENABLED, "high", {"critical": 0, "high": 1})
+    assert [item.id for item in view.items] == ["CVE-2026-0002"]
+    (found,) = [arguments for label, arguments in fake.calls if label == "inspector2.list_findings"]
+    assert found["filterCriteria"]["awsAccountId"] == [{"comparison": "EQUALS", "value": CELL_ACCOUNT}]
+    # The same by digest: what the member account covers under that digest is not the cell's.
+    fake.coverage = [covered(**member)]
+    assert image_view(fake, container(f"{REGISTRY}/travel@{DIGEST}")).state == NOT_ENABLED
+
+
 def test_more_findings_than_one_page_are_said_and_a_critical_one_is_never_missed():
     fake = services()
     fake.coverage = [covered()]
@@ -695,6 +1060,44 @@ def test_at_most_twenty_images_are_read_in_one_pass_and_one_image_is_read_once()
     assert posture.views(snapshot, runtimes[25])[posture.INSPECTOR].state == ENABLED
     beyond = posture.views(snapshot, runtimes[24])[posture.INSPECTOR]
     assert (beyond.state, beyond.detail, beyond.fact) == (NOT_READABLE, posture.IMAGE_NOT_READ, None)
+
+
+def test_the_images_of_one_tenant_never_decide_whether_another_tenants_image_is_read():
+    """TS-4. The bound on images is of one tenant's Runtimes. Once it was of the account."""
+    fake = services()
+    # Twenty-five images of one tenant, whose keys all sort before the image of the other tenant.
+    theirs = [
+        container(f"{REGISTRY}/agent-{n:02}:v1", arn=f"{OTHER_ARN}{n:02}", tags={"tenant-id": "hub9"})
+        for n in range(25)
+    ]
+    mine = container(f"{REGISTRY}/ws1/alpha:1.0", tags={"tenant-id": "ws1"})
+    fake.coverage = [covered(repository=f"agent-{n:02}", tags=("v1",)) for n in range(25)]
+    fake.coverage.append(covered(repository="ws1/alpha", tags=("1.0",)))
+    fake.vulnerabilities = [vulnerability("CVE-2026-0001", "CRITICAL", repository="ws1/alpha", tag="1.0")]
+
+    def tenant(subject: Runtime) -> str | None:
+        return subject.tags.get("tenant-id")
+
+    shared = reader.read(lambda service: fake, CELL_ACCOUNT, [*theirs, mine], NOW, tenant)
+    view = posture.views(shared, mine)[posture.INSPECTOR]
+    assert (view.state, view.fact, view.counts) == (ENABLED, "critical", {"critical": 1, "high": 0})
+    # Their bound is their own: twenty of their images are read, and the others say so.
+    assert len(shared.inspector) == reader.MAX_IMAGES + 1
+    beyond = posture.views(shared, theirs[24])[posture.INSPECTOR]
+    assert (beyond.state, beyond.detail) == (NOT_READABLE, posture.IMAGE_NOT_READ)
+    assert "account" not in posture.IMAGE_NOT_READ  # the sentence says nothing about what else runs there
+    # What this tenant's agent is shown is what it is shown when the other tenant runs no image at all.
+    alone = reader.read(lambda service: fake, CELL_ACCOUNT, [mine], NOW, tenant)
+    assert posture.views(alone, mine)[posture.INSPECTOR] == view
+    # Twin: without a tenant to tell them apart they are one group, and this image is the 26th.
+    together = reader.read(lambda service: fake, CELL_ACCOUNT, [*theirs, mine], NOW)
+    assert posture.views(together, mine)[posture.INSPECTOR].state == NOT_READABLE
+    # Runtimes whose tenant nothing says are a group of their own, and an image two groups run is read once.
+    untagged = container(f"{REGISTRY}/ws1/alpha:1.0", arn=f"{OTHER_ARN}untagged")
+    fake.calls.clear()
+    mixed = reader.read(lambda service: fake, CELL_ACCOUNT, [mine, untagged], NOW, tenant)
+    assert list(mixed.inspector) == ["ws1/alpha:1.0"] and fake.operations().count("list_coverage") == 1
+    assert reader.images_to_read([]) == [] and reader.NO_GROUP is None
 
 
 def test_an_inspector_read_that_fails_is_not_readable_for_that_image():
@@ -790,21 +1193,78 @@ def test_the_analyzer_of_the_account_is_preferred_and_its_zone_of_trust_is_said(
     assert analyzer_view(fake).detail == posture.TRUST_ORGANIZATION
 
 
-def test_more_findings_than_ten_pages_leave_an_unlisted_role_unknown():
+def test_more_findings_about_other_roles_than_are_listed_leave_no_role_unknown():
+    """TS-4. The analyzer's list is of every role of the account. A role is then asked for by its ARN."""
     fake = services()
     fake.analyzers = [analyzer("ACCOUNT")]
     pages = reader.MAX_ANALYZER_PAGES * reader.ANALYZER_PAGE
-    fake.access_findings = [access_finding(f"{OTHER_ROLE}-{n}") for n in range(pages + 1)]
+    others = [access_finding(f"{OTHER_ROLE}-{n}") for n in range(pages + 1)]
+    fake.access_findings = [*others, access_finding(ROLE)]  # the finding about this role is the last that is listed
     view = analyzer_view(fake)
-    assert (view.state, view.fact, view.truncated) == (ENABLED, None, True)
-    assert fake.operations().count("list_findings_v2") == reader.MAX_ANALYZER_PAGES
-    # A role that is among what was read is still a finding.
-    fake.access_findings[0] = access_finding(ROLE)
-    assert analyzer_view(fake).fact is True
-    # Twin: one finding fewer, everything was read, and the role is clear.
-    fake.access_findings = [access_finding(f"{OTHER_ROLE}-{n}") for n in range(pages)]
+    assert (view.state, view.fact, view.truncated, view.counts) == (ENABLED, True, False, {"external_access": 1})
+    asked = [arguments["filter"].get("resource") for label, arguments in fake.calls if label == "list_findings_v2"]
+    assert asked == [None] * reader.MAX_ANALYZER_PAGES + [{"eq": [ROLE]}]
+    # What the role is shown is what it is shown in an account that holds no finding about another role.
+    alone = services()
+    alone.analyzers, alone.access_findings = [analyzer("ACCOUNT")], [access_finding(ROLE)]
+    assert analyzer_view(alone) == view
+    # A role with no finding is known to be clear, whatever the account holds about other roles.
+    fake.access_findings = others
+    clear = analyzer_view(fake)
+    assert (clear.fact, clear.truncated, clear.items) == (False, False, ())
+    # Twin: one finding fewer, everything was listed at once, and nothing is asked by resource.
+    fake.access_findings = others[:-1]
+    fake.calls.clear()
     view = analyzer_view(fake)
     assert (view.fact, view.truncated) == (False, False)
+    assert fake.operations().count("list_findings_v2") == reader.MAX_ANALYZER_PAGES
+
+
+def test_many_roles_are_asked_for_twenty_arns_to_a_request_and_one_by_one_where_that_is_cut():
+    fake = services()
+    fake.analyzers = [analyzer("ACCOUNT")]
+    pages = reader.MAX_ANALYZER_PAGES * reader.ANALYZER_PAGE
+    roles = [f"arn:aws:iam::{CELL_ACCOUNT}:role/role-{n:02}" for n in range(45)]
+    many = [runtime(f"{OTHER_ARN}{n:02}", role) for n, role in enumerate(roles)]
+    # Enough findings about roles nobody asked for to cut the first list, and one about the last role.
+    fake.access_findings = [access_finding(f"{OTHER_ROLE}-{n}") for n in range(pages + 1)]
+    fake.access_findings.append({**access_finding(roles[44]), "id": "aa-last"})
+    snapshot = snapshot_of(fake, *many)
+    assert snapshot.access_analyzer.incomplete == frozenset()
+    assert posture.views(snapshot, many[44])[posture.ACCESS_ANALYZER].fact is True
+    assert posture.views(snapshot, many[0])[posture.ACCESS_ANALYZER].fact is False
+    by_resource = [
+        arguments["filter"]["resource"]["eq"]
+        for label, arguments in fake.calls
+        if label == "list_findings_v2" and "resource" in arguments["filter"]
+    ]
+    assert [len(resources) for resources in by_resource] == [20, 20, 5] and reader.ROLE_ARNS_PER_REQUEST == 20
+    # One role alone holds more than is read: that role says so, and the nineteen asked for with it do not.
+    fake.access_findings += [{**access_finding(roles[3]), "id": f"aa-busy-{n}"} for n in range(pages + 1)]
+    fake.calls.clear()
+    snapshot = snapshot_of(fake, *many)
+    assert snapshot.access_analyzer.incomplete == frozenset({roles[3]})
+    busy = posture.views(snapshot, many[3])[posture.ACCESS_ANALYZER]
+    assert (busy.fact, busy.truncated, busy.counts) == (True, True, {"external_access": pages})
+    beside = posture.views(snapshot, many[4])[posture.ACCESS_ANALYZER]
+    assert (beside.fact, beside.truncated) == (False, False)
+
+
+def test_an_analyzer_that_cannot_be_asked_by_resource_leaves_what_the_first_list_held():
+    """If the service refuses the filter, the answer is what it was before there was a second question."""
+    fake = services()
+    fake.analyzers = [analyzer("ACCOUNT")]
+    fake.refuses_resource = True
+    pages = reader.MAX_ANALYZER_PAGES * reader.ANALYZER_PAGE
+    fake.access_findings = [access_finding(f"{OTHER_ROLE}-{n}") for n in range(pages + 1)]
+    view = analyzer_view(fake)
+    assert (view.state, view.fact, view.truncated) == (ENABLED, None, True)  # not known, and not a failed source
+    # A role that is among what was listed is still a finding.
+    fake.access_findings[0] = access_finding(ROLE)
+    assert analyzer_view(fake).fact is True
+    # Twin: the same account with an analyzer that answers.
+    fake.refuses_resource = False
+    assert (analyzer_view(fake).fact, analyzer_view(fake).truncated) == (True, False)
 
 
 # --- AWS Config ---------------------------------------------------------------------------------------------
@@ -916,6 +1376,21 @@ def test_every_request_is_one_the_pinned_sdk_accepts():
     reader.rule_results(fake, subjects[0].runtime_id)
     assert set(fake.operations()) == set(OPERATIONS)  # every operation the reads can make was made
     assert accepted_by_the_sdk(fake.calls, OPERATIONS) == len(fake.calls) >= 12
+    # The requests that are made only where a shared list was cut: a role listed on its own, a
+    # Runtime asked for on its own, and the roles asked for by their ARNs.
+    fake.calls.clear()
+    fake.threats += [threat(f"b-{n:03}", "busy-role", 9.5, account=CELL_ACCOUNT) for n in range(230)]
+    fake.controls += [control_finding(f"Control.{n}", OTHER_ARN, "PASSED") for n in range(501)]
+    fake.access_findings += [access_finding(f"{OTHER_ROLE}-{n}") for n in range(1001)]
+    snapshot_of(fake, *subjects, runtime(f"{OTHER_ARN}3", BUSY_ROLE))
+    assert ["travel-runtime-role"] in names_asked(fake)
+    assert [RUNTIME_ARN] in [
+        [f["Value"] for f in a["Filters"]["ResourceId"]]
+        for label, a in fake.calls
+        if label == "securityhub.get_findings"
+    ]
+    assert any("resource" in a["filter"] for label, a in fake.calls if label == "list_findings_v2")
+    assert accepted_by_the_sdk(fake.calls, OPERATIONS) == len(fake.calls)
 
 
 def test_the_requests_of_a_typical_account_are_few():
@@ -928,6 +1403,7 @@ def test_the_requests_of_a_typical_account_are_few():
         [
             "list_detectors",
             "get_detector",
+            "guardduty.list_findings",
             "guardduty.list_findings",
             "get_findings_statistics",
             "securityhub.get_findings",
@@ -966,6 +1442,40 @@ def test_the_states_of_an_account_and_how_inspector_is_said_for_it():
     # An account that granted nothing, or could not be read, says so for every source.
     assert set(posture.account_states(posture.NOT_GRANTED_SNAPSHOT, [image]).values()) == {NOT_GRANTED}
     assert set(posture.account_states(posture.unreadable("AccessDenied"), [image]).values()) == {NOT_READABLE}
+
+
+def test_why_a_source_of_an_account_is_off_or_could_not_be_read():
+    """What a row of the fleet's posture sources says beside each state."""
+    fake = services()
+    fake.security_hub = False
+    fake.fail["list_analyzers"] = client_error("AccessDeniedException")
+    snapshot = snapshot_of(fake, runtime(), container(f"{REGISTRY}/other:v1"))
+    assert posture.account_details(snapshot) == {
+        "guardduty": None,  # on, and read
+        "security_hub": reader.SECURITY_HUB_OFF,
+        "inspector": None,  # what it says of one image is not said of the account
+        "access_analyzer": "AccessDeniedException",
+        "config": reader.CONFIG_OFF,
+    }
+    # A cell whose reader does not hold the reads: every read is refused, and each source says so.
+    refused = services()
+    for operation in ("list_detectors", "securityhub.get_findings", "list_analyzers", "list_coverage"):
+        refused.fail[operation] = client_error("AccessDeniedException")
+    refused.fail["describe_configuration_recorder_status"] = client_error("AccessDeniedException")
+    details = posture.account_details(snapshot_of(refused, runtime()))
+    assert details == {**dict.fromkeys(posture.SOURCES, "AccessDeniedException"), "inspector": None}
+    # Nothing could be asked at all, and an account that granted nothing.
+    assert posture.account_details(posture.unreadable("AccessDenied")) == dict.fromkeys(posture.SOURCES, "AccessDenied")
+    assert posture.account_details(posture.NOT_GRANTED_SNAPSHOT) == dict.fromkeys(posture.SOURCES, None)
+
+    # Amazon Inspector has an entry when none of its reads could be made.
+    def client_of(service: str) -> Any:
+        if service == "inspector2":
+            raise client_error("AccessDenied", "AssumeRole")
+        return services()
+
+    unmade = reader.read(client_of, CELL_ACCOUNT, [container(f"{REGISTRY}/travel:v7")], NOW)
+    assert posture.account_details(unmade)["inspector"] == "AccessDenied"
 
 
 def test_the_views_and_the_risk_facts_cannot_disagree():

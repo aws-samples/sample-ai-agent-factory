@@ -282,6 +282,152 @@ def test_policy_set_returns_cedar_text_as_is_and_not_editable(settings):
     ]
 
 
+# POLICY-1: a policy stored in the service's own policy language, and one with no statement.
+
+GUARDRAIL_FORBID = 'forbid (principal, action == AgentCore::Action::"tool-echo", resource) when guardrails { "pii" };'
+
+
+def test_a_policy_stored_in_the_policy_form_is_shown_with_its_statement_and_its_own_effect(settings):
+    """It was shown with an empty text and as a permit, also when it is a forbid."""
+    entry = mcp_mapper.gateway_entry(gateway_bundle("ENFORCE"), settings.cells[0], {})
+    stored = {
+        "policyId": "p1",
+        "name": "no_pii",
+        "status": "ACTIVE",
+        "definition": {"policy": {"statement": GUARDRAIL_FORBID}},
+    }
+    (row,) = mcp_mapper.policy_set(entry, [stored]).policies
+    assert (row.effect, row.cedar_text, row.definition_form) == ("deny", GUARDRAIL_FORBID, "policy")
+    assert (row.editable, row.managed, row.name) == (False, False, "no_pii")
+    # Twin: the same statement stored as Cedar, and a permit in the policy form.
+    as_cedar = {**stored, "definition": {"cedar": {"statement": GUARDRAIL_FORBID}}}
+    (row,) = mcp_mapper.policy_set(entry, [as_cedar]).policies
+    assert (row.effect, row.cedar_text, row.definition_form) == ("deny", GUARDRAIL_FORBID, "cedar")
+    permit = "permit(principal, action, resource) when temporal { true };"
+    (row,) = mcp_mapper.policy_set(entry, [{**stored, "definition": {"policy": {"statement": permit}}}]).policies
+    assert (row.effect, row.cedar_text, row.definition_form) == ("allow", permit, "policy")
+    # Where a definition holds both forms, the Cedar statement is the one that is shown.
+    both = {**stored, "definition": {"cedar": {"statement": permit}, "policy": {"statement": GUARDRAIL_FORBID}}}
+    (row,) = mcp_mapper.policy_set(entry, [both]).policies
+    assert (row.cedar_text, row.definition_form) == (permit, "cedar")
+
+
+@pytest.mark.parametrize(
+    "definition",
+    [
+        None,
+        {},
+        {"cedar": {}},
+        {"cedar": {"statement": ""}},
+        {"cedar": {"statement": None}},
+        {"policy": {"statement": ""}},
+        {"policyGeneration": {"policyGenerationId": "gen-abcdefghij", "policyGenerationAssetId": "asset-1"}},
+        {"cedar": "permit(principal, action, resource);"},  # not the form the service gives
+        "permit(principal, action, resource);",
+    ],
+)
+def test_a_policy_with_no_statement_has_an_unknown_effect_and_is_never_a_permit(settings, definition):
+    entry = mcp_mapper.gateway_entry(gateway_bundle("ENFORCE"), settings.cells[0], {})
+    stored = {"policyId": "p1", "name": "being_generated", "status": "CREATING", "definition": definition}
+    (row,) = mcp_mapper.policy_set(entry, [stored]).policies
+    assert (row.effect, row.cedar_text, row.definition_form) == ("unknown", "", None)
+    # Twin: with its statement it is what the statement says.
+    stored["definition"] = {"cedar": {"statement": "permit(principal, action, resource);"}}
+    assert mcp_mapper.policy_set(entry, [stored]).policies[0].effect == "allow"
+
+
+@pytest.mark.parametrize(
+    ("statement", "effect"),
+    [
+        ("permit(principal, action, resource);", "allow"),
+        ("forbid(principal, action, resource);", "deny"),
+        ("// containment\nforbid(principal, action, resource);", "deny"),
+        ('@id("no-delete")\nforbid(principal, action == Action::"delete", resource);', "deny"),
+        ('@id("a")\n@reason("say \\"no\\"")\npermit(principal, action, resource);', "allow"),
+        # A policy is judged by every statement it holds, and not by its first.
+        ("permit(principal, action, resource);\n\nforbid(principal, action, resource);", "deny"),
+        ("forbid(principal, action, resource);\n\npermit(principal, action, resource);", "deny"),
+        (
+            'permit(principal, action == Action::"a", resource);\npermit(principal, action == Action::"b", resource);',
+            "allow",
+        ),
+        # What stands in a string or in a comment is neither a statement nor its end.
+        ('permit(principal, action, resource) when { context.note == "forbid; everything" };', "allow"),
+        ("// forbid(principal, action, resource);\npermit(principal, action, resource); // forbid?", "allow"),
+        ('permit(principal, action, resource) when { context.url == "https://example.com/a;b" };', "allow"),
+        # A statement ends at a ``;`` that is outside every bracket, and not at one inside a condition.
+        ("permit (principal, action, resource) when temporal { a; b };", "allow"),
+        ("permit (principal, action, resource) when temporal { a; b };\nforbid (principal, action, resource);", "deny"),
+        (
+            "permit (principal, action, resource) when { [1, 2].contains(1) };\npermit (principal, action, resource);",
+            "allow",
+        ),
+        # The conditions the service's policy language adds to Cedar's, as its developer guide writes them.
+        (
+            'permit (principal, action == AgentCore::Action::"t___approve", resource)\n'
+            'when temporal {\n    formerly within 5m AgentCore::Action::"t___status"::request{\n'
+            "        eventResource: resource\n    }\n};",
+            "allow",
+        ),
+        (
+            'forbid (principal, action == AgentCore::Action::"t___refund", resource) when guardrails { '
+            'BedrockGuardrails::ContentFilter(["VIOLENCE"], [context.input.reason])["VIOLENCE"]'
+            '.confidenceScore.greaterThan(decimal("0.4")) };',
+            "deny",
+        ),
+        # Text that is not permit and forbid statements is not known, and never a permit.
+        ("permitted(principal, action, resource);", "unknown"),
+        ("forbidden(principal, action, resource);", "unknown"),
+        # Cedar writes the two words in lower case. A forbid in another case is shown as one, as it
+        # always was. A permit in another case is not taken for a permit.
+        ("FORBID(principal, action, resource);", "deny"),
+        ("Permit(principal, action, resource);", "unknown"),
+        ("permit(principal, action, resource);\nPermit(principal, action, resource);", "unknown"),
+        ("Permit(principal, action, resource);\nForbid(principal, action, resource);", "deny"),
+        ("garbage; permit(principal, action, resource);", "unknown"),
+        ("when { true };", "unknown"),
+        ('"forbid(principal, action, resource);"', "unknown"),
+        ("   \n  ", "unknown"),
+        ("// only a comment", "unknown"),
+    ],
+)
+def test_the_effect_of_a_policy_is_read_from_every_statement_it_holds(settings, statement, effect):
+    entry = mcp_mapper.gateway_entry(gateway_bundle("ENFORCE"), settings.cells[0], {})
+    stored = {"policyId": "p1", "name": "p", "status": "ACTIVE", "definition": {"cedar": {"statement": statement}}}
+    (row,) = mcp_mapper.policy_set(entry, [stored]).policies
+    assert (row.effect, row.cedar_text) == (effect, statement)  # the text is returned as stored, whatever it is
+    assert {mcp_mapper.EFFECT_ALLOW, mcp_mapper.EFFECT_DENY, mcp_mapper.EFFECT_UNKNOWN} == {"allow", "deny", "unknown"}
+
+
+def test_the_documents_say_how_a_policys_statement_and_effect_are_read():
+    root = Path(__file__).resolve().parent.parent
+    readme = " ".join((root / "README.md").read_text(encoding="utf-8").split())
+    contract = " ".join((root / "ACTIONS_CONTRACT.md").read_text(encoding="utf-8").split())
+    iam = " ".join((root / "IAM_ACTIONS.md").read_text(encoding="utf-8").split())
+    for phrase in (
+        "(`definition_form`: `cedar`, or `policy` for a statement in the service's own policy language; null, with "
+        "an empty text, when the definition holds no statement)",
+        "`deny` when one of them is a forbid, `allow` when every one of them is a permit, `unknown` when no "
+        "statement was read or the text is not permit and forbid statements",
+        "A policy is never shown as a permit because its statement was not found.",
+        "a policy that is not stored as Cedar",
+        "it is never analysed here, also when its text reads like one of the three permits",
+        "That a policy's definition is one of three (`cedar`, `policy`, `policyGeneration`)",
+        "A statement is hashed in whichever form the policy's definition holds it (`cedar` or `policy`)",
+    ):
+        assert phrase in readme, phrase
+    for phrase in (
+        'effect: "allow" | "deny" | "unknown"; sha256: string',
+        "in whichever form its definition holds it (`cedar`, or `policy` for a statement in the service's own "
+        "policy language)",
+        "A client shows `unknown` as neither a permit nor a forbid.",
+    ):
+        assert phrase in contract, phrase
+    assert "(only for a policy whose list entry holds no statement, neither under `cedar` nor under `policy`)" in iam
+    # The words of the documents are the words of the code.
+    assert (mcp_mapper.EFFECT_ALLOW, mcp_mapper.EFFECT_DENY, mcp_mapper.EFFECT_UNKNOWN) == ("allow", "deny", "unknown")
+
+
 # --- guardrails ----------------------------------------------------------------
 
 

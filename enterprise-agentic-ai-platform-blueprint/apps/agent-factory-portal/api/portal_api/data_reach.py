@@ -18,9 +18,22 @@ name:
   ``read_write``;
 - every store of a kind (``*``, ``arn:aws:s3:::*``, ``.../knowledge-base/*``):
   the kind is unbounded. For a kind whose classification is compared that
-  is a finding;
+  is a finding. "Every" is decided from the part of the resource that names
+  the store, which must be a wildcard and nothing else: a name family such
+  as ``arn:aws:s3:::team-*`` is a pattern, whatever names it happens to
+  cover;
 - some stores by a pattern (``arn:aws:s3:::team-*``): counted, and neither
-  listed nor compared.
+  listed nor compared. One exception: a pattern that covers the Memory the
+  registration names. The id of a Memory ends in characters the service
+  adds, so a role that is made before its Memory can only name the family
+  (``.../memory/<name>-*``). That Memory is then listed and compared like
+  one named by its ARN.
+
+Which actions reach the data of a kind is a fixed list (``_DATA_ACTIONS``).
+Only an action that IAM authorizes against the store itself is on it. An
+action that takes no resource, and so can only be allowed on ``*``, says
+nothing about which stores are reached: ``bedrock:RetrieveAndGenerate`` is
+such an action, and what it retrieves from is decided by ``bedrock:Retrieve``.
 
 ``NotAction`` is read as every action, and ``NotResource`` as every
 resource: both are upper bounds, as everything here is. A statement with a
@@ -28,8 +41,10 @@ resource: both are upper bounds, as everything here is. A statement with a
 
 ``assess`` compares. Two principles, the same as for the risk rules: each
 finding names its cause, and what is not known (a tag that could not be
-read, a guardrail that cannot be attributed, an agent with no registration)
-raises no finding and is said under ``limits``. No sentence names a store,
+read, a guardrail that cannot be attributed, an agent with no registration,
+a policy of the role that was not read) raises no finding and is said under
+``limits``. ``comparison`` says which of the two an empty list of findings
+is: nothing found, or not everything compared. No sentence names a store,
 a role or an account.
 """
 
@@ -81,9 +96,11 @@ _DATA_ACTIONS: dict[str, tuple[str, tuple[str, ...], tuple[str, ...]]] = {
             "AbortMultipartUpload",
         ),
     ),
+    # Not RetrieveAndGenerate, and not GetDocumentContent: IAM gives neither a resource, so each can
+    # only be allowed on "*", and each also needs bedrock:Retrieve on the knowledge base it reads.
     KNOWLEDGE_BASE: (
         "bedrock",
-        ("Retrieve", "RetrieveAndGenerate"),
+        ("Retrieve",),
         ("IngestKnowledgeBaseDocuments", "DeleteKnowledgeBaseDocuments", "StartIngestionJob"),
     ),
     MEMORY: (
@@ -148,6 +165,8 @@ _NAMED: dict[str, re.Pattern[str]] = {
         re.ASCII,
     ),
 }
+# The id of an AgentCore Memory, as the service forms one: a name, a hyphen and ten characters.
+MEMORY_ID = re.compile(r"[A-Za-z][A-Za-z0-9_-]{0,99}-[A-Za-z0-9]{10}", re.ASCII)
 _GUARDRAIL = re.compile(
     rf"arn:(?P<partition>{_PARTITION}):bedrock:(?P<region>{_REGION}):(?P<account>{_ACCOUNT}):guardrail/(?P<name>[a-z0-9]{{1,64}})",
     re.ASCII,
@@ -161,6 +180,9 @@ _SHAPE: dict[str, str] = {
     SECRET: ":secret:",
 }
 GUARDRAIL_SHAPE = ":guardrail/"
+# An Amazon S3 access point, with or without the object it leads to. A policy can name one in place
+# of a bucket, and which bucket is behind it is not in the policy.
+_ACCESS_POINT = re.compile(rf"arn:{_PARTITION}:s3:[a-z0-9*?-]{{0,30}}:[0-9*?]{{0,12}}:accesspoint/.+", re.ASCII)
 
 
 @functools.lru_cache(maxsize=2048)
@@ -193,26 +215,54 @@ def _access(kind: str, actions: Iterable[str]) -> str | None:
     return READ_WRITE if can_read and can_write else READ if can_read else WRITE if can_write else None
 
 
-def _probes(kind: str, partition: str, region: str, account_id: str) -> tuple[tuple[str, ...], tuple[str, ...]]:
-    """Two stores of a kind that do not exist, each as the ARNs a policy can name it by.
+# For each kind, the names of two stores that do not exist. The two share no character but the ones
+# every name of the kind has, and are the shortest and the longest a name can be (or, where every
+# name has one length, of that length). A pattern that covers both therefore holds nothing but
+# wildcards where the name goes, and covers a name of every length: it names every store, and no
+# name family does. Compared without case, as everything here is.
+_PROBE_NAMES: dict[str, tuple[str, str]] = {
+    S3_BUCKET: ("aaa", "9" * 63),
+    KNOWLEDGE_BASE: ("a" * 10, "9" * 10),
+    MEMORY: ("a-" + "a" * 10, "z" + "9" * 47 + "-" + "9" * 10),
+    DYNAMODB_TABLE: ("aaa", "9" * 255),
+    SECRET: ("a-" + "a" * 6, "9" * 64 + "-" + "9" * 6),
+}
+_GUARDRAIL_PROBE_NAMES = ("a" * 12, "9" * 12)
 
-    A resource that covers both covers every store of that kind in the
-    Runtime's account and Region; one that covers neither names none this way.
+
+def _probes(kind: str, partition: str, region: str, account_id: str) -> tuple[str, str]:
+    """Two stores of a kind that do not exist, in the Runtime's account and Region, each by its ARN.
+
+    A resource that covers both covers every store of that kind there; one
+    that covers neither names none this way.
     """
-    if kind == S3_BUCKET:
-        one, two = f"arn:{partition}:s3:::portal-probe-one", f"arn:{partition}:s3:::portal-probe-two"
-        return (one, f"{one}/probe/key"), (two, f"{two}/probe/key")
     head = {
+        S3_BUCKET: f"arn:{partition}:s3:::",
         KNOWLEDGE_BASE: f"arn:{partition}:bedrock:{region}:{account_id}:knowledge-base/",
         MEMORY: f"arn:{partition}:bedrock-agentcore:{region}:{account_id}:memory/",
         DYNAMODB_TABLE: f"arn:{partition}:dynamodb:{region}:{account_id}:table/",
         SECRET: f"arn:{partition}:secretsmanager:{region}:{account_id}:secret:",
     }[kind]
-    return (f"{head}PORTALPROBEONE",), (f"{head}PORTALPROBETWO",)
+    one, two = _PROBE_NAMES[kind]
+    return f"{head}{one}", f"{head}{two}"
 
 
-def _covers_all(resource: str, probes: tuple[tuple[str, ...], tuple[str, ...]]) -> bool:
-    return all(any(matches(resource, arn) for arn in forms) for forms in probes)
+def _store_part(kind: str, resource: str) -> str:
+    """A resource without what a policy may add behind the name of the store: an object key, an index of a table.
+
+    Whether every store is named is a matter of the store's name alone:
+    ``arn:aws:s3:::*/reports/*`` names every bucket, whatever keys it names.
+    """
+    if kind == S3_BUCKET:
+        return resource.split("/", 1)[0]
+    if kind == DYNAMODB_TABLE:
+        head, marker, tail = resource.partition(":table/")
+        return f"{head}{marker}{tail.split('/', 1)[0]}" if marker else resource
+    return resource
+
+
+def _covers_all(resource: str, probes: tuple[str, str]) -> bool:
+    return all(matches(resource, arn) for arn in probes)
 
 
 @dataclass(frozen=True)
@@ -239,20 +289,44 @@ class Reach:
     unbounded_conditional: frozenset[str] = frozenset()
     # How many resources name stores by a pattern that is neither one store nor every store.
     patterns: int = 0
+    # Of those, how many name Memory resources and do not cover the Memory the registration names.
+    memory_patterns: int = 0
+    # A pattern covers the Memory the registration names, which is therefore among ``stores``.
+    declared_memory_by_pattern: bool = False
+    # How many resources name an Amazon S3 access point. The bucket behind one is not known.
+    access_points: int = 0
     guardrails: tuple[str, ...] = ()  # the guardrails an ApplyGuardrail statement names, by ARN
     guardrails_unbounded: bool = False  # ApplyGuardrail on every guardrail, or on a pattern of them
 
 
-def reach(documents: Iterable[Any], account_id: str, region: str, partition: str = "aws") -> Reach:
-    """What these policy documents allow the role to reach, in the Runtime's account and Region."""
+def reach(
+    documents: Iterable[Any],
+    account_id: str,
+    region: str,
+    partition: str = "aws",
+    *,
+    declared_memory_id: str | None = None,
+) -> Reach:
+    """What these policy documents allow the role to reach, in the Runtime's account and Region.
+
+    ``declared_memory_id`` is what the registration names as its Memory.
+    It is free text, and counts only when it has the form of a Memory id
+    (``MEMORY_ID``). A pattern of Memory resources that covers that Memory,
+    in the Runtime's account and Region, lists it as a store: the pattern
+    is how a role names a Memory whose id the service completes.
+    """
     probes = {kind: _probes(kind, partition, region, account_id) for kind in KINDS}
-    guardrail_probes = (
-        (f"arn:{partition}:bedrock:{region}:{account_id}:guardrail/portalprobeone",),
-        (f"arn:{partition}:bedrock:{region}:{account_id}:guardrail/portalprobetwo",),
-    )
+    guardrail_head = f"arn:{partition}:bedrock:{region}:{account_id}:guardrail/"
+    guardrail_probes = (f"{guardrail_head}{_GUARDRAIL_PROBE_NAMES[0]}", f"{guardrail_head}{_GUARDRAIL_PROBE_NAMES[1]}")
+    declared_memory = None
+    if declared_memory_id and MEMORY_ID.fullmatch(declared_memory_id):
+        declared_memory = f"arn:{partition}:bedrock-agentcore:{region}:{account_id}:memory/{declared_memory_id}"
     found: dict[tuple[str, str], Store] = {}
     unbounded: dict[str, bool] = {}  # kind -> whether every statement that makes it so carries a condition
     patterns: set[str] = set()
+    memory_patterns: set[str] = set()
+    access_points: set[str] = set()
+    declared_by_pattern = False
     guardrails: set[str] = set()
     guardrails_unbounded = False
 
@@ -274,15 +348,27 @@ def reach(documents: Iterable[Any], account_id: str, region: str, partition: str
                 if access is None:
                     continue
                 for resource in resources:
-                    if _covers_all(resource, probes[kind]):
+                    if _covers_all(_store_part(kind, resource), probes[kind]):
                         all_of(kind, conditional)
                         continue
                     named = _NAMED[kind].fullmatch(resource)
                     if named is None or named.group("name").endswith("/"):
                         # Neither one store nor all of them: stores named by a pattern, or nothing of this kind.
+                        named = None
                         if _SHAPE[kind] in resource and ("*" in resource or "?" in resource):
                             patterns.add(resource)
-                        continue
+                            if kind == MEMORY:
+                                # A pattern that covers the Memory the registration names lists that one.
+                                covers = declared_memory is not None and matches(resource, declared_memory)
+                                named = _NAMED[MEMORY].fullmatch(declared_memory or "") if covers else None
+                                if named is None:
+                                    memory_patterns.add(resource)
+                                else:
+                                    declared_by_pattern = True
+                        elif kind == S3_BUCKET and _ACCESS_POINT.fullmatch(resource):
+                            access_points.add(resource)
+                        if named is None:
+                            continue
                     parts = named.groupdict()
                     arn = f"arn:{parts['partition']}:s3:::{parts['name']}" if kind == S3_BUCKET else _whole(kind, parts)
                     key = (kind, arn)
@@ -310,6 +396,9 @@ def reach(documents: Iterable[Any], account_id: str, region: str, partition: str
         unbounded=tuple(kind for kind in KINDS if kind in unbounded),
         unbounded_conditional=frozenset(kind for kind, conditional in unbounded.items() if conditional),
         patterns=len(patterns),
+        memory_patterns=len(memory_patterns),
+        declared_memory_by_pattern=declared_by_pattern,
+        access_points=len(access_points),
         guardrails=tuple(sorted(guardrails)),
         guardrails_unbounded=guardrails_unbounded,
     )
@@ -395,6 +484,8 @@ class Observation:
     tags: Mapping[str, TagRead] = field(default_factory=dict)  # by the ARN of a bucket or a knowledge base
     memories: Mapping[str, MemoryRead] = field(default_factory=dict)  # by Memory id
     guardrails: Mapping[str, GuardrailRead] = field(default_factory=dict)  # by ARN
+    # When it was read. An observation is kept and served again: what it says is as of this time.
+    read_at: str | None = None
 
     @property
     def complete(self) -> bool:
@@ -466,6 +557,12 @@ class DataFinding:
     detail: str
 
 
+# What an empty list of findings means.
+COMPLETE = "complete"  # every comparison was made, and nothing but the standing limits applies
+PARTIAL = "partial"  # something was not read or not compared, and ``limits`` says what
+NOT_REGISTERED = "not_registered"  # no registration: nothing was compared with one
+
+
 @dataclass(frozen=True)
 class Assessment:
     stores: tuple[StoreView, ...] = ()
@@ -475,6 +572,7 @@ class Assessment:
     guardrail: GuardrailView = GuardrailView(state="none")
     findings: tuple[DataFinding, ...] = ()
     limits: tuple[str, ...] = ()
+    comparison: str = COMPLETE  # COMPLETE | PARTIAL | NOT_REGISTERED
 
 
 # What the comparison never covers. Said on every answer, with or without findings.
@@ -483,6 +581,8 @@ ALWAYS_LIMITS = (
     "The resource policies of the stores and session policies were not evaluated, so a store that grants "
     "the role through its own policy is not listed.",
     "Data reached by a tool behind the Tool Gateway is reached with the tool's identity and is not listed.",
+    "Five kinds of store are recognised: S3 buckets, knowledge bases, AgentCore Memory resources, DynamoDB "
+    "tables and Secrets Manager secrets. Data the role reaches in any other kind of store is not listed.",
 )
 _KIND_WORDS = {
     S3_BUCKET: "S3 bucket",
@@ -499,6 +599,28 @@ GUARDRAIL_AT_GATEWAY = (
 GUARDRAIL_ANY = (
     "The role may apply any guardrail, or guardrails named by a pattern, so which guardrail applies to this "
     "agent cannot be told from its policies."
+)
+PATTERNS = "What a pattern covers was not listed or compared."
+PATTERNS_BUT_THE_DECLARED_MEMORY = (
+    "Of what a pattern covers, only the Memory the registration names was listed and compared."
+)
+MEMORY_BY_PATTERN = (
+    "The role's policies name AgentCore Memory resources by a pattern that covers no Memory the registration "
+    "names. Whether the role can use a Memory the registration does not name cannot be told from a pattern, "
+    "so no finding was raised from it."
+)
+# Why the settings of the Memory a registration names are not there. Nothing of a Memory is read
+# unless the role's policies grant it: what a registration names is not the reader's to look up.
+DECLARED_MEMORY_NOT_GRANTED = (
+    "The Memory the registration names is not granted by the role's policies, so nothing was read of it."
+)
+DECLARED_MEMORY_NOT_KNOWN_GRANTED = (
+    "The Memory the registration names is not granted by the policies of the role that were read, so nothing "
+    "was read of it."
+)
+ABSENCE_NOT_CONCLUDED = (
+    "Not every policy of the role was read, so no finding was raised from what the policies do not name: a "
+    "Memory that is not granted, or a guardrail without a sensitive-information policy."
 )
 _SEVERITY_ORDER = ("high", "medium", "low")
 
@@ -588,10 +710,19 @@ def assess(
             f"{_count(len(observation.policies_unread), 'policy', 'policies')} of the role could not be read "
             f"({codes}), so what is listed can be incomplete."
         )
+    # Whether every policy of the role was read. What the policies do not name is known only then.
+    whole = not observation.policies_truncated and not observation.policies_unread
+    if not whole and registered:
+        limits.append(ABSENCE_NOT_CONCLUDED)
     if found.patterns:
+        covered = PATTERNS_BUT_THE_DECLARED_MEMORY if found.declared_memory_by_pattern else PATTERNS
+        limits.append(f"{_count(found.patterns, 'resource is', 'resources are')} named by a pattern. {covered}")
+    if found.memory_patterns and registered:
+        limits.append(MEMORY_BY_PATTERN)
+    if found.access_points:
         limits.append(
-            f"{_count(found.patterns, 'resource is', 'resources are')} named by a pattern. What a pattern "
-            "covers was not listed or compared."
+            f"{_count(found.access_points, 'resource names', 'resources name')} an S3 access point. The bucket "
+            "behind an access point is not listed or compared."
         )
     if any(kind not in CLASSIFIED_KINDS for kind in (*found.unbounded, *(store.kind for store in found.stores))):
         limits.append(NEVER_COMPARED)
@@ -663,9 +794,14 @@ def assess(
     without_key = 0
     for memory_id in ids:
         read = observation.memories.get(memory_id)
-        granted = memory_id in named_memory or every_memory
+        # Not granted is known only when every policy was read: one that was not can grant it.
+        granted = True if memory_id in named_memory or every_memory else False if whole else None
         known = read is not None and read.read
-        if read is None:
+        if read is None and not granted:
+            # The Memory the registration names, which no policy that was read grants. Not read on
+            # purpose, whether such a Memory exists or not.
+            limits.append(DECLARED_MEMORY_NOT_GRANTED if granted is False else DECLARED_MEMORY_NOT_KNOWN_GRANTED)
+        elif read is None:
             limits.append(
                 "An AgentCore Memory resource was not read: it is in another account or Region than the "
                 "Runtime, or beyond what is read in one pass."
@@ -736,7 +872,8 @@ def assess(
                     "registration does not name.",
                 )
             )
-        if level in SENSITIVE and guardrail.state == "named" and guardrail.sensitive_information is None:
+        # A policy that was not read can name another guardrail, which can hold such a policy.
+        if whole and level in SENSITIVE and guardrail.state == "named" and guardrail.sensitive_information is None:
             count = guardrail.count or 0
             findings.append(
                 DataFinding(
@@ -767,7 +904,7 @@ def assess(
                     f"{'it' if untagged == 1 else 'they'} could not be compared with the declared classification.",
                 )
             )
-        if declared.memory_id and declared.memory_id not in named_memory and not every_memory:
+        if whole and declared.memory_id and declared.memory_id not in named_memory and not every_memory:
             findings.append(
                 DataFinding(
                     "MEMORY_DECLARED_NOT_GRANTED",
@@ -779,6 +916,7 @@ def assess(
     counts: dict[str, int] = {}
     for store in found.stores:
         counts[store.kind] = counts.get(store.kind, 0) + 1
+    said = tuple(dict.fromkeys(limits))
     return Assessment(
         stores=tuple(stores),
         counts=counts,
@@ -786,5 +924,8 @@ def assess(
         memory=tuple(memory),
         guardrail=guardrail,
         findings=tuple(findings),
-        limits=tuple(dict.fromkeys(limits)),
+        limits=said,
+        # Complete only when nothing but the standing limits applies: every other entry names
+        # something that was not read or not compared.
+        comparison=NOT_REGISTERED if not registered else COMPLETE if said == ALWAYS_LIMITS else PARTIAL,
     )

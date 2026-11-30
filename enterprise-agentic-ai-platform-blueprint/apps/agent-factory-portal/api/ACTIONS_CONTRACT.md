@@ -12,13 +12,17 @@ document is unchanged except where it says so.
 
 All paths are under `/api/v1`. Every request carries `Authorization: Bearer <token>`
 as for the read API. Write requests with a body send `Content-Type: application/json`.
-Through the portal's distribution every request except `GET /health` also
-carries `X-Portal-Caller`, equal to the subject of that token (`sub` for
-Cognito, `oid` for Entra). It is checked by the gateway authorizer before a
-function runs, not by the function: missing, the gateway answers `401`
-`{"message":"Unauthorized"}`; different from the token's subject, `403`
-`{"message":"Forbidden"}`. Neither body has a `detail`
-(README, "The gateway authorizer").
+Through the portal's distribution every request except `GET /health` and
+`GET /users/me` also carries `X-Portal-Caller`, the caller key that
+`GET /users/me` handed to the person in `caller_key`: 43 characters, sent
+exactly as they were received. It is not the token's subject and does not
+contain it. It is checked by the gateway authorizer before a function runs,
+not by the function: missing, the gateway answers `401`
+`{"message":"Unauthorized"}`; anything but the caller key of the token's
+subject, `403` `{"message":"Forbidden"}`. Neither body has a `detail`.
+After that `403` a client reads `/users/me` again and, when it is handed
+another key, repeats the request once with it
+(README, "The gateway authorizer" and "The caller key").
 
 ## Who may do what
 
@@ -48,6 +52,14 @@ function runs, not by the function: missing, the gateway answers `401`
   a caller who reads by tenant. `registration_tenants` is unchanged: reading
   the fleet does not widen what a caller may act on. The full rules are in
   the API README, "Read scope".
+
+- `caller_key: string | null`: the caller's own caller key, to be sent as
+  `X-Portal-Caller` on every request but this one and `GET /health`. It is
+  the key the gateway authorizer made for the request, so it is `null`
+  where no such authorizer stands in front of the API (a local run), and
+  no caller header is sent then. It says nothing about what the caller may
+  do: keep it in memory, and never show it. The answer carries
+  `Cache-Control: no-store`.
 
 Use them to decide what to offer. The action functions enforce the rules themselves.
 
@@ -822,7 +834,7 @@ interface AgentEvidence {
     policy_mode: "enforce" | "log_only" | "none" | null;   // null: the gateway could not be read
     policy_count: number | null;        // null: the policies could not be read
     cedar_sha256: string | null;        // see below; null when there is no policy or it could not be read
-    policies: { policy_id: string; name: string | null; status: string | null; effect: "allow" | "deny"; sha256: string }[];
+    policies: { policy_id: string; name: string | null; status: string | null; effect: "allow" | "deny" | "unknown"; sha256: string }[];
   }[];
   release: {                            // null when the agent's cell names no pipeline, or it has no execution
     pipeline_name: string | null;
@@ -847,7 +859,8 @@ interface AgentEvidence {
       role_shared_with: number | null;  // other Runtimes on the same role, among the agents the caller reads
       artifact: "code" | "container" | null;
       network_mode: string | null;      // PUBLIC | VPC
-      resource_policy_public: boolean | null;   // a statement allows every principal without a condition; null: not read. A risk reason only where agent.inbound_authorizer is AWS_IAM
+      resource_policy_public: boolean | null;   // a statement allows every principal without a condition; null: not read. A risk reason only where inbound_authorizer is AWS_IAM
+      inbound_authorizer: "AWS_IAM" | "CUSTOM_JWT" | null;   // who authorizes a caller of the Runtime, beside the fact it decides the meaning of: with CUSTOM_JWT the service requires such a statement and checks the caller's token first. The same value as agent.inbound_authorizer; null: not read
     } | null;
     sources: AgentPosture["sources"];   // the five sources, as that route answers them; items are empty unless details_shown
     reasons: { code: string; severity: string; detail: string }[];   // the reasons of `risk` that rest on these reads
@@ -858,11 +871,12 @@ interface AgentEvidence {
   data_access: {
     readable: boolean;                  // false: what the role can reach could not be read, and detail says why
     detail: string | null;
-    details_shown: boolean;             // the caller's role is shown the stores (observed.stores)
-    assessed_at: string | null;
+    details_shown: boolean;             // the caller is shown the stores (observed.stores): by its role, and an approver only for an agent of the tenants it holds
+    assessed_at: string | null;         // when the role's policies were read. That read is kept for up to 900 seconds, so it can be earlier than generated_at
     declared: AgentDataAccess["declared"];
     observed: Omit<NonNullable<AgentDataAccess["observed"]>, "role_arn"> | null;
     findings: { code: string; severity: string; detail: string }[];   // worked out for the document; not part of `risk`
+    comparison: "complete" | "partial" | "not_registered" | null;   // what an empty findings list means: nothing found, not everything compared, or nothing to compare with. Null when nothing was read
     limits: string[];                   // what the comparison does not cover; never empty
   };
   limitations: string[];                // what could not be read and why; empty when everything was read
@@ -885,11 +899,24 @@ Notes for whoever reads the document:
   says nothing about the agent: it is never to be read as "no finding".
 - `data_access.observed` is an upper bound read from the `Allow` statements
   of the role's identity policies. `data_access.limits` says what was not
-  evaluated, and belongs with the findings wherever they are quoted.
-- `policy[].policies[].sha256` is the SHA-256 of that policy's Cedar statement
-  exactly as deployed. `cedar_sha256` is the SHA-256 of all of the gateway's
-  statements in ascending `policy_id` order, each followed by one newline. The
-  Cedar text itself is never in the document.
+  evaluated, and belongs with the findings wherever they are quoted. An
+  empty `data_access.findings` is "no difference was found" only with
+  `comparison: "complete"`. With `partial` something was not read or not
+  compared, and with `not_registered` nothing was compared at all.
+- `posture.runtime.resource_policy_public: true` is to be read with
+  `posture.runtime.inbound_authorizer` beside it. It is an open Runtime
+  only where callers are authorized with AWS IAM, which is also the only
+  case in which `posture.reasons` holds `RESOURCE_POLICY_PUBLIC`.
+- `policy[].policies[].sha256` is the SHA-256 of that policy's statement
+  exactly as deployed, in whichever form its definition holds it (`cedar`, or
+  `policy` for a statement in the service's own policy language). A definition
+  that holds no statement counts as an empty one. `cedar_sha256` is the SHA-256
+  of all of the gateway's statements in ascending `policy_id` order, each
+  followed by one newline. The text itself is never in the document.
+- `policy[].policies[].effect` is read from every statement the policy holds:
+  `deny` when one of them is a forbid, `allow` when every one of them is a
+  permit, `unknown` when no statement was read or the text is not permit and
+  forbid statements. A client shows `unknown` as neither a permit nor a forbid.
 - `decisions` and `containment.events` hold the newest 200 events of their
   history. When a history holds more, `decisions_truncated` or
   `containment.events_truncated` is true and `limitations` says so.

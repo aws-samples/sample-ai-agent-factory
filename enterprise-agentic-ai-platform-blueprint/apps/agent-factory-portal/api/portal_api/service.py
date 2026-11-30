@@ -559,15 +559,32 @@ class PortalService:
         not among the keys a decision makes a request load again
         (``_inventory_afresh``): a decision in the portal changes nothing a
         security service holds.
+
+        The reads are of the account, and an account can host several
+        tenants. What is read about one Runtime must not depend on what
+        another tenant runs there, so the reader is told whose each Runtime
+        is (``authorities.tenant_for``: the tenant of the place, and in a
+        place several tenants share the Runtime's own tag), for the one
+        bound it keeps by tenant. That is configuration and tags, never the
+        scope of whoever asked.
         """
         if not any(cell.posture for cell in cells):
             return posture.NOT_GRANTED_SNAPSHOT
         cell = cells[0]
-        asked = tuple(sorted((r.arn, r.role_arn or "", r.container_uri or "") for r in runtimes))
+        hosted = {
+            other.tenant_id
+            for other in self.settings.cells
+            if (other.account_id, other.region) == (cell.account_id, cell.region)
+        }
+
+        def tenant_of(runtime: Runtime) -> str | None:
+            return authorities.tenant_for(hosted, runtime.tags.get(agent_mapper.TAG_TENANT))
+
+        asked = tuple(sorted((r.arn, r.role_arn or "", r.container_uri or "", tenant_of(r) or "") for r in runtimes))
 
         def load() -> posture.Snapshot:
             return posture_reader.read(
-                lambda service: self.clients.cell(cell, service), cell.account_id, runtimes, _now()
+                lambda service: self.clients.cell(cell, service), cell.account_id, runtimes, _now(), tenant_of
             )
 
         def lifetime(snapshot: posture.Snapshot) -> float:
@@ -961,6 +978,10 @@ class PortalService:
         other findings. Both are counted as the caller reads: a Runtime
         the caller does not read is not counted on the role, and a finding
         about the role of such a Runtime is not among the account's others.
+        The account's other findings are sent only to a caller who reads
+        the fleet (``_account_counts_shown``): they hold the findings that
+        name no agent's role, and which those are changes with the Runtimes
+        that exist in the account, another tenant's included.
 
         An agent with no Runtime, in an account with no reader, or in a cell
         that did not grant the reads answers ``readable: false`` with the
@@ -996,6 +1017,10 @@ class PortalService:
             )
         here = self._runtimes_in(inventory, runtime.account_id, runtime.region)
         counted = self._unattributed(snapshot.guardduty, here, runtime.account_id)
+        if not self._account_counts_shown():
+            # What the account holds beside this agent's findings includes the findings that name
+            # no agent's role. That is not for a caller who reads by tenant to be told.
+            counted = None
         answer.runtime = PostureRuntime(
             role_arn=runtime.role_arn if details else None,
             role_shared_with=shared,
@@ -1026,6 +1051,20 @@ class PortalService:
             and (entry.runtime.account_id, entry.runtime.region) == (account_id, region)
         ]
 
+    def _account_counts_shown(self) -> bool:
+        """Whether this view's scope is sent a count that is of an account and not of an agent it reads.
+
+        One such count exists: the GuardDuty findings of an account that
+        name no agent's role (``_unattributed``). It is sent to a caller
+        who reads the fleet, and to no caller who reads by tenant, in an
+        account several tenants share and in an account of one tenant
+        alike. Were it sent wherever a caller holds every tenant of the
+        account, a caller who holds one tenant of a shared account would
+        learn from its absence that others run there, which no answer
+        tells such a caller (``shared_accounts``).
+        """
+        return self._require_scope().all_tenants
+
     @staticmethod
     def _unattributed(read: posture.SourceRead, runtimes: list[Runtime], account_id: str) -> tuple[int, int] | None:
         """Of the account's GuardDuty findings: how many name a role of these Runtimes, and how many no agent's role.
@@ -1033,17 +1072,33 @@ class PortalService:
         ``runtimes`` are those the caller reads. A finding that names the
         role of a Runtime the caller does not read is in neither number: it
         is not the caller's, and it is not left to be counted among "the
-        account's other findings" either. So neither number changes with
-        what the caller may not read. ``None`` when the source was not read,
-        when the account's total is not known, or when more findings exist
-        than were read.
+        account's other findings" either. A finding that names two roles
+        (an attack sequence can) is one finding in each number. ``None``
+        when the source was not read, when the account's total is not
+        known, or when more findings exist than were read.
+
+        The first number does not change with what the caller may not read.
+        The second does: a finding names no agent's role only for as long
+        as no Runtime runs as the role it names. It leaves that number when
+        a Runtime of any tenant of the account appears on that role, and
+        comes back when the Runtime goes, so a caller of one tenant could
+        tell when another tenant's Runtime is created or deleted, and how
+        many findings its role has. It is therefore handed only to a caller
+        who reads the fleet (``_account_counts_shown``); the callers of
+        this method see to that.
         """
         if read.state != posture.ENABLED or read.account_findings is None or read.incomplete != frozenset():
             return None
         names = {posture.role_name(runtime.role_arn, account_id) for runtime in runtimes}
-        mine = sum(len(read.of(name)) for name in names)
-        of_any_agent = sum(len(findings) for findings in read.findings.values())
+        mine = PortalService._distinct(finding for name in names for finding in read.of(name))
+        of_any_agent = PortalService._distinct(finding for findings in read.findings.values() for finding in findings)
         return mine, max(read.account_findings - of_any_agent, 0)
+
+    @staticmethod
+    def _distinct(findings: Iterable[posture.Finding]) -> int:
+        """How many findings these are. One that names two roles is listed under each, and is one finding."""
+        held = list(findings)
+        return len({finding.id for finding in held if finding.id}) + sum(1 for finding in held if not finding.id)
 
     @staticmethod
     def _posture_source(view: posture.SourceView, details: bool, counted: tuple[int, int] | None) -> PostureSource:
@@ -1082,19 +1137,26 @@ class PortalService:
             logger.warning("AWS Config rule results could not be read: %s", error_code(exc))
             return posture.RuleResults(error=error_code(exc))
 
-    def agent_data_access(self, agent_id: str, caller_role: str = "") -> AgentDataAccess:
+    def agent_data_access(
+        self, agent_id: str, caller_role: str = "", caller_groups: Iterable[str] = ()
+    ) -> AgentDataAccess:
         """What the agent's registration declares about data, beside what its Runtime's role can reach.
 
         "Observed" is read from the identity policies of the role the
         Runtime runs as: an upper bound taken from their Allow statements
         (``portal_api/data_reach.py``). ``limits`` says what was not
-        evaluated, on every answer. The findings are worked out when this
-        is asked for, and are not part of the agent's risk level.
+        evaluated, on every answer, and ``comparison`` what an empty list
+        of findings means. The findings are worked out when this is asked
+        for, from what was read of the role (kept for
+        ``DATA_ACCESS_TTL_SECONDS``, and ``assessed_at`` is when that
+        was), and are not part of the agent's risk level.
 
         Every mapped role is sent what is declared, the findings, the
         limits and how many stores of each kind the role can reach. The
         names of the role and of the stores are sent only to the roles of
-        ``authorities.DATA_ACCESS_DETAIL_ROLES``.
+        ``authorities.DATA_ACCESS_DETAIL_ROLES``, and to an approver only
+        for an agent of the tenants ``caller_groups`` hold
+        (``_data_access_names_shown``).
 
         An agent with no Runtime, in an account with no reader, in a cell
         that did not grant the reads, or whose role's policies cannot be
@@ -1105,10 +1167,33 @@ class PortalService:
         entry = self._entry_of(inventory, agent_id)
         if entry is None:
             raise self._agent_not_found(inventory, agent_id)
-        return self._agent_data_access(inventory, entry, caller_role)
+        return self._agent_data_access(inventory, entry, caller_role, caller_groups)
 
-    def _agent_data_access(self, inventory: Inventory, entry: AgentEntry, caller_role: str) -> AgentDataAccess:
-        details = caller_role in authorities.DATA_ACCESS_DETAIL_ROLES
+    def _data_access_names_shown(self, entry: AgentEntry, caller_role: str, caller_groups: Iterable[str]) -> bool:
+        """Whether this caller is sent the names of the role and of the stores of this agent.
+
+        The roles that answer an incident (security, platform, sre) are,
+        for every agent. An approver is, for the agents whose registration
+        it may decide on: those whose tenants its groups hold by name, by
+        the rule of the action functions (``authorities.tenants_of``). What
+        the caller reads plays no part. A second group can widen that to
+        the fleet (a finops group, an auditors' group) and gives no
+        authority over the agents it adds, so it gives no names of them
+        either: a caller is shown the names of another tenant's stores no
+        sooner with two groups than with either alone.
+        """
+        if caller_role not in authorities.DATA_ACCESS_DETAIL_ROLES:
+            return False
+        if caller_role not in authorities.DATA_ACCESS_DETAIL_BY_TENANT_ROLES:
+            return True
+        held = authorities.tenants_of(caller_groups, self.settings.group_tenant_map or {})
+        of_the_agent = read_scope.agent_tenants(entry, self.settings.cells)
+        return ReadScope(all_tenants=False, tenants=frozenset(held)).holds_all(of_the_agent)
+
+    def _agent_data_access(
+        self, inventory: Inventory, entry: AgentEntry, caller_role: str, caller_groups: Iterable[str] = ()
+    ) -> AgentDataAccess:
+        details = self._data_access_names_shown(entry, caller_role, caller_groups)
         governance = entry.agent.governance if entry.record is not None else None
         declared = data_reach.Declared(
             registered=entry.record is not None,
@@ -1152,6 +1237,9 @@ class PortalService:
         )
         guardrail = assessment.guardrail
         answer.readable = True
+        # When the role was read, not when this was asked: what was read is kept and served again.
+        answer.assessed_at = observation.read_at or answer.assessed_at
+        answer.comparison = assessment.comparison
         answer.observed = ObservedData(
             basis=data_reach.BASIS,
             role_arn=runtime.role_arn if details else None,
@@ -1192,11 +1280,14 @@ class PortalService:
 
         Kept by role, whoever asked: the answer is then cut to what the
         caller's role is sent. An observation in which something could not
-        be read is kept only as long as the inventory.
+        be read is kept only as long as the inventory. It carries the time
+        it was read at, which is what an answer made from it gives as
+        ``assessed_at``: a finding whose cause was removed since then can
+        stay listed until the observation is read again.
         """
 
         def load() -> data_reach.Observation:
-            return datastores.observe(
+            observation = datastores.observe(
                 lambda service: self.clients.cell(cell, service),
                 account_id=cell.account_id,
                 region=cell.region,
@@ -1205,6 +1296,8 @@ class PortalService:
                 declared_memory_id=declared_memory_id,
                 tag_key=self.settings.data_classification_tag,
             )
+            # Stamped once, when it was read: every answer made from it says that time.
+            return dataclasses.replace(observation, read_at=now_iso())
 
         def lifetime(observation: data_reach.Observation) -> float:
             return DATA_ACCESS_TTL_SECONDS if observation.complete else self.settings.cache_ttl_seconds
@@ -1589,7 +1682,8 @@ class PortalService:
         for a gateway of a tenant the caller does not hold (a reference):
         its decisions are those of every caller of the gateway. A read that
         fails gives ``not_readable`` with the error code, never an error
-        answer, and is not kept.
+        answer, and is not kept. Neither is a read in which the data of a
+        series did not come back whole: the next request asks again.
         """
         if not promotion_mapper.MIN_DAYS <= days <= promotion_mapper.MAX_DAYS:
             raise BadRequest(f"days must be {promotion_mapper.MIN_DAYS} to {promotion_mapper.MAX_DAYS}")
@@ -1610,8 +1704,12 @@ class PortalService:
             # The gateway as the metrics can name it: by its id, or by its ARN.
             return cloudwatch.policy_decision_metrics(client, engine_id, (entry.server.id, entry.arn), start, end)
 
+        def lifetime(decisions: cloudwatch.PolicyDecisions) -> float:
+            return 0.0 if decisions.incomplete else self.settings.cache_ttl_seconds
+
+        key = ("policy-decisions", cell.scope, engine_id, entry.server.id, start, end)
         try:
-            decisions = self._cached(("policy-decisions", cell.scope, engine_id, entry.server.id, start, end), load)
+            decisions = self.cache.get_or_load(key, self.settings.cache_ttl_seconds, load, ttl_for=lifetime)
         except Exception as exc:  # noqa: BLE001 - the check then says that it has no result, and why
             code = error_code(exc)
             logger.warning("The decision metrics of a gateway could not be read: %s", code)
@@ -1730,11 +1828,17 @@ class PortalService:
         holds a tenant whose cell runs there. Four states are of the
         account. Amazon Inspector is read image by image, so its state is
         what it is for the agents the caller reads there
-        (``posture.account_states``). Two counts of findings: those that
+        (``posture.account_states``). ``granted`` says what the portal's
+        configuration declares, not that the cell's reader holds the
+        reads: a source that could not be read says why in
+        ``source_details``. Two counts of findings: those that
         name the role of an agent the caller reads there, and those that
         name no agent's role at all. A finding about the role of an agent
-        the caller does not read is in neither, so no number of a row
-        changes with what the caller may not read.
+        the caller does not read is in neither. The second count is null
+        for a caller who reads by tenant: which findings name no agent's
+        role changes when a Runtime of another tenant of the account
+        appears or goes, and no number of a row may change with what the
+        caller does not read.
         """
         scope = self._require_scope()
         inventory = self.inventory()
@@ -1755,11 +1859,12 @@ class PortalService:
             counted = self._unattributed(read, runtimes, account_id)
             attributed = others = None
             if counted is not None:
-                attributed, others = counted
+                attributed = counted[0]
+                others = counted[1] if self._account_counts_shown() else None
             elif read.state == posture.ENABLED:
                 # What was read is still what was read; what the account holds besides is not known.
                 names = {posture.role_name(runtime.role_arn, account_id) for runtime in runtimes}
-                attributed = sum(len(read.of(name)) for name in names)
+                attributed = self._distinct(finding for name in names for finding in read.of(name))
             rows.append(
                 FleetPostureAccount(
                     account_alias=next((cell.account_alias for cell in cells if cell.account_alias), None),
@@ -1767,6 +1872,7 @@ class PortalService:
                     region=region,
                     granted=snapshot.granted,
                     sources=posture.account_states(snapshot, runtimes),
+                    source_details=posture.account_details(snapshot),
                     ai_protection=read.features.get(posture.AI_PROTECTION) if read.state == posture.ENABLED else None,
                     findings_attributed=attributed,
                     findings_not_attributed=others,
@@ -1822,8 +1928,9 @@ class PortalService:
         """Whether the tenant-tag guard is on a shared account, kept for ``GUARD_TTL_SECONDS``. Never raises.
 
         Read from AWS Organizations with the function's own role. The guard
-        is of the account, whatever the Region. An answer that it could not
-        be checked is kept for ``GUARD_RETRY_SECONDS`` only.
+        is of the account, whatever the Region, and it counts in the form
+        that matches resources of the account's partition. An answer that
+        it could not be checked is kept for ``GUARD_RETRY_SECONDS`` only.
         """
 
         def load() -> tenant_guard.Status:
@@ -1834,13 +1941,14 @@ class PortalService:
             except Exception as exc:  # noqa: BLE001 - said as not checked
                 logger.warning("No AWS Organizations client could be made: %s", error_code(exc))
                 return tenant_guard.unknown(checked_at, organizations.NOT_READ.format(code=error_code(exc)))
-            return organizations.guard_status(client, place.account_id, checked_at)
+            return organizations.guard_status(client, place.account_id, checked_at, place.partition)
 
         def lifetime(status: tenant_guard.Status) -> float:
             return GUARD_RETRY_SECONDS if status.state == tenant_guard.UNKNOWN else GUARD_TTL_SECONDS
 
         ttl = GUARD_TTL_SECONDS if self.settings.cache_ttl_seconds > 0 else 0
-        return self.cache.get_or_load(("tenant-guard", place.account_id), ttl, load, ttl_for=lifetime)
+        key = ("tenant-guard", place.account_id, place.partition)
+        return self.cache.get_or_load(key, ttl, load, ttl_for=lifetime)
 
     # --- registrations -------------------------------------------------------
 
@@ -2341,7 +2449,7 @@ class PortalService:
             if posture_answer.readable and source.state == posture.NOT_READABLE
         )
         try:
-            data_answer = self._agent_data_access(inventory, entry, principal.role)
+            data_answer = self._agent_data_access(inventory, entry, principal.role, principal.groups)
         except Exception as exc:  # noqa: BLE001
             logger.warning("Evidence: the data access could not be read: %s", error_code(exc))
             data_answer = AgentDataAccess(

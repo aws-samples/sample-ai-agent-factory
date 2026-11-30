@@ -22,11 +22,16 @@ from tests.test_inventory import Backend, benign, rich_bundle
 
 SRE = {"sub": "sre-1", "cognito:groups": "[sre-team]"}  # sre, tenant ws1: neither registrar nor approver
 TABLE = BASE_ENV["PORTAL_AUDIT_TABLE"]
-TODAY = dt.datetime.now(dt.UTC).date()
 
 
 def day(offset: int) -> str:
-    return (TODAY + dt.timedelta(days=offset)).isoformat()
+    """The date ``offset`` days from today, read when it is asked for.
+
+    Not from a constant read when this module is imported: in a run that
+    crosses midnight UTC that constant is yesterday, and every test that
+    sets a date against the API's own clock fails by one day.
+    """
+    return (dt.datetime.now(dt.UTC).date() + dt.timedelta(days=offset)).isoformat()
 
 
 @pytest.fixture

@@ -8,7 +8,8 @@ Four things are read, and nothing inside a store ever is:
   inline policies and each document, its attached policies and the default
   version of each. At most ``MAX_POLICIES`` documents;
 - the settings and tags of the AgentCore Memory resources those policies
-  name, and of the one the registration names;
+  name. The Memory the registration names is read only when the policies
+  grant it: by its ARN, by a pattern that covers it, or with every Memory;
 - the sensitive-information policy of the guardrails that a
   ``bedrock:ApplyGuardrail`` statement names by ARN;
 - the classification tag of the buckets and knowledge bases the policies
@@ -18,6 +19,28 @@ Only what is in the Runtime's own account and Region is read, and at most
 ``MAX_BUCKETS``, ``MAX_KNOWLEDGE_BASES``, ``MAX_MEMORIES`` and
 ``MAX_GUARDRAILS`` of each. What was not read has no entry in the
 observation, and the comparison says so (``portal_api/data_reach.py``).
+
+**What decides that a store is read is the role's policies, never the
+registration.** A registration is written by the people it governs, and the
+reader of a cell can read the settings of every Memory of its account and
+Region: IAM has no condition that would hold it to one tenant's. So a
+Memory that a registration names and the role is not granted is asked
+nothing, whether it exists or not. In an account several tenants share it
+can be another tenant's, and its settings, its tag and even whether there
+is such a Memory are that tenant's to know. The same holds in an account
+of one tenant: what the role cannot use tells nothing about the agent.
+
+**Which API holds the tags of what.** Amazon Bedrock has two sets of tagging
+operations, and a resource is served by the one of the API that made it
+(Amazon Bedrock User Guide, "Tagging Amazon Bedrock resources"). A knowledge
+base is made with the Agents for Amazon Bedrock API, so its tags are read
+there: client ``bedrock-agent``, ``ListTagsForResource`` with
+``resourceArn``, tags as a map. The operation of the same name of the
+control plane (client ``bedrock``, ``resourceARN``, tags as a list) serves
+models, guardrails and jobs, and answers a knowledge base's ARN with a
+validation error. One IAM action, ``bedrock:ListTagsForResource``, authorizes
+both. The tags of a Memory are read through the AgentCore control plane, and
+those of a bucket through Amazon S3.
 
 The role's policies are the one read that must succeed: without them there
 is nothing to compare, and ``observe`` raises. Every other read fails on its
@@ -29,7 +52,6 @@ from __future__ import annotations
 import functools
 import json
 import logging
-import re
 import urllib.parse
 from collections.abc import Callable
 from typing import Any
@@ -52,8 +74,10 @@ MAX_MEMORIES = 10
 MAX_GUARDRAILS = 5
 ACCESS_DENIED = ("AccessDenied", "AccessDeniedException")
 AGENTCORE = "bedrock-agentcore-control"
-# The id of an AgentCore Memory, as the service forms one: a name, a hyphen and ten characters.
-MEMORY_ID = re.compile(r"[A-Za-z][A-Za-z0-9_-]{0,99}-[A-Za-z0-9]{10}", re.ASCII)
+BEDROCK = "bedrock"  # the control plane: guardrails
+BEDROCK_AGENT = "bedrock-agent"  # Agents for Amazon Bedrock: knowledge bases, and their tags
+# The id of an AgentCore Memory, as the service forms one. Nothing else is put in a request as one.
+MEMORY_ID = data_reach.MEMORY_ID
 
 
 def _document(value: Any) -> dict[str, Any]:
@@ -124,12 +148,13 @@ def bucket_tag(client: Any, bucket: str, account_id: str, tag_key: str) -> TagRe
 
 
 def knowledge_base_tag(client: Any, arn: str, tag_key: str) -> TagRead:
-    """The classification tag of one knowledge base."""
+    """The classification tag of one knowledge base, from the Agents for Amazon Bedrock API: tags are a map."""
     try:
-        tags = client.list_tags_for_resource(resourceARN=arn).get("tags")
+        tags = client.list_tags_for_resource(resourceArn=arn).get("tags") or {}
+        value = tags.get(tag_key) if isinstance(tags, dict) else None
     except Exception as exc:  # noqa: BLE001 - said as not read
         return TagRead(error=error_code(exc))
-    return TagRead(read=True, value=_tag_value(tags, tag_key, "key", "value"))
+    return TagRead(read=True, value=value if isinstance(value, str) else None)
 
 
 def memory(client: Any, memory_id: str, arn: str, tag_key: str) -> MemoryRead:
@@ -195,7 +220,10 @@ def observe(
 ) -> Observation:
     """Everything the data-access view reads for one role. Raises when the role's policies cannot be listed."""
     documents, truncated, unread = role_policies(client_of("iam"), role_name)
-    found = data_reach.reach(documents, account_id, region, partition)
+    # What a registration names as its Memory is free text. ``reach`` compares it with the patterns
+    # of the policies only when it has the form of a Memory id, so only such a value can become a
+    # store that is read.
+    found = data_reach.reach(documents, account_id, region, partition, declared_memory_id=declared_memory_id)
 
     def here(store: data_reach.Store) -> bool:
         return (store.account_id, store.region) == (account_id, region)
@@ -205,16 +233,20 @@ def observe(
     memories = {s.name: s.resource for s in found.stores if s.kind == data_reach.MEMORY and here(s)}
     malformed: dict[str, MemoryRead] = {}
     if declared_memory_id and declared_memory_id not in memories:
-        if MEMORY_ID.fullmatch(declared_memory_id):
-            # The Memory the registration names is the Runtime's own: in its account and Region.
-            memories[declared_memory_id] = (
-                f"arn:{partition}:bedrock-agentcore:{region}:{account_id}:memory/{declared_memory_id}"
-            )
-        else:
+        if not MEMORY_ID.fullmatch(declared_memory_id):
             # What the registration wrote is not a Memory id: it is put in no request.
             malformed[declared_memory_id] = MemoryRead(
                 memory_id=declared_memory_id, resource=None, error=data_reach.NOT_A_MEMORY_ID
             )
+        elif data_reach.MEMORY in found.unbounded:
+            # The role may use every Memory of the Runtime's account and Region, so the one the
+            # registration names is one the role is granted. A Memory the policies name by its ARN or
+            # by a pattern that covers it is among ``memories`` already.
+            memories[declared_memory_id] = (
+                f"arn:{partition}:bedrock-agentcore:{region}:{account_id}:memory/{declared_memory_id}"
+            )
+        # Otherwise the policies that were read do not grant it, and nothing is asked about it: a
+        # registration brings no resource into the reader's view (see the module's text).
     memory_ids = list(memories)[:MAX_MEMORIES]
     guardrails = [arn for arn in found.guardrails if f":{region}:{account_id}:" in arn][:MAX_GUARDRAILS]
 
@@ -235,13 +267,13 @@ def observe(
         return bucket_tag(client("s3"), store.name, account_id, tag_key)
 
     def read_base(store: data_reach.Store) -> TagRead:
-        return knowledge_base_tag(client("bedrock"), store.resource, tag_key)
+        return knowledge_base_tag(client(BEDROCK_AGENT), store.resource, tag_key)
 
     def read_memory(memory_id: str) -> MemoryRead:
         return memory(client(AGENTCORE), memory_id, memories[memory_id], tag_key)
 
     def read_guardrail(arn: str) -> GuardrailRead:
-        return guardrail(client("bedrock"), arn)
+        return guardrail(client(BEDROCK), arn)
 
     tasks: list[tuple[str, str, Callable[[], Any]]] = [
         *(("tag", store.resource, functools.partial(read_bucket, store)) for store in buckets),

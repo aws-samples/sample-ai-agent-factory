@@ -748,6 +748,8 @@ _SECRET_ARN = re.compile(
 # An HTTP API route key: a method and a path.
 _ROUTE_KEY = re.compile(r"(GET|HEAD) /[A-Za-z0-9/_.-]{0,200}", re.ASCII)
 DEFAULT_HEALTH_ROUTE_KEY = "GET /api/v1/health"
+# The route that hands a person the caller key, and so cannot ask for one: the profile read.
+DEFAULT_SESSION_ROUTE_KEY = "GET /api/v1/users/me"
 MAX_ORIGIN_SECRETS = 4
 
 
@@ -761,9 +763,15 @@ class AuthorizerSettings:
 
     identity_provider: str  # cognito | entra
     token: TokenSettings  # the same token settings as the functions behind it
-    origin_secret_arns: tuple[str, ...]  # every generation of the origin secret that is accepted
+    # Every generation of the origin secret that is accepted, in the order the stack hands them
+    # over: the generation after the one the distribution sends, the one after that, the one the
+    # distribution sends, the one before. The order decides one thing: a caller key is made with
+    # the first of them that is read.
+    origin_secret_arns: tuple[str, ...]
     origin_secret_region: str  # the Region of those secrets, from their ARNs
     health_route_key: str  # the one route that needs the origin secret and no token
+    # The one route that needs the origin secret and the token, and no caller key: it hands the key out.
+    session_route_key: str = DEFAULT_SESSION_ROUTE_KEY
 
 
 def load_authorizer_settings(env: Mapping[str, str] | None = None) -> AuthorizerSettings:
@@ -792,12 +800,20 @@ def load_authorizer_settings(env: Mapping[str, str] | None = None) -> Authorizer
     health = (env.get("PORTAL_HEALTH_ROUTE_KEY") or DEFAULT_HEALTH_ROUTE_KEY).strip()
     if not _ROUTE_KEY.fullmatch(health):
         raise ConfigError("PORTAL_HEALTH_ROUTE_KEY must be a route key such as 'GET /api/v1/health'")
+    session = (env.get("PORTAL_SESSION_ROUTE_KEY") or DEFAULT_SESSION_ROUTE_KEY).strip()
+    if not _ROUTE_KEY.fullmatch(session):
+        raise ConfigError("PORTAL_SESSION_ROUTE_KEY must be a route key such as 'GET /api/v1/users/me'")
+    if session == health:
+        # One route key cannot be asked two different things: the health route needs no token.
+        raise ConfigError("PORTAL_SESSION_ROUTE_KEY and PORTAL_HEALTH_ROUTE_KEY must name different routes")
     return AuthorizerSettings(
         identity_provider=provider,
         token=token,
+        # In the order given, which nothing here sorts: a caller key is made with the first one read.
         origin_secret_arns=tuple(arns),
         origin_secret_region=regions.pop(),
         health_route_key=health,
+        session_route_key=session,
     )
 
 

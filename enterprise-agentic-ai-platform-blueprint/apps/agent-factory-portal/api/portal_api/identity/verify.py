@@ -57,9 +57,10 @@ ACCESS = "access"  # the kind of Cognito token whose audience is in client_id
 LEEWAY_SECONDS = 60
 # The claim that names the person, per identity provider.
 SUBJECT_CLAIM = {"cognito": "sub", "entra": "oid"}
-# The request header in which a client names the token's subject. The gateway authorizer refuses a
-# request whose header differs from the subject of the token it carries, so the firewall in front
-# of the API can count requests per person on it. No function reads it to decide who the caller is.
+# The request header in which a client sends its caller key (``portal_api/identity/caller_key.py``):
+# a keyed hash of the token's subject that the gateway authorizer made for that person. The
+# authorizer refuses a request whose header is not the key of the subject of the token it carries,
+# so the firewall in front of the API can count requests per person on it. No function reads it.
 CALLER_HEADER = "x-portal-caller"
 # How long fetched keys are used before they are fetched again.
 CACHE_SECONDS = 12 * 60 * 60
@@ -154,6 +155,7 @@ class KeySet:
         self._keys: dict[str, Any] = {}
         self._fetched_at: float | None = None
         self._attempted_at: float | None = None
+        self._warmed_at: float | None = None  # when ``warm`` last made a fetch of its own
 
     def key(self, kid: str) -> Any:
         with self._lock:
@@ -173,33 +175,51 @@ class KeySet:
         """Fetch the keys now if none are usable, and say whether some are. Never raises.
 
         For a function that wants the keys before its first caller arrives
-        (the gateway authorizer, when its execution environment starts). The
-        same limit on how often a fetch is tried applies as in ``key``.
+        (the gateway authorizer, when its execution environment starts). It
+        fetches at most once every ``RETRY_EMPTY_SECONDS``, and never sooner
+        after a fetch that a request made than ``key`` would.
+
+        A fetch made here that leaves no usable key does not count towards
+        the limit of ``key``: the first request that needs a key fetches at
+        once, and does not fail for an attempt that was made for nobody.
+        Without this, a start at which the issuer could not be reached made
+        every request of the next ``RETRY_EMPTY_SECONDS`` fail without a
+        fetch, although the issuer was back, and Amazon API Gateway keeps
+        such a failure of the gateway authorizer for its result TTL. From
+        that first request on the limit applies as ever.
         """
         with self._lock:
             now = self._clock()
-            if not self._keys or self._too_old(now):
-                self._refresh(now, RETRY_EMPTY_SECONDS)
-            return bool(self._keys) and not self._too_old(now)
+            usable = bool(self._keys) and not self._too_old(now)
+            if usable or (self._warmed_at is not None and now - self._warmed_at < RETRY_EMPTY_SECONDS):
+                return usable
+            if self._refresh(now, RETRY_EMPTY_SECONDS):
+                self._warmed_at = now
+                usable = bool(self._keys) and not self._too_old(now)
+                if not usable:
+                    self._attempted_at = None
+            return usable
 
     def _too_old(self, now: float) -> bool:
         """Whether the cached keys were fetched too long ago to be used at all."""
         return self._fetched_at is not None and now - self._fetched_at >= MAX_KEY_AGE_SECONDS
 
-    def _refresh(self, now: float, at_most_every: float) -> None:
+    def _refresh(self, now: float, at_most_every: float) -> bool:
+        """Fetch the keys unless a fetch was tried less than ``at_most_every`` ago. Whether a fetch was tried."""
         if self._attempted_at is not None and now - self._attempted_at < at_most_every:
-            return
+            return False
         self._attempted_at = now
         try:
             # Looked up here, not at construction, so that the module's fetcher can be replaced.
             keys = parse_keys((self._fetch or fetch_keys)(self.url))
         except Exception as exc:  # noqa: BLE001 - whatever went wrong, the keys already cached stay
             logger.warning("The issuer's signing keys could not be fetched: %s", type(exc).__name__)
-            return
+            return True
         if not keys:
             logger.warning("The issuer's key set holds no usable signing key")
-            return
+            return True
         self._keys, self._fetched_at = keys, now
+        return True
 
 
 _keysets: dict[str, KeySet] = {}

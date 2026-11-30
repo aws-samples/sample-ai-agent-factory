@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import datetime as dt
+import hashlib
 import json
 from typing import Any
 
@@ -448,6 +449,242 @@ def test_the_caller_is_the_tokens_and_never_the_gateway_authorizers_context(call
     assert Mangum(create_app(), lifespan="off")(request, None)["statusCode"] == 401
 
 
+# --- the caller key: handed out by the profile read, and by nothing else -------------------------------
+
+# A caller key as the gateway authorizer makes one: 43 characters of the base64url alphabet. What
+# it was made from plays no part behind the gateway, where nothing can check it.
+CALLER_KEY = "OaCYy_RvZb0vjPR2K0h5Xp99xQyRQ6WgIoQmzhGPbTk"
+OTHER_CALLER_KEY = "R2eKIzp_GQT_PVjMkXQcmAt-hTJ76bIPl6W5wUZWU9s"
+
+
+def accepted_by_the_gateway(
+    path: str = "/users/me", context: Any = ..., claims: dict[str, Any] | None = PLATFORM_CLAIMS, **more: Any
+) -> dict[str, Any]:
+    """A request as Amazon API Gateway hands it over once the portal's gateway authorizer accepted it.
+
+    ``context`` is what the authorizer answered as its context, which the gateway puts under
+    ``requestContext.authorizer.lambda`` (payload format 2.0). Left out: the profile route's own.
+    """
+    request = event(path, claims=None, **more)
+    if claims is not None:
+        request["headers"]["authorization"] = f"Bearer {tokens.for_claims(claims)}"
+    if context is ...:
+        context = {"subject": (claims or {}).get("sub", "-"), "callerKey": CALLER_KEY}
+    request["requestContext"]["authorizer"] = {"lambda": context}
+    request["routeKey"] = request["requestContext"]["routeKey"] = f"GET /api/v1{path}"
+    return request
+
+
+@pytest.fixture
+def invoke(backend):
+    """The read function, invoked with an event of the test's own making: status, body and headers."""
+    from mangum import Mangum
+
+    service, _ = backend
+    app = create_app()
+    app.dependency_overrides[deps.get_service] = lambda: service
+    handler = Mangum(app, lifespan="off")
+
+    def send(request: dict[str, Any]) -> tuple[int, Any, dict[str, str]]:
+        response = handler(request, None)
+        try:
+            body = json.loads(response["body"]) if response.get("body") else None
+        except ValueError:
+            body = response["body"]
+        return response["statusCode"], body, {k.lower(): v for k, v in response.get("headers", {}).items()}
+
+    return send
+
+
+def test_the_profile_hands_the_caller_the_key_the_gateway_authorizer_made_for_the_request(invoke):
+    status, body, headers = invoke(accepted_by_the_gateway())
+    assert status == 200 and body["caller_key"] == CALLER_KEY
+    # The rest of the profile is the token's, as ever.
+    assert (body["oid"], body["portal_role"], body["email"]) == ("user-1", "platform", "admin@example.com")
+    # The answer holds a value that only this person is to have: nothing on the way may keep it.
+    assert headers["cache-control"] == "no-store"
+    # Whoever the person is, and whatever they read: the key is the request's own.
+    status, body, headers = invoke(
+        accepted_by_the_gateway(claims=VIEWER_CLAIMS, context={"callerKey": OTHER_CALLER_KEY})
+    )
+    assert (status, body["caller_key"], body["oid"]) == (200, OTHER_CALLER_KEY, "user-2")
+    assert headers["cache-control"] == "no-store"
+
+
+NO_KEY_IN_THE_EVENT: list[tuple[str, Any]] = [
+    ("a context with the subject alone, as every other route's", {"subject": "user-1"}),
+    ("an empty context", {}),
+    ("no context", None),
+    ("a context that is text", "callerKey"),
+    ("a context that is a list", [{"callerKey": CALLER_KEY}]),
+    ("the key under another name", {"caller_key": CALLER_KEY, "CallerKey": CALLER_KEY, "callerkey": CALLER_KEY}),
+    ("a key that is null", {"callerKey": None}),
+    ("a key that is a number", {"callerKey": 7}),
+    ("a key that is a list", {"callerKey": [CALLER_KEY]}),
+    ("a key that is an object", {"callerKey": {"value": CALLER_KEY}}),
+    ("an empty key", {"callerKey": ""}),
+    ("the subject in place of a key", {"callerKey": "user-1"}),
+    ("a key that is one character short", {"callerKey": CALLER_KEY[:-1]}),
+    ("a key that is one character long", {"callerKey": CALLER_KEY + "A"}),
+    ("a key with a space behind it", {"callerKey": CALLER_KEY + " "}),
+    ("a key with a line feed behind it", {"callerKey": CALLER_KEY + "\n"}),
+    ("a key in the standard base64 alphabet", {"callerKey": CALLER_KEY.replace("_", "/")}),
+    ("a key with a letter outside ASCII", {"callerKey": "\u00e9" + CALLER_KEY[1:]}),
+    ("a key that would be a header of its own", {"callerKey": CALLER_KEY[:20] + "\r\nx-injected: 1"}),
+]
+
+
+@pytest.mark.parametrize(
+    "context", [context for _, context in NO_KEY_IN_THE_EVENT], ids=[n for n, _ in NO_KEY_IN_THE_EVENT]
+)
+def test_the_profile_says_null_when_the_event_holds_nothing_that_has_the_form_of_a_caller_key(invoke, context):
+    status, body, headers = invoke(accepted_by_the_gateway(context=context))
+    assert status == 200 and "caller_key" in body and body["caller_key"] is None
+    assert body["oid"] == "user-1" and headers["cache-control"] == "no-store"
+    # The twin: the same request with a key is handed it.
+    assert invoke(accepted_by_the_gateway())[1]["caller_key"] == CALLER_KEY
+
+
+def test_the_profile_says_null_where_no_gateway_authorizer_stands_in_front_of_the_function(invoke, call, monkeypatch):
+    # A gateway with no authorizer, and one whose authorizer is not the portal's: no such context.
+    assert call("/users/me")[1]["caller_key"] is None  # the claims of a JWT authorizer, as older deployments had
+    bare = event("/users/me", claims=None, headers={"authorization": f"Bearer {tokens.for_claims(PLATFORM_CLAIMS)}"})
+    assert "authorizer" not in bare["requestContext"]
+    assert invoke(bare)[1]["caller_key"] is None
+    for odd in ({"lambda": None}, {"iam": {"callerKey": CALLER_KEY}}, {"jwt": {"claims": {"callerKey": CALLER_KEY}}}):
+        request = accepted_by_the_gateway()
+        request["requestContext"]["authorizer"] = odd
+        assert invoke(request)[1]["caller_key"] is None, odd
+    for odd in (None, "text", [], {"callerKey": CALLER_KEY}):
+        request = accepted_by_the_gateway()
+        request["requestContext"]["authorizer"] = odd  # not what the gateway writes: read as nothing
+        assert invoke(request)[1]["caller_key"] is None, odd
+    # An event with no request context at all (a direct invocation that wrote none).
+    request = accepted_by_the_gateway()
+    request["requestContext"] = {"http": request["requestContext"]["http"]}
+    assert invoke(request)[1]["caller_key"] is None
+    # The key is read from the request's context and from nowhere else in the event.
+    elsewhere = accepted_by_the_gateway(context={"subject": "user-1"}, query=f"callerKey={CALLER_KEY}")
+    elsewhere["headers"]["x-portal-caller"] = CALLER_KEY
+    elsewhere["callerKey"] = CALLER_KEY
+    elsewhere["requestContext"]["callerKey"] = CALLER_KEY
+    assert invoke(elsewhere)[1]["caller_key"] is None
+
+
+def test_a_local_run_has_no_event_and_the_profile_says_null(backend, monkeypatch):
+    """Run under a web server (README, "Run locally") there is no Lambda event: nothing is handed out, or asked for."""
+    import asyncio
+
+    monkeypatch.setenv("PORTAL_DEV_AUTH", "1")
+    service, _ = backend
+    app = create_app()
+    app.dependency_overrides[deps.get_service] = lambda: service
+    sent: list[dict[str, Any]] = []
+    headers = {"x-portal-dev-user": "dev@example.com", "x-portal-dev-groups": "platform-admins"}
+    scope = {
+        "type": "http",
+        "asgi": {"version": "3.0"},
+        "http_version": "1.1",
+        "method": "GET",
+        "scheme": "http",
+        "path": "/api/v1/users/me",
+        "raw_path": b"/api/v1/users/me",
+        "query_string": b"",
+        "root_path": "",
+        "headers": [(name.encode(), value.encode()) for name, value in headers.items()],
+        "server": ("localhost", 8000),
+        "client": ("127.0.0.1", 50000),
+    }
+
+    async def receive() -> dict[str, Any]:
+        return {"type": "http.request", "body": b"", "more_body": False}
+
+    async def send(message: dict[str, Any]) -> None:
+        sent.append(message)
+
+    asyncio.run(app(scope, receive, send))
+    start = next(message for message in sent if message["type"] == "http.response.start")
+    body = json.loads(b"".join(message.get("body", b"") for message in sent if message["type"] == "http.response.body"))
+    assert start["status"] == 200 and body["portal_role"] == "platform"
+    assert "caller_key" in body and body["caller_key"] is None
+    assert (b"cache-control", b"no-store") in start["headers"]
+
+
+def test_a_forged_context_changes_what_the_invoker_is_told_and_nothing_else(invoke):
+    """Whoever invokes the function directly writes the event: they are told what they wrote.
+
+    Who they are, and what they may do and read, is still what their token says.
+    """
+    forged = {
+        "subject": "someone-else",
+        "callerKey": OTHER_CALLER_KEY,
+        "role": "platform",
+        "groups": ["platform-admins"],
+    }
+    status, body, _ = invoke(accepted_by_the_gateway(claims=VIEWER_CLAIMS, context=forged))
+    assert status == 200 and body["caller_key"] == OTHER_CALLER_KEY
+    # Who the caller is, and what they may do and read, is the token's alone.
+    assert (body["oid"], body["email"], body["portal_role"], body["groups"]) == (
+        "user-2",
+        "viewer@example.com",
+        "readonly",
+        ["viewers"],
+    )
+    assert (body["can_register"], body["can_approve"], body["can_contain"], body["can_release"]) == (False,) * 4
+    honest = invoke(
+        accepted_by_the_gateway(claims=VIEWER_CLAIMS, context={"subject": "user-2", "callerKey": CALLER_KEY})
+    )[1]
+    assert {**body, "caller_key": None} == {**honest, "caller_key": None}
+    # The twin: the same context with no token is nobody at all, and is told nothing.
+    status, body, headers = invoke(accepted_by_the_gateway(claims=None, context=forged))
+    assert (status, body) == (401, {"detail": "Not authenticated"}) and "cache-control" not in headers
+    # A token the issuer did not sign is nobody either.
+    request = accepted_by_the_gateway(claims=None, context=forged)
+    request["headers"]["authorization"] = (
+        f"Bearer {tokens.sign(PLATFORM_CLAIMS, key=tokens.private_key('someone-else'))}"
+    )
+    assert invoke(request)[:2] == (401, {"detail": "Not authenticated"})
+
+
+def test_a_person_with_no_portal_role_is_handed_no_key(invoke):
+    """The authorizer decides nothing about roles: it makes a key for any good token.
+
+    The function refuses a person with no role, on this route as on any other, and hands out nothing.
+    """
+    stranger = {"sub": "user-3", "cognito:groups": "[strangers]"}
+    status, body, headers = invoke(accepted_by_the_gateway(claims=stranger))
+    assert status == 403 and body == {"detail": "No portal role is assigned to this identity"}
+    assert CALLER_KEY not in json.dumps(body) and "cache-control" not in headers
+    # The twin: a person with a role.
+    assert invoke(accepted_by_the_gateway(claims=VIEWER_CLAIMS))[1]["caller_key"] == CALLER_KEY
+
+
+@pytest.mark.parametrize("path", [path for path in ALL_DATA_PATHS if path != "/users/me"])
+def test_no_other_route_hands_out_a_caller_key_or_reads_one(backend, invoke, path):
+    query = "scope=tenant" if path == "/observability/metrics" else ""
+    request = accepted_by_the_gateway(path, query=query)
+    request["headers"]["x-portal-caller"] = OTHER_CALLER_KEY
+    status, body, headers = invoke(request)
+    assert status == 200
+    raw = json.dumps(body) if not isinstance(body, str) else body
+    assert CALLER_KEY not in raw and OTHER_CALLER_KEY not in raw and "caller_key" not in raw
+    # The answer is the same with no context and no header: neither is read.
+    plain = event(path, claims=PLATFORM_CLAIMS, query=query)
+    again = invoke(plain)
+
+    def settled(answer: Any) -> Any:
+        """An answer without the moments it was made at, which differ from one request to the next."""
+        if isinstance(answer, dict):
+            return {
+                key: settled(value)
+                for key, value in answer.items()
+                if key not in ("generated_at", "evaluated_at", "assessed_at", "checked_at")
+            }
+        return [settled(item) for item in answer] if isinstance(answer, list) else answer
+
+    assert again[0] == 200 and (isinstance(body, str) or settled(again[1]) == settled(body))
+
+
 def test_a_browser_on_another_origin_may_send_the_caller_header(call):
     preflight = {
         "origin": "https://portal.example.com",
@@ -488,6 +725,8 @@ def test_current_user_shape(call):
         "authorities": ["registrar", "approver"],
         "registration_tenants": ["*"],
         "read_scope": {"mode": "fleet", "tenants": []},
+        # No gateway authorizer stood in front of this request, so there is no caller key to hand out.
+        "caller_key": None,
     }
 
 
@@ -679,6 +918,7 @@ def test_my_agents_and_the_golden_path_catalog(call):
         "supported": 0,
         "deprecated": 0,
         "unsupported": 0,
+        "not_released": 0,
         "not_in_catalog": 1,
         "not_declared": 1,
     }
@@ -701,6 +941,36 @@ def test_mcp_servers_policies_and_grants(call):
     grants = call("/mcp-servers/ws1-tools-abcdefghij/grants")[1]
     assert sorted(g["principal_id"] for g in grants) == ["orphan_agent-ZyXwVu9876", "recAgent0001"]
     assert call("/mcp-servers/unknown")[0:2] == (404, {"detail": "MCP server not found"})
+
+
+def test_a_forbid_in_the_services_own_policy_language_is_not_shown_as_a_permit(call, backend):
+    """POLICY-1, through the routes: the policies tab, the tool access of the agent, and the evidence document."""
+    _, clients = backend
+    control = clients.clients[(CELL_ACCOUNT, "bedrock-agentcore-control")]
+    forbid = 'forbid (principal, action == AgentCore::Action::"tool-echo", resource) when guardrails { "pii" };'
+    control.responses["list_policies"][0]["policies"] += [
+        {"policyId": "p2", "name": "no_pii", "status": "ACTIVE", "definition": {"policy": {"statement": forbid}}},
+        {"policyId": "p3", "name": "being_made", "status": "CREATING", "definition": {"policyGeneration": {}}},
+    ]
+    rows = call("/mcp-servers/ws1-tools-abcdefghij/policies")[1]["policies"]
+    assert [(row["policy_id"], row["effect"], row["cedar_text"], row["definition_form"]) for row in rows] == [
+        ("p1", "allow", "permit(principal, action, resource);", "cedar"),
+        ("p2", "deny", forbid, "policy"),  # it was ("p2", "allow", "")
+        ("p3", "unknown", "", None),  # it was "allow": a policy nobody read is not a permit
+    ]
+    # The one whose list entry holds no statement was read on its own, and only that one.
+    assert [arguments["policyId"] for name, arguments in control.calls if name == "get_policy"] == ["p3"]
+    # The tool access of the agent on that gateway concludes nothing from policies it does not analyse.
+    (gateway,) = call("/agents/recAgent0001/tool-access")[1]["gateways"]
+    assert {tool["policy"] for tool in gateway["tools"]} == {"not_analysed"}
+    # The evidence document carries each policy's effect and the hash of its statement as stored.
+    policies = call("/agents/recAgent0001/evidence")[1]["policy"][0]["policies"]
+    assert [(policy["policy_id"], policy["effect"]) for policy in policies] == [
+        ("p1", "allow"),
+        ("p2", "deny"),
+        ("p3", "unknown"),
+    ]
+    assert policies[1]["sha256"] == hashlib.sha256(forbid.encode()).hexdigest()
 
 
 def test_governance_graph_and_principal(call):

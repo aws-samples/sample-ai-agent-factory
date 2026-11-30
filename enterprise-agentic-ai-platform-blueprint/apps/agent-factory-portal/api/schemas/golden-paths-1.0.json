@@ -85,7 +85,7 @@
                 "released": {
                   "type": "string",
                   "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$",
-                  "description": "The day the version was released (YYYY-MM-DD)."
+                  "description": "The day the version is released (YYYY-MM-DD). A day that has not come yet announces the version: until then it is not released, cannot be started from, and is never the latest of its golden path."
                 },
                 "supportedUntil": {
                   "type": [

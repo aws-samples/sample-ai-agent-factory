@@ -14,7 +14,7 @@ The bundle holds six Lambda functions, each with an IAM role of its own:
 | `approver_handler.handler` | Approve or reject a submitted agent record; retire a record; attest its periodic review |
 | `containment_handler.handler` | Contain or release an agent's Runtime |
 | `sweep_handler.handler` | The sweeper: stops the sessions a contained Runtime still has, in the background. The sweep queue invokes it; it serves no route. Its role, and the role it assumes in a cell, cannot write a resource policy |
-| `authorizer_handler.handler` | The gateway authorizer: Amazon API Gateway asks it before it counts a request against a route budget or invokes a function. It checks that the request came through the portal's distribution, that the token is good, and that `X-Portal-Caller` names the token's subject. It serves no route and decides nothing about roles ([The gateway authorizer](#the-gateway-authorizer)) |
+| `authorizer_handler.handler` | The gateway authorizer: Amazon API Gateway asks it before it counts a request against a route budget or invokes a function. It checks that the request came through the portal's distribution, that the token is good, and that `X-Portal-Caller` is the caller key of the token's subject. On the profile read it asks for no caller key and makes the person's own instead, which the read API hands to them. It serves no route and decides nothing about roles ([The gateway authorizer](#the-gateway-authorizer)) |
 
 The read API is read-only by construction:
 
@@ -44,14 +44,18 @@ and versions to every caller, with adoption counts for the caller's scope.
 Deployed, the API is reached through the portal's distribution, and Amazon
 API Gateway asks the [gateway authorizer](#the-gateway-authorizer) before any
 route: a request needs the origin header the distribution adds, and every
-route except `/health` needs `X-Portal-Caller` equal to the token's subject
-beside the token. Run locally there is no authorizer and neither header is
-needed.
+route except `/health` needs the token. Every route except `/health` and
+`GET /users/me` also needs `X-Portal-Caller`, the caller's own
+[caller key](#the-caller-key), which the answer of `GET /users/me` hands to
+the signed-in person (`caller_key`). So a client reads `/users/me` first,
+without that header, and sends the key it was handed on every other request.
+Run locally there is no authorizer, neither header is needed, and
+`caller_key` is `null`.
 
 | Path | Source |
 | --- | --- |
 | `/health` | Liveness only. No authentication, no data, no configuration |
-| `/users/me` | The claims of the caller's token, which the function verified itself, `PORTAL_GROUP_ROLE_MAP`, and what the caller reads (`read_scope`) |
+| `/users/me` | The claims of the caller's token, which the function verified itself, `PORTAL_GROUP_ROLE_MAP`, and what the caller reads (`read_scope`). Also `caller_key`, the caller's own [caller key](#the-caller-key) as the gateway authorizer made it for the request, or `null` where no such authorizer stands in front of the function. The answer is sent with `Cache-Control: no-store` |
 | `/agents`, `/agents/{id}` | AWS Agent Registry records with the `agenticai.agent-governance/1.0` document, merged with Amazon Bedrock AgentCore runtimes found in cell accounts. A runtime that no record references is returned with `lifecycle_state` and `registration` set to `discovered`. A registered agent's `name` is its agent id; the registry record name is in `record_name` |
 | `/agents/{id}/runtime` | Runtime status from the cell account |
 | `/agents/{id}/deployments` | Runtime versions of the agent's runtime |
@@ -61,7 +65,7 @@ needed.
 | `/agents/{id}/mcp-grants` | Derived, read-only edges from the agent to Tool Gateways |
 | `/agents/{id}/tool-access` | What the policy engine of each Tool Gateway the agent is linked to decides for a call by this agent, tool by tool. One layer of what decides a call, with the other layers named; `unknown` for any policy that is not one of the permits the blueprint compiles. See [Policy views](#policy-views) |
 | `/mcp-servers`, `/mcp-servers/{id}` | One per AgentCore Gateway that a cell reader read or the organization registry detected. Tools are the gateway targets joined with registry tool records (`agenticai.tool-governance/1.0`). A gateway that no reader read has `reader_status` other than `ok` and no tools; see "Gateways no reader read" |
-| `/mcp-servers/{id}/policies` | Policies of the gateway's AgentCore Policy Engine. Cedar text is returned as stored and marked not editable. Each policy carries `policy_mode`, its own enforcement mode as the service returns it (`ACTIVE`, or `LOG_ONLY` for a policy that is logged and never enforced; null when the service does not say). For a gateway no reader read: no policies, and `warnings` says why |
+| `/mcp-servers/{id}/policies` | Policies of the gateway's AgentCore Policy Engine. Each policy's statement is returned as stored (`cedar_text`) and marked not editable, with the form its definition holds it in (`definition_form`: `cedar`, or `policy` for a statement in the service's own policy language; null, with an empty text, when the definition holds no statement). `effect` is read from every statement the policy holds: `deny` when one of them is a forbid, `allow` when every one of them is a permit, `unknown` when no statement was read or the text is not permit and forbid statements. A policy is never shown as a permit because its statement was not found. Each policy carries `policy_mode`, its own enforcement mode as the service returns it (`ACTIVE`, or `LOG_ONLY` for a policy that is logged and never enforced; null when the service does not say). For a gateway no reader read: no policies, and `warnings` says why |
 | `/mcp-servers/{id}/policy-enforcement` | `none`, `log_only` or `enforce`, from the gateway's policy engine configuration. `unknown`, with a `detail` sentence, for a gateway no reader read |
 | `/mcp-servers/{id}/grants` | The same derived edges, seen from the gateway. Empty for a gateway no reader read |
 | `/mcp-servers/{id}/promotion-check` | For a gateway whose policy engine only logs: what the engine decided in the last `days` days (1 to 14, 7 by default), from its decision metrics in Amazon CloudWatch. Counts, with no caller named. `not_applicable` for every other gateway. See [Policy views](#policy-views) |
@@ -435,6 +439,10 @@ it in the package as `dist/catalog/golden-paths.json`:
   written, letter for letter.
 - `kind` is the `--kind` of `agenticai init`: `task`, `chatbot`,
   `langgraph`, `crewai` or `multi-agent`.
+- `released` is the day the version is released. A day that has not come
+  yet announces the version: until then its status is `not_released`, it
+  is never the latest of its path, and a registration that declares it is
+  not on a supported version.
 - `supportedUntil` is the last day of support. `null`, or no such field,
   means that no end of support is published. `deprecated` and `notes` are
   optional.
@@ -461,16 +469,16 @@ interface GoldenPathCatalog {
       version: string;
       released: string;                 // YYYY-MM-DD
       supported_until: string | null;   // YYYY-MM-DD; null: no end of support is published
-      status: 'supported' | 'deprecated' | 'unsupported';
-      latest: boolean;                  // the version of this path that was released last
-      days_left: number | null;         // days until the end of support, 0 on its last day
+      status: 'supported' | 'deprecated' | 'unsupported' | 'not_released';
+      latest: boolean;                  // the version of this path that was released last, as of today. Never one that is not released yet
+      days_left: number | null;         // days until the end of support, 0 on its last day; null without a published end, after it, and before the release
       notes: string;
       agents: number;                   // agents the caller reads that declare this version
     }[];
   }[];
   adoption: {
     agents_total: number;
-    by_class: Record<'supported' | 'deprecated' | 'unsupported' | 'not_in_catalog' | 'not_declared', number>;
+    by_class: Record<'supported' | 'deprecated' | 'unsupported' | 'not_released' | 'not_in_catalog' | 'not_declared', number>;
     on_supported_version: number;         // supported + deprecated
     share_of_all_pct: number | null;      // of agents_total, one decimal; null when there is no agent
     share_of_declared_pct: number | null; // of the agents that declare a golden path; null when none does
@@ -482,17 +490,24 @@ interface GoldenPathCatalog {
 }
 ```
 
-The status of a version is worked out for the day of the request, in UTC:
+The status of a version is worked out for the day of the request, in UTC,
+which is the day `generated_at` carries. In this order:
 
 | `status` | When |
 | --- | --- |
+| `not_released` | The version's `released` date is after today: the catalog announces it, and it is not there yet, whatever else the catalog says of it. On its release day it is a released version |
 | `unsupported` | The end of support has passed: a version is `unsupported` once `supportedUntil` has passed. The last day of support is still supported |
 | `deprecated` | The catalog flags the version `deprecated`, and its end of support has not passed. A deprecated version is still supported |
 | `supported` | Every other version, also one with no end of support published |
 
-`latest` marks the version of a path with the newest `released` date (of two
-released on one day, the one listed later), whatever its status. `days_left`
-is null when no end of support is published and when it has passed.
+`latest` marks the version of a path with the newest `released` date among
+the versions that are released (of two released on one day, the one listed
+later), whatever its status. A version that is not released yet is never
+the latest, however far ahead its date: a form that offers the latest
+version first must not offer one nobody can start from. A path whose
+versions are all announced for later has no latest version. `days_left` is
+null when no end of support is published, when it has passed, and for a
+version that is not released yet.
 
 **The support class of an agent.** Every agent (`/agents`, `/agents/{id}`)
 carries `golden_path_support`, the class of what its registration declares in
@@ -503,6 +518,7 @@ carries `golden_path_support`, the class of what its registration declares in
 | `supported` | The declared version is in the catalog and supported |
 | `deprecated` | The declared version is in the catalog, still supported, and flagged for replacement |
 | `unsupported` | The declared version is in the catalog and its end of support has passed |
+| `not_released` | The declared version is in the catalog, and its release date has not come yet. It is not counted as a supported version |
 | `not_in_catalog` | The registration declares a golden path or a version the catalog does not list |
 | `not_declared` | The agent has no registration, or its registration declares no golden path |
 
@@ -517,9 +533,10 @@ of an agent.
 **Adoption.** The counts are over the agents the caller reads, and
 `read_scope` says which those are. Agents whose obligations are closed are
 not counted, as the fleet summary does not count their flags: `agents_total`
-is the caller's own list of agents (`/agents`) without them, and the five
+is the caller's own list of agents (`/agents`) without them, and the six
 classes add up to it. `on_supported_version` counts `supported` and
-`deprecated`. The two shares have different denominators: all the agents
+`deprecated`, and no agent that declares a version that is not released
+yet. The two shares have different denominators: all the agents
 counted, and the agents that declare a golden path (every class but
 `not_declared`). Each is `null` when its denominator is zero, never `0`.
 `not_in_catalog` names at most 50 agents, and a line in `warnings` says when
@@ -689,7 +706,16 @@ everything else is exact. One policy that is anything else makes every tool
 of its gateway `not_analysed` and `unknown`, and the reason names the
 policy: a forbid, a permit of another shape, any other condition, a comment
 or an annotation, a policy that is not in status `ACTIVE`, a policy that is
-not written in Cedar, a statement longer than 100,000 characters.
+not stored as Cedar, a statement longer than 100,000 characters.
+
+A policy is stored as Cedar when its definition holds the statement under
+`cedar` (`definition_form: "cedar"` on `/mcp-servers/{id}/policies`). The
+service also stores a statement under `policy`, in its own policy language,
+which has conditions Cedar does not (`when guardrails { }`,
+`when temporal { }`). Such a statement is shown on the policies read with
+its text and its effect, and it is never analysed here, also when its text
+reads like one of the three permits: the blueprint's compiler writes Cedar,
+and a policy in the other form is one somebody else wrote.
 
 **How a tool is decided.**
 
@@ -828,8 +854,16 @@ trace delivery is on for the gateway. This check does not read it:
    requests: those are not added. The decisions of the same engine on
    another gateway, and of this gateway while its engine enforced, are not
    counted.
-3. `GetMetricData` sums each of them by the hour over the window, 500 series
-   to a request.
+3. For every tool and operation of which one of the three decision metrics
+   (`AllowDecisions`, `DenyDecisions`, `NoDeterminingPolicies`) was found
+   that way, the other two are read as well, under the same dimension
+   values, whether `ListMetrics` lists them or not. A tool that has only
+   ever been allowed has one series, and its first denial is a new metric:
+   `ListMetrics` can take 15 minutes to list it, and `GetMetricData`
+   returns it at once.
+4. `GetMetricData` sums each of them by the hour over the window, 500 series
+   to a request. Each series comes back with a status, and only `Complete`
+   says that every data point of the window is there.
 
 The window is whole hours in UTC and ends with the running hour:
 `window.from`, `window.to`, `window.days`.
@@ -839,10 +873,10 @@ The window is whole hours in UTC and ends with the running hour:
 | `verdict` | When |
 | --- | --- |
 | `not_applicable` | The gateway's mode is not `log_only`: it enforces, has no policy engine, or was not read by a reader (the mode is then `unknown`, and `warnings` says why). Nothing is read |
-| `not_readable` | The decisions could not be read, or not in a way that lets them be counted for this gateway. `warnings` says why |
+| `not_readable` | The decisions could not be read, not in a way that lets them be counted for this gateway, or not completely. `warnings` says why |
 | `no_traffic` | The window holds no decision of the operation `AuthorizeAction`, which decides a single action |
 | `would_deny` | Any decision of the window was a denial, of either operation: a `DenyDecisions` or a `NoDeterminingPolicies` count above zero |
-| `clean` | Otherwise: decisions on single actions were counted, and none of either operation was a denial |
+| `clean` | Otherwise: decisions on single actions were counted, and none of either operation was a denial. `warnings` says what such a window cannot see (Timing, below) |
 
 - `totals` sums both operations. `tools` has one row for each tool and
   operation that counted something, with `listed: false` for a tool name
@@ -875,6 +909,14 @@ added.
 - At most 2,000 series of one metric are listed for an engine. Beyond that
   the verdict is `not_readable` (for `MismatchErrors`: that total is null),
   and the warning says so.
+- A series whose data Amazon CloudWatch did not return whole is not a
+  series that counted nothing: a status other than `Complete`
+  (`InternalError`, `PartialData` when no further page completes it,
+  `Forbidden`), or no result at all. For one of the three decision metrics
+  the verdict is then `not_readable`, with "Amazon CloudWatch did not
+  return all the data of DenyDecisions for the window, so the check has no
+  result." For `MismatchErrors` that total is null, with a warning. Such a
+  read is not kept: the next request asks again.
 - A read that fails gives `not_readable` with the error code, never an error
   answer. With an access denial the warning adds that the cell's reader
   role needs `cloudwatch:ListMetrics` and is to be redeployed: a reader
@@ -892,9 +934,17 @@ not read at all answers 404 as an unknown id does.
 
 **Timing.** `ListMetrics` returns no metric that has reported nothing in the
 past two weeks, which is why the window is 14 days at most, and a new metric
-can take up to 15 minutes to be listed: `no_traffic` carries a warning that
-says so. A check is kept for `PORTAL_CACHE_TTL_SECONDS`, by gateway and
-window; a failed read is not kept.
+can take up to 15 minutes to be listed. A tool's first denial is such a
+metric, so the read does not wait for the list where it need not: it asks
+for the denials of every tool and operation it found (step 3). What it
+cannot find is a tool and operation of which nothing is listed yet: the
+first decision of any kind on it. So `clean` and `no_traffic`, the two
+verdicts that rest on what was not seen, both carry the warning "A tool
+that was decided on for the first time in the last 15 minutes may not be in
+the metrics yet: its decisions, a denial included, are then not counted
+here." A check is kept for `PORTAL_CACHE_TTL_SECONDS`, by gateway and
+window; a failed read is not kept, and neither is one in which data did not
+come back whole.
 
 ```ts
 interface PromotionCheck {
@@ -923,12 +973,23 @@ CloudWatch API reference:
   `ListPolicies` and `GetPolicy` return it, and that a `LOG_ONLY` policy
   never changes a decision. That an engine denies by default and that a
   forbid overrides every permit.
+- That a policy's definition is one of three (`cedar`, `policy`,
+  `policyGeneration`), that `cedar` and `policy` each hold one `statement`
+  and `policyGeneration` holds none, that `policy` holds a statement in
+  Dogwood, the policy language of Policy in AgentCore, which is compatible
+  with Cedar and adds `when guardrails { }` and `when temporal { }`, and
+  that a guardrail or temporal policy is a `permit` or a `forbid` rule like
+  any other.
 - That the principal type follows from the gateway's authorizer, and that
   the id of an `AgentCore::IamEntity` is the caller's ARN without the
   session name.
 - That `ListMetrics` returns up to 500 results a call, takes up to 15
   minutes to show a new metric, and returns no metric without data in the
-  past two weeks; that `GetMetricData` takes up to 500 metrics a request.
+  past two weeks; that `GetMetricData` takes up to 500 metrics a request,
+  shows the statistics of a new metric sooner than `ListMetrics` lists it,
+  and answers each series with a status (`Complete`, `PartialData`,
+  `InternalError`, `Forbidden`) of which `Complete` alone says that every
+  data point of the time range was returned.
 
 Not documented, and to be measured on a gateway whose engine only logs
 before the wording is relied on:
@@ -943,6 +1004,11 @@ before the wording is relied on:
 - Which requests the two operations count. The verdict takes
   `AuthorizeAction` for the decision on a call, as its name says.
 - How long a decision takes to appear in the metrics.
+- Whether the service publishes a zero for `DenyDecisions` and
+  `NoDeterminingPolicies` with every allow. If it does, those metrics are
+  listed from a tool's first call on, and reading them unlisted (step 3 of
+  the read) changes nothing; if it does not, that step is what finds a
+  first denial.
 - That an enforcing engine decides as the analysis says: a tool shown as
   `denied` is refused, and one shown as `allowed` is not.
 
@@ -1140,7 +1206,7 @@ account.
 
 | `source` | What is read | Tied to the agent by (`matched_on`) | `counts` |
 | --- | --- | --- | --- |
-| `guardduty` (Amazon GuardDuty) | Whether a detector is enabled, and whether its feature AI Protection is (`features.ai_protection`). The unarchived findings that were updated in the last 30 days and name the role of a Runtime | The role the Runtime runs as (`execution_role`): the finding's identity is an assumed role with that role's name, in the Runtime's own account | `critical`, `high`, `medium`, `low` |
+| `guardduty` (Amazon GuardDuty) | In the detector of the cell's Region: whether it is enabled, and whether its feature AI Protection is (`features.ai_protection`). The unarchived findings that were updated in the last 30 days and name the role of a Runtime, attack sequences included | The role the Runtime runs as (`execution_role`): the finding's identity is an assumed role with that role's name, in the Runtime's own account. For an attack sequence: one of the identities in the sequence is | `critical`, `high`, `medium`, `low` |
 | `security_hub` (AWS Security Hub CSPM) | The active findings of Security Hub's own controls whose resource is a Runtime | The Runtime's ARN among the finding's resources (`runtime`) | The controls that fail, per severity. `evaluated` is how many controls hold a finding on the Runtime |
 | `inspector` (Amazon Inspector) | For a Runtime that is deployed from a container image in the registry of its own account and Region: whether the image is scanned, and its active critical and high findings | The image (`container_image`), by its repository and its digest, or by its tag when the address names no digest | `critical`, `high` |
 | `access_analyzer` (IAM Access Analyzer) | The active external-access findings on IAM roles of one analyzer that is active in the account and Region | The ARN of the role the Runtime runs as (`execution_role`) | `external_access` |
@@ -1158,6 +1224,24 @@ Things to know:
   them: the finding says that the role's credentials were used, not which
   Runtime used them. `runtime.role_shared_with` says how many other
   Runtimes run as the role.
+- **An attack sequence names its identities inside the sequence.**
+  GuardDuty's attack sequences (`AttackSequence:IAM/CompromisedCredentials`
+  and four more types) are its only findings of critical severity, and
+  where AI Protection is on its signals are correlated there. Such a
+  finding has no access key of its own: the roles are the actors of the
+  sequence, each with the account it belongs to, or, in a sequence that
+  lists no actor, the access keys among its resources. No filter of
+  `ListFindings` reads inside a sequence, so they are listed by their
+  finding type, before the findings about one identity, and kept when an
+  identity is a role of a Runtime in the Runtime's own account. One
+  sequence can name several roles and is then a finding of each agent,
+  and one finding of the account.
+- **One Region's detector.** GuardDuty is a Regional service, and the
+  detector that is read is the one of the cell's Region. A finding about
+  the role's credentials being used in another Region is in that Region's
+  detector and is not read. The source says so in its `detail` whenever it
+  was read: "The detector of the Runtime's Region was read. A finding that
+  Amazon GuardDuty raised in another Region is not listed here."
 - **A control that has not looked is not a control that passes.** Security
   Hub CSPM is counted from the findings of its own controls (their product
   ARN ends with `product/aws/securityhub`). A control fails for a Runtime
@@ -1191,20 +1275,43 @@ Things to know:
   last updated, and `matched_on`. Never the finding's body. Items are
   listed most severe first, and the one updated last first within a
   severity.
-- **`truncated`** is true when more exists for this agent than was read
-  (the bounds are under "What it costs"). The most severe are read first.
-  Where a read was cut and found nothing for an agent, its risk fact is
-  unknown, never "none".
-- **Two numbers count beyond the agent**, and both are counted as the
-  caller reads ([Read scope](#read-scope)). `runtime.role_shared_with`
+- **`truncated`** is true when more exists for this agent than was read,
+  or may exist (the bounds are under "What it costs"). The counts and the
+  list can then be incomplete, and where nothing was read for an agent its
+  risk fact is unknown, never "none". It does not say that what was read
+  is the most severe part. That holds for Amazon Inspector (asked most
+  severe first, and a critical finding is looked for when the page was
+  cut) and for GuardDuty (a role's findings are listed most severe first,
+  and at most 20 are kept for one role). It does not hold for Security Hub
+  CSPM (its pages come unsorted), for IAM Access Analyzer (no severity) or
+  for AWS Config (the first 50 results). It is true of one agent for what
+  is read about that agent: the roles, Runtimes and images of other agents
+  of the account do not make it true ("What is read about one agent",
+  below). The one exception is an account with more GuardDuty attack
+  sequences than are read, which is said for every role of it.
+- **Two numbers count beyond the agent.** `runtime.role_shared_with`
   counts the other Runtimes, among the agents the caller reads, that run as
-  the same role. `account_findings_not_attributed`, on the GuardDuty
-  source, counts the account's other unarchived findings of the window:
-  those that name the role of another agent the caller reads, and those
-  that name no agent's role at all, such as a finding about an operator. A
-  finding about the role of an agent the caller does not read is in
-  neither. It is null when the account's total could not be read, or when
-  more findings exist than were read.
+  the same role ([Read scope](#read-scope)).
+  `account_findings_not_attributed`, on the GuardDuty source, counts the
+  account's other unarchived findings of the window: those that name the
+  role of another agent, and those that name no agent's role at all, such
+  as a finding about an operator. A finding that names two roles is one
+  finding wherever it is counted. It is null when the account's total
+  could not be read, or when more findings exist than were read.
+- **A count of the account is for a caller who reads the fleet.**
+  `account_findings_not_attributed`, and `findings_not_attributed` of
+  `/fleet/posture`, are null for every caller who reads by tenant. Which
+  findings name no agent's role changes with the Runtimes of the account:
+  a finding about a role leaves that count when a Runtime starts to run as
+  the role, and comes back when the Runtime is gone. In an account several
+  tenants share, a caller of one tenant could tell from the number when
+  another tenant's Runtime is created or deleted, and how many findings
+  its role has. The count is null for such a caller in an account of one
+  tenant too: were it sent there, its absence elsewhere would say that the
+  account hosts other tenants, which no answer tells a caller who holds
+  one of them ([Accounts that several tenants share](#accounts-that-several-tenants-share)).
+  `findings_attributed` stays for every caller: it counts the findings
+  that name the role of an agent the caller reads.
 
 **Who is sent what.** Every mapped role that reads the agent is sent the
 state of each source with its `detail`, `counts`, `evaluated`, `truncated`
@@ -1252,15 +1359,59 @@ Every read is bounded, whatever the account holds:
 
 | Source | Requests for one account and Region |
 | --- | --- |
-| GuardDuty | One for the detectors and one for the detector. One list of finding ids for each 50 role names. At most 200 findings, most severe first, fetched 50 to a request. One for the account's count |
-| Security Hub CSPM | One for each 20 Runtime ARNs, and at most 5 pages of 100 findings of each. With no Runtime, one request for one finding, which says whether the service is on |
-| Inspector | At most 20 distinct images. For each: at most 5 pages of what is covered in its repository, one page of 100 findings, and one more request, for a critical finding, when more exist than were read and none of those read is critical |
-| IAM Access Analyzer | The analyzers, and at most 10 pages of 100 findings |
+| GuardDuty | One for the detectors and one for the detector. One list of finding ids for the attack sequences, then one for each 50 role names, each read to 200 ids, most severe first. Where more findings match a list of role names than that: one more list, read to 20 ids, for each of those roles that holds no more than 20 of what was listed. Each finding is fetched once, 50 to a request. At most 20 findings are kept for one role, its most severe. One request for the account's count |
+| Security Hub CSPM | One for each 20 Runtime ARNs, and at most 5 pages of 100 findings of each. Where that is cut: each Runtime of that request again on its own, with the same 5 pages. With no Runtime, one request for one finding, which says whether the service is on |
+| Inspector | At most 20 distinct images for the Runtimes of one tenant. For each, in the account of its registry: at most 5 pages of what is covered in its repository, one page of 100 findings, and one more request, for a critical finding, when more exist than were read and none of those read is critical |
+| IAM Access Analyzer | The analyzers, and at most 10 pages of 100 findings about roles. Where that is cut: the roles of the Runtimes by their ARNs, 20 to a request with 10 pages of each, and a role on its own where such a request is cut |
 | AWS Config | One for the recorder. The rule results of one Runtime (at most 50) are read when that agent's posture or evidence is asked for, and kept for `PORTAL_CACHE_TTL_SECONDS` |
 
-That is about eight requests for an account whose Runtimes are deployed
+That is about nine requests for an account whose Runtimes are deployed
 from code, with every service on. A source that fails is logged with its
 error code and never fails the inventory.
+
+**What is read about one agent does not depend on what the account holds
+about another.** An account can host several tenants. A bound that every
+Runtime of the account shares would let one tenant's findings or images
+push another tenant's out of what is read: its agent would lose a risk
+reason and its counts, and would be told that more exists than was read.
+So a list that several agents share is never the last word:
+
+- **GuardDuty.** The roles are asked for 50 names to a list. When more
+  findings match than the list is read to, what was listed is the most
+  severe of those roles together, and a role with few findings can be
+  missing from it. Each role that does not hold more than its share of
+  what was listed is then listed on its own. At most 20 findings are kept
+  for one role, its most severe, whether a list was cut or not, so what a
+  role is shown is the same either way; a role with more says so
+  (`truncated`). Each list of 50 names has a bound of its own.
+- **Security Hub CSPM.** When a request for 20 Runtimes is cut, each of
+  them is asked for on its own. A Runtime is `truncated` only when its own
+  findings are more than the pages that are read.
+- **IAM Access Analyzer.** The analyzer's list is of every role of the
+  account. When it is cut, the roles of the Runtimes are asked for by
+  their ARNs (`resource` is a filter key of the operation), and a role is
+  `truncated` only when its own findings are more than is read. If the
+  analyzer refuses to be asked by resource, the answer is what the first
+  list held, and `truncated` is true for every role.
+- **Amazon Inspector.** The bound on images is kept for the Runtimes of one
+  tenant: a Runtime is its account's tenant's, and in an account several
+  tenants share it is the tenant's that its own `tenant-id` tag names;
+  Runtimes whose tenant nothing says share one bound of their own. An
+  image beyond the 20 of its tenant is `not_readable`, with "This image is
+  beyond the container images that are read in one pass for one tenant, so
+  it was not read.", which says nothing about what else runs in the
+  account.
+
+One bound stays shared, because the service cannot be asked otherwise:
+the list of GuardDuty attack sequences, which name their identities inside
+the finding. With more than 200 of them in the window, `truncated` is true
+for every role of the account, and a role with nothing read has no fact.
+
+Both Amazon Inspector requests name the account of the image's registry.
+An account that is the delegated administrator of Amazon Inspector for an
+organization also lists what its member accounts hold, where a repository
+can carry the same name and tag: without the account a member's image
+would be taken for the Runtime's.
 
 **How a reason clears**, each in the service that owns it: archive the
 finding in GuardDuty; resolve or suppress the finding in Security Hub CSPM,
@@ -1289,12 +1440,12 @@ interface AgentPosture {
   sources: {                       // always in this order: guardduty, security_hub, inspector, access_analyzer, config
     source: string;
     state: "enabled" | "not_enabled" | "not_granted" | "not_readable" | "not_applicable";
-    detail: string | null;
+    detail: string | null;         // why the state is what it is. With enabled: what the read covers (guardduty: one Region; access_analyzer: the zone of trust)
     features: { ai_protection: "enabled" | "not_enabled" } | null;   // guardduty; null for the other sources
     counts: Record<string, number> | null;   // zeros included; null when nothing was counted
-    truncated: boolean;
-    evaluated: number | null;      // security_hub and config
-    account_findings_not_attributed: number | null;   // guardduty
+    truncated: boolean;            // more exists, or may exist, than was read. Not a statement about what was read first
+    evaluated: number | null;      // security_hub: controls that hold a finding on the Runtime. config: rules that evaluated it (items then hold every result, the compliant ones too)
+    account_findings_not_attributed: number | null;   // guardduty. Null for a caller who reads by tenant: it is a count of the account
     items: {                       // empty for a role that is not shown detail
       id: string | null; type: string | null; title: string | null;
       severity: string | null;     // critical | high | medium | low | informational; null when the source rates nothing
@@ -1315,11 +1466,12 @@ interface FleetPosture {
     account_alias: string | null;
     account_id: string;
     region: string;
-    granted: boolean;              // a cell of this account and Region says that it granted the posture reads
+    granted: boolean;              // the portal's configuration says that a cell of this account and Region granted the posture reads. Not that the cell's reader holds them: see source_details
     sources: Record<string, string>;   // source -> state
+    source_details: Record<string, string | null>;   // source -> why it is not_enabled or not_readable: a sentence, or the AWS error code alone. Null for every other state
     ai_protection: "enabled" | "not_enabled" | null;   // null when GuardDuty was not read
     findings_attributed: number | null;       // unarchived GuardDuty findings of the window that name the role of an agent the caller reads here; null when GuardDuty was not read
-    findings_not_attributed: number | null;   // those that name no agent's role at all; null when the account's total is not known, or more exist than were read
+    findings_not_attributed: number | null;   // those that name no agent's role at all; null for a caller who reads by tenant, when the account's total is not known, or when more exist than were read
   }[];
   read_scope: { mode: "fleet" | "tenants"; tenants: string[] };
 }
@@ -1331,6 +1483,17 @@ there: `enabled` when the image of one of them is covered, else
 `not_enabled` when one runs an image that is not, else `not_readable`, else
 `not_applicable` (none of them is deployed from a container image). A
 caller who is shown no account gets an empty list, not a refusal.
+
+`granted` is what `PORTAL_CELLS` declares, and the reads are made because
+of it. It does not say that the cell deployed the grant. A cell whose
+reader stage was not deployed with the posture policy answers `granted:
+true` with its sources `not_readable`, and `source_details` then holds the
+error code of each (`AccessDeniedException` for a read the reader may not
+make). `source_details` has an entry for every source: the sentence or the
+code of one that is `not_enabled` or `not_readable`, and null otherwise.
+What Amazon Inspector says of one image is not said of the account, so its
+entry is null unless none of its reads could be made. Every caller who is
+shown the row is sent it: it holds no name and nothing of another tenant.
 
 ### Data access, declared and observed
 
@@ -1348,7 +1511,9 @@ policies, the resource policies of the stores and session policies. No
 policy simulator is called, and nothing inside a store is ever read: no
 object, no document, no memory event and no secret. `limits` says what was
 not covered, on every answer, with or without findings, and also when
-nothing could be read. Its first three entries are always the same.
+nothing could be read. Its first four entries are always the same. The
+fourth names the five kinds of store that are recognised and says that
+data the role reaches in any other kind of store is not listed.
 
 **How a statement is read.** For each `Allow` statement: what its actions
 can do to the data of each kind of store, and what its resources name.
@@ -1357,7 +1522,26 @@ can do to the data of each kind of store, and what its resources name.
 | --- | --- |
 | One store by its ARN. A bucket also by an ARN with a key, a secret also with the wildcard for the characters the service adds | The store is listed, with `access` `read`, `write` or `read_write` |
 | Every store of a kind (`*`, `arn:aws:s3:::*`, `.../knowledge-base/*`, `.../memory/*`, `.../table/*`) | The kind is in `unbounded`, so the stores that are listed are not the whole reach. For a bucket, a knowledge base and a Memory it is also the finding `DATA_REACH_UNBOUNDED` |
-| Some stores by a pattern (`arn:aws:s3:::team-*`) | Counted, and said under `limits`. Neither listed nor compared |
+| Some stores by a pattern (`arn:aws:s3:::team-*`) | Counted, and said under `limits`. Neither listed nor compared, with one exception: a pattern that covers the Memory the registration names lists that Memory |
+| An Amazon S3 access point | Counted, and said under `limits`: the bucket behind an access point is not in the policy, so it is neither listed nor compared |
+
+- **"Every" is decided from the part that names the store, and from
+  nothing behind it.** That part must be a wildcard and nothing else:
+  `arn:aws:s3:::*/reports/*` names every bucket whatever keys it names, and
+  a name family such as `arn:aws:s3:::team-*` or `.../memory/team*` is a
+  pattern, whatever names it happens to cover.
+- **A Memory named by its family.** The id of a Memory ends in ten
+  characters the service adds, so a role that is made before its Memory can
+  only name the family (`.../memory/<name>-*`), which is what the
+  blueprint's own Runtime role does. When such a pattern covers the Memory
+  the registration names, in the Runtime's account and Region, that Memory
+  is listed, read and compared exactly as one named by its ARN: `granted`
+  is true and the findings about its key and its classification apply.
+  What a registration names as its Memory is free text. It is compared
+  with a pattern only when it has the form of a Memory id. A pattern of
+  Memory resources that covers no Memory the registration names raises no
+  finding: whether the role can use a Memory that is not declared cannot
+  be told from a pattern, and `limits` says so.
 
 - Five kinds are recognised: `s3_bucket`, `knowledge_base`, `memory`,
   `dynamodb_table` and `secret`. The last two are listed, and said to be
@@ -1365,7 +1549,13 @@ can do to the data of each kind of store, and what its resources name.
   compared: they are part of no finding, and `limits` says so when the
   policies reach one. Which actions read or write the data of a kind is a
   fixed list for each (`_DATA_ACTIONS`), matched as IAM matches an action:
-  with `*` and `?`, in any case.
+  with `*` and `?`, in any case. Only an action that IAM authorizes against
+  the store itself is on a list. `bedrock:RetrieveAndGenerate` is not: IAM
+  gives it no resource, so it can only be allowed on `*`, and which
+  knowledge base it retrieves from is decided by `bedrock:Retrieve`. A role
+  with `RetrieveAndGenerate` on `*` and `Retrieve` on one knowledge base,
+  which is the policy the Amazon Bedrock User Guide gives, reaches that one
+  knowledge base.
 - `NotAction` is read as every action, and `NotResource` as every resource.
   Both are upper bounds, as everything here is.
 - A statement with a `Condition` is read like any other. A store that only
@@ -1380,11 +1570,29 @@ Runtime's own account and Region:
   `PORTAL_DATA_CLASSIFICATION_TAG` (`data-classification` unless set), and
   its value is compared, in any case, with the four values of the
   registration schema: `public`, `internal`, `confidential`, `restricted`.
-  Any other value counts as no classification, and `limits` says so.
-- Of each AgentCore Memory the policies name, and of the one the
-  registration names: whether it is encrypted with a customer managed key,
-  its event expiry, the number of its strategies and its classification
-  tag. No event and no record.
+  Any other value counts as no classification, and `limits` says so. A
+  knowledge base's tags are read from the Agents for Amazon Bedrock API
+  (the SDK client `bedrock-agent`), which is the API a knowledge base is
+  made with: the operation of the same name of the Amazon Bedrock control
+  plane serves models, guardrails and jobs, and not a knowledge base.
+- Of each AgentCore Memory the policies name: whether it is encrypted with
+  a customer managed key, its event expiry, the number of its strategies
+  and its classification tag. No event and no record. The Memory the
+  registration names is read when the policies grant it: by its ARN, by a
+  pattern that covers it, or with every Memory.
+- **A Memory that is declared and not granted is asked nothing**, whether
+  it exists or not. Its entry carries `declared: true`, `granted: false`
+  and no ARN and no settings, and `limits` says "The Memory the
+  registration names is not granted by the role's policies, so nothing was
+  read of it." When a policy of the role was not read, `granted` is null
+  and the sentence is "The Memory the registration names is not granted by
+  the policies of the role that were read, so nothing was read of it." A
+  registration is written by the people it governs, and the cell's reader
+  can read the settings of every Memory of its account, which in an
+  account several tenants share includes another tenant's. So what a
+  registration names never decides what is read: only the role's own
+  policies do. The answer is the same whatever that Memory is, and whether
+  there is one.
 - Of each guardrail that a `bedrock:ApplyGuardrail` statement names by ARN:
   whether its working draft holds a sensitive-information policy, with how
   many types of personal data it blocks or anonymizes and how many regular
@@ -1394,10 +1602,20 @@ Runtime's own account and Region:
 A store in another account or Region than the Runtime is listed and not
 read, and `limits` says so.
 
+**In an account several tenants share**, what the role's own policies name
+is read, whoever's it is. A role whose policy names a bucket, a knowledge
+base, a Memory or a guardrail of another tenant of the account is shown
+that store's classification tag and settings, and so is a role that is
+allowed every Memory while its registration names another tenant's: the
+upper bound says that the role can reach it, and a permissions boundary
+that would stop the role itself is not evaluated. Such a policy takes an
+IAM deployment in the account. A registration takes none, and a
+registration alone reads nothing.
+
 **The findings.** Each names its cause, and what is not known raises none
 and is said under `limits`: a tag that could not be read, a guardrail that
-cannot be attributed, an agent with no registration. They are listed most
-severe first.
+cannot be attributed, an agent with no registration, a policy of the role
+that was not read. They are listed most severe first.
 
 | Code | Severity | True when |
 | --- | --- | --- |
@@ -1409,9 +1627,30 @@ severe first.
 | `DATA_STORE_UNCLASSIFIED` | low | The registration declares a classification, and stores the role can reach carry no classification tag, so they could not be compared |
 | `MEMORY_DECLARED_NOT_GRANTED` | low | The registration names a Memory that the role's policies do not grant |
 
+Two of them rest on what the policies do not name:
+`SENSITIVE_DATA_WITHOUT_PII_POLICY` and `MEMORY_DECLARED_NOT_GRANTED`.
+Neither is raised when a policy of the role could not be read, or when the
+role carries more policies than are read: the policy that was not read can
+name the Memory, or a guardrail that holds such a policy. `granted` of the
+declared Memory is then null, and `limits` says that nothing was concluded
+from what the policies do not name.
+
+**What an empty list of findings means** is said by `comparison`, on every
+answer that was read:
+
+| `comparison` | Meaning | What the reader is told |
+| --- | --- | --- |
+| `complete` | Every comparison was made, and nothing but the four standing limits applies | No difference was found between what the registration declares and what the role's policies allow |
+| `partial` | Something was not read or not compared, and `limits` says what: a tag that could not be read, a store named by a pattern, a policy that was not read, a kind that is never compared | No finding was raised from what was read. It is not "no difference": what was not compared is listed |
+| `not_registered` | The agent has no registration, so nothing was compared with one. Only `DATA_REACH_UNBOUNDED` can be raised | Nothing was compared, because the agent has no registration |
+| null | `readable` is false: nothing was read | The reason in `detail` |
+
 The findings are worked out when this route or the evidence document is
-asked for. They are not part of the agent's risk level, and the export has
-no column for them.
+asked for, from what was read of the role. That read is kept for 900
+seconds (see "What it costs"), and `assessed_at` is when it was made, not
+when the route was asked: a finding whose cause was removed since then
+stays listed until the role is read again. They are not part of the
+agent's risk level, and the export has no column for them.
 
 **The guardrail.** `observed.guardrail.state` is one of:
 
@@ -1426,17 +1665,30 @@ no column for them.
 **Who is sent what.** Every mapped role that reads the agent is sent what
 is declared, the findings, the limits, `observed.counts` (how many stores
 of each kind), `unbounded`, the guardrail and the settings of each Memory.
-The names are sent only to `security`, `platform`, `sre` and `approver`
-(`authorities.DATA_ACCESS_DETAIL_ROLES`; an approver decides on the data
-classification): `observed.role_arn`, the stores with their ARNs, and the
-ARN of each Memory. The id of a Memory is sent to everyone when it is the
+The names are `observed.role_arn`, the stores with their ARNs, and the ARN
+of each Memory. They are sent to `security`, `platform` and `sre` for every
+agent, and to an `approver` for the agents it may decide on
+(`authorities.DATA_ACCESS_DETAIL_ROLES`): an approver decides on the data
+classification of a registration, for the tenants its groups hold by name
+in `PORTAL_GROUP_TENANT_MAP`, which is the rule of the approve action
+itself. So an approver is sent the names of an agent when it holds every
+tenant the agent belongs to ([Read scope](#read-scope), "Whose an item
+is"). What the caller reads plays no part: an approver of one tenant who
+is also in a group that reads the fleet (a finops group, an auditors'
+group) reads the agents of the other tenants and is sent no name of
+theirs, as neither group alone would be. Where the read function is given
+no tenant map (`PORTAL_READ_SCOPE` is `fleet` and `PORTAL_GROUP_TENANT_MAP`
+is not set), an approver holds no tenant there and is sent no names; the
+map the action functions decide with is the one to hand to the read
+function too. `details_shown` says which answer this is, for this caller
+and this agent. The id of a Memory is sent to everyone when it is the
 one the registration names, which whoever reads the agent reads there. The
 id of any other is a name the policies hold, and follows the stores. No
 sentence of a finding or of a limit names a store, a role or an account.
 
 **An agent whose role cannot be read answers 200** with `readable: false`,
-`observed: null`, no findings, what the registration declares, the three
-standing limits, and the reason in `detail`:
+`observed: null`, no findings, `comparison: null`, what the registration
+declares, the four standing limits, and the reason in `detail`:
 
 | Case | `detail` |
 | --- | --- |
@@ -1463,10 +1715,10 @@ code, and an observation in which something failed is kept only for
 ```ts
 interface AgentDataAccess {
   agent_id: string;
-  assessed_at: string | null;
+  assessed_at: string | null;      // when the role's policies were read (kept for up to 900 seconds), not when this was asked. With readable false: when the answer was made
   readable: boolean;               // false: what the role can reach could not be read, and detail says why
   detail: string | null;
-  details_shown: boolean;          // the caller's role is sent role_arn, the stores and the ARN of each Memory
+  details_shown: boolean;          // the caller is sent role_arn, the stores and the ARN of each Memory: by its role, and an approver only for an agent of the tenants it holds
   declared: {
     data_classification: string | null;   // public | internal | confidential | restricted, as the registration says it
     memory_id: string | null;      // the id, also when the registration gives the Memory's ARN
@@ -1489,8 +1741,9 @@ interface AgentDataAccess {
     }[];
     counts: Record<string, number>;   // stores per kind, for every role
     memory: {
-      memory_id: string | null; resource: string | null;
-      declared: boolean | null; granted: boolean | null;
+      memory_id: string | null; resource: string | null;   // resource: null for a declared Memory that is not granted, of which nothing is read
+      declared: boolean | null;
+      granted: boolean | null;     // false: no policy grants it, and every policy was read. Null: not known, a policy of the role was not read
       customer_managed_key: boolean | null;   // null: its encryption was not read
       event_expiry_days: number | null; strategies: number | null;
       classification: string | null;
@@ -1502,7 +1755,8 @@ interface AgentDataAccess {
     } | null;
   } | null;                        // null when nothing was read
   findings: { code: string; severity: "high" | "medium" | "low"; detail: string }[];
-  limits: string[];                // what the comparison does not cover; on every answer
+  comparison: "complete" | "partial" | "not_registered" | null;   // what an empty findings list means; null when nothing was read
+  limits: string[];                // what the comparison does not cover; on every answer. The first four are always the same
 }
 ```
 
@@ -1536,19 +1790,61 @@ interface SharedAccount {
 
 | `state` | Meaning |
 | --- | --- |
-| `verified` | Every statement of the guard was found in a service control policy attached to the account or to one of its parents. A `Deny` on any of them applies to the account, so the statements may be spread over several policies, and `detail` then says over how many |
-| `not_found` | The policies were read, and one statement or more is not among them. `detail` says how many were found, which are missing, and which were found under the guard's name and differ |
-| `unknown` | The policies could not be read, and `detail` says why. It is never shown as `not_found` |
+| `verified` | Every statement of the guard was found in a service control policy attached to the account or to one of its parents, in the form that matches resources of the account's partition, and the account is one a service control policy binds. A `Deny` on any of them applies to the account, so the statements may be spread over several policies, and `detail` then says over how many |
+| `not_found` | The policies were read, and one statement or more is not among them, or the guard cannot have an effect on this account. `detail` says how many were found, which are missing, which were found under the guard's name and differ, and which name resources of another partition; or that the account is the management account of its organization |
+| `unknown` | The policies could not be read, or the portal's package holds no usable copy of the guard's statements. `detail` says why. It is never shown as `not_found` |
 
+- **What `verified` says, and what it does not.** It says that the
+  statements of the guard are attached where they bind this account. It
+  does not say that no tenant can act as another. What the guard itself
+  leaves open is listed where it is defined
+  (`packages/organizations/src/scps/scp-14-tenant-tag-guard.ts`, "What it
+  does not close"). One thing no service control policy can close: a
+  session tag wins over a role's tag, and a service control policy binds
+  only the account's own principals. A role that a tenant creates or
+  re-trusts for a principal outside the account (another account, or an
+  OIDC or SAML provider) can be assumed with `tenant-id` set to another
+  tenant, and that session passes the guard's statements as that tenant.
+- **Where the statements come from.** The API holds no copy of them. They
+  are one file, written from the TypeScript that renders the policy
+  (`tenantTagGuardStatements()` in `packages/organizations`) by the
+  blueprint's conformance suite, which also holds the file equal to that
+  TypeScript. `build.sh` puts it in the package as
+  `guard/tenant-tag-guard.json` (see [Build](#build)), and in a source
+  checkout the blueprint's own file is read. So a change of the policy
+  reaches the portal with the next build of the API, with no change here,
+  and a portal that runs an older build reports an account that carries
+  the newer policy as `not_found` until it is built and deployed again.
+  The file is the vector the conformance suite writes (an object with
+  `schema` `agenticai.tenant-tag-guard/1.x` and `statements`, and beside
+  them scalars or lists of scalars) or the statements alone as a JSON
+  array. A file that holds any other object (a second group of
+  statements, say), a statement that is not a `Deny`, or two equal
+  statements is refused, and so is one written for another tag key than
+  `tenant-id`: the state is then `unknown` for every account. The portal
+  never reports `verified` from a file it does not wholly understand.
 - **A statement counts only when it is equal to the guard's:** the same
   effect, actions, resources and conditions. Its name (`Sid`) is not
-  compared, action names are compared in any case, and a value given once
-  or as a list of one is the same. A statement that carries the guard's
-  name and differs (an exemption that was added, another tag key) is not
-  the guard's, and `detail` says so. The seven statements are those
-  `packages/organizations` renders. `tests/fixtures/tenant-tag-guard.json`
-  is written from that TypeScript by the blueprint's conformance suite,
-  and a test holds `portal_api/tenant_guard.py` equal to it.
+  compared, action names are compared in any case, a value given once or
+  as a list of one is the same, and so is the order of a list. A
+  statement may have `Action` or `NotAction`, `Resource` or `NotResource`,
+  and a condition or none: each form is looked for like any other, and
+  none is left out of what is required. A statement that carries the
+  guard's name and differs (an exemption that was added, another tag key,
+  one resource of two) is not the guard's, and `detail` says so.
+- **The partition of the account.** The statements are rendered for the
+  `aws` partition: `arn:aws:bedrock-agentcore:*:*:runtime/*` names no
+  Runtime whose ARN begins `arn:aws-us-gov:`. For an account of another
+  partition a statement counts when its resources name that partition (or
+  a pattern that covers it, or `*`). The statements as rendered, attached
+  there, match nothing and are reported as `not_found`, and `detail` names
+  them.
+- **The management account.** A service control policy has no effect on
+  the users and roles of the organization's management account. A shared
+  account that is the management account is `not_found` whatever is
+  attached to it or above it, and `detail` says why. Which account that is
+  is read from the ARN of the policies, which names the management
+  account: no further read and no further permission.
 - **How it is read.** From AWS Organizations, with the read function's own
   role ([IAM_ACTIONS.md](IAM_ACTIONS.md), section 1a): the account's
   parents up to the root (at most seven levels), the service control
@@ -1596,7 +1892,35 @@ pinned SDK's own models in the tests:
   action `access-analyzer:ListFindings`; that a finding on an IAM role is
   shown in each Region in which an analyzer is enabled.
 - AWS Organizations: which accounts may call the three reads, and that
-  `ListPoliciesForTarget` lists only what is attached directly.
+  `ListPoliciesForTarget` lists only what is attached directly. That a
+  service control policy has no effect on users and roles of the
+  management account (User Guide, "SCP effects on permissions"), and the
+  form of a policy's ARN in the answer of `ListPoliciesForTarget`.
+- IAM: that a wildcard may stand in the partition segment of a resource
+  ARN, and that `*` at the end of a segment reaches beyond it (User Guide,
+  "IAM JSON policy elements: Resource").
+- Amazon Bedrock: that there are two sets of tagging operations and that a
+  resource made with the Agents for Amazon Bedrock API, as a knowledge
+  base is, is served by that API's `ListTagsForResource` (User Guide,
+  "Tagging Amazon Bedrock resources"); that the one IAM action
+  `bedrock:ListTagsForResource` authorizes it and names `knowledge-base`
+  as a resource type; that `bedrock:RetrieveAndGenerate` has no resource
+  type and `bedrock:Retrieve`, `IngestKnowledgeBaseDocuments`,
+  `DeleteKnowledgeBaseDocuments` and `StartIngestionJob` take
+  `knowledge-base`; that every data action of an AgentCore Memory on the
+  list takes `memory` (Service Authorization Reference, read on
+  2026-11-29). The pinned SDK's own model refuses a knowledge base's ARN
+  for the control plane's operation, which a test holds.
+- Amazon GuardDuty attack sequences: the five finding types and their
+  critical severity; that `type` is an attribute `ListFindings` can be
+  asked by and nothing inside a sequence is; the fields of a sequence
+  (`Service.Detection.Sequence.Actors[].User`, `.Resources[].Data.AccessKey`),
+  which a test holds against the pinned SDK's model of a finding. That
+  GuardDuty is a Regional service whose findings stay in the Region where
+  the underlying data was generated.
+- Amazon Inspector: that the delegated administrator of an organization
+  views the findings of its member accounts, and the filters `accountId`
+  (`ListCoverage`) and `awsAccountId` (`ListFindings`).
 - Amazon Bedrock AgentCore: that `GetAgentRuntime` returns the role, the
   artifact and the network mode, and what `GetMemory` returns. That a
   Runtime with OAuth authentication must use the wildcard principal in its
@@ -1631,6 +1955,20 @@ relied on:
 - A GuardDuty finding that names the role of a Runtime cannot be provoked
   on demand. That path rests on the unit tests, built from the shape of a
   finding, and on the filter criteria being accepted.
+- The shape of an attack sequence as the service returns it. It is taken
+  from the pinned SDK's model and the user guide. A sample finding
+  (`CreateSampleFindings` for `AttackSequence:IAM/CompromisedCredentials`)
+  shows whether the service also fills `Resource.AccessKeyDetails` on one,
+  when the owner of the account agrees to make it.
+- One read of a tagged knowledge base under the deployed reader role: that
+  the Agents for Amazon Bedrock endpoint returns its tags, under the
+  `bedrock:ListTagsForResource` statement the cell already grants.
+- That the ARN of a policy in the answer of `ListPoliciesForTarget` names
+  the management account when the caller is a delegated administrator, as
+  it does for the management account itself.
+- That Amazon Inspector accepts the two account filters under the
+  deployed reader role, in an account that is and in one that is not a
+  delegated administrator.
 
 ## Containment
 
@@ -2118,8 +2456,8 @@ no-store`). Any mapped role may read it. Its sections:
 | `risk` | Level, reasons, flags and `assessed_at` | The inventory |
 | `policy` | Per linked Tool Gateway: id, name, policy mode, number of policies, and SHA-256 hashes of the Cedar statements as deployed | The gateway's policy engine through the cell reader |
 | `release` | The latest execution of the cell's Workload pipeline: id, status, evaluation gate result, times. Null when the cell names no pipeline | CodePipeline |
-| `posture` | The state and the counts of each of the five security sources, what the reader's own calls say of the Runtime (what it is deployed from, its network mode, whether its resource policy is open to all, how many other Runtimes share its role), the risk reasons that rest on these reads (`reasons`), and the findings for a caller whose role is shown them | The posture snapshot of the inventory, and AWS Config's rule results for the Runtime, through the cell reader |
-| `data_access` | What the registration declares about data, what the role the Runtime runs as can reach (how many stores of each kind for everyone, the stores for a caller whose role is shown them), the findings and the limits | The role's identity policies, and the tags and settings of what they name, through the cell reader |
+| `posture` | The state and the counts of each of the five security sources, what the reader's own calls say of the Runtime (what it is deployed from, its network mode, whether a statement of its resource policy allows every principal and, beside it, who authorizes a caller, which decides what that means; how many other Runtimes share its role), the risk reasons that rest on these reads (`reasons`), and the findings for a caller whose role is shown them | The posture snapshot of the inventory, and AWS Config's rule results for the Runtime, through the cell reader |
+| `data_access` | What the registration declares about data, what the role the Runtime runs as can reach (how many stores of each kind for everyone, the stores for a caller whose role is shown them), the findings, what an empty list of them means (`comparison`), the limits, and when the role was read (`assessed_at`, which can be up to 900 seconds before the document was made) | The role's identity policies, and the tags and settings of what they name, through the cell reader |
 | `limitations` | What could not be read and why | Collected while the document is made |
 
 - **Never fails on a missing part.** Every section is always present. A part
@@ -2156,8 +2494,12 @@ no-store`). Any mapped role may read it. Its sections:
   contain, `release_delay_seconds` for a release) and says them in a sentence,
   so a reader can set them against the times of the containment events.
 - **Hashes, not policy text.** `cedar_sha256` is the SHA-256 of a gateway's
-  Cedar statements in ascending policy id order, each followed by a newline,
-  and every policy has its own hash. The text is not included.
+  policy statements as stored, in ascending policy id order, each followed
+  by a newline, and every policy has its own hash and its `effect` (`allow`,
+  `deny`, or `unknown` when no statement was read or the text is not permit
+  and forbid statements). A statement is hashed in whichever form the
+  policy's definition holds it (`cedar` or `policy`); a definition that
+  holds none counts as an empty statement. The text is not included.
 - **A gateway of another tenant.** For a caller who reads by tenant, a linked
   Tool Gateway of a tenant the caller does not hold contributes its name and
   policy mode, with `policy_count` null and no hashes, and `limitations`
@@ -2389,14 +2731,18 @@ then reads nothing); the action functions require it.
 verifies the caller's bearer token itself, and so do the three action
 functions, with the same code (`portal_api/identity/verify.py`, and
 `principal_from_request` in `portal_api/identity/deps.py`). They build the
-caller from the token alone. They do not read what API Gateway puts into
-the event after the gateway authorizer accepted the request, and they do
-not read the `X-Portal-Caller` header, so an event made up by someone who can invoke a function
-directly carries no weight: without a token the issuer signed, the answer is
-`401`. On the read API that decides what a role is shown: who contained an
-agent, why, and the events of the incident are returned only to a responder
-role, and a role named in an event would otherwise be believed. For each
-request they check:
+caller from the token alone. To decide who the caller is, or anything else,
+they do not read what API Gateway puts into the event after the gateway
+authorizer accepted the request, and they do not read the `X-Portal-Caller`
+header. So an event made up by someone who can invoke a function directly
+carries no weight: without a token the issuer signed, the answer is `401`.
+On the read API that decides what a role is shown: who contained an agent,
+why, and the events of the incident are returned only to a responder role,
+and a role named in an event would otherwise be believed. One field of that
+part of the event is read, by one function, and nothing is decided on it:
+the profile read takes the caller key the authorizer made and hands it back
+to the caller ([The caller key](#the-caller-key)). For each request the
+functions check:
 
 1. **The token:** `Authorization: Bearer <token>`.
 2. **Algorithm:** `RS256` only. `none` and the HMAC algorithms are refused
@@ -2455,46 +2801,70 @@ API sits behind the portal's CloudFront distribution and its AWS WAF web
 ACL, and the one hook that runs before a route is a Lambda authorizer. The
 gateway authorizer (`authorizer_handler.handler`,
 `portal_api/identity/gateway_authorizer.py`) is that hook. It loads no web
-framework. For each request it answers three questions, in this order:
+framework. For each request it answers up to three questions, in this
+order:
 
 1. **Did the request come through the distribution?** The distribution adds
    the origin secret in the `x-origin-verify` header. The value must equal
    one of the generations listed in `PORTAL_ORIGIN_SECRET_ARNS`: the one
-   the distribution sends, the one before and the one after, so a rotation
-   is one deployment and needs no ordering. Compared in constant time. A
-   value shorter than 32 characters is never accepted, whatever a secret
-   holds: for API Gateway an empty header is a present one.
-2. **Is the token good?** The checks listed above, with the same code. The
-   route named in `PORTAL_HEALTH_ROUTE_KEY` (`GET /api/v1/health`) needs
-   the origin secret and no token.
-3. **Does `X-Portal-Caller` name the token's subject?** The header must
-   equal `sub` (Cognito) or `oid` (Entra) of the token on the same request.
+   the distribution sends, the one before it and the two after it, so a
+   rotation is one deployment and needs no ordering. Compared in constant
+   time. A value shorter than 32 characters is never accepted, whatever a
+   secret holds: for API Gateway an empty header is a present one.
+2. **Is the token good?** The checks listed above, with the same code.
+3. **Is `X-Portal-Caller` the caller key of the token's subject?** The
+   header must be, byte for byte as it was received, the
+   [caller key](#the-caller-key) of `sub` (Cognito) or `oid` (Entra) of the
+   token on the same request, under one of the generations the function
+   holds. Nothing is trimmed and no case is folded: a key with a space, a
+   no-break space or a line break around it, in another case or in another
+   alphabet is not the key. Compared in constant time, against the key
+   under every generation held.
+
+Which of them a request is asked follows from its route key, which API
+Gateway states, and from nothing a client sends: not the path, and not a
+header. API Gateway has three authorizers, all of them this function:
+
+| Authorizer (API Gateway) | Routes | Identity sources (the cache key) | What is checked | Context of an accepted request |
+| --- | --- | --- | --- | --- |
+| `PortalOrigin` | `GET /api/v1/health` | `x-origin-verify` | The origin secret | `subject` (`"-"`: no person) |
+| `PortalSession` | `GET /api/v1/users/me` only | `x-origin-verify`, `Authorization` | The origin secret and the token. No caller header is required or read | `subject`, `callerKey` |
+| `PortalCaller` | every other route | `x-origin-verify`, `Authorization`, `x-portal-caller` | The origin secret, the token, and the caller key | `subject` |
+
+The function knows the first two by their route keys,
+`PORTAL_HEALTH_ROUTE_KEY` (`GET /api/v1/health`) and
+`PORTAL_SESSION_ROUTE_KEY` (`GET /api/v1/users/me`), each compared exactly.
+Any other route key, and a request that states none, is asked all three
+questions. So `GET /api/v1/users/me/`, a `HEAD` of the same path and a
+request that only says it is the profile read are asked for a caller key.
 
 | Request | The authorizer returns | The caller gets | Function behind it invoked | Route budget used |
 | --- | --- | --- | --- | --- |
-| `x-origin-verify`, `Authorization` or `X-Portal-Caller` missing (data route); `x-origin-verify` missing (health route) | not invoked | `401` from API Gateway | no | no |
+| An identity source of the route's authorizer is missing: `x-origin-verify` on any route; `Authorization` on every route but health; `X-Portal-Caller` on every route but health and the profile read | not invoked | `401` from API Gateway | no | no |
 | Origin header is not an accepted generation (an empty one included) | `{"isAuthorized": false}` | `403` | no | no |
-| Accepted origin, token missing, malformed, expired, or of another issuer, audience or kind | `{"errorMessage": "Unauthorized"}` | `401` | no | no |
-| Accepted origin, good token, `X-Portal-Caller` differs from the token's subject | `{"isAuthorized": false}` | `403` | no | no |
+| Accepted origin, token missing, malformed, expired, or of another issuer, audience or kind, or its subject is not text that names a person | `{"errorMessage": "Unauthorized"}` | `401` | no | no |
+| Accepted origin, good token, and `X-Portal-Caller` is not the caller key of the token's subject under a generation the function holds: another person's key, a key made with a generation that is no longer listed, the subject itself, the key with anything added, removed or changed | `{"isAuthorized": false}` | `403` | no | no |
 | All three good | `{"isAuthorized": true, "context": {"subject": "<subject>"}}` | the route's answer | yes | yes |
+| Profile read, accepted origin and good token, whatever a caller header holds | `{"isAuthorized": true, "context": {"subject": "<subject>", "callerKey": "<the caller key>"}}` | the profile, with `caller_key` | yes | yes |
 | Health route, accepted origin | `{"isAuthorized": true, "context": {"subject": "-"}}` | `200` | yes | yes |
 
 The gateway's own bodies are `{"message":"Unauthorized"}` and
 `{"message":"Forbidden"}`, with no `WWW-Authenticate` header. They carry no
 `detail`.
 
-**Why the caller header.** The firewall limits requests per person, and it
-runs before any portal code, so it can only count on something the client
-sends. A count on the `Authorization` header is one count per token, and a
-signed-in user can mint tokens at will. `X-Portal-Caller` is short and
-stable per person, and it is worthless when forged: a value that is not the
-subject of the token on the same request is refused here, before a budget
-is used. It is a counting key and never an identity. No function reads it,
-and the functions do not read `subject` from the event either.
+**Why a caller key.** The firewall limits requests per person, and it runs
+before any portal code, so it can only count on something the client
+sends, which it cannot check. This function can: a value that is not the
+caller key of the subject of the token on the same request is refused here,
+before a budget is used. What the key is, who is given it and what stays
+open is under [The caller key](#the-caller-key). It is a counting key and
+never an identity. No function decides anything on it, and the functions
+do not read `subject` from the event either.
 
 **What the authorizer does not decide.** Roles, tenants, and what a caller
 may see or change. A person with a valid token and no portal role passes the
-authorizer and is answered `403` by the function.
+authorizer and is answered `403` by the function, on the profile read as on
+any other route, and so is handed no caller key.
 
 **The gateway keeps every answer, a failure included.** API Gateway caches
 an authorizer's answer under the values of its identity sources for the
@@ -2508,7 +2878,10 @@ authorizer never refuses and never fails a request it can still decide:
 - **Read at the start.** The secret values and the issuer's keys are read
   when the execution environment starts, before the first caller. A start
   that cannot read them does not fail; the first request that needs them
-  tries again at once.
+  tries again at once, the keys as well as the secrets: an attempt that
+  was made for nobody does not count towards the limit on how often the
+  keys are fetched, and from that first request on the limit applies as
+  ever (at most one fetch every 5 seconds while no key is held).
 - **Kept once read.** A generation of the secret never changes its value (a
   rotation adds a generation and starts new execution environments), so
   each is read once and kept for the life of the environment. The keys are
@@ -2520,17 +2893,23 @@ authorizer never refuses and never fails a request it can still decide:
   that has not spread yet), a header that equals a read generation is
   accepted without another read. A header that equals none makes one more
   read attempt, at most one every 2 seconds per execution environment, so a
-  flood of wrong headers is not a flood of reads.
+  flood of wrong headers is not a flood of reads. A caller key is refused
+  by the same rule: when it has not the form of a key, which is certain
+  without a read, or when every listed generation is read, or known not to
+  exist, and it is the subject's key under none of them. A request makes
+  one such attempt at most, also when both its origin header and its caller
+  key ask for one.
 - **A generation that does not exist** (Secrets Manager answers that there
   is no such secret, or the secret holds no usable value) counts as read
   and matching nothing. It is logged at error level and asked for again
   once a minute.
-- **The one case left.** If a generation that could be the one presented is
-  still unread after that attempt, or no key of the issuer is held at all,
-  the function raises and the caller gets `500`. That answer is cached like
-  any other, for at most the result TTL, for that caller's token only. It
-  can occur only in an execution environment that has never managed to
-  read what it needs.
+- **The one case left.** If a generation that could be the one presented,
+  or the one a caller key was made with, is still unread after that
+  attempt, or no key of the issuer is held at all, the function raises and
+  the caller gets `500`. That answer is cached like any other, for at most
+  the result TTL, for that caller's own header values only. It can occur
+  only in an execution environment that has never managed to read what it
+  needs.
 
 A token whose key id is not among the keys held triggers one refresh of the
 key set. If that refresh fails, the token is answered `401`, as the
@@ -2543,9 +2922,11 @@ contract, because the behaviour above depends on them:
 | Setting | Value | Why |
 | --- | --- | --- |
 | Type | Lambda `REQUEST` authorizer, payload format 2.0, simple responses | The answers above are simple responses |
-| Identity sources, data routes | `$request.header.x-origin-verify`, `$request.header.Authorization`, `$request.header.x-portal-caller` | A request without one of them is answered `401` by the gateway and costs no invocation. The three together are the cache key, so an answer is never shared between two tokens or two caller headers |
-| Identity sources, health route | `$request.header.x-origin-verify`, on an authorizer of its own that no other route uses | API Gateway shares a cached answer between all routes that use one authorizer. An allow for the health route, which needs no token, must never be the cached answer for a data route |
-| Result TTL | 60 seconds | See below |
+| Identity sources, data routes (`PortalCaller`) | `$request.header.x-origin-verify`, `$request.header.Authorization`, `$request.header.x-portal-caller` | A request without one of them is answered `401` by the gateway and costs no invocation. The three together are the cache key, so an answer is never shared between two tokens or two caller headers |
+| Identity sources, profile read (`PortalSession`) | `$request.header.x-origin-verify`, `$request.header.Authorization`, on an authorizer of its own that serves `GET /api/v1/users/me` and no other route | API Gateway shares a cached answer between all routes that use one authorizer. An allow for the profile read, which needs no caller key, must never be the cached answer for a data route. The caller header is no part of this cache key: the route is served whatever that header holds, and the cached context, with its `callerKey`, is replayed only for the same token |
+| Identity sources, health route (`PortalOrigin`) | `$request.header.x-origin-verify`, on an authorizer of its own that no other route uses | An allow for the health route, which needs no token, must never be the cached answer for any other route |
+| Environment | `PORTAL_ORIGIN_SECRET_ARNS` in the stack's order (the generation after the one the distribution sends, the one after that, the one the distribution sends, the one before); `PORTAL_HEALTH_ROUTE_KEY` and `PORTAL_SESSION_ROUTE_KEY` equal to the route keys of those two routes | The function tells the three kinds of route apart by these two keys, and makes a caller key with the first listed generation it has read |
+| Result TTL | 60 seconds, for all three | See below |
 | Function timeout | 8 seconds | The longest request is one more pass over the secrets (about 3.5 seconds at worst) and one fetch of the key set (3 seconds). API Gateway waits 10 seconds for an authorizer |
 | Memory, runtime | 512 MB, Python 3.13 on arm64 | As measured in the throwaway stack |
 
@@ -2555,19 +2936,25 @@ the function was throttled or timed out. With 300 seconds a single failed
 read at a cold start would lock a signed-in person out for five minutes;
 with 60 it is one minute. What a longer TTL saves is small: with 60 seconds
 a person who is using the portal causes at most one authorizer invocation a
-minute per token, and going to 300 saves four invocations in five minutes.
+minute per token on the data routes and one on the profile read, and going
+to 300 saves four of each in five minutes.
 What no caching would cost is large: every request would invoke the
 authorizer, its concurrency would bound all traffic, and a flood that
 repeats one header set would invoke it each time instead of once a minute.
-A cached allow can outlive the token's expiry, or a retired generation of
-the secret, by at most the TTL. Neither weakens anything: the function
-behind verifies the token again on every request, and the origin secret is
-not an authentication factor.
+A cached allow can outlive the token's expiry, a retired generation of
+the secret, or a caller key whose generation left the list, by at most the
+TTL. None of them weakens anything: the function behind verifies the token
+again on every request, the origin secret is not an authentication factor,
+and the caller key is a counting key. A cached refusal stays as long: a
+caller key that was refused is refused for the same token and key until
+the TTL has passed, which is why a client that reads its key again repeats
+the request only with another key.
 
 **What it logs.** One line per decision that reaches it (a cached answer
 does not): the decision, the route key, the gateway's request id, and for a
 verified token its subject. It never logs the origin header, a secret
-value, a token, or the `X-Portal-Caller` value a client sent.
+value, a token, or a caller key: neither the value a client sent in
+`X-Portal-Caller` nor the key it made for a person.
 
 **What this does not cover.**
 
@@ -2576,8 +2963,11 @@ value, a token, or the `X-Portal-Caller` value a client sent.
   API Gateway. It then needs a token the issuer signed for a person with a
   portal role, like any caller, and gets what that person gets and no more.
   What it goes around is what the gateway adds: its throttling, and the
-  gateway authorizer's checks of the origin and of the caller header. Treat that permission on the portal's functions as a
-  protected authority of the Platform account.
+  gateway authorizer's checks of the origin and of the caller key. On the
+  profile read it also writes the authorizer context, and is then told the
+  `caller_key` it wrote: nothing trusts that value. Treat that permission
+  on the portal's functions as a protected authority of the Platform
+  account.
 - **The sweeper** has no caller and no token: its input is a queue message,
   which is not signed. Only the containment function's role can put a
   message on its queue (the sweeper's own role cannot), but whoever holds
@@ -2618,6 +3008,145 @@ address). Two events of one person can therefore carry different labels;
 their subject is the same. The `name` claim changes more freely still and is
 never used for a record. `GET /users/me` returns it in `name`, for showing
 callers their own name.
+
+### The caller key
+
+The firewall in front of the API limits requests per person. It runs before
+any portal code, so it counts on something the client sends, and it cannot
+check that value. A count on the `Authorization` header would be one count
+per token, and a signed-in user can mint tokens at will. A count on the
+person's subject id would be one count per person, but the portal shows
+subject ids to signed-in people: anyone who knew a person's subject could
+send requests that name that person and keep them at the limit, for
+example a responder who needs to contain an agent. So `X-Portal-Caller`
+carries a value that only the person is ever given and that nobody else
+can work out: a keyed hash of the subject.
+
+**The value.**
+
+```
+derive(secret_g)   = HMAC-SHA256(key = secret_g bytes (UTF-8), msg = "agent-factory-portal/caller-key/v1")
+caller_key(g, sub) = base64url without padding of HMAC-SHA256(key = derive(secret_g), msg = sub as UTF-8)
+```
+
+- `secret_g` is the value of one generation of the origin secret, the
+  secret the distribution sends as `x-origin-verify`. No new secret and no
+  new permission: only the gateway authorizer reads it, as before.
+- `sub` is the subject the portal uses for the configured provider (`sub`
+  for Cognito, `oid` for Entra), exactly as the token carries it. No case
+  is folded and no Unicode form is normalised. A subject that cannot be
+  written as UTF-8 names nobody: the token is answered `401`.
+- The result is 43 characters of `A-Z`, `a-z`, `0-9`, `-` and `_`. It does
+  not contain the subject, and it is the same for every token of the
+  person.
+
+The rules are in `portal_api/identity/caller_key.py`, which needs nothing
+but the standard library. `tests/test_gateway_authorizer.py` holds them to
+values that another program computed.
+
+**Made with the first generation of the list, accepted for any that is held.**
+The stack keeps four generations of the origin secret and hands them over
+in `PORTAL_ORIGIN_SECRET_ARNS` in this order: the generation after the one
+the distribution sends, the one after that, the one the distribution sends,
+the one before (three at the first generation, which has none before it).
+The list is not by age. A key is made with the first generation of that
+list that the function has read. A key made with any generation the
+function holds is accepted. What follows from that:
+
+- A person has one key for each generation that is held. No other value
+  is accepted for them.
+- A key is made with the generation after the one the distribution sends,
+  which no distribution sends yet. A person is handed a new key after each
+  rotation, and a key stays accepted through the two rotations that follow,
+  until the third rotation after it was handed out, when its generation
+  leaves the list.
+- A person who kept the keys of earlier rotations therefore holds up to
+  four accepted keys, one for each generation held, and the firewall
+  counts each of them apart. The limit per source address and the route
+  budgets still apply.
+- While a rotation is being deployed, execution environments of the old
+  and of the new configuration can both answer. The generation a new one
+  makes keys with was the second of the old list, so an old one holds it:
+  a key handed out during a rotation is accepted by old and new
+  environments alike, and so is a key from before it. That needs a
+  rotation to raise the generation by exactly one, and a stack that kept
+  three generations to have taken the fourth in a deployment of its own
+  before it rotates. Otherwise an old environment, which has read
+  everything it lists, refuses the new key: `403`, kept by the gateway
+  like any answer, until the old environments are gone.
+- When the first generation of the list is not read (the read failed when
+  the execution environment started), one more attempt is made to read it
+  before a key is made with the next listed one that is read. Such
+  attempts are limited like the others: at most one every two seconds,
+  and a generation that does not exist is asked for again once a minute.
+  A key made with the second of the list is accepted by every environment
+  of the same configuration, and refused by one of the configuration
+  before a rotation, which does not hold that generation. With neither of
+  the first two read, a key is made with the generation the distribution
+  sends.
+- Whoever can read a generation of the secret can work out, under that
+  generation, the key of any subject they know. Nobody else can. The
+  generation the distribution sends can also be read from the
+  distribution's configuration. A key is handed out with the generation
+  after it, which is only in its secret; one rotation later the
+  distribution sends that generation, so a key from before a rotation that
+  a person still uses can then be worked out from that configuration
+  (IAM_ACTIONS.md, section 11).
+
+**While a generation is unread** the rules for the origin header apply,
+and there is no failure they do not have. A key that is the person's
+under a generation that is read is accepted without another read. A value
+that has not the form of a key is refused at once. A value of that form
+that matches no read generation makes one more read attempt, and when a
+generation is then still unread the function raises (`500`) and does not
+refuse, because another execution environment may have made the key with
+that generation. A key is handed out with the first listed generation
+that is read. With none read, the origin header cannot be matched either,
+so no request gets as far as a key.
+
+**How a person gets it.** `GET /users/me` answers
+`caller_key: string | null`. The read function takes the value from the
+authorizer context of the request,
+`requestContext.authorizer.lambda.callerKey` in the Lambda event (payload
+format 2.0), and puts it into the answer when it has the form of a key.
+This is not an authorization decision: `principal_from_request` still
+verifies the token itself and ignores the authorizer context, the subject
+in it included. It is the one field of that context that any function
+reads (`issued_caller_key` in `portal_api/routes/users.py`; a test pins
+that function statement for statement and refuses such a read anywhere
+else). `caller_key` is `null` when there is no such context: a local run,
+a deployment without the authorizer, a direct invocation. A direct
+invocation that forges the context only changes what the invoker is told;
+nothing trusts it. The profile is answered with `Cache-Control: no-store`.
+
+**What a client does.** It reads `GET /users/me` first, with no caller
+header. It keeps `caller_key` in memory and sends it as `X-Portal-Caller`,
+exactly as received, on every other request. With `null` it sends no such
+header. After a `403` whose body is the gateway's
+`{"message":"Forbidden"}` it reads `/users/me` again and, when that answer
+holds another key, repeats the request once with it: a rotation can retire
+a key while a page is open.
+
+**What stays open.**
+
+- The firewall cannot check the key. A request that carries a person's key
+  counts against that person, whoever sends it. What protects a person is
+  that nobody else is given their key.
+- `GET /users/me` carries no caller header, so the firewall does not count
+  it per person. It is limited per source address, and by a route budget
+  of its own.
+- A person who is signed in and in no persona group is handed no key. The
+  authorizer makes one for any good token, and the function answers `403`
+  before it would hand it out. Through the distribution such a person is
+  then answered `401` by the gateway on every other route, where a caller
+  header is missing, and `403` by the function on the profile read.
+- What is left of the window of a rotation, described above: a rotation
+  that raises the generation by more than one, a stack that takes the
+  fourth generation and rotates in one deployment, and a first generation
+  of the list that an execution environment could not read.
+- A key made while neither of the first two generations of the list was
+  read is made with the generation the distribution sends, which whoever
+  reads the distribution's configuration can work out.
 
 ## Configuration
 
@@ -2668,11 +3197,12 @@ The gateway authorizer reads these:
 
 | Variable | Required | Meaning |
 | --- | --- | --- |
-| `PORTAL_ORIGIN_SECRET_ARNS` | yes | JSON list of one to four different AWS Secrets Manager secret ARNs, all of one Region: every generation of the origin secret that is accepted. Each secret holds the value as its plain secret string, 32 to 512 printable characters without spaces. The order does not matter |
+| `PORTAL_ORIGIN_SECRET_ARNS` | yes | JSON list of one to four different AWS Secrets Manager secret ARNs, all of one Region: every generation of the origin secret that is accepted, in the stack's order: the generation after the one the distribution sends, the one after that, the one the distribution sends, the one before. Each secret holds the value as its plain secret string, 32 to 512 printable characters without spaces. Any of them is accepted as the origin header, whatever its place in the list. The order decides one thing: a [caller key](#the-caller-key) is made with the first listed generation that the function has read. The list is kept as given and never sorted |
 | `PORTAL_IDENTITY_PROVIDER` | yes | `cognito` or `entra`, as above. It selects the subject claim (`sub` or `oid`) |
 | `PORTAL_JWT_ISSUER`, `PORTAL_JWT_AUDIENCE` | yes | As for the functions behind it, with the same values |
 | `PORTAL_JWT_TOKEN_USE`, `PORTAL_JWKS_URL` | as above | As for the functions behind it |
 | `PORTAL_HEALTH_ROUTE_KEY` | no | The route key that needs the origin secret and no token. Default `GET /api/v1/health` |
+| `PORTAL_SESSION_ROUTE_KEY` | no | The route key of the profile read: it needs the origin secret and the token and no caller key, and its answer carries the caller key made for the token's subject. Default `GET /api/v1/users/me`. A `GET` or `HEAD` route key that differs from `PORTAL_HEALTH_ROUTE_KEY`; anything else is a configuration error. The stack always sets it |
 | `PORTAL_LOG_LEVEL` | no | As above |
 
 It reads no registry, no cells and no group map. A missing or malformed
@@ -2722,9 +3252,10 @@ function run locally need no issuer.
 Local runs use your own AWS credentials for the platform account and still
 assume each cell's reader role.
 The gateway authorizer is not part of a local run: it is not a route, and
-the functions do not ask for `X-Portal-Caller` or the origin header. With
-`PORTAL_ALLOWED_ORIGINS` set, a browser on another origin may send
-`X-Portal-Caller` (it is among the allowed request headers).
+the functions do not ask for `X-Portal-Caller` or the origin header.
+`caller_key` on `/users/me` is then `null`, so a client sends no caller
+header. With `PORTAL_ALLOWED_ORIGINS` set, a browser on another origin may
+send `X-Portal-Caller` (it is among the allowed request headers).
 
 ## Build
 
@@ -2755,6 +3286,28 @@ catalog would answer `500` on `/catalog/golden-paths` in every deployment.
 When the interpreter that runs the build cannot load the reader, the build
 says that the catalog was not checked and goes on. The schemas are in
 `dist/schemas/`.
+
+The build puts the statements of the tenant-tag guard in the package too,
+as `dist/guard/tenant-tag-guard.json`: what the read API looks for when it
+reports whether an account that several tenants share is guarded. The API
+keeps no copy of them. The file is the one the infrastructure package
+writes from the TypeScript that renders the policy:
+`packages/organizations/src/scps/scp-14-tenant-tag-guard.statements.json`
+when the blueprint has it, else
+`tests/conformance/fixtures/tenant-tag-guard.json`. To ship another file of
+the same form:
+
+```bash
+GUARD_STATEMENTS_FILE=/path/to/statements.json ./build.sh
+```
+
+The same rules as for the catalog: a relative path is relative to where the
+build was started, the build stops when the file is not there, and it
+checks the file with the API's own reader (`portal_api/tenant_guard.py`)
+and stops, removing `dist/`, when the reader does not wholly understand
+it. A package without the file reports every shared account as `unknown`.
+After a change of the policy, build and deploy the API again: until then
+the portal looks for the statements of its own build.
 
 Function settings used by the infrastructure: Python 3.13 on arm64, timeout 29 seconds, memory 1024 MB. The source stays compatible with Python 3.12.
 
@@ -2792,9 +3345,15 @@ is set far above what responders need.
 
 Tests use botocore `Stubber` and hand-written fakes. They never call AWS.
 
-`tests/test_gateway_authorizer.py` holds the gateway authorizer: each
-refusal with a request that is accepted beside it, what happens while a
-secret or the key set cannot be read, what is logged, and the settings.
+`tests/test_gateway_authorizer.py` holds the gateway authorizer: the caller
+key against values that another program computed, which questions each of
+the three kinds of route is asked, each refusal with a request that is
+accepted beside it (a key with anything around it, a key of another
+person, of an older generation that is still held and of one that is not),
+what happens while a secret or the key set cannot be read, what is logged,
+and the settings. `tests/test_api.py` holds the profile read's side: the
+key from the event's authorizer context, `null` without one, and a forged
+context that changes nothing but what the invoker is told.
 
 The read scope has two files of its own. `tests/test_read_scope.py` holds
 the pure rules, the cache and the guard on the service's public methods.
@@ -2838,9 +3397,13 @@ filters, sorts and pages as the service does, every state beside its twin,
 how a finding is tied to an agent, the bounds, and every request checked
 against the pinned SDK's own model. `tests/test_data_reach.py`: how a
 statement is read, every finding beside its twin, the limits, and the
-reads of the stores. `tests/test_tenant_guard.py`: the guard's statements
-against `tests/fixtures/tenant-tag-guard.json`, each way a policy can
-differ, the walk up an organization and every way it can fail.
+reads of the stores. `tests/test_tenant_guard.py`: where the guard's
+statements come from (the blueprint's file, and no copy in the API), what
+the portal needs of that file whatever statements it holds, each way a
+policy can differ, an account of another partition, the management
+account, the walk up an organization and every way it can fail, and what
+the build does with the file. Its rules are tested against a guard of the
+test file's own, so a change of the policy changes no test.
 `tests/test_posture_api.py`: the four routes on the three-tenant fleet:
 who is sent what, an agent about which nothing can be read, a cell that
 granted nothing and is asked nothing, what a source that fails does to the
@@ -2850,6 +3413,18 @@ properties of every route (nothing of another tenant, a hidden agent
 answers as one that does not exist) run over these routes in
 `tests/test_read_scope_routes.py`, on a fleet whose accounts hold findings
 about each tenant's agents and about nobody's.
+
+`tests/test_wire_fixtures.py` holds `tests/fixtures/wire/*.json` equal to
+what these routes answer: the posture and the data access of one agent for
+a role that is shown detail and for one that is not, an agent with no
+registration, an agent nothing could be read for, the posture sources of
+the fleet for a fleet reader and for a caller of one tenant, and the
+shared accounts. They are the application's own answers, with the times
+replaced, on a fleet made to show every form a field takes. The front end
+takes its fixtures from them, so a word the API sends is in a file and a
+word it never sends is in none. After a deliberate change of an answer,
+write them again with `PORTAL_WRITE_WIRE_FIXTURES=1` and review the
+difference.
 
 `tests/test_review_wave3.py` and `tests/test_review_wave3_sweeps.py` hold
 one regression test, with its twin, for each finding of the third review

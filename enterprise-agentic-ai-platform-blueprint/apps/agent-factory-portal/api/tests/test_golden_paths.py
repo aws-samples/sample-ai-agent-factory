@@ -18,7 +18,9 @@
 from __future__ import annotations
 
 import copy
+import csv
 import datetime as dt
+import io
 import json
 import os
 import shutil
@@ -36,6 +38,7 @@ from portal_api.golden_paths import (
     DEPRECATED,
     NOT_DECLARED,
     NOT_IN_CATALOG,
+    NOT_RELEASED,
     SUPPORTED,
     UNSUPPORTED,
     Declaration,
@@ -118,7 +121,7 @@ VERSIONS_OUT_OF_ORDER = (
 
 def test_the_latest_version_is_the_one_released_last_wherever_it_is_listed():
     listed = catalog(path("agenticai-task-agent", *VERSIONS_OUT_OF_ORDER)).paths[0]
-    assert listed.latest.version == "1.1.0"
+    assert listed.latest(DAY).version == "1.1.0"
     # The answer flags that one, in the place it is listed.
     shown = catalog_view(parse_catalog(document(path("agenticai-task-agent", *VERSIONS_OUT_OF_ORDER))), [], DAY)
     assert [(v["version"], v["latest"]) for v in shown["paths"][0]["versions"]] == [
@@ -128,8 +131,8 @@ def test_the_latest_version_is_the_one_released_last_wherever_it_is_listed():
     ]
     # Of two released on one day, the one listed later.
     tied = catalog(path("agenticai-task-agent", version("2.0.0", "2026-03-01"), version("2.0.1", "2026-03-01")))
-    assert tied.paths[0].latest.version == "2.0.1"
-    assert catalog(path()).paths[0].latest.version == "1.0.0"
+    assert tied.paths[0].latest(DAY).version == "2.0.1"
+    assert catalog(path()).paths[0].latest(DAY).version == "1.0.0"
     # Exactly one version of a path is the latest, also when the newest one is past its end of support.
     view = catalog_view(
         catalog(
@@ -146,6 +149,93 @@ def test_the_latest_version_is_the_one_released_last_wherever_it_is_listed():
         ("1.0.0", False, SUPPORTED),
         ("2.0.0", True, UNSUPPORTED),
     ]
+
+
+# GOLDEN-1: a version whose release date is ahead.
+
+TODAY = dt.date(2026, 11, 29)
+ANNOUNCING = catalog(
+    path(
+        "agenticai-task-agent",
+        version("1.1.0", "2026-09-01"),
+        version("2.0.0", "2027-03-01", supportedUntil="2028-03-01"),  # announced for a later day
+    )
+)
+
+
+def test_a_version_that_is_announced_for_a_later_day_is_not_released_and_is_never_the_latest():
+    """GOLDEN-1. It was reported as supported and as the latest, so both forms offered it first."""
+    task = ANNOUNCING.paths[0]
+    announced, released = task.version("2.0.0"), task.version("1.1.0")
+    assert (support_status(announced, TODAY), days_left(announced, TODAY)) == (NOT_RELEASED, None)
+    assert task.latest(TODAY) is released
+    view = catalog_view(ANNOUNCING, [], TODAY)
+    assert [(v["version"], v["status"], v["latest"], v["days_left"]) for v in view["paths"][0]["versions"]] == [
+        ("1.1.0", "supported", True, None),
+        ("2.0.0", "not_released", False, None),
+    ]
+    assert NOT_RELEASED == "not_released" and NOT_RELEASED in golden_paths.VERSION_STATUSES
+    # Twin: from its release day on it is a released version, and the latest.
+    for day, status, latest, left in (
+        (dt.date(2027, 2, 28), NOT_RELEASED, "1.1.0", None),  # the day before
+        (dt.date(2027, 3, 1), SUPPORTED, "2.0.0", 366),  # its release day
+        (dt.date(2027, 3, 2), SUPPORTED, "2.0.0", 365),
+        (dt.date(2028, 3, 1), SUPPORTED, "2.0.0", 0),
+        (dt.date(2028, 3, 2), UNSUPPORTED, "2.0.0", None),
+    ):
+        assert (support_status(announced, day), days_left(announced, day)) == (status, left), day
+        assert task.latest(day).version == latest, day
+    # Whatever else the catalog says of it, it is not there yet.
+    flagged = catalog(path("agenticai-task-agent", version("2.0.0", "2027-03-01", deprecated=True)))
+    (only,) = flagged.paths[0].versions
+    assert (support_status(only, TODAY), support_status(only, dt.date(2027, 3, 1))) == (NOT_RELEASED, DEPRECATED)
+    # A path of which every version is announced for later has no latest version at all.
+    assert flagged.paths[0].latest(TODAY) is None
+    shown = catalog_view(flagged, [], TODAY)
+    assert [(v["status"], v["latest"]) for v in shown["paths"][0]["versions"]] == [("not_released", False)]
+    # Of two versions, the one released last by today is the latest, however many are announced.
+    several = catalog(
+        path(
+            "agenticai-task-agent",
+            version("3.0.0", "2027-06-01"),
+            version("1.0.0", "2026-01-01"),
+            version("2.0.0", "2027-03-01"),
+            version("1.1.0", "2026-09-01"),
+        )
+    )
+    assert several.paths[0].latest(TODAY).version == "1.1.0"
+    assert sum(v["latest"] for v in catalog_view(several, [], TODAY)["paths"][0]["versions"]) == 1
+
+
+def test_an_agent_that_declares_a_version_that_is_not_released_is_not_on_a_supported_version():
+    """GOLDEN-1. It counted as adopted: on a supported version, of a version nobody can run yet."""
+    task = "agenticai-task-agent"
+    ahead, current = {"name": task, "version": "2.0.0"}, {"name": task, "version": "1.1.0"}
+    assert classify(ahead, ANNOUNCING, TODAY) == NOT_RELEASED and NOT_RELEASED in golden_paths.SUPPORT_CLASSES
+    view = catalog_view(ANNOUNCING, agents(ahead, current, None), TODAY)
+    assert view["adoption"] == {
+        "agents_total": 3,
+        "by_class": {
+            "supported": 1,
+            "deprecated": 0,
+            "unsupported": 0,
+            "not_released": 1,
+            "not_in_catalog": 0,
+            "not_declared": 1,
+        },
+        "on_supported_version": 1,
+        "share_of_all_pct": 33.3,
+        "share_of_declared_pct": 50.0,
+        # It is in the catalog: it is not named among what the catalog does not list.
+        "not_in_catalog": [],
+    }
+    # The version's row still says how many agents declare it.
+    assert [(v["version"], v["agents"]) for v in view["paths"][0]["versions"]] == [("1.1.0", 1), ("2.0.0", 1)]
+    assert sum(view["adoption"]["by_class"].values()) == view["adoption"]["agents_total"]
+    # Twin: on the release day the same agent is on a supported version.
+    assert classify(ahead, ANNOUNCING, dt.date(2027, 3, 1)) == SUPPORTED
+    later = catalog_view(ANNOUNCING, agents(ahead, current, None), dt.date(2027, 3, 1))
+    assert (later["adoption"]["on_supported_version"], later["adoption"]["by_class"]["not_released"]) == (2, 0)
 
 
 @pytest.mark.parametrize(
@@ -295,7 +385,14 @@ def test_the_catalog_view_counts_one_agent_of_each_class():
         ],
         "adoption": {
             "agents_total": 8,
-            "by_class": {"supported": 2, "deprecated": 1, "unsupported": 1, "not_in_catalog": 2, "not_declared": 2},
+            "by_class": {
+                "supported": 2,
+                "deprecated": 1,
+                "unsupported": 1,
+                "not_released": 0,
+                "not_in_catalog": 2,
+                "not_declared": 2,
+            },
             "on_supported_version": 3,  # deprecated is still supported
             "share_of_all_pct": 37.5,  # 3 of 8
             "share_of_declared_pct": 50.0,  # 3 of the 6 that declare a golden path
@@ -864,6 +961,52 @@ def test_every_agent_carries_the_support_class_of_what_it_declares(fleet):
         assert get(fleet, f"/agents/{agent_id}")[1]["golden_path_support"] == support
 
 
+@pytest.mark.parametrize(
+    ("released", "status", "latest", "support", "on_supported"),
+    [(30, "not_released", "2.0.0", "not_released", 1), (1, "not_released", "2.0.0", "not_released", 1)]
+    + [(0, "supported", "3.0.0", "supported", 2), (-1, "supported", "3.0.0", "supported", 2)],
+    ids=["in a month", "tomorrow", "today", "yesterday"],
+)
+def test_a_version_the_catalog_announces_for_a_later_day_through_the_routes(
+    monkeypatch, tmp_path, golden_path_catalog, released, status, latest, support, on_supported
+):
+    """GOLDEN-1: the catalog, the adoption counts, the class on the agent and the export column."""
+    backend = Backend(monkeypatch)
+    manifest = dated_manifest()
+    manifest["paths"][0]["versions"].append(version("3.0.0", dated(released), supportedUntil=dated(400)))
+    backend.records = [
+        tool_record("tool-echo"),
+        registration("recGolden0001", "on-current", {"name": TASK, "version": "2.0.0"}),
+        registration("recGolden0009", "on-announced", {"name": TASK, "version": "3.0.0"}),
+    ]
+    backend.control.runtimes = []
+    golden_path_catalog(write(tmp_path / "catalog" / "golden-paths.json", manifest))
+    code, body = get(backend, "/catalog/golden-paths")
+    assert code == 200
+    announced = body["paths"][0]["versions"][-1]
+    assert (announced["version"], announced["status"], announced["agents"]) == ("3.0.0", status, 1)
+    assert announced["latest"] is (latest == "3.0.0")
+    assert announced["days_left"] == (None if status == "not_released" else 400)
+    assert [v["version"] for v in body["paths"][0]["versions"] if v["latest"]] == [latest]  # exactly one
+    adoption = body["adoption"]
+    assert adoption["by_class"]["not_released"] == (1 if status == "not_released" else 0)
+    assert (adoption["agents_total"], adoption["on_supported_version"], adoption["not_in_catalog"]) == (
+        2,
+        on_supported,
+        [],
+    )
+    assert adoption["share_of_all_pct"] == (50.0 if on_supported == 1 else 100.0)
+    assert set(adoption["by_class"]) == set(golden_paths.SUPPORT_CLASSES)
+    listed = {agent["id"]: agent["golden_path_support"] for agent in get(backend, "/agents")[1]}
+    assert listed == {"recGolden0001": "supported", "recGolden0009": support}
+    assert get(backend, "/agents/recGolden0009")[1]["golden_path_support"] == support
+    # The export says the same word in its last column.
+    code, text, _ = raw((backend.service, None), "/agents/export", "format=csv", PLATFORM_CLAIMS)
+    rows = {row["agent_id"]: row for row in csv.DictReader(io.StringIO(text))}
+    assert code == 200 and rows["recGolden0009"]["golden_path_support"] == support
+    assert (rows["recGolden0009"]["golden_path_name"], rows["recGolden0009"]["golden_path_version"]) == (TASK, "3.0.0")
+
+
 def test_the_catalog_route_gives_every_version_its_status_and_counts_the_agents(fleet):
     status, body = get(fleet, "/catalog/golden-paths")
     assert status == 200
@@ -921,7 +1064,14 @@ def test_the_catalog_route_gives_every_version_its_status_and_counts_the_agents(
     # Eight agents count: seven registrations and the Runtime with none. The retired one does not.
     assert body["adoption"] == {
         "agents_total": 8,
-        "by_class": {"supported": 2, "deprecated": 1, "unsupported": 1, "not_in_catalog": 2, "not_declared": 2},
+        "by_class": {
+            "supported": 2,
+            "deprecated": 1,
+            "unsupported": 1,
+            "not_released": 0,
+            "not_in_catalog": 2,
+            "not_declared": 2,
+        },
         "on_supported_version": 3,
         "share_of_all_pct": 37.5,
         "share_of_declared_pct": 50.0,
@@ -1108,7 +1258,14 @@ def test_the_catalog_is_the_same_for_everyone_and_the_counts_are_the_callers(
     assert [body["paths"][0]["versions"][0]["agents"] for body in (one, two, nobody, whole)] == [2, 1, 0, 4]
     assert one["adoption"] == {
         "agents_total": 2,
-        "by_class": {"supported": 2, "deprecated": 0, "unsupported": 0, "not_in_catalog": 0, "not_declared": 0},
+        "by_class": {
+            "supported": 2,
+            "deprecated": 0,
+            "unsupported": 0,
+            "not_released": 0,
+            "not_in_catalog": 0,
+            "not_declared": 0,
+        },
         "on_supported_version": 2,
         "share_of_all_pct": 100.0,
         "share_of_declared_pct": 100.0,
@@ -1227,6 +1384,11 @@ class Build:
         shutil.copytree(ROOT / "portal_api", self.api / "portal_api", ignore=shutil.ignore_patterns("__pycache__"))
         shutil.copytree(ROOT / "schemas", self.api / "schemas")
         self.manifest = self.blueprint / "blueprints" / "golden-paths.json"
+        # The build also packages the statements of the tenant-tag guard, from the blueprint around
+        # it (``tests/test_tenant_guard.py`` holds what the build does with them). One statement here.
+        self.guard = self.blueprint / "tests" / "conformance" / "fixtures" / "tenant-tag-guard.json"
+        self.guard.parent.mkdir(parents=True)
+        self.guard.write_text(json.dumps([{"Sid": "One", "Effect": "Deny", "Action": "s3:*", "Resource": "*"}]))
         # Stands in for the interpreter: the dependency install is skipped, everything else is the real one.
         self.python = root / "python"
         self.python.write_text(
@@ -1238,7 +1400,7 @@ class Build:
         self.dist = self.api / "dist"
 
     def run(self, cwd: Path | None = None, **env: str) -> subprocess.CompletedProcess[str]:
-        environment = {k: v for k, v in os.environ.items() if k != "GOLDEN_PATHS_FILE"}
+        environment = {k: v for k, v in os.environ.items() if k not in ("GOLDEN_PATHS_FILE", "GUARD_STATEMENTS_FILE")}
         return subprocess.run(  # noqa: S603 - the script under test, in a temporary copy
             [shutil.which("bash") or "bash", str(self.api / "build.sh")],
             cwd=cwd or self.blueprint,

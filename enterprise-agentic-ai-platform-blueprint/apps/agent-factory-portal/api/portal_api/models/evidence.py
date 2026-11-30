@@ -151,8 +151,8 @@ class EvidencePolicy(BaseModel):
     policy_id: str
     name: str | None = None
     status: str | None = None
-    effect: str  # allow | deny
-    sha256: str  # of this policy's Cedar statement exactly as deployed
+    effect: str  # allow | deny | unknown (no statement was read, or it is not permit and forbid statements)
+    sha256: str  # of this policy's statement exactly as stored, in whichever form its definition holds it
 
 
 class EvidenceGatewayPolicy(BaseModel):
@@ -161,8 +161,8 @@ class EvidenceGatewayPolicy(BaseModel):
     link_source: str  # how the agent is linked to the gateway: registry | runtime_env | tags
     policy_mode: str | None = None  # enforce | log_only | none; null when the gateway could not be read
     policy_count: int | None = None  # null when the policies could not be read
-    # SHA-256 of the Cedar statements as deployed, in ascending policy id order, each followed by a
-    # newline. Null when there is no policy or the policies could not be read. Never the text.
+    # SHA-256 of the policies' statements as deployed, in ascending policy id order, each followed by
+    # a newline. Null when there is no policy or the policies could not be read. Never the text.
     cedar_sha256: str | None = None
     policies: list[EvidencePolicy] = Field(default_factory=list)  # ascending policy id
 
@@ -186,7 +186,12 @@ class EvidencePostureRuntime(BaseModel):
     artifact: str | None = None  # code | container
     network_mode: str | None = None  # PUBLIC | VPC
     # A statement of the Runtime's resource policy allows every principal without a condition.
+    # What that means depends on who authorizes a caller: see ``inbound_authorizer``.
     resource_policy_public: bool | None = None
+    # AWS_IAM | CUSTOM_JWT; null when it was not read. Only with AWS_IAM does such a statement
+    # let a principal in. With CUSTOM_JWT the service requires it and checks the caller's token
+    # first. Without this field the fact above reads as an open Runtime whatever the authorizer.
+    inbound_authorizer: str | None = None
 
 
 class EvidencePosture(BaseModel):
@@ -236,10 +241,12 @@ class EvidenceDataAccess(BaseModel):
     readable: bool = False  # false: what the role can reach could not be read, and detail says why
     detail: str | None = None
     details_shown: bool = False
-    assessed_at: str | None = None
+    assessed_at: str | None = None  # when the role's policies were read: kept for up to 900 seconds
     declared: DeclaredData = Field(default_factory=DeclaredData)
     observed: EvidenceObservedData | None = None
     findings: list[DataFindingModel] = Field(default_factory=list)
+    # What an empty findings list means: complete | partial | not_registered; null when nothing was read.
+    comparison: str | None = None
     limits: list[str] = Field(default_factory=list)
 
 
