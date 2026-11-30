@@ -525,7 +525,10 @@ export function dimensionView(
         const folded = row.folded === true;
         return {
           key: `${value}/${account}/${text(row.tenant_tag)}/${index}`,
-          value: folded ? OTHER_ROW : value ? maskAccountIds(value) : NO_VALUE,
+          // The value of a tag is drawn as it was sent. It is a label somebody chose, and one of
+          // twelve digits (a cost centre code) is not an account id: masked, two such values
+          // that end alike would read as one. The account column beside it is masked.
+          value: folded ? OTHER_ROW : value || NO_VALUE,
           // The row of what is not listed stands for many values, so it names no agent and no tenant.
           agentRef: byAgent && !folded ? text(row.agent_ref) || null : null,
           tenant: byAgent ? (folded ? 'Not listed' : text(row.tenant_tag) || NO_VALUE) : null,
@@ -778,6 +781,7 @@ export type AgentCostState =
   | 'runtime_not_read'
   | 'no_cost_reader'
   | 'account_unreadable'
+  | 'not_attributable'
   | 'untagged'
   | 'tag_not_active'
   | 'tag_status_unknown';
@@ -816,6 +820,12 @@ const AGENT_STATE: Record<Exclude<AgentCostState, 'ok'>, AgentStateWording> = {
   account_unreadable: {
     heading: 'This agent’s cost could not be read from its account',
     detail: () => 'The last collection could not read the cost of the account this agent’s Runtime runs in.',
+  },
+  // The cost under the Runtime's tags could be another tenant's: the API sends no figure, and none is shown.
+  not_attributable: {
+    heading: 'This agent’s billed cost is not shown to you',
+    detail: () =>
+      'The account of this agent’s Runtime holds cells of more than one tenant, and a figure is of the whole account. The cost under the tags of this Runtime could be another tenant’s, so it is not shown to you.',
   },
   untagged: {
     heading: 'The Runtime carries no tag to attribute cost by',
@@ -896,13 +906,17 @@ function defaultBasis(key: string, value: string): string {
   return `Billed cost of the resources that carry ${value ? `${key}=${value}` : `this agent’s ${key} tag`} in the account of this agent’s Runtime. Credits, refunds and tax are left out.`;
 }
 
-/** The tags an agent's Runtime carries, as they are said: `agent-id=a and tenant-id=t`. Empty when the first is not known. */
+/**
+ * The tags an agent's Runtime carries, as they are said: `agent-id=a and tenant-id=t`. Empty
+ * when the first is not known. The values are the tags' own, as sent: a value of twelve digits
+ * is a label, not an account id.
+ */
 function tagPair(cost: Pick<AgentCost, 'tag' | 'tenant_tag'>): string {
   const key = text(cost.tag?.key) || DEFAULT_AGENT_TAG_KEY;
-  const value = maskAccountIds(text(cost.tag?.value));
+  const value = text(cost.tag?.value);
   if (!value) return '';
   const tenantKey = text(cost.tenant_tag?.key);
-  const tenantValue = maskAccountIds(text(cost.tenant_tag?.value));
+  const tenantValue = text(cost.tenant_tag?.value);
   return tenantKey && tenantValue ? `${key}=${value} and ${tenantKey}=${tenantValue}` : `${key}=${value}`;
 }
 
@@ -910,7 +924,7 @@ function tagPair(cost: Pick<AgentCost, 'tag' | 'tenant_tag'>): string {
 export function agentCostView(cost: AgentCost, when: When = asSent): AgentCostView {
   const state = agentCostState(cost.state);
   const key = text(cost.tag?.key) || DEFAULT_AGENT_TAG_KEY;
-  const value = maskAccountIds(text(cost.tag?.value));
+  const value = text(cost.tag?.value);
   const figures = state === 'ok';
   const sent = sentence(cost.detail);
   const wording = state !== null && state !== 'ok' ? AGENT_STATE[state] : null;

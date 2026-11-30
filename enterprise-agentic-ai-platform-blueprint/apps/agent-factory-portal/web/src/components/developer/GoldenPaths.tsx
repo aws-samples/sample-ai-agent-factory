@@ -4,6 +4,7 @@ import { Link } from 'react-router-dom';
 import { catalogApi, isNotFound } from '../../api/client';
 import type { GoldenPath, GoldenPathCatalog } from '../../api/client';
 import { DataNotes } from '../governance/agent-tabs/ObsEmptyCard';
+import { agentPath } from '../shared/pagePaths';
 import { documentScoped } from '../shared/readScope';
 import { Badge, CARD, EmptyCard, ErrorCard, Loading, Page, PageHeader, TABLE_HEAD, TD, TH } from '../shared/ui';
 import { useAsync } from '../shared/useAsync';
@@ -107,7 +108,7 @@ function Adoption({ catalog, scoped }: { catalog: GoldenPathCatalog; scoped: boo
           <ul className="mt-1 space-y-1 text-sm text-slate-700">
             {outside.map((row) => (
               <li key={row.agent_id}>
-                <Link to={`/agents/${encodeURIComponent(row.agent_id)}`} className="text-blue-700 hover:underline">{row.name || row.agent_id}</Link>
+                <Link to={agentPath(row.agent_id)} className="text-blue-700 hover:underline">{row.name || row.agent_id}</Link>
                 <span className="text-slate-600">
                   {' '}declares <span className="font-mono text-xs break-all">{row.declared?.name || 'no name'}</span> version{' '}
                   <span className="font-mono text-xs break-all">{row.declared?.version || 'not given'}</span>

@@ -338,6 +338,15 @@ export interface CurrentUser {
   name: string | null;
   /** Label to show for the caller (name, then email). Never the token subject. */
   display_name?: string | null;
+  /**
+   * The caller's own groups, as the API read them on the token it verified: what the role and
+   * the tenants follow from. For a person who signs in through the organization's identity
+   * source they are what that source sent (ids, with AWS IAM Identity Center), and never the
+   * group a user pool keeps for the identity provider itself. With Microsoft Entra ID they
+   * are the app roles and the groups of the token. Shown in the profile menu, for reference.
+   * Absent from an API that does not send them: the menu then lists none.
+   */
+  groups?: string[] | null;
   /** May contain an agent. The action endpoints enforce it. */
   can_contain?: boolean;
   /** May release a contained agent, unless they are the person who contained it. */
@@ -1028,6 +1037,14 @@ export interface PendingApproval {
   pipeline_name?: string | null;
   /** What a decision is addressed to: its agent id goes in the path, its tenant and environment in the body. */
   cell?: ReleaseCell | null;
+  /**
+   * What the execution that waits deployed before this approval, which a rejection does not
+   * take back: one sentence of the API for each deployment action that succeeded in the
+   * account of the Workstream's production cell, shown as sent. Empty when no deployment
+   * action of the execution succeeded there before the approval. Null, or absent from an API
+   * that does not send it: it cannot be told, and the page then claims nothing about it.
+   */
+  deployed_before?: string[] | null;
 }
 
 /** The `EvaluationGate` action of the execution that waits. */
@@ -1285,6 +1302,12 @@ export interface McpServer {
   identity_status: IdentityStatus;
   lifecycle_state: LifecycleState;
   tenant_id?: string | null;
+  /**
+   * With `tenant_id`, the Workstream the gateway's own tags name: its agent id in the cell
+   * configuration, not an `Agent.id`. Null for a gateway whose tags name none, and for a
+   * reference. Absent from an API that does not send it.
+   */
+  agent_id?: string | null;
   /** True when every tenant may subscribe to this gateway. */
   shared?: boolean;
   /** The epoch when the API could not know the time. */
@@ -1972,8 +1995,10 @@ export interface AgentCost {
   agent_id?: string | null;
   /**
    * `ok`, `no_spend`, `disabled`, `never_collected`, `snapshot_unreadable`, `no_runtime`,
-   * `runtime_not_read`, `no_cost_reader`, `account_unreadable`, `untagged`, `tag_not_active`
-   * or `tag_status_unknown`. Only `ok` carries figures. Another word is shown as not known.
+   * `runtime_not_read`, `no_cost_reader`, `account_unreadable`, `not_attributable` (the cost
+   * under the Runtime's tags could be another tenant's, so the caller is not shown it),
+   * `untagged`, `tag_not_active` or `tag_status_unknown`. Only `ok` carries figures. Another
+   * word is shown as not known.
    */
   state: string;
   /** What the answer rests on, as a sentence to show. With `ok` it can say that other Runtimes carry the same tags. */

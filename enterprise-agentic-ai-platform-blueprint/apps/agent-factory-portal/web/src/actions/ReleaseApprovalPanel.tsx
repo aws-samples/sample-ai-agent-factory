@@ -9,18 +9,26 @@ import ActionFailurePanel from './ActionFailurePanel';
 import { REASON_MAX, REASON_MIN, reasonError, shortSha256 } from './decisionRules';
 import type { ActionFailure } from './registrationsClient';
 import { AUDIT_INCOMPLETE_NOTE, HISTORY_TRUNCATED_NOTE, outcomeView } from './registrationView';
-import { classifyReleaseFailure, releaseApi, type ReleaseDecisionResult } from './releaseClient';
+import { classifyReleaseFailure, releaseApi, rereadsEvidence, type ReleaseDecisionResult } from './releaseClient';
 import {
   ATTEST_HINT,
   ATTEST_LABEL,
   ATTEST_MISSING,
   DECISION_EFFECTS,
   HISTORY_SCOPE_NOTE,
+  JUST_DECIDED_NOTE,
+  NO_ENTRY,
   NO_EVIDENCE_ROWS,
+  READING_AGAIN_NOTE,
   RECORD_NOTE,
   TWO_PERSON_NOTE,
+  WAITING_SINCE_NOT_KNOWN,
   WHO_DECIDES_RELEASE,
+  afterHold,
+  afterRead,
   approvalName,
+  beforeApproval,
+  enteredFor,
   evidenceRows,
   offeredRelease,
   pendingApproval,
@@ -29,6 +37,12 @@ import {
   releaseMessage,
   releaseRequest,
   stateNote,
+  waitingSince,
+  withAttestation,
+  withReason,
+  type BeforeApproval,
+  type DecisionEntry,
+  type SentDecision,
 } from './releaseView';
 
 const DANGER = 'px-3.5 py-1.5 rounded-lg bg-red-700 text-white text-sm font-medium hover:bg-red-800 disabled:opacity-50';
@@ -36,10 +50,18 @@ const APPROVE = 'px-3.5 py-1.5 rounded-lg bg-emerald-700 text-white text-sm font
 const SECONDARY = 'px-3 py-1.5 rounded-lg bg-white border border-slate-300 text-slate-700 text-xs font-medium hover:bg-slate-50';
 const PANEL = 'rounded-xl border p-5 space-y-4';
 
+/**
+ * This browser's clock, in milliseconds. It is read where an answer arrives and where a person
+ * asks for the evidence again, never while the panel is drawn.
+ */
+const clock = (): number => Date.now();
+
 interface Decided {
   decision: 'approve' | 'reject';
   executionId: string;
   result: ReleaseDecisionResult;
+  /** What the API said was deployed before the approval the decision was sent for. */
+  before: BeforeApproval | null;
 }
 
 /** The release decisions taken through the portal for the agent's Workstream, refusals included. */
@@ -74,7 +96,9 @@ function Decisions({ runs }: { runs: EvalRuns }) {
                   </td>
                   <td className={`${TD} text-slate-700`}>
                     {releaseActionLabel(row.action)}
+                    {/* Only an answer the pipeline took is one it was told. */}
                     {row.told && <span className="block text-xs text-slate-600">Pipeline told: {row.told}</span>}
+                    {row.pipelineNote && <span className="block text-xs text-slate-600">{row.pipelineNote}</span>}
                   </td>
                   <td className={`${TD} whitespace-nowrap`}><Badge cls={`${outcome.cls} whitespace-nowrap`} label={outcome.label} /></td>
                   <td className={`${TD} font-mono text-xs text-slate-700 break-all`}>{row.execution || 'Not recorded'}</td>
@@ -102,45 +126,75 @@ function Decisions({ runs }: { runs: EvalRuns }) {
  * evidence view loads it only then, and only when the API's answer carries something of a
  * release approval.
  *
- * `onDecided` is called after a decision was sent, so that the view reads the evidence again.
+ * `onDecided` is called after a decision was sent, and after a refusal that can mean that
+ * what waits is no longer what was shown, so that the view reads the evidence again. `reading`
+ * is true while it does: no decision is taken on an answer that is about to be replaced.
  */
-export default function ReleaseApprovalPanel({ runs, onDecided }: { runs: EvalRuns; onDecided: () => void }) {
+export default function ReleaseApprovalPanel({ runs, reading = false, onDecided }: { runs: EvalRuns; reading?: boolean; onDecided: () => void }) {
   const features = useFeatures();
   const { user } = useUser();
-  const [reason, setReason] = useState('');
+  // The reason and the statement, each held with what it was entered for: neither is carried
+  // to an approval it was not given for when the evidence, read again, shows another one.
+  const [entry, setEntry] = useState<DecisionEntry>(NO_ENTRY);
   const [reasonProblem, setReasonProblem] = useState('');
-  const [attested, setAttested] = useState(false);
   const [attestProblem, setAttestProblem] = useState(false);
   const [busy, setBusy] = useState(false);
   const [failure, setFailure] = useState<ActionFailure | null>(null);
   const [decided, setDecided] = useState<Decided | null>(null);
+  const [sent, setSent] = useState<SentDecision | null>(null);
+  // Each answer of the read is looked at once, when it arrives: a read that no longer lists
+  // the approval a decision was sent for settles that decision, so that the same execution is
+  // offered again when it waits anew. What was marked on the form belonged to the answer before.
+  const [seen, setSeen] = useState(runs);
+  if (seen !== runs) {
+    setSeen(runs);
+    setSent((was) => afterRead(was, runs));
+    setReasonProblem('');
+    setAttestProblem(false);
+  }
 
   const pending = pendingApproval(runs);
   const note = stateNote(runs);
   const evidence = pending ? (runs.release_evidence ?? null) : null;
-  const offered = offeredRelease({ features, user, runs, decidedExecution: decided?.executionId });
+  const offered = offeredRelease({ features, user, runs, sent });
+  const entered = enteredFor(entry, runs);
   const rows = evidenceRows(evidence);
   const reference = shortSha256(evidence?.evidence_sha256);
-  const message = decided ? releaseMessage(decided.decision, decided.result) : null;
+  const message = decided ? releaseMessage(decided.decision, decided.result, decided.before) : null;
+  const before = beforeApproval(pending);
+  // Since when it waits, where the API says a time. Where it does not, that is said in words.
+  const since = waitingSince(pending);
 
   const decide = async (decision: 'approve' | 'reject') => {
-    const problem = reasonError(reason);
-    const unattested = decision === 'approve' && offered.attest && !attested;
+    // Nothing is decided on an answer that is being read again.
+    if (busy || reading) return;
+    const problem = reasonError(entered.reason);
+    const unattested = decision === 'approve' && offered.attest && !entered.attested;
     setReasonProblem(problem ?? '');
     setAttestProblem(unattested);
     if (problem || unattested) return;
-    const request = releaseRequest(decision, runs, reason, attested);
+    const request = releaseRequest(decision, runs, entered.reason, entered.attested);
     if (!request) return;
     setBusy(true);
     setFailure(null);
     try {
       const result = await (decision === 'approve' ? releaseApi.approve(request.agentId, request.body) : releaseApi.reject(request.agentId, request.body));
-      setDecided({ decision, executionId: request.body.execution_id, result: result ?? {} });
-      setReason('');
-      setAttested(false);
+      // When the answer arrived, by this browser's clock: a second decision is held back for a limited time after it.
+      const answeredAt = clock();
+      setDecided({
+        decision,
+        executionId: request.body.execution_id,
+        result: result ?? {},
+        // Kept from the approval as it was shown: nothing waits any more once the decision is taken.
+        before: beforeApproval(pending),
+      });
+      setSent({ executionId: request.body.execution_id, decidedAt: result?.decided_at ?? null, sentAt: answeredAt, settled: false });
+      setEntry(NO_ENTRY);
       onDecided();
     } catch (err) {
       setFailure(classifyReleaseFailure(err, decision === 'approve' ? 'The release could not be approved' : 'The release could not be rejected'));
+      // The refusal can mean that what waits is no longer what was shown: it is read again at once.
+      if (rereadsEvidence(err)) onDecided();
     } finally {
       setBusy(false);
     }
@@ -148,6 +202,13 @@ export default function ReleaseApprovalPanel({ runs, onDecided }: { runs: EvalRu
 
   const readAgain = () => {
     setFailure(null);
+    onDecided();
+  };
+
+  /** Reads the evidence again where a decision is held back. Long after the decision, what waits then is offered. */
+  const readAfterDecision = () => {
+    const askedAt = clock();
+    setSent((was) => afterHold(was, askedAt));
     onDecided();
   };
 
@@ -218,7 +279,7 @@ export default function ReleaseApprovalPanel({ runs, onDecided }: { runs: EvalRu
         <h2 id="release-approval" className="text-sm font-semibold text-slate-900">Waiting for approval</h2>
         <p className="text-sm text-slate-800 mt-1">
           {approvalName(pending)} of {pending.pipeline_name ? <span className="font-mono text-xs break-all">{pending.pipeline_name}</span> : 'this agent’s Workload pipeline'} waits for an
-          answer{pending.waiting_since ? `, since ${formatDate(pending.waiting_since)}` : ''}. Execution{' '}
+          answer{since ? `, since ${formatDate(since)}` : ''}.{!since && <> {WAITING_SINCE_NOT_KNOWN}</>} Execution{' '}
           <span className="font-mono text-xs break-all">{pending.execution_id}</span>.
         </p>
         <ul className="mt-2 list-disc list-inside text-sm text-slate-700 space-y-0.5">
@@ -226,6 +287,20 @@ export default function ReleaseApprovalPanel({ runs, onDecided }: { runs: EvalRu
             <li key={effect}>{effect}</li>
           ))}
         </ul>
+        {/* What this execution deployed before the approval, only where the API says it. */}
+        {before && (
+          <div className="mt-2 text-sm text-slate-700">
+            <p>{before.lead}</p>
+            {before.sentences.length > 0 && (
+              <ul className="mt-1 list-disc list-inside space-y-0.5">
+                {before.sentences.map((sentence, index) => (
+                  // The API sends each sentence once. The place in the list keeps the keys apart should one come twice.
+                  <li key={`${index}:${sentence}`} className="break-words">{sentence}</li>
+                ))}
+              </ul>
+            )}
+          </div>
+        )}
       </div>
 
       <div>
@@ -261,6 +336,12 @@ export default function ReleaseApprovalPanel({ runs, onDecided }: { runs: EvalRu
           {offered.note}
         </p>
       )}
+      {/* The note asks for a read of the evidence, so the way to it stands beside the note. */}
+      {offered.note === JUST_DECIDED_NOTE && (
+        <button type="button" className={SECONDARY} disabled={reading} onClick={readAfterDecision}>
+          Read the evidence again
+        </button>
+      )}
 
       {offered.decide && (
         <div className="rounded-lg border border-slate-200 bg-white p-4">
@@ -272,13 +353,13 @@ export default function ReleaseApprovalPanel({ runs, onDecided }: { runs: EvalRu
             id="release-reason"
             rows={3}
             className="mt-1 w-full px-3 py-2 text-sm rounded-lg border border-slate-400 bg-white"
-            value={reason}
+            value={entered.reason}
             maxLength={REASON_MAX}
             aria-required
             aria-invalid={reasonProblem ? true : undefined}
             aria-describedby={`release-reason-hint${reasonProblem ? ' release-reason-error' : ''}`}
             onChange={(e) => {
-              setReason(e.target.value);
+              setEntry((held) => withReason(held, runs, e.target.value));
               if (reasonProblem) setReasonProblem('');
             }}
           />
@@ -293,11 +374,11 @@ export default function ReleaseApprovalPanel({ runs, onDecided }: { runs: EvalRu
                 <input
                   type="checkbox"
                   className="mt-0.5"
-                  checked={attested}
+                  checked={entered.attested}
                   aria-invalid={attestProblem ? true : undefined}
                   aria-describedby={`release-attest-hint${attestProblem ? ' release-attest-error' : ''}`}
                   onChange={(e) => {
-                    setAttested(e.target.checked);
+                    setEntry((held) => withAttestation(held, runs, e.target.checked));
                     if (attestProblem) setAttestProblem(false);
                   }}
                 />
@@ -310,7 +391,7 @@ export default function ReleaseApprovalPanel({ runs, onDecided }: { runs: EvalRu
 
           <div className="flex flex-wrap items-center gap-2 mt-3">
             {offered.approve ? (
-              <button type="button" className={APPROVE} disabled={busy} onClick={() => void decide('approve')}>
+              <button type="button" className={APPROVE} disabled={busy || reading} onClick={() => void decide('approve')}>
                 Approve release
               </button>
             ) : (
@@ -320,11 +401,12 @@ export default function ReleaseApprovalPanel({ runs, onDecided }: { runs: EvalRu
               </button>
             )}
             {offered.reject && (
-              <button type="button" className={DANGER} disabled={busy} onClick={() => void decide('reject')}>
+              <button type="button" className={DANGER} disabled={busy || reading} onClick={() => void decide('reject')}>
                 Reject release
               </button>
             )}
           </div>
+          {reading && <p className="text-sm text-slate-800 mt-2" role="status">{READING_AGAIN_NOTE}</p>}
           {offered.approveNote && <p id="release-approve-unavailable" className="text-sm text-slate-800 mt-2">{offered.approveNote}</p>}
         </div>
       )}

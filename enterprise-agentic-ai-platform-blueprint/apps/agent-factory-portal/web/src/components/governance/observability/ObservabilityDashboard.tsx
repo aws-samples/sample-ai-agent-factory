@@ -12,6 +12,7 @@ import type { ScopeMetrics } from '../../../types';
 import { useUser } from '../../../contexts/UserContext';
 import { tooltipStyle } from '../../shared/chartTheme';
 import { resolveTenantName } from '../tenantUi';
+import { agentPath } from '../../shared/pagePaths';
 import { useAsync } from '../../shared/useAsync';
 import { ContainedBadge } from '../InventoryBadges';
 import { accountLabel } from '../inventory';
@@ -216,7 +217,7 @@ export default function ObservabilityDashboard({ configured }: { configured: boo
                       <tr key={a.agent_id} className="border-b border-slate-50 hover:bg-slate-50/40">
                         <td className="py-2.5">
                           <span className="inline-flex flex-wrap items-center gap-1.5">
-                            <Link to={`/agents/${encodeURIComponent(a.agent_id)}`} className="text-blue-700 font-medium hover:underline">
+                            <Link to={agentPath(a.agent_id)} className="text-blue-700 font-medium hover:underline">
                               {a.agent_name}
                             </Link>
                             <ContainedBadge agent={agentById.get(a.agent_id)} />

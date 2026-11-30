@@ -9,6 +9,7 @@ import { showsReleaseApproval } from '../components/governance/agent-tabs/evalua
 import { FeaturesProvider } from '../config/features';
 import { UserProvider } from '../contexts/UserContext';
 import type { ApiError } from '../types';
+import { AUTHORITY_RULES, REFUSED_TITLE, refusalRule } from './decisionRules';
 import ReleaseApprovalPanel from './ReleaseApprovalPanel';
 import { FORBIDDEN_TITLE } from './registrationsClient';
 import {
@@ -19,7 +20,20 @@ import {
   classifyReleaseFailure,
   type ReleaseDecisionResult,
 } from './releaseClient';
-import { evidenceRows, offeredRelease, releaseHistoryRows, releaseMessage, releaseRequest, releaseState, stateNote } from './releaseView';
+import {
+  DEPLOYED_BEFORE_LEAD,
+  NOTHING_DEPLOYED_BEFORE,
+  WAITING_SINCE_NOT_KNOWN,
+  beforeApproval,
+  evidenceRows,
+  offeredRelease,
+  releaseHistoryRows,
+  releaseMessage,
+  releaseRequest,
+  releaseState,
+  stateNote,
+  waitingSince,
+} from './releaseView';
 
 /**
  * The release approval rules of the front end, run on what the API itself answers. The API's
@@ -50,6 +64,18 @@ const row = (answer: EvalRuns, key: string) => evidenceRows(answer.release_evide
 const drawn = (answer: EvalRuns) =>
   renderToStaticMarkup(createElement(UserProvider, null, createElement(FeaturesProvider, { value: ON }, createElement(ReleaseApprovalPanel, { runs: answer, onDecided: () => undefined }))));
 const buttons = (markup: string) => [...markup.matchAll(/<button\b([^>]*)>([^<]*)<\/button>/g)].map((m) => `${m[2]}${/\sdisabled=""/.test(m[1]) ? ' (disabled)' : ''}`);
+/** What a person reads of a drawn panel: its text, without the markup. */
+const textOf = (markup: string) =>
+  markup
+    .replace(/<[^>]+>/g, ' ')
+    .replace(/&#x27;/g, "'")
+    .replace(/&quot;/g, '"')
+    .replace(/&amp;/g, '&')
+    .replace(/\s+/g, ' ')
+    .replace(/ ([.,:;])/g, '$1')
+    .trim();
+/** The answers in which an approval waits. */
+const waitingReads = reads.filter(([, answer]) => answer.pending_approval);
 
 describe.skipIf(!hasApi)('the release evidence the API answers', () => {
   it('is read in every file: the files answer one of the three things the front end reads', () => {
@@ -144,6 +170,82 @@ describe.skipIf(!hasApi)('the release evidence the API answers', () => {
     expect(releaseRequest('reject', answer, 'Reviewed the evidence with the owners.', true)?.body).not.toHaveProperty('evidence_attested');
   });
 
+  it.each(waitingReads)(
+    '%s: what the execution deployed before the approval is said in the API’s sentences as sent, and not at all where the API cannot tell (REL-WEB-1)',
+    (_name, answer) => {
+      const said = answer.pending_approval!.deployed_before;
+      const before = beforeApproval(answer.pending_approval);
+      const text = textOf(drawn(answer));
+      if (said === null || said === undefined) {
+        // The API could not tell: the page says nothing of it, also not that nothing was deployed.
+        expect(before).toBeNull();
+        expect(text).not.toContain(DEPLOYED_BEFORE_LEAD);
+        expect(text).not.toContain(NOTHING_DEPLOYED_BEFORE);
+      } else if (said.length === 0) {
+        // No deployment action succeeded where production is: said as the API's word, and as about deployment actions.
+        expect(before).toEqual({ lead: NOTHING_DEPLOYED_BEFORE, sentences: [] });
+        expect(text).toContain(NOTHING_DEPLOYED_BEFORE);
+        expect(text).not.toContain(DEPLOYED_BEFORE_LEAD);
+      } else {
+        // Each sentence is the API's, unchanged: it ends as a sentence and holds no account id to mask.
+        expect(before).toEqual({ lead: DEPLOYED_BEFORE_LEAD, sentences: said });
+        expect(text).toContain(`${DEPLOYED_BEFORE_LEAD} ${said.join(' ')}`);
+        expect(text).not.toContain(NOTHING_DEPLOYED_BEFORE);
+        for (const sentence of said) expect(sentence).not.toMatch(/\d{12}/);
+      }
+      // What a rejection does is said the same way for every approval action, whatever it is called.
+      expect(text).toContain('Rejecting fails the execution at this approval, and nothing that follows the approval in the production stage runs. What the pipeline deployed before the approval stays as it is.');
+      expect(text).not.toMatch(/production (stays|is left) (as it was|untouched|unchanged)/i);
+    },
+  );
+
+  it('reads each of the three answers the API has for it: sentences, an empty list, and that it cannot tell (REL-WEB-1)', () => {
+    const said = waitingReads.map(([, answer]) => answer.pending_approval!.deployed_before);
+    // A Workstream with a Tool Gateway: its roles stage deployed to production before the approval.
+    const withSentences = waitingReads.filter(([, answer]) => (answer.pending_approval!.deployed_before?.length ?? 0) > 0);
+    expect(withSentences.length).toBeGreaterThan(0);
+    expect(said.some((value) => Array.isArray(value) && value.length === 0)).toBe(true);
+    expect(said.some((value) => value === null)).toBe(true);
+    for (const [, answer] of withSentences) {
+      const sentences = answer.pending_approval!.deployed_before!;
+      const before = beforeApproval(answer.pending_approval);
+      // After a rejection the message repeats what the API had said, as what was read before the decision.
+      expect(releaseMessage('reject', { outcome: 'allowed' }, before).text).toBe(
+        `The rejection was handed to the pipeline. The execution fails at the approval, and nothing that follows the approval in the production stage runs. What the pipeline deployed before the approval stays as it is. As the API read this execution before the decision: ${sentences.join(' ')}`,
+      );
+      // An approval lets the execution go on, and repeats none of it.
+      expect(releaseMessage('approve', { outcome: 'allowed' }, before).text).not.toContain(sentences[0]);
+    }
+    // The name of the approval action decides nothing: an answer of the same action that the API could not read says nothing.
+    const actions = new Set(withSentences.map(([, answer]) => answer.pending_approval!.action));
+    const sameActionNotTold = waitingReads.filter(([, answer]) => actions.has(answer.pending_approval!.action) && answer.pending_approval!.deployed_before === null);
+    for (const [, answer] of sameActionNotTold) expect(textOf(drawn(answer))).not.toContain(DEPLOYED_BEFORE_LEAD);
+  });
+
+  it.each(waitingReads)('%s: says since when the approval waits, or in words that the time is not known', (_name, answer) => {
+    const pending = answer.pending_approval!;
+    const page = textOf(drawn(answer));
+    if (waitingSince(pending)) {
+      expect(page).toContain(' waits for an answer, since ');
+      expect(page).not.toContain(WAITING_SINCE_NOT_KNOWN);
+    } else {
+      // The API sends null where it could not read the time, and says why in a note of its own,
+      // which the view shows under the panel. The panel says the fact where the time would stand.
+      expect(pending.waiting_since).toBeNull();
+      expect(page).toContain(` waits for an answer. ${WAITING_SINCE_NOT_KNOWN} Execution ${pending.execution_id}.`);
+      expect(page).not.toContain(', since');
+      expect((answer.warnings ?? []).filter((note) => note.startsWith('When this approval began to wait')).length).toBe(1);
+    }
+  });
+
+  it('has both among the API’s answers: an approval with its time, and one whose time could not be read', () => {
+    const times = waitingReads.map(([, answer]) => waitingSince(answer.pending_approval));
+    expect(times.some((time) => time !== null)).toBe(true);
+    expect(times.some((time) => time === null)).toBe(true);
+    // The time of the evidence is the same value, and is not drawn a second time.
+    for (const [, answer] of waitingReads) expect(answer.release_evidence?.waiting_since ?? null).toBe(answer.pending_approval!.waiting_since ?? null);
+  });
+
   it('says that nothing waits, and lists the decisions taken before, refusals included', () => {
     const decided = read('decided');
     expect(stateNote(decided)?.heading).toBe('No approval waits');
@@ -201,8 +303,10 @@ describe.skipIf(!hasApi)('the answers to a decision the API gives', () => {
 
   it.each(refusals)('%s: is worded by its status, with the API’s sentence as sent', (_name, answer) => {
     const failure = classifyReleaseFailure(thrown(answer), 'The release could not be approved');
+    // A 403 is headed as a matter of authority only where its rule is about who asks.
+    const rule = refusalRule(typeof answer.body.detail === 'string' ? answer.body.detail : '');
     const title: Record<number, string> = {
-      403: FORBIDDEN_TITLE,
+      403: rule !== null && AUTHORITY_RULES.has(rule) ? FORBIDDEN_TITLE : REFUSED_TITLE,
       404: RELEASE_NOT_FOUND_TITLE,
       409: RELEASE_CHANGED_TITLE,
       422: RELEASE_INVALID_TITLE,
@@ -220,5 +324,24 @@ describe.skipIf(!hasApi)('the answers to a decision the API gives', () => {
 
   it('covers every status the API documents for a refusal', () => {
     expect([...new Set(refusals.map(([, answer]) => answer.status))].sort()).toEqual([403, 404, 409, 422, 502, 503]);
+  });
+
+  it('heads the refusals of the role and of the proposer as a matter of authority, and those of the evaluation gate and the attestation as a refusal (W5R-05)', () => {
+    const heading = (name: string) => {
+      const answer = answers[`release-refusal.${name}.json`] as { status: number; body: ApiError } | undefined;
+      return answer ? classifyReleaseFailure(thrown(answer), 'The release could not be approved').title : null;
+    };
+    // Each file is looked at only when the API has it: its name is the API's.
+    for (const name of ['role', 'proposer']) if (heading(name) !== null) expect(heading(name)).toBe(FORBIDDEN_TITLE);
+    for (const name of ['gate-failed', 'not-attested']) {
+      // The API answers these 403 today. Should it answer them with another status, the heading is that status's own.
+      const answer = answers[`release-refusal.${name}.json`] as { status: number } | undefined;
+      if (answer?.status === 403) expect(heading(name)).toBe(REFUSED_TITLE);
+      if (answer) expect(heading(name)).not.toBe(FORBIDDEN_TITLE);
+    }
+    // Every rule the API's refusals name is one this page sorts: about who asks, or about what is asked.
+    const rules = refusals.map(([, answer]) => refusalRule(typeof answer.body.detail === 'string' ? answer.body.detail : '')).filter((rule): rule is string => rule !== null);
+    expect(rules.length).toBeGreaterThan(0);
+    for (const rule of rules) expect(['REL-01', 'REL-02', 'REL-03', 'REL-04']).toContain(rule);
   });
 });

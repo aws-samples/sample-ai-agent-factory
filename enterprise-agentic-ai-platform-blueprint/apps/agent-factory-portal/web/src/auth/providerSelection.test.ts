@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: MIT-0
 import { describe, expect, it, vi } from 'vitest';
 import type { RuntimeConfig } from '../config/runtimeConfig';
-import { AUTH_PROVIDER_LABEL, loadAuthProvider, type AuthProviderComponent } from './providerSelection';
+import { AUTH_PROVIDER_LABEL, ORGANIZATION_SIGN_IN_LABEL, loadAuthProvider, signInLabel, type AuthProviderComponent } from './providerSelection';
 
 const BASE = { apiBaseUrl: '/api/v1', environment: 'nonprod', features: { readOnly: true, governedActions: false } } as const;
 const COGNITO_CONFIG: RuntimeConfig = {
@@ -75,5 +75,34 @@ describe('loadAuthProvider', () => {
 describe('AUTH_PROVIDER_LABEL', () => {
   it('names each provider for the sign-in button', () => {
     expect(AUTH_PROVIDER_LABEL).toEqual({ cognito: 'Amazon Cognito', entra: 'Microsoft Entra ID' });
+  });
+});
+
+describe('signInLabel', () => {
+  it('words the button for the organization’s sign-in when the deployment federates, and names no product', () => {
+    // Workforce sign-in over SAML: the person signs in at the organization's identity source
+    // and never sees a page of the user pool, so the button does not name the user pool.
+    const label = signInLabel({ ...COGNITO_CONFIG, federatedSignIn: true });
+    expect(label).toBe('Sign in with your organization’s account');
+    expect(label).toBe(ORGANIZATION_SIGN_IN_LABEL);
+    expect(label).not.toMatch(/Cognito|Amazon|AWS|SAML|Identity Center|Microsoft|Entra/i);
+  });
+
+  it('names the provider where the person signs in at it: a user pool with local users, and Microsoft Entra ID', () => {
+    // Twins: without the flag the button is what it was.
+    expect(signInLabel(COGNITO_CONFIG)).toBe('Sign in with Amazon Cognito');
+    expect(signInLabel(ENTRA_CONFIG)).toBe('Sign in with Microsoft Entra ID');
+    // Only the boolean `true` counts, as in the file.
+    for (const value of [false, undefined, 'true', 1, null]) {
+      expect(signInLabel({ authProvider: 'cognito', federatedSignIn: value as never })).toBe('Sign in with Amazon Cognito');
+    }
+    // The flag qualifies the user pool. A configuration that carried it beside Entra ID would still name Entra ID.
+    expect(signInLabel({ authProvider: 'entra', federatedSignIn: true })).toBe('Sign in with Microsoft Entra ID');
+  });
+
+  it('begins every label with "Sign in", which is what a script that drives the page looks for', () => {
+    for (const config of [COGNITO_CONFIG, ENTRA_CONFIG, { ...COGNITO_CONFIG, federatedSignIn: true }]) {
+      expect(signInLabel(config).startsWith('Sign in with ')).toBe(true);
+    }
   });
 });

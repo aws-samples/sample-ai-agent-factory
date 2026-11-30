@@ -698,10 +698,30 @@ describe('the cost by tag', () => {
     expect(dimensionView(active, 'agent').rows.map((row) => [row.value, row.monthToDate])).toEqual([[NO_VALUE, '$1,200.50']]);
   });
 
-  it('masks an account id inside a value', () => {
-    const view = dimensionView({ ...OK, by_agent: [{ agent_tag: `agent-${ACCOUNT}`, account_alias: ACCOUNT, month_to_date_usd: 1 }] }, 'agent');
-    expect(view.rows[0].value).toBe('agent-••••3333');
+  it('masks an account id in the account column', () => {
+    const view = dimensionView({ ...OK, by_agent: [{ agent_tag: 'travel-agent', account_alias: ACCOUNT, month_to_date_usd: 1 }] }, 'agent');
     expect(view.rows[0].account).toBe('••••3333');
+  });
+
+  it('draws the value of a tag as it was sent: a tag of twelve digits is a label, not an account id (W5R-10)', () => {
+    // Two cost centres whose codes have twelve digits and end in the same four. Masked as account
+    // ids they both read "••••3456", and nobody could tell which cost centre a figure belongs to.
+    const first = `${'1'.repeat(8)}3456`;
+    const second = `${'2'.repeat(8)}3456`;
+    const centres = dimensionView(
+      { ...OK, by_cost_centre: [{ value: first, month_to_date_usd: 10, previous_month_usd: 20 }, { value: second, month_to_date_usd: 30, previous_month_usd: 40 }] },
+      'cost_centre',
+    );
+    expect(centres.rows.map((row) => [row.value, row.monthToDate])).toEqual([[first, '$10.00'], [second, '$30.00']]);
+    expect(new Set(centres.rows.map((row) => row.value)).size).toBe(2);
+    // The same for the other splits, and for the tag of an agent.
+    for (const [id, field] of [['tenant', 'by_tenant'], ['application', 'by_application']] as const) {
+      expect(dimensionView({ ...OK, [field]: [{ value: first, month_to_date_usd: 1 }] }, id).rows[0].value).toBe(first);
+    }
+    const agents = dimensionView({ ...OK, by_agent: [{ agent_tag: `agent-${first}`, tenant_tag: second, account_alias: ACCOUNT, month_to_date_usd: 1 }] }, 'agent');
+    expect(agents.rows[0]).toMatchObject({ value: `agent-${first}`, tenant: second });
+    // Twin: the account column beside them is still masked.
+    expect(agents.rows[0].account).toBe('••••3333');
   });
 });
 
@@ -1027,7 +1047,7 @@ describe('the billed cost of one agent', () => {
     for (const fresh of [false, null, undefined]) expect(agentCostView({ ...COST, stale: fresh }).stale).toBeNull();
   });
 
-  it('knows the twelve states the API sends, and no other word', () => {
+  it('knows the thirteen states the API sends, and no other word', () => {
     const states = [
       'ok',
       'no_spend',
@@ -1038,6 +1058,7 @@ describe('the billed cost of one agent', () => {
       'runtime_not_read',
       'no_cost_reader',
       'account_unreadable',
+      'not_attributable',
       'untagged',
       'tag_not_active',
       'tag_status_unknown',
@@ -1058,6 +1079,11 @@ describe('the billed cost of one agent', () => {
     ],
     ['no_cost_reader', 'No cost reader in this agent’s account', 'The account of this agent’s Runtime has no cost reader role, so its billed cost is not collected.'],
     ['account_unreadable', 'This agent’s cost could not be read from its account', 'The last collection could not read the cost of the account this agent’s Runtime runs in.'],
+    [
+      'not_attributable',
+      'This agent’s billed cost is not shown to you',
+      'The account of this agent’s Runtime holds cells of more than one tenant, and a figure is of the whole account. The cost under the tags of this Runtime could be another tenant’s, so it is not shown to you.',
+    ],
     ['untagged', 'The Runtime carries no tag to attribute cost by', 'Billed cost is attributed to an agent by the agent-id tag, and this agent’s Runtime does not carry one.'],
     [
       'tag_not_active',
@@ -1117,6 +1143,35 @@ describe('the billed cost of one agent', () => {
     const notKept = 'The account of this agent’s Runtime has more tag groups than the collector reads or keeps, and the one of this agent is not among them, so its cost is not known.';
     expect(agentCostView({ state: 'account_unreadable', detail: notKept })).toMatchObject({ heading: 'This agent’s cost could not be read from its account', detail: notKept, figures: false });
     expect(agentCostView({ state: 'estimated', detail: 'An estimate only.' }).detail).toBe('An estimate only.');
+  });
+
+  it('names the tags of a Runtime by their values as sent, also when a value has twelve digits (W5R-10)', () => {
+    const code = `${'4'.repeat(8)}7788`;
+    const inactive = 'agent-id is not an active cost allocation tag in the payer account, so no cost carries a value of it and none can be attributed to this agent.';
+    const view = agentCostView({ state: 'tag_not_active', detail: inactive, tag: { key: 'agent-id', value: code }, tenant_tag: { key: 'tenant-id', value: 'travel' } });
+    expect(view.tagLine).toBe(`Its Runtime carries agent-id=${code} and tenant-id=travel.`);
+    // What a figure covers names the tag the same way when the API sends no sentence for it.
+    expect(agentCostView({ state: 'ok', month_to_date_usd: 1, previous_month_usd: 2, tag: { key: 'agent-id', value: code } }).basis).toContain(`agent-id=${code}`);
+    // A sentence of the API still has every number of twelve digits in it masked, the account id
+    // among them: the page cannot tell them apart there. The tag is then said as sent beside it.
+    const said = agentCostView({ state: 'tag_not_active', detail: `No cost carries agent-id=${code} in account ${ACCOUNT}.`, tag: { key: 'agent-id', value: code } });
+    expect(said.detail).toBe('No cost carries agent-id=••••7788 in account ••••3333.');
+    expect(said.tagLine).toBe(`Its Runtime carries agent-id=${code}.`);
+    // Twin: a sentence that names the tags as they are drawn is not repeated by a line of its own.
+    expect(agentCostView({ ...COST, state: 'no_spend', detail: `No billed cost of 2026-10 or 2026-11 carries ${PAIR} in this account.` }).tagLine).toBeNull();
+  });
+
+  it('shows no figure for a cost that could be another tenant’s, whatever was sent, and the API’s sentence for why', () => {
+    // The API answers so in an account that tenants hold in different Regions, where the tags of a Runtime do not say whose the cost is.
+    const said = 'The account of this agent’s Runtime holds cells of more than one tenant, and a figure is of the whole account, in every Region. The tenant-id tag of the Runtime names no tenant of that account that you hold, so the cost under its tags could be another tenant’s. It is not shown to you.';
+    const view = agentCostView({ ...COST, state: 'not_attributable', detail: said });
+    expect(view).toMatchObject({ state: 'not_attributable', figures: false, heading: 'This agent’s billed cost is not shown to you', detail: said, monthToDate: NOT_AVAILABLE, previousMonth: NOT_AVAILABLE });
+    expect(view.daily).toEqual([]);
+    expect(view.basis).toBeNull();
+    // No amount of the agent is drawn. The budget of the cell, which is the caller's own, is left out here to see that.
+    expect(textOf(drawnAgent({ ...COST, state: 'not_attributable', detail: said, budget: null }))).not.toContain('$');
+    // Twin: the same answer with the state `ok` shows its figures.
+    expect(agentCostView(COST)).toMatchObject({ figures: true, monthToDate: '$600.25' });
   });
 
   it('names another tag key when the API attributes by one', () => {

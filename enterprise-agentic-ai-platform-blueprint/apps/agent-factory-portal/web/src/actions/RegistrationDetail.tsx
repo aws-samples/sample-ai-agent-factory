@@ -6,6 +6,7 @@ import { isNotFound } from '../api/client';
 import { BreakableName } from '../components/governance/agentUi';
 import { useUser } from '../contexts/UserContext';
 import { maskAccountIds } from '../components/shared/arnDisplay';
+import { registrationEditPath } from '../components/shared/pagePaths';
 import { Badge, CARD, CodeValue, ErrorCard, Field, Loading, Page, TABLE_HEAD, TD, TH, formatDate } from '../components/shared/ui';
 import { useAsync } from '../components/shared/useAsync';
 import ActionFailurePanel from './ActionFailurePanel';
@@ -244,7 +245,7 @@ export default function RegistrationDetail() {
 
   const offered = offeredActions(record, who);
   const status = statusView(record.status);
-  const editPath = `/registrations/${encodeURIComponent(record.record_id)}/edit`;
+  const editPath = registrationEditPath(record.record_id);
 
   return (
     <Page>

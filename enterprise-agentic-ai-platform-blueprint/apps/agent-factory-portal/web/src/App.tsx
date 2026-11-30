@@ -4,7 +4,7 @@ import { lazy, Suspense, type ReactNode } from 'react';
 import { BrowserRouter as Router, Routes, Route, Navigate, Link } from 'react-router-dom';
 import { useAuth } from './auth/AuthContext';
 import { AUTH_CALLBACK_PATH } from './auth/authShape';
-import type { AuthProviderComponent } from './auth/providerSelection';
+import { signInLabel, type AuthProviderComponent } from './auth/providerSelection';
 import SignInPage from './auth/SignInPage';
 import type { RuntimeConfig } from './config/runtimeConfig';
 import { FeaturesProvider } from './config/features';
@@ -110,7 +110,9 @@ function AuthGate({ config }: { config: RuntimeConfig }) {
 
   if (isLoading) return <StartingUp />;
 
-  if (!isAuthenticated) return <SignInPage environment={config.environment} />;
+  // The sign-in is worded by the configuration: for the provider by name, or for the
+  // organization's own sign-in in a deployment that federates.
+  if (!isAuthenticated) return <SignInPage environment={config.environment} signInLabel={signInLabel(config)} />;
   const governedActions = config.features.governedActions;
   // Each needs governed actions: the configuration carries neither without them.
   const releaseApproval = governedActions && config.features.releaseApproval === true;

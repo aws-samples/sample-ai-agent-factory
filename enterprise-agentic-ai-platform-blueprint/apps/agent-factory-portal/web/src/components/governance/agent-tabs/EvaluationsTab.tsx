@@ -79,6 +79,7 @@ export default function EvaluationsTab({ agentId }: { agentId: string }) {
         <ReleaseApprovalPanel
           key={agentId}
           runs={shown}
+          reading={loading}
           onDecided={() => {
             setDecidedFor(agentId);
             reload();

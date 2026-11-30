@@ -7,13 +7,14 @@ import type { McpServer } from '../api/client';
 import { enforcementLabel } from '../components/governance/cedarPosture';
 import PromotionCheckCard from '../components/governance/PromotionCheckCard';
 import { PROPOSAL_EFFECT_NOTE, proposableKinds, type ProposalKind, type ProposalStart } from '../components/governance/proposalAccess';
+import { proposalPath, toolGatewayPath } from '../components/shared/pagePaths';
 import { withCause } from '../components/shared/sentence';
 import { CARD, EmptyCard, ErrorCard, Loading, Page, PageHeader } from '../components/shared/ui';
 import { useAsync } from '../components/shared/useAsync';
 import { useUser } from '../contexts/UserContext';
 import ActionFailurePanel from './ActionFailurePanel';
 import { REASON_MAX, REASON_MIN } from './decisionRules';
-import { classifyProposalFailure, proposalsApi } from './proposalsClient';
+import { WORKSTREAM_NOT_FOUND_TITLE, classifyProposalFailure, proposalsApi } from './proposalsClient';
 import {
   ACKNOWLEDGE_HINT,
   ACKNOWLEDGE_LABEL,
@@ -27,11 +28,17 @@ import {
   initialWorkstream,
   kindLabel,
   modeMismatch,
+  proposableWorkstreams,
   proposalInput,
   proposalServerErrors,
   servedTools,
-  tenantGateways,
+  startNote,
   validateProposal,
+  withAcknowledgeRemedy,
+  withDirection,
+  withKind,
+  withWorkstream,
+  workstreamGateways,
   workstreamKey,
   workstreamOf,
   workstreamsOf,
@@ -63,8 +70,8 @@ export function initialKind(asked: string | null, kinds: readonly ProposalKind[]
 }
 
 /**
- * The change of mode the form starts with, when the person came from a gateway of the tenant
- * whose mode says which one it can be. Empty otherwise: the person chooses.
+ * The change of mode the form starts with, when the person came from a gateway of the
+ * Workstream whose mode says which one it can be. Empty otherwise: the person chooses.
  */
 export function initialDirection(gateways: readonly TenantGateway[], gatewayId: string | null | undefined): Direction | '' {
   const mode = gateways.find((gateway) => gateway.id === gatewayId)?.mode;
@@ -86,7 +93,7 @@ function ToolChecks({
   chosen: string[];
   /** Said in place of the list when there is nothing to choose from. */
   empty: string;
-  /** A word after a tool's name, for example that a gateway of the tenant serves it now. */
+  /** A word after a tool's name, for example that a gateway of the Workstream serves it now. */
   note?: (toolId: string) => string | null;
   onChange: (next: string[]) => void;
 }) {
@@ -143,9 +150,13 @@ function FormBody({
   const navigate = useNavigate();
   const tools = useAsync(() => catalogApi.tools(), [], 'Failed to load the tools catalog.');
   const [draft, setDraft] = useState<ProposalDraft>(() => {
-    const workstream = initialWorkstream(workstreams, start);
-    const tenant = workstreamOf(workstream)?.tenantId ?? '';
-    return { ...EMPTY_PROPOSAL, kind: initialKind(askedKind, kinds), workstream, direction: initialDirection(tenantGateways(gateways, tenant), start.gatewayId) };
+    const chosen = initialWorkstream(workstreams, start, gateways);
+    return {
+      ...EMPTY_PROPOSAL,
+      kind: initialKind(askedKind, kinds),
+      workstream: chosen,
+      direction: initialDirection(workstreamGateways(gateways, workstreamOf(chosen)).gateways, start.gatewayId),
+    };
   });
   const [errors, setErrors] = useState<ProposalErrors>({});
   const [failure, setFailure] = useState<ActionFailure | null>(null);
@@ -153,22 +164,29 @@ function FormBody({
   const [auditGap, setAuditGap] = useState<{ requestId: string; proposalId: string } | null>(null);
   const summaryRef = useRef<HTMLDivElement>(null);
 
-  const set = (changes: Partial<ProposalDraft>, cleared: ProposalField[]) => {
-    setDraft((d) => ({ ...d, ...changes }));
+  /** Applies a change to the draft as it is held, and lets go of the errors of the fields it touched. */
+  const change = (next: (held: ProposalDraft) => ProposalDraft, cleared: ProposalField[]) => {
+    setDraft(next);
     setErrors((e) => {
-      const next = { ...e };
-      for (const field of cleared) delete next[field];
-      return next;
+      const kept = { ...e };
+      for (const field of cleared) delete kept[field];
+      return kept;
     });
   };
 
-  const tenantId = workstreamOf(draft.workstream)?.tenantId ?? '';
-  const ofTenant = tenantGateways(gateways, tenantId);
+  // The gateways and the tools shown are the ones the API checks the proposal against: those
+  // of the chosen Workstream, where the API says which Workstream a gateway is of.
+  const workstream = workstreamOf(draft.workstream);
+  const tenantId = workstream?.tenantId ?? '';
+  const ofWorkstream = workstreamGateways(gateways, workstream);
+  const subject = ofWorkstream.scope === 'workstream' ? `Workstream ${draft.workstream}` : `tenant ${tenantId}`;
+  const owner = ofWorkstream.scope === 'workstream' ? 'Workstream' : 'tenant';
   // The gateway the person came from stands first among the checks.
-  const logging = ofTenant.filter((g) => g.mode === 'log_only').sort((a, b) => Number(b.id === start.gatewayId) - Number(a.id === start.gatewayId));
-  const mismatch = modeMismatch(draft.direction, ofTenant);
-  const served = servedTools(gateways, tenantId);
+  const logging = ofWorkstream.gateways.filter((g) => g.mode === 'log_only').sort((a, b) => Number(b.id === start.gatewayId) - Number(a.id === start.gatewayId));
+  const mismatch = modeMismatch(draft.direction, ofWorkstream.gateways, ofWorkstream.scope);
+  const served = servedTools(gateways, workstream);
   const servedIds = new Set(served.map((tool) => tool.toolId));
+  const note = startNote(workstreams, start);
   const addable = approvedTools(tools.data);
   const errorCount = Object.keys(errors).length;
 
@@ -192,7 +210,7 @@ function FormBody({
         setAuditGap({ requestId: created.request_id ?? '', proposalId });
         summaryRef.current?.focus();
       } else {
-        navigate(proposalId ? `/proposals/${encodeURIComponent(proposalId)}` : '/proposals');
+        navigate(proposalId ? proposalPath(proposalId) : '/proposals');
       }
     } catch (err) {
       // A validation error is tied to its field; whatever names no field is shown above the form.
@@ -207,7 +225,8 @@ function FormBody({
             : null,
         );
       } else {
-        setFailure(classifyProposalFailure(err, 'The proposal could not be made'));
+        // A 404 here is about the Workstream: no proposal exists yet that could be "not found".
+        setFailure(withAcknowledgeRemedy(classifyProposalFailure(err, 'The proposal could not be made', WORKSTREAM_NOT_FOUND_TITLE)));
       }
       summaryRef.current?.focus();
     } finally {
@@ -232,12 +251,14 @@ function FormBody({
                 {' '}Reference: <span className="font-mono break-all">{auditGap.requestId}</span>.
               </>
             )}{' '}
-            <Link to={auditGap.proposalId ? `/proposals/${encodeURIComponent(auditGap.proposalId)}` : '/proposals'} className="text-blue-700 hover:underline">
+            <Link to={auditGap.proposalId ? proposalPath(auditGap.proposalId) : '/proposals'} className="text-blue-700 hover:underline">
               Open the proposal
             </Link>
           </p>
         )}
       </div>
+
+      {note && <p className="text-sm text-slate-700 bg-slate-100 rounded-lg px-3 py-2 mb-4" role="status">{note}</p>}
 
       <form onSubmit={onSubmit} noValidate className="space-y-5">
         <fieldset className={`${CARD} p-5`}>
@@ -250,7 +271,7 @@ function FormBody({
                   name="proposal-kind"
                   className="mt-0.5"
                   checked={draft.kind === kind}
-                  onChange={() => set({ kind, direction: '', add: [], remove: [], acknowledgeDenies: false }, ['kind', 'direction', 'tools'])}
+                  onChange={() => change((held) => withKind(held, kind), ['kind', 'direction', 'tools'])}
                 />
                 <span>{kindLabel(kind)}</span>
               </label>
@@ -268,8 +289,8 @@ function FormBody({
             aria-required
             aria-invalid={errors.workstream ? true : undefined}
             aria-describedby={`proposal-workstream-hint${errors.workstream ? ' proposal-workstream-error' : ''}`}
-            // The tools a gateway serves belong to the tenant: what was chosen to remove is let go.
-            onChange={(e) => set({ workstream: e.target.value, remove: [] }, ['workstream', 'tools'])}
+            // What belonged to the Workstream before is let go: the tools to remove, and the acknowledgement of its check.
+            onChange={(e) => change((held) => withWorkstream(held, e.target.value), ['workstream', 'tools'])}
           >
             <option value="">Choose…</option>
             {workstreams.map((w) => (
@@ -296,7 +317,7 @@ function FormBody({
                     name="proposal-direction"
                     className="mt-0.5"
                     checked={draft.direction === direction}
-                    onChange={() => set({ direction, acknowledgeDenies: false }, ['direction'])}
+                    onChange={() => change((held) => withDirection(held, direction), ['direction'])}
                   />
                   <span>
                     {DIRECTIONS[direction].label}
@@ -310,18 +331,20 @@ function FormBody({
 
             {gatewaysError !== null ? (
               <p className="text-sm text-slate-700 mt-3">{withCause(GATEWAYS_UNREAD, gatewaysError)}</p>
-            ) : tenantId && ofTenant.length === 0 ? (
-              <p className="text-sm text-slate-700 mt-3">No Tool Gateway of tenant {tenantId} is read by the portal, so its policy mode is not known here.</p>
+            ) : tenantId && ofWorkstream.gateways.length === 0 ? (
+              <p className="text-sm text-slate-700 mt-3">
+                No Tool Gateway of {subject} is read by the portal, so its policy mode is not known here. A change of mode is refused for a Workstream that has none.
+              </p>
             ) : (
-              ofTenant.length > 0 && (
+              ofWorkstream.gateways.length > 0 && (
                 <div className="mt-3">
                   {/* Not a heading: the form's parts are named by their legends. */}
-                  <p className="text-xs font-semibold text-slate-800">Tool Gateways of tenant {tenantId}, as the portal reads them now</p>
+                  <p className="text-xs font-semibold text-slate-800">Tool Gateways of {subject}, as the portal reads them now</p>
                   <ul className="mt-1 text-sm text-slate-700 space-y-0.5">
-                    {ofTenant.map((gateway) => (
+                    {ofWorkstream.gateways.map((gateway) => (
                       <li key={gateway.id}>
                         {/* Underlined: the link stands inside a sentence, and is told from it by more than its colour. */}
-                        <Link to={`/tool-gateways/${encodeURIComponent(gateway.id)}?tab=policies`} className="text-blue-700 underline">{gateway.name}</Link>
+                        <Link to={`${toolGatewayPath(gateway.id)}?tab=policies`} className="text-blue-700 underline">{gateway.name}</Link>
                         {gateway.environment ? ` (${gateway.environment})` : ''}: {enforcementLabel(gateway.mode)}
                       </li>
                     ))}
@@ -342,7 +365,7 @@ function FormBody({
                     className="mt-0.5"
                     checked={draft.acknowledgeDenies}
                     aria-describedby="proposal-acknowledge-hint"
-                    onChange={(e) => set({ acknowledgeDenies: e.target.checked }, [])}
+                    onChange={(e) => change((held) => ({ ...held, acknowledgeDenies: e.target.checked }), [])}
                   />
                   <span>{ACKNOWLEDGE_LABEL}</span>
                 </label>
@@ -364,23 +387,23 @@ function FormBody({
                 choices={addable}
                 chosen={draft.add}
                 empty={tools.error ? withCause(TOOLS_UNREAD, tools.error) : 'The tools catalog holds no approved tool.'}
-                note={(toolId) => (servedIds.has(toolId) ? 'A Tool Gateway of this tenant serves it now.' : null)}
-                onChange={(add) => set({ add }, ['tools'])}
+                note={(toolId) => (servedIds.has(toolId) ? `A Tool Gateway of this ${owner} serves it now.` : null)}
+                onChange={(add) => change((held) => ({ ...held, add }), ['tools'])}
               />
             )}
             <ToolChecks
               legend="Tools to remove"
-              hint="The catalog tools a Tool Gateway of this tenant serves now. A tool that no gateway of the Workstream serves cannot be removed."
+              hint={`The catalog tools a Tool Gateway of this ${owner} serves now. A tool that no gateway of the Workstream serves cannot be removed.`}
               choices={served}
               chosen={draft.remove}
               empty={
                 gatewaysError !== null
                   ? withCause(GATEWAYS_UNREAD, gatewaysError)
                   : tenantId
-                    ? `No Tool Gateway of tenant ${tenantId} that the portal reads serves a catalog tool.`
-                    : 'Choose a Workstream to see the tools its tenant’s Tool Gateways serve.'
+                    ? `No Tool Gateway of ${subject} that the portal reads serves a catalog tool.`
+                    : 'Choose a Workstream to see the tools its Tool Gateways serve.'
               }
-              onChange={(remove) => set({ remove }, ['tools'])}
+              onChange={(remove) => change((held) => ({ ...held, remove }), ['tools'])}
             />
             {errors.tools && <p id="proposal-tools-error" className="text-xs text-red-700 mt-3">{errors.tools}</p>}
           </fieldset>
@@ -400,7 +423,7 @@ function FormBody({
             aria-required
             aria-invalid={errors.reason ? true : undefined}
             aria-describedby={`proposal-reason-hint${errors.reason ? ' proposal-reason-error' : ''}`}
-            onChange={(e) => set({ reason: e.target.value }, ['reason'])}
+            onChange={(e) => change((held) => ({ ...held, reason: e.target.value }), ['reason'])}
           />
           <p id="proposal-reason-hint" className="text-xs text-slate-600 mt-1">
             {REASON_MIN} to {REASON_MAX} characters. It is recorded with the proposal and shown to the person who decides.
@@ -421,9 +444,10 @@ function FormBody({
 }
 
 /**
- * The form that makes a proposal. It reads the cells the caller is shown (the Workstreams a
- * change can be for) and the Tool Gateways (their policy mode and the tools they serve), and
- * makes one write: the proposal. Nothing is changed by it, and nothing by its approval.
+ * The form that makes a proposal. It reads the cells the caller is shown (of them, the
+ * Workstreams of the tenants the caller acts for are the ones a change can be proposed for)
+ * and the Tool Gateways (their policy mode and the tools they serve), and makes one write: the
+ * proposal. Nothing is changed by it, and nothing by its approval.
  */
 export default function ProposalForm() {
   const { user } = useUser();
@@ -431,7 +455,8 @@ export default function ProposalForm() {
   const kinds = proposableKinds(user);
   const cells = useAsync(() => fleetApi.health(), [], 'Failed to load the Workstream cells.');
   const gateways = useAsync(() => mcpServersApi.list(), [], 'Failed to load the tool gateways.');
-  const workstreams = workstreamsOf(cells.data?.cells);
+  // Only the Workstreams of the tenants the caller acts for: the API answers a proposal for any other as for one that does not exist.
+  const workstreams = proposableWorkstreams(workstreamsOf(cells.data?.cells), user);
   const start: ProposalStart = { tenantId: params.get('tenant'), agentRef: params.get('agent'), gatewayId: params.get('gateway') };
 
   return (
@@ -451,7 +476,7 @@ export default function ProposalForm() {
       ) : workstreams.length === 0 ? (
         <EmptyCard
           title="No Workstream is listed for you"
-          body="A change is proposed for a Workstream cell the portal is configured with. No such cell is shown to you, so there is nothing to propose a change for."
+          body="A change is proposed for a Workstream cell of a tenant you act for. No such cell is shown to you, so there is nothing to propose a change for."
         />
       ) : (
         <FormBody

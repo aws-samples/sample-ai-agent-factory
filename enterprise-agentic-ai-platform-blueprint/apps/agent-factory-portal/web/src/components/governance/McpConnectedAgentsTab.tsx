@@ -8,6 +8,7 @@ import { ContainedBadge } from './InventoryBadges';
 import { agentContext } from './inventory';
 import { resolveTenantName } from './tenantUi';
 import { useUser } from '../../contexts/UserContext';
+import { agentPath } from '../shared/pagePaths';
 import { Badge, CARD, ErrorCard, Loading, TABLE_HEAD, TD, TH } from '../shared/ui';
 import { useAsync } from '../shared/useAsync';
 
@@ -50,7 +51,7 @@ export default function McpConnectedAgentsTab({ mcp }: { mcp: McpServer }) {
                 <td className={TD}>
                   <span className="inline-flex flex-wrap items-center gap-1.5">
                     {agent ? (
-                      <Link to={`/agents/${encodeURIComponent(agent.id)}`} className="font-medium text-blue-700 hover:underline">
+                      <Link to={agentPath(agent.id)} className="font-medium text-blue-700 hover:underline">
                         {g.principal_display || g.principal_id}
                       </Link>
                     ) : (

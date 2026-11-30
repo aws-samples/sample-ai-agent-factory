@@ -38,6 +38,8 @@ export interface ProposalCaller {
   can_propose?: unknown;
   can_decide_proposals?: unknown;
   portal_role?: unknown;
+  /** The tenants the caller acts for: `["*"]` for every tenant, null when the profile does not say. */
+  registration_tenants?: unknown;
 }
 
 function roleOf(user: ProposalCaller | null | undefined): string | null {
@@ -69,6 +71,29 @@ export function mayDecide(user: ProposalCaller | null | undefined, kind?: Propos
   return kind ? roleAllows(user, DECIDE_ROLES[kind]) : PROPOSAL_KINDS.some((k) => roleAllows(user, DECIDE_ROLES[k]));
 }
 
+/**
+ * The tenants the caller acts for, from `/users/me`: null means every tenant, or not known.
+ *
+ * A caller can read more than they act for: the security role reads the whole fleet and acts
+ * for the tenants its groups are mapped to. A proposal for a Workstream of any other tenant is
+ * answered 404 by the API, as for a Workstream that does not exist.
+ */
+export function actingTenants(user: { registration_tenants?: unknown } | null | undefined): string[] | null {
+  const raw = user?.registration_tenants;
+  const list = Array.isArray(raw) ? raw.filter((t): t is string => typeof t === 'string') : null;
+  return list === null || list.includes('*') ? null : list;
+}
+
+/**
+ * Whether the caller acts for a tenant, as far as the profile says. True for a caller who acts
+ * for every tenant, and where the profile does not say: only what can be judged is narrowed.
+ * A tenant that is not named is no tenant the caller acts for.
+ */
+export function actsForTenant(user: { registration_tenants?: unknown } | null | undefined, tenantId: string | null | undefined): boolean {
+  const tenants = actingTenants(user);
+  return tenants === null || tenants.includes((tenantId ?? '').trim());
+}
+
 /** The kinds the caller may propose, in the order the form lists them. */
 export function proposableKinds(user: ProposalCaller | null | undefined): ProposalKind[] {
   return PROPOSAL_KINDS.filter((kind) => mayPropose(user, kind));
@@ -89,13 +114,18 @@ export function offersProposals(features: ProposalFeatures | null | undefined, u
   return proposalsEnabled(features) && (mayPropose(user) || mayDecide(user));
 }
 
-/** Whether a page offers the caller the way to propose a change of one kind. */
+/**
+ * Whether a page offers the caller the way to propose a change of one kind for what it shows:
+ * a gateway or an agent of the tenant given. Not for a tenant the caller does not act for:
+ * the API would answer the proposal as for a Workstream that does not exist.
+ */
 export function offersProposal(
   features: ProposalFeatures | null | undefined,
   user: ProposalCaller | null | undefined,
   kind: ProposalKind,
+  tenantId: string | null | undefined,
 ): boolean {
-  return proposalsEnabled(features) && mayPropose(user, kind);
+  return proposalsEnabled(features) && mayPropose(user, kind) && actsForTenant(user, tenantId);
 }
 
 /** What the form is opened with: where the person came from. Each part is optional. */

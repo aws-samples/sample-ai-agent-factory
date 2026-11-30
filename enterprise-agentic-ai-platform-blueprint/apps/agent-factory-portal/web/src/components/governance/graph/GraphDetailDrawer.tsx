@@ -9,6 +9,7 @@ import type { PrincipalDetail, CedarPolicySet, McpServerKind } from '../../../ap
 import { enforcementLabel, policyEffectChip } from '../cedarPosture';
 import { NOT_READABLE, gatewayNotRead, policyCell, policyPanelNotes, referenceNote } from '../gatewayView';
 import { identityStatusLabel, platformLabel } from '../platformLabels';
+import { agentPath, toolGatewayPath } from '../../shared/pagePaths';
 import { useAsync } from '../../shared/useAsync';
 import { AgentAvatar, kindBadge, lifecycleBadge } from '../agentUi';
 
@@ -152,12 +153,12 @@ export default function GraphDetailDrawer({
             Close
           </button>
           {selected.kind === 'node' && selected.node.data.nodeType === 'agent' && (
-            <Link to={`/agents/${encodeURIComponent(selected.node.data.refId)}`} className={LINK_CTA} onClick={onClose}>
+            <Link to={agentPath(selected.node.data.refId)} className={LINK_CTA} onClick={onClose}>
               Open detail page →
             </Link>
           )}
           {selected.kind === 'node' && selected.node.data.nodeType === 'mcp' && (
-            <Link to={`/tool-gateways/${encodeURIComponent(selected.node.data.refId)}`} className={LINK_CTA} onClick={onClose}>
+            <Link to={toolGatewayPath(selected.node.data.refId)} className={LINK_CTA} onClick={onClose}>
               Open detail page →
             </Link>
           )}

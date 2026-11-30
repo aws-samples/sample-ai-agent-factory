@@ -262,7 +262,8 @@ export default function Documentation() {
         <div className={`${CARD} p-5 text-sm text-slate-700 space-y-2`}>
           <p>
             You sign in through the identity provider your organization configured for this deployment. The API decides
-            your role and which tenants you can see; groups shown in your profile are for reference only.
+            your role and which tenants you can see. Your profile menu lists the groups the API read for you, as the
+            identity provider sent them: names, or ids where it sends ids. They are shown for reference.
           </p>
           <p>
             Account identifiers are masked on screen, in resource names and everywhere else. An account is shown by its

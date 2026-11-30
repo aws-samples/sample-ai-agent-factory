@@ -268,7 +268,7 @@ every request the front end makes. The source of truth for the types is
 
 Endpoints 1 to 20 keep the wire shapes of the upstream console the portal is derived from.
 Endpoints 21 to 23, 36 to 38 and 41 to 51 are new in the portal. Endpoints 24 to 35, 39 and 40 belong to the governed
-actions feature, endpoints 52 and 53 to release approval and endpoints 54 to 59 to change
+actions feature, endpoints 52 and 53 to release approval and endpoints 54 to 60 to change
 proposals; each group is listed in its own section. Endpoints 42 to 51 are reads like the
 rest and are called with the feature flag on or off.
 
@@ -303,9 +303,9 @@ Which screen calls what:
 | Governance catalog: Tools | 23 |
 | Governance catalog: Guardrail profiles | 19, 20 (a profile is expanded) |
 | Governance catalog: Models | 22 |
-| Proposals (list), with change proposals | 54 |
-| Propose a change | 21 (the Workstreams), 10 (the Tool Gateways of the tenant), 23 (the tools to add), 45 once for each gateway of the tenant that only logs (a promotion), then 56 |
-| Proposal (page) | 55; then 57, 58 or 59 on the matching action, and 55 again |
+| Proposals (list), with change proposals | 54, and again with `status` when a status is chosen |
+| Propose a change | 21 (the Workstreams), 10 (the Tool Gateways of the Workstream), 23 (the tools to add), 45 once for each gateway of the Workstream that only logs (a promotion), then 56 |
+| Proposal (page) | 55; then 57, 58 or 59 on the matching action, and 55 again. 60 is not called: the page writes the same file from the proposal |
 
 ## Shared value types
 
@@ -345,6 +345,7 @@ interface CurrentUser {
   oid: string | null;      // not used in milestone 1
   name: string | null;     // display label: name, then email. A value shaped like a UUID is treated as a token subject and not shown
   tenants: UserTenant[];
+  groups?: string[] | null; // the caller's own groups as the API read them; listed in the profile menu. Absent or null: no line
   can_register?: boolean;  // governed actions only: may create, edit, submit and delete registrations
   can_approve?: boolean;   // governed actions only: may approve and reject, and sees the Approvals screen
   can_contain?: boolean;   // governed actions only: may contain an agent
@@ -386,6 +387,23 @@ all, is an API reached without its gateway or an older API: no caller header is 
 The profile label is `name`, then `email`, then the identity provider's name or email claim.
 The token subject is never displayed; if nothing else is known the label is "Signed in".
 
+`groups` is what the profile menu lists as "Groups: ...", in the API's order, for reference:
+the groups the API read for the caller on the token it verified, which the role and the
+tenants follow from. The front end reads no claim of the token for it. That matters for a
+person who signs in through the organization's identity source (workforce sign-in over
+SAML): the `cognito:groups` claim of such a token holds the group the user pool keeps for
+the identity provider (`<user pool id>_<provider name>`), which is no group of the person,
+and the groups the identity provider sent are in `custom:groups`. The API leaves the first
+out and lists the second, so the menu shows what the identity provider sent: ids, with AWS
+IAM Identity Center. The front end shows the list as sent and filters nothing itself, so an
+API that still listed the user pool's own group would have it shown. With Microsoft Entra
+ID the list holds the app roles and the groups of the token. An API that sends no `groups`,
+or `null`, or an empty list, gets no such line: the menu never falls back on the token. A
+list longer than 60 characters (two ids are) is drawn in a part of the menu that is bounded
+in height, breaks long values and scrolls when it has to (it takes the keyboard focus), so
+that Sign out stays in reach for a person in many groups. A shorter list is a plain line,
+as before.
+
 `can_register`, `can_approve`, `can_contain`, `can_release` and `registration_tenants` only
 decide which controls are offered. Only the boolean `true` grants an authority. The action endpoints enforce every rule
 themselves, and a refusal is displayed.
@@ -400,10 +418,12 @@ narrowed.
 
 `can_read_fleet_cost` decides, together with `features.cost` of `/config.json`, whether the
 menu lists the Cost page. The API works it out from every group of the caller, so a member
-of a finops group whose `role` is another one is still listed the page. The boolean decides
-whichever way it says; only when the profile carries no such field does `role` stand in
-(`finops` and `platform`, which a test holds equal to the API's `COST_OVERVIEW_ROLES`). It
-hides or shows a link and nothing more: the page shows the API's answer, a refusal included.
+of a finops group whose role is another one is still listed the page. The boolean decides
+whichever way it says; only when the profile carries no such field does `portal_role` stand
+in (`finops` and `platform`, which a test holds equal to the API's `COST_OVERVIEW_ROLES`).
+`role` is the console's three-level word (`admin`, `operator`, `viewer`) and names neither,
+so it is never read for this. It hides or shows a link and nothing more: the page shows the
+API's answer, a refusal included.
 
 `registration_tenants` is also the caller's own tenants for the "My tenants" switch on the
 agents list. The switch is shown only when the list is not empty and does not hold `"*"`: a
@@ -877,7 +897,7 @@ interface McpServer {
   account_id?: string | null;              // shown masked, when account_alias is absent
   account_alias?: string | null;           // shown as "Account"
   environment?: string | null;             // not displayed; null on a reference
-  agent_id?: string | null;                // not displayed; null on a reference
+  agent_id?: string | null;                // with tenant_id, the Workstream the gateway's tags name: read by the proposal form, not displayed; null when they name none, and on a reference
   authorizer_type?: string | null;         // "Inbound authorizer": 'AWS_IAM' | 'CUSTOM_JWT' | 'NONE'; others as recorded
   protocol?: string | null;                // "Protocol", as recorded
   detection_sources?: string[] | null;     // "Detected by": 'cell_reader', 'organization_registry'
@@ -2224,7 +2244,10 @@ What the page shows:
   `accounts_without_cost_reader` as one sentence.
 - **Cost by tag**, four tabs: by agent (`agent-id`), tenant (`tenant-id`), application
   (`application-id`) and cost centre (`cost-centre`), each with "Allocated <a>, unallocated
-  <u>, coverage <c>." and its rows. A split that is not available shows "Not available."
+  <u>, coverage <c>." and its rows. The value of a tag is drawn as it was sent, also one of
+  twelve digits: it is a label and not an account id, and two values that end in the same
+  four digits must stay two rows a reader can tell apart. Only the account column of the
+  split by agent is masked. A split that is not available shows "Not available."
   and the reason in place of a table, and lists no row even if rows were sent. A row of the
   split by agent links to the agent's Cost tab when `agent_ref` is set. A row with `folded:
   true` reads "Other: the tagged cost of the groups that are not listed" and links to no
@@ -2232,7 +2255,8 @@ What the page shows:
   tenant id, so this split is usually the same as the split by tenant."
 - **Budgets**, one row per entry of `budgets`. A budget that was read shows its limit, what
   was spent, the forecast and the share used, "It counts cost that carries the <key> tag."
-  and `note`. One that was not read shows "Not available" in every amount and says why:
+  and `note`. A budget that is not a monthly one is sent as read with no figure: every
+  amount reads "Not available", and `note` says its period. One that was not read shows "Not available" in every amount and says why:
   `note`, else the front end's sentence for the state. The portal creates and changes no
   budget, and the section says so.
 - **Tags on the Runtimes**, from `resource_tag_coverage`: how many Runtimes were read, how
@@ -2252,7 +2276,7 @@ and the front end's own words for it say no more than that.
 ```ts
 interface AgentCost {
   agent_id?: string | null;
-  state: string;                       // 'ok' | 'no_spend' | 'disabled' | 'never_collected' | 'snapshot_unreadable' | 'no_runtime' | 'runtime_not_read' | 'no_cost_reader' | 'account_unreadable' | 'untagged' | 'tag_not_active' | 'tag_status_unknown'
+  state: string;                       // 'ok' | 'no_spend' | 'disabled' | 'never_collected' | 'snapshot_unreadable' | 'no_runtime' | 'runtime_not_read' | 'no_cost_reader' | 'account_unreadable' | 'not_attributable' | 'untagged' | 'tag_not_active' | 'tag_status_unknown'
   detail?: string | null;              // what the answer rests on, as a sentence; always sent
   collected_at?: string | null;        // when the agent's account was read
   stale?: boolean | null;              // the figures are older than twice the collector's interval
@@ -2294,15 +2318,21 @@ interface AgentCost {
   | `runtime_not_read` | The tags of the Runtime are not known |
   | `no_cost_reader` | No cost reader in this agent's account |
   | `account_unreadable` | This agent's cost could not be read from its account |
+  | `not_attributable` | This agent's billed cost is not shown to you |
   | `untagged` | The Runtime carries no tag to attribute cost by |
   | `tag_not_active` | The tag is not an active cost allocation tag |
   | `tag_status_unknown` | Not known whether the tag is an active cost allocation tag |
   | another word | The state of the billed cost is not known |
 
   `no_spend` is an answer and not a gap: the tags are active and nothing was billed. It is
-  said in words, with `basis` under it, and not drawn as `$0.00`.
+  said in words, with `basis` under it, and not drawn as `$0.00`. `not_attributable` is the
+  answer in an account that tenants hold in different Regions when the tags of the Runtime
+  do not say that the cost is of tenants the caller holds: a figure is of the whole
+  account, so the API sends none and its sentence says why.
 - **The tags.** When neither `detail` nor `basis` names them, the card adds "Its Runtime
-  carries agent-id=<value> and tenant-id=<value>."
+  carries agent-id=<value> and tenant-id=<value>.", with the values as they were sent. An
+  account id inside a sentence of the API is masked, and so is any other number of twelve
+  digits there, which the page cannot tell from one.
 - **The budget** is the cell's, not the agent's, and is worded so: "Budget of this agent's
   cell (<name>): <actual> of <limit> spent (<used>). Forecast for the month: <forecast>.",
   then what it counts and `note`; or, for a budget that was not read, why.
@@ -2832,9 +2862,10 @@ interface PendingApproval {
   execution_id: string;              // the pipeline execution that waits; sent back with a decision
   stage?: string | null;             // shown with the action: "ProdGatewayApproval in stage Prod"
   action?: string | null;
-  waiting_since?: string | null;     // "since <time>"
+  waiting_since?: string | null;     // "since <time>"; null, absent or no time: "When it began to wait is not known."; also held against decided_at of a decision sent from the page (below)
   pipeline_name?: string | null;     // shown; "this agent's Workload pipeline" when absent
   cell?: ReleaseCell | null;         // what a decision is addressed to; without it no decision is offered
+  deployed_before?: string[] | null; // what this execution deployed before the approval: the API's sentences, shown as sent; [] none; null not known
 }
 interface ReleaseCell {
   tenant_id: string;                 // sent in the body of a decision
@@ -2895,7 +2926,7 @@ interface ReleaseDecisionEvent {
   outcome: string;                   // 'allowed' | 'denied' | 'failed'
   reason?: string | null;
   actor_label?: string | null; actor_role?: string | null;
-  status_after?: string | null;      // what the pipeline was told; 'unknown' reads "Not known whether the pipeline received it"
+  status_after?: string | null;      // what became of the approval. 'Approved' | 'Rejected' on a decision the pipeline took: "Pipeline told: ..."; see "History"
   execution_id?: string | null;
   evidence_attested?: boolean | null;   // not displayed
 }
@@ -2914,7 +2945,7 @@ interface ReleaseDecisionResult {
   outcome?: string | null;           // 'allowed' (or absent): the hand-over is claimed. Another word is shown as recorded
   request_id?: string | null;        // shown as "Reference:"
   execution_id?: string | null;      // not displayed: the page shows the execution it sent
-  decided_at?: string | null;        // not displayed
+  decided_at?: string | null;        // not displayed; held against waiting_since of an approval of the same execution that waits afterwards
   summary?: string | null;           // shown: "The pipeline was given this summary: ..."
   audit_complete?: boolean;          // false is shown as a warning with request_id
 }
@@ -2928,6 +2959,15 @@ interface ReleaseDecisionResult {
   `warnings` is drawn as the plain "No release evidence" card only when there is nothing
   of a release approval to draw: an approval that waits is never left out because no run
   is listed.
+- **Since when it waits.** The header of an approval that waits reads "<action> in stage
+  <stage> of <pipeline> waits for an answer, since <time>. Execution <id>." with
+  `pending_approval.waiting_since`. Where the API sends `null` for it (it could not read
+  the action executions of the execution, or they do not hold the approval), sends no such
+  field, or sends something that is no time, the header reads "... waits for an answer.
+  When it began to wait is not known. Execution <id>.": the fact is said in words where the
+  time would stand, and what is no time is never drawn as one. Why the time is not known is
+  the API's sentence in `warnings`, which the view shows under the panel. The decision is
+  offered either way: the time decides nothing but the hold after a decision (below).
 - **States.** `waiting` (together with a `pending_approval` that names its execution):
   "Waiting for approval", the evidence and the decision. `none`: "No approval waits. No
   production approval of this agent's pipeline waits for a decision." `not_readable`:
@@ -2965,36 +3005,101 @@ interface ReleaseDecisionResult {
   above and state so, in place of an evaluation gate." An approval without it is not sent:
   the page says "Tick the statement above to approve: this pipeline has no evaluation
   gate." A rejection needs none and never carries it.
+- **What was entered belongs to the approval it was entered for.** The statement is held
+  with the execution and the evidence reference it was ticked for, and counts only while
+  exactly that evidence is shown: when endpoint 8, read again, shows another execution, or
+  other evidence of the same one, the box is empty again and `evidence_attested` is not
+  sent until the person states it for what is shown now. The reason is held with its
+  execution: it stays while the same execution waits and is empty for another one. Evidence
+  that comes back unchanged keeps both.
 - **What is said before the decision.** That approving lets the execution go on with what
-  follows the approval in the production stage, and that the pipeline deploys; that rejecting fails the execution at the approval;
-  that an unanswered approval fails in the same way when the pipeline's time limit runs
-  out (seven days unless the pipeline sets another); and that the pipeline's own record
-  names the function's role with a summary of the portal's reference, the role and the
-  reason, while the person is in the portal's audit trail under the same reference.
+  follows the approval in the production stage, and that the pipeline deploys; that
+  rejecting fails the execution at this approval, that nothing that follows the approval in
+  the production stage then runs, and that what the pipeline deployed before the approval
+  stays as it is; that an unanswered approval fails in the same way when the pipeline's
+  time limit runs out (seven days unless the pipeline sets another); and that the
+  pipeline's own record names the function's role with a summary of the portal's
+  reference, the role and the reason, while the person is in the portal's audit trail
+  under the same reference. The page does not say that a rejection leaves production
+  untouched: a rejection takes nothing back, and a pipeline can deploy to the production
+  account in a stage before the approval (the Workload pipeline of a Workstream with a Tool
+  Gateway deploys the Workstream's production roles before `ProdGatewayApproval`).
+- **What this execution deployed before the approval** is said only where the API says it
+  (`pending_approval.deployed_before`), under the three sentences: "Before this approval,
+  this execution has already done the following, which a rejection does not take back:"
+  and the API's sentences, each as sent, closed with a full stop and with any account id
+  masked. The API sends one sentence for each deployment action of the execution that
+  succeeded in the account of the Workstream's production cell before the approval (for a
+  Workstream with a Tool Gateway: the action of the roles stage). With an empty list: "The
+  API reports no deployment action of this execution that succeeded in the account of the
+  Workstream's production cell before this approval. That says nothing of what a build
+  action of the pipeline did." With `null` nothing is said of it: the API could not tell,
+  and the page never concludes it from the name of the approval action. After a rejection
+  the message repeats what the API had said ("As the API read this execution before the
+  decision: ...").
+- **An API that does not send `deployed_before`** (a build before the field) is read like
+  one that sends `null`: nothing is said. A test holds the release shapes equal to the
+  API's models and names this as the one field whose absence there it tolerates.
 - **After a 200** the page says "The approval was handed to the pipeline. The execution
-  goes on with what follows the approval in the production stage." or "The rejection was handed to the pipeline. The
-  execution fails at the approval, and nothing of it is deployed to production.", with the
-  execution, `request_id` and `summary`, and reads endpoint 8 again. The message stays
-  while the view is open, also once nothing waits any more. If the approval of the same
-  execution is still listed as waiting, no second decision is offered on it. If that read
-  of endpoint 8 fails, the message stays above "Couldn't load release evidence": a
-  decision the pipeline took is not left looking as if it had failed.
-- **Errors**, shown with `detail` as sent and `request_id` as the reference: 403 "You do
-  not hold the authority for this action"; 409 "The release changed since this page read
-  it" with "Read again" (another execution waits, the approval was answered or has
-  expired, or who proposed the approved changes could not be established); 404 "This
-  release was not found" (a cell that is not configured, or one whose pipeline belongs to
-  a tenant the caller does not hold: the API answers both alike); 502 "The decision was
-  not confirmed" (the pipeline could not be read, refused the answer, or did not say
-  whether it took it: the sentence says which); 503 "Nothing was changed"; 422 "The API did
-  not accept this decision" with the field and the message. After any failure "Read the
-  evidence again" is offered.
+  goes on with what follows the approval in the production stage." or "The rejection was
+  handed to the pipeline. The execution fails at the approval, and nothing that follows
+  the approval in the production stage runs. What the pipeline deployed before the
+  approval stays as it is." (then what the API had said was deployed before it, where it
+  said), with the execution, `request_id` and `summary`, and reads endpoint 8 again. The message stays while the view is open, also once nothing waits any
+  more. If that read of endpoint 8 fails, the message stays above "Couldn't load release
+  evidence": a decision the pipeline took is not left looking as if it had failed.
+- **No second decision on the approval that was answered.** A read right after a decision
+  can still list its approval as waiting. While it does, no decision is offered and the
+  page says "A decision on this execution was sent from this page, and the pipeline still
+  lists its approval as waiting. Read the evidence again to see whether it still does.",
+  with a "Read the evidence again" button. That holds only for the approval that was
+  answered: once a read says that nothing waits (`none`) or that another execution waits,
+  the decision is behind the page, and the same execution is offered again when it waits
+  anew (a stage that was retried). It is offered at once when `waiting_since` is later
+  than `decided_at` of the answer. A read that does not say whether an approval waits (it
+  failed, `not_readable`, `not_decidable`) changes nothing. The hold lasts two minutes at
+  most. The API reads the pipeline again when a decision is newer than what it kept of the
+  pipeline, so a read is behind a decision only for as long as the pipeline service takes
+  to show the answer: a moment, not minutes. A person who uses "Read the evidence again"
+  after the hold is offered what waits then. Should the approval have been answered all
+  the same, the pipeline refuses the second answer (409) and the page reads again.
+- **Errors**, shown with `detail` as sent and `request_id` as the reference:
+  - 403: "You do not hold the authority for this action" only where the rule is about who
+    asks, by the rule's id at the end of `detail`: `REL-01-N` (the role) and `REL-03-N`
+    (the proposer of an approved change). Any other 403 with a `detail` (`REL-04-N`: an
+    evaluation gate that did not succeed, a missing attestation) reads "The API refused
+    this request". A 403 without a `detail` (the gateway, the firewall) keeps the heading
+    of what was asked for, "The release could not be approved" or "The release could not
+    be rejected". A test holds the two rule ids equal to the API's `AUTHORITY_RULES`.
+  - 409 "The release changed since this page read it" with "Read again" (another execution
+    waits, the approval was answered or has expired, or who proposed the approved changes
+    could not be established).
+  - 404 "This release was not found" (a cell that is not configured, or one whose pipeline
+    belongs to a tenant the caller does not hold: the API answers both alike).
+  - 502 "The decision was not confirmed" (the pipeline could not be read, refused the
+    answer, or did not say whether it took it: the sentence says which).
+  - 503 "Nothing was changed"; 422 "The API did not accept this decision" with the field
+    and the message.
+- **After a refusal the evidence is read again at once** when the answer says, or may
+  mean, that what waits is no longer what was shown: a 409, a 502, and a 403 or 404 with a
+  `detail`. The refusal stays on screen. While endpoint 8 is being read again both buttons
+  are disabled and the page says "The evidence is being read again. A decision can be
+  taken on what it shows then.", so no decision is taken on an answer the API has just
+  contradicted. After any other failure (503, 422, 429, no answer, a refusal by the
+  gateway or the firewall) the evidence stays as it is and "Read the evidence again" is
+  offered.
 - **History.** "Release decisions taken through the portal": one row per decision from
   `release_decisions`, taken from the `result` events; an `intent` with no `result` of the
   same request is kept and marked "No result recorded"; a refusal is a row of its own.
-  Every caller who reads the agent is shown them. Under the table: "Only decisions taken
-  through the portal are listed. An approval that was answered in the AWS CodePipeline
-  console is not in this history."
+  Under the decision of a row: "Pipeline told: Approved" or "Pipeline told: Rejected" only
+  for a `result` that says `allowed` and carries that answer. A failure carries what became
+  of the approval instead: `InProgress` reads "The pipeline refused this answer, and the
+  approval was left waiting", `unknown` reads "Not known whether the pipeline received
+  it", no status at all reads "Nothing was decided by this request" (somebody else
+  answered the approval, it expired, or the pipeline no longer has it), and any other word
+  reads "Status recorded: <word>". Every caller who reads the agent is shown the rows. Under the
+  table: "Only decisions taken through the portal are listed. An approval that was answered
+  in the AWS CodePipeline console is not in this history."
 
 ## Change proposals (only with `features.governedActions` and `features.changeProposals`)
 
@@ -3004,28 +3109,31 @@ second person approves or rejects it, and an approved proposal yields a change d
 never calls a repository. The client is `src/actions/proposalsClient.ts`, loaded only when
 both flags are on.
 
-**The API for these endpoints was not in the tree when this section was written.** The
-shapes below are what the front end reads and sends, taken from the design
-(`policy-proposals`, slice D, descriptor only) and from the routes the portal stack builds.
-The request bodies carry exactly the fields listed and no other.
+The API's contract is `../api/PROPOSALS_CONTRACT.md`: the rules (`PRO-01` to `PRO-08`), the
+status codes, the descriptor and what the API checks against what is deployed. This section
+lists what the front end reads and sends, and what it shows. Tests hold the shapes below to
+the API's models (`src/api/decisionContract.test.ts`) and run the page's rules on the answers
+the API's own suite records (`src/actions/proposalsWire.test.ts`). The request bodies carry
+exactly the fields listed and no other.
 
 | # | Method | Path | Body | Response |
 |---|--------|------|------|----------|
-| 54 | GET | `/proposals` | none (the front end sends no query) | `Proposal[]` |
+| 54 | GET | `/proposals` | none; query `status` when a status is chosen | `Proposal[]`, and the header `X-Portal-List-Truncated` |
 | 55 | GET | `/proposals/{proposal_id}` | none | `Proposal` |
 | 56 | POST | `/proposals` | `ProposalInput` | `ProposalCreated` (201) |
 | 57 | POST | `/proposals/{proposal_id}/approve` | `{ reason }` | `ProposalDecision` |
 | 58 | POST | `/proposals/{proposal_id}/reject` | `{ reason }` | `ProposalDecision` |
 | 59 | POST | `/proposals/{proposal_id}/withdraw` | `{ reason }` | `ProposalDecision` |
+| 60 | GET | `/proposals/{proposal_id}/descriptor` | none | the change descriptor as a file. **Not called by the front end**: it writes the same file from `descriptor` of endpoint 55 |
 
 ```ts
 interface Proposal {
-  proposal_id: string;
+  proposal_id: string;               // opaque to the front end; it holds dots (see "The address of a proposal")
   tenant_id?: string | null;         // the Workstream: its tenant ...
   agent_id?: string | null;          // ... and its agent id in the cell configuration (not an Agent.id)
   kind: string;                      // 'policy_mode' | 'tool_subscription'; another word is shown as recorded
   change?: ProposalChange | null;
-  status: string;                    // 'proposed' | 'approved' | 'rejected' | 'withdrawn'; 'descriptor' reads as approved; another word is shown as recorded
+  status: string;                    // 'proposed' | 'approved' | 'rejected' | 'withdrawn'; another word is shown as recorded, never as approved
   reason?: string | null;
   proposed_by_label?: string | null;
   proposed_by_role?: string | null;
@@ -3035,8 +3143,11 @@ interface Proposal {
   decided_by_role?: string | null;
   decided_at?: string | null;
   decision_reason?: string | null;
-  check?: ProposalCheck | null;      // a promotion only: the promotion check the API ran
-  descriptor?: ChangeDescriptor | null;   // null until the proposal is approved
+  withdrawn_at?: string | null;      // set once the proposal is withdrawn: shown in the "Withdrawal" card
+  withdrawal_reason?: string | null; // shown there; "No reason was recorded." when absent
+  check?: ProposalCheck | null;      // a promotion only: the check when the proposal was made; null in a row of the list
+  decision_check?: ProposalCheck | null;  // an approved promotion: the check when it was approved; null in a row of the list
+  descriptor?: ChangeDescriptor | null;   // null until the proposal is approved, and in a row of the list
   events?: AuditEvent[] | null;      // endpoint 55 only: the history, newest first (the shape of endpoint 26)
   events_truncated?: boolean;
 }
@@ -3046,12 +3157,28 @@ interface ProposalChange {
   add?: string[] | null;             // tool_subscription: tool ids to subscribe to
   remove?: string[] | null;          // tool_subscription: tool ids to drop
 }
+interface ProposalCheckTotals {
+  allow?: number | null;             // a count that was not sent reads "Not known", never 0
+  deny?: number | null;
+  no_determining_policy?: number | null;
+  mismatch_errors?: number | null;
+}
 interface ProposalCheck {
-  verdict?: string | null;           // as PromotionCheck.verdict (endpoint 45), worded the same way
-  totals?: { allow?: number | null; deny?: number | null; no_determining_policy?: number | null; mismatch_errors?: number | null } | null;
+  verdict?: string | null;           // 'clean' | 'would_deny' | 'no_traffic' | 'not_readable': of the gateways' verdicts the one that says least; worded as PromotionCheck.verdict (endpoint 45)
+  totals?: ProposalCheckTotals | null;
   window?: { from?: string | null; to?: string | null; days?: number | null } | null;   // not displayed
+  gateways?: ProposalCheckGateway[] | null;   // which Tool Gateway of the Workstream each verdict is about
   check_sha256?: string | null;      // its first 12 characters are shown as the check reference
   acknowledged?: boolean | null;     // true: "The proposer acknowledged the calls that would have been denied."
+}
+interface ProposalCheckGateway {
+  gateway_id?: string | null;        // shown when gateway_name is absent
+  gateway_name?: string | null;
+  environment?: string | null;       // shown after the name, in brackets
+  verdict?: string | null;           // worded as above
+  totals?: ProposalCheckTotals | null;
+  check_sha256?: string | null;      // not displayed
+  warnings?: string[] | null;        // shown as sent, with any account id masked
 }
 interface ChangeDescriptor {           // the JSON document of an approved proposal; downloaded as it was sent
   path?: string | null;              // where the descriptor goes in the repository, as a relative path
@@ -3068,14 +3195,25 @@ interface ProposalInput {
   acknowledge_denies?: boolean;      // sent, as true, only with a promotion for which the proposer ticked the acknowledgement
 }
 interface ProposalCreated {
-  proposal_id: string;               // the page opens /proposals/{proposal_id}
+  action?: string | null;            // not displayed
+  outcome?: string | null;           // not displayed
+  proposal_id: string;               // the page opens the proposal's page
   status?: string | null;            // not displayed
+  tenant_id?: string | null;         // not displayed
+  agent_id?: string | null;          // not displayed
+  kind?: string | null;              // not displayed
+  note?: string | null;              // not displayed: the pages say what a proposal is in their own words, which a test holds to the pipeline's source
   request_id?: string | null;
   audit_complete?: boolean;          // false is shown as a warning with request_id
 }
 interface ProposalDecision {
-  status?: string | null;            // 'descriptor' | 'approved' | 'rejected' | 'withdrawn'; another word is shown as recorded
+  action?: string | null;            // not displayed
+  outcome?: string | null;           // not displayed
+  proposal_id?: string | null;       // not displayed: the page knows which proposal it sent
+  status?: string | null;            // 'approved' | 'rejected' | 'withdrawn'; another word is shown as recorded
+  reason?: string | null;            // not displayed
   descriptor?: ChangeDescriptor | null;   // after an approval; stands in until endpoint 55 carries the proposal's own
+  note?: string | null;              // not displayed, as for ProposalCreated
   request_id?: string | null;
   audit_complete?: boolean;
 }
@@ -3106,28 +3244,73 @@ interface ProposalDecision {
   cannot approve or reject it.", then the roles of each kind and that the decider must
   hold the tenant of the Workstream): a decider with the decision, everyone else on the
   page. A proposal that no longer waits does not say it.
+- **A proposal is offered only for a tenant the caller acts for.** A caller can read more
+  than they act for: the security role reads the whole fleet and acts for the tenants its
+  groups are mapped to (`registration_tenants`). The API answers a proposal for any other
+  tenant with 404, as for a Workstream that does not exist. So the form lists only the
+  Workstreams of the tenants in `registration_tenants`, and the two links below are drawn
+  only on a gateway or an agent of such a tenant. `"*"` in the list, and a profile that
+  does not carry the list (`null`), are not narrowed; an empty list offers nothing.
 - **Where a proposal starts.** "Propose a change" on the Proposals page; "Propose a change
   of the policy mode" on a Tool Gateway's Policies tab, while its mode is `log_only` or
   `enforce`; "Request a change of tool subscriptions" on an agent's Tool subscriptions tab.
   The two tabs draw a link and call nothing: `/proposals/new?kind=...&tenant=...` with
   `gateway` or `agent` (the `Agent.id`).
 - **The form.** The Workstream is chosen from the cells of endpoint 21 (each
-  `tenant_id`/`agent_id` once, with its environments); it starts with the Workstream of the
-  agent the person came from (`agent_ref`), else with the only one of the tenant. A change
-  of mode is one of two: `LOG_ONLY` to `ENFORCE`, or `ENFORCE` to `LOG_ONLY`; attaching or
-  removing a policy engine cannot be proposed, and the form says so. The Tool Gateways of
-  the tenant are listed with their mode (endpoint 10; a gateway carries its tenant, not its
-  Workstream), and the form warns when none is in the mode the proposal starts from. For a
-  promotion, the promotion check (endpoint 45) of each gateway of the tenant that only logs
-  is drawn beside the choice, and a checkbox acknowledges calls that would have been
-  denied. Tools to add are the catalog tools whose `status` is `APPROVED` (endpoint 23);
-  tools to remove are the tools with a `tool_id` that a gateway of the tenant serves now.
-  The form checks before sending: a kind, a Workstream, a change, no tool in both lists,
-  tool ids of the registration schema's form, and a reason of 10 to 500 characters.
-- **Errors**: 422 items are tied to the form's fields by the name in `loc` (`reason`,
-  `add` or `remove`, `from` or `to`, `tenant_id` or `agent_id`, `kind`); anything else is
-  shown above the form. 403, 409, 502 and 503 are worded as for a registration, with
-  `detail` and `request_id`; a 404 reads "This proposal was not found".
+  `tenant_id`/`agent_id` once, with its environments), of the tenants the caller acts for.
+  It starts with the Workstream the person came from and with no other: from an agent, the
+  Workstream whose cells link to it (`agent_ref`); from a Tool Gateway that names its
+  Workstream (`tenant_id` and `agent_id` of endpoint 10), that Workstream; else the only
+  one of the tenant. An agent no cell links to singles out none, also when its tenant has
+  one Workstream, and the form says so ("The agent you came from is linked to no
+  Workstream cell you can propose a change for, so no Workstream is chosen here. ..."). A
+  change of mode is one of two: `LOG_ONLY` to `ENFORCE`, or `ENFORCE` to `LOG_ONLY`;
+  attaching or removing a policy engine cannot be proposed, and the form says so.
+- **The Tool Gateways the form shows are the ones the API checks the proposal against.**
+  The API applies `PRO-04` (a tool to remove), `PRO-05` and `PRO-08` to the gateways whose
+  own tags name the Workstream: `tenant_id` and `agent_id` of endpoint 10. The form lists
+  those gateways with their mode ("Tool Gateways of Workstream <tenant>/<agent>"), draws
+  the promotion check (endpoint 45) of each of them that only logs, and offers to remove
+  the tools with a `tool_id` that one of them serves. A gateway whose `agent_id` is null
+  names no Workstream and is not looked at. Only against an API that sends no `agent_id`
+  on any gateway of the tenant does the form go by the tenant, and it then says "of tenant
+  <tenant>". The form warns when the API would refuse the mode the proposal starts from
+  (`PRO-08`): where the gateways are the Workstream's, when not every one of them is in
+  that mode, naming the ones that are not; where only the tenant's are known, when none
+  is. Tools to add are the catalog tools whose `status` is `APPROVED` (endpoint 23).
+- **The acknowledgement** is a checkbox under the promotion check ("I have read the
+  promotion check. Where it reports calls that would have been denied, I propose the
+  change all the same."). It is let go when the kind, the change of mode or the Workstream
+  is chosen anew: it was given for the check that was shown then. The tools chosen to
+  remove are let go with the Workstream too. The hint under it says that the API records
+  the acknowledgement only with a check that counted such calls: beside a check that
+  counted none it acknowledges nothing.
+- **The form checks before sending**: a kind, a Workstream, a change, no tool in both
+  lists, tool ids of the registration schema's form, and a reason of 10 to 500 characters.
+- **Errors**, shown with `detail` as sent and `request_id` as the reference:
+  - 422 items are tied to the form's fields by the name in `loc` (`reason`, `add` or
+    `remove`, `from` or `to`, `tenant_id` or `agent_id`, `kind`); anything else is shown
+    above the form.
+  - 404 of endpoint 56: "This Workstream was not found, or you do not act for its tenant".
+    It is never worded as a proposal that was not found: none exists yet. A 404 of
+    endpoints 57 to 59 reads "This proposal was not found".
+  - 403: "You do not hold the authority for this action" only where the rule is about who
+    asks, by the rule's id at the end of `detail`: `PRO-01-N` (the role), `PRO-02-N` (the
+    tenant), `PRO-03-N` (the caller's own proposal) and `PRO-07-N` (not the proposer). Any
+    other 403 with a `detail` (`PRO-04-N` a tool, `PRO-05-N` the promotion check,
+    `PRO-06-N` how many proposals wait) reads "The API refused this request": the caller
+    holds the authority, and the sentence says what helps. A 403 without a `detail` (the
+    gateway, the firewall) keeps the heading of what was asked for. A test holds the four
+    rule ids equal to the API's `AUTHORITY_RULES`.
+  - A refusal of a promotion that asks for `acknowledge_denies` gets one more line: "To
+    propose the change all the same, tick the statement under the promotion check that
+    begins “I have read the promotion check”, and send the proposal again."
+  - 409, 502 and 503 are worded as for a registration.
+- **A deployment that takes no proposals.** A read answered 404 with `detail` "Change
+  proposals are not switched on in this deployment." is treated like a route the API does
+  not have: the list and a proposal's page say "Change proposals are not available here",
+  and a write that meets it is headed so. That is the case only while `/config.json` says
+  the feature is on and the API says it is off.
 - **The descriptor** of an approved proposal: "Download descriptor" saves `descriptor` as
   indented JSON with a final newline, exactly the fields the API sent. Its place in the
   repository is `descriptor.path` when that is a plain relative path (letters, digits,
@@ -3139,18 +3322,50 @@ interface ProposalDecision {
   repository, with one whose configuration cannot be used, or when the address would be
   longer than 6,000 characters, no link is offered and the page says why. An approved
   proposal for which the API sent no descriptor says so.
+- **The promotion checks** of a promotion: "Promotion check when the proposal was made"
+  (`check`) and, once it is approved, "Promotion check when the proposal was approved"
+  (`decision_check`), whose counts are the ones the descriptor repeats. Each shows the
+  verdict, the four counts, the same for each Tool Gateway of the Workstream (`gateways`),
+  the acknowledgement and the check reference.
+- **A withdrawn proposal** shows a "Withdrawal" card: `withdrawal_reason` and "Withdrawn by
+  the person who made the proposal" with `withdrawn_at`.
 - **After a decision** the page shows what the answer said ("The proposal is approved. Its
   change descriptor is below: nothing is changed until it is merged and the pipeline has
   run."), reads endpoint 55 again, and keeps showing the answered status while that read
-  still says `proposed`. An answer with another status is reported as it is.
+  still says `proposed`. An answer with another status is reported as it is. After a
+  refusal the page reads endpoint 55 again as well.
+- **When that read fails**, what the action did stays on screen above the failure of the
+  read: the message, a gap in the audit trail with its reference, or the refusal with the
+  API's sentence and reference, and after an approval the descriptor the answer carried,
+  which can be downloaded at once. Then "Couldn't load the proposal" with Retry, or "This
+  proposal was not found". A decision the API took is not left looking as if it had
+  failed.
 - **History** of a proposal (`events` of endpoint 55): one row per action, taken from the
   `result` events; an `intent` with no `result` of the same request and action is kept and
   marked "No result recorded". The action is worded with or without the prefix `proposal_`
   (`propose` or `create` "Propose", `approve` "Approve", `reject` "Reject", `withdraw`
   "Withdraw"); another word is shown as recorded.
-- **The list** is filtered by status in the browser; nothing is sent as a query. An answer
-  of endpoint 54 that is not a list is shown as a failure ("Couldn't read the proposals"),
-  never as an empty list.
+- **The list.** Endpoint 54 is asked without a query for "All statuses", and with
+  `status=<the status>` when one is chosen. The API lists at most 500 proposals in one
+  answer (the ones that wait first, then the newest) and of each Workstream the newest 100
+  and the older ones that wait; a list it cut carries `X-Portal-List-Truncated: true`. The
+  page then says "The API left proposals out of this list. It lists at most 500 proposals,
+  the ones that wait for a decision first and then the newest, and looks at the newest
+  1,000 of each Workstream. Choose a status to list the proposals of that status. A
+  proposal that is not listed is still opened by its address." (a test holds the two
+  numbers to the API's), and a list that was cut and has no row never says that there is
+  no proposal. Under every list, cut or not: "Of each Workstream the list holds the newest
+  100 proposals and every older one that still waits for a decision. An older proposal
+  that was decided or withdrawn is opened by its address." (the number is the API's
+  `LIST_LIMIT`, held by the same test): no header says that an older settled proposal is
+  not listed, so the page does not let the list read as the whole history. An answer that
+  is not a list is shown as a failure ("Couldn't read the proposals"), never as an empty
+  list.
+- **The address of a proposal** is `/proposals/<proposal id>/`, with the id's dots as they
+  are and a slash after it: `/proposals/ws1.travel-agent.20261130T101500Z-0123456789ab/`.
+  The slash keeps the last segment of the path free of a dot, which is what a host tells a
+  file by. The address without it opens the same page where the host serves the application
+  for it (see "Runtime configuration and sign-in").
 
 ## Runtime configuration and sign-in (what infrastructure must provide)
 
@@ -3189,6 +3404,20 @@ The site must serve `/config.json` next to the bundle:
 - Only the block named by `authProvider` is required and validated. A value that is empty,
   still contains `<` or `>`, or is an all-zero GUID is rejected and the portal shows a
   configuration error page instead of starting.
+- `federatedSignIn` is optional, stands at the top of the file beside `authProvider`, and is
+  off unless it is the boolean `true`. The portal stack writes `"federatedSignIn": true`
+  when sign-in is Amazon Cognito with the SAML option on
+  (`agenticai/portalSamlMetadataUrl`), and no key in every other case; it never writes
+  `false`. It says that people sign in at their organization's own identity source and
+  that the user pool only passes them on. It decides one thing: the sign-in button reads
+  "Sign in with your organization's account" (with a typographic apostrophe) and not
+  "Sign in with Amazon Cognito", so that a workforce user is not told of a user pool the
+  person never sees. It is read only beside `authProvider: "cognito"`; with `entra` the
+  button names Microsoft Entra ID with the key or without it. A file without the key, or
+  with any other value, is worded for the provider by name, as before, and is never an
+  error. The front end does nothing else with it: the authorization request, the callback
+  and the sign-out are made from the `cognito` block, with it and without it. Every label
+  of the button begins with "Sign in".
 - `cognito.scopes` defaults to `["openid", "email", "profile"]` and must include `openid`.
 - `environment` is `nonprod` (default) or `prod`. `features.readOnly` defaults to `true` and is
   informational.
@@ -3236,7 +3465,27 @@ The site must serve `/config.json` next to the bundle:
     problem next to the download.
 - Serve `/config.json` with `Cache-Control: no-cache`; the front end also requests it with
   `cache: 'no-store'`.
-- The host must answer unknown paths with `index.html` (single-page application routing).
+- The host must answer every path that is not a file of the bundle with `index.html`
+  (single-page application routing), also one whose last segment holds a dot: the id of a
+  proposal is `<tenant>.<agent id>.<serial>`. The files are `/index.html`, `/config.json`,
+  `/favicon.svg` and what is under `/assets/`.
+- The application writes every page address with an id through
+  `src/components/shared/pagePaths.ts`: the id is encoded as one segment (a slash in it
+  becomes `%2F`), and where it holds a dot the address ends in a slash after it, so that
+  the last segment of the path is empty and no host takes the address for a file. A
+  proposal's page is `/proposals/<tenant>.<agent id>.<serial>/`; the address without the
+  slash opens the same page wherever the host serves the application for it. A dot is not
+  percent-encoded: a browser built on Chromium decodes `%2E` in a path to a dot before it
+  sends the request (measured with the built bundle), so an encoded dot protects nothing.
+  The module also holds what the blueprint's distribution takes for the name of a file
+  (the line `const FILE_NAME`: a dot that is not the first character of the last segment,
+  then one to sixteen letters and digits to the end). The application's tests hold every
+  address against it, and the blueprint's conformance suite reads the line and holds it
+  equal to the distribution's own rule, so the line keeps its form.
+  The routes that take an id: `/agents/:id`, `/tool-gateways/:id`,
+  `/release-evidence/:agentId`, `/catalog/:section`, `/registrations/:id`,
+  `/registrations/:id/edit` and `/proposals/:id`. Of their ids only a proposal's holds a
+  dot today.
 - The bundle fetches the file of most pages when the page is first opened. A site that is
   published without the files of the bundle before it leaves a tab that was opened earlier
   asking for a file that is gone. The page area then says "This page could not be loaded",
@@ -3258,7 +3507,18 @@ For Cognito, the user pool's OIDC discovery document
 (`<authority>/.well-known/openid-configuration`) and token endpoint are called from the browser,
 so a Content Security Policy must allow `connect-src` for the `cognito-idp` endpoint and the
 hosted UI domain, and for the API: `'self'` covers a same-origin API, an API on another origin
-needs its own entry. The `cognito:groups` claim is read for display only.
+needs its own entry. No claim of the token is read for a person's groups: the profile menu
+lists what the API's profile says (`groups` of endpoint 1).
+
+With the SAML option on, the person is passed from the hosted sign-in straight on to the
+organization's identity source, because the app client of that mode has that one identity
+provider and no local users. The front end does nothing different for it: it starts the
+same authorization request, and `federatedSignIn` of `/config.json` only words the button.
+Sign-out is the same request to `<domain>/logout` as well. It ends the portal's session
+and the user pool's. The front end asks nothing of the organization's identity source, and
+the user pool sends it a sign-out request only where the sign-out flow of the identity
+provider is turned on, which the portal stack does not do: a session there stays as it is,
+and the next sign-in in the same browser may need no credential.
 
 What the front end expects of the path between the browser and a same-origin API:
 

@@ -5,6 +5,7 @@ import { Link } from 'react-router-dom';
 import { BreakableName } from '../components/governance/agentUi';
 import { useUser } from '../contexts/UserContext';
 import { Badge, CARD, ErrorCard, Page, PageHeader, TABLE_HEAD, TD, TH, formatDate } from '../components/shared/ui';
+import { registrationPath } from '../components/shared/pagePaths';
 import { isScoped, scopeWording } from '../components/shared/readScope';
 import { useAsync } from '../components/shared/useAsync';
 import { registrationsApi, type RegistrationStatus } from './registrationsClient';
@@ -75,7 +76,7 @@ export default function RegistrationsList() {
                 return (
                   <tr key={r.record_id}>
                     <td className={TD}>
-                      <Link to={`/registrations/${encodeURIComponent(r.record_id)}`} className="font-medium text-blue-700 hover:underline">
+                      <Link to={registrationPath(r.record_id)} className="font-medium text-blue-700 hover:underline">
                         <BreakableName name={r.agent_id || r.name || r.record_id} />
                       </Link>
                     </td>

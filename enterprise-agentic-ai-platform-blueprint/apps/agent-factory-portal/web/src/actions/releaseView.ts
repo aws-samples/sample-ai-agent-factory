@@ -104,13 +104,86 @@ export function approvalName(pending: Pick<PendingApproval, 'stage' | 'action'>)
   return stage ? `${action} in stage ${stage}` : action;
 }
 
+/**
+ * Said where the time would stand when the API does not say since when an approval waits.
+ * Why it does not is the API's to say, in a note of its own that the view shows under the
+ * panel: the action executions of the execution could not be read, or do not hold the approval.
+ */
+export const WAITING_SINCE_NOT_KNOWN = 'When it began to wait is not known.';
+
+/**
+ * Since when the approval waits, as the API says it (`waiting_since`: the start of the
+ * approval's own action execution), or null where it does not say: the field is null or
+ * absent, or holds something that is no time. Null is then said in words
+ * (`WAITING_SINCE_NOT_KNOWN`) and never left as an empty place, and what is no time is never
+ * drawn as one.
+ */
+export function waitingSince(pending: Pick<PendingApproval, 'waiting_since'> | null | undefined): string | null {
+  const said = typeof pending?.waiting_since === 'string' ? pending.waiting_since.trim() : '';
+  return said !== '' && Number.isFinite(Date.parse(said)) ? said : null;
+}
+
 // --- What a decision does, said before it is taken ----------------------------------------------
 
+const APPROVING =
+  'Approving lets the execution go on with what follows the approval in the production stage. The pipeline deploys; the portal only hands over the decision.';
+const UNANSWERED =
+  'An approval that nobody answers fails in the same way when the pipeline’s time limit for it runs out: seven days, unless the pipeline sets another.';
+
+/**
+ * What a rejection does, as far as it holds for every pipeline: the execution fails at the
+ * approval and what follows the approval does not run. It does not say that production is
+ * untouched: a rejection takes nothing back, and a pipeline can have deployed to the
+ * production account in a stage before this approval. The Workload pipeline of a Workstream
+ * with a Tool Gateway does (its roles stage runs before `ProdGatewayApproval`).
+ */
+export const REJECTION_HOLDS = 'nothing that follows the approval in the production stage runs. What the pipeline deployed before the approval stays as it is.';
+
+/**
+ * What each decision does, said before one is taken. The three sentences hold for every
+ * pipeline, whatever its approval action is called, and claim nothing about what a pipeline
+ * did before the approval: what it did is said beside them only where the API says it
+ * (`beforeApproval`). The name of the approval action is not read for it: a name is not a
+ * fact about a pipeline.
+ */
 export const DECISION_EFFECTS: readonly string[] = [
-  'Approving lets the execution go on with what follows the approval in the production stage. The pipeline deploys; the portal only hands over the decision.',
-  'Rejecting fails the execution at this approval, and nothing of it is deployed to production. A later execution asks for approval again.',
-  'An approval that nobody answers fails in the same way when the pipeline’s time limit for it runs out: seven days, unless the pipeline sets another.',
+  APPROVING,
+  `Rejecting fails the execution at this approval, and ${REJECTION_HOLDS} A later execution asks for approval again.`,
+  UNANSWERED,
 ];
+
+/** Said above what the API lists as deployed before the approval. */
+export const DEPLOYED_BEFORE_LEAD = 'Before this approval, this execution has already done the following, which a rejection does not take back:';
+/**
+ * Said when the API sends an empty list: no deployment action of the execution succeeded in
+ * the account of the Workstream's production cell before the approval. It is the API's word,
+ * and is worded as such; the API reads the pipeline's deployment actions, not what a build
+ * action did.
+ */
+export const NOTHING_DEPLOYED_BEFORE =
+  'The API reports no deployment action of this execution that succeeded in the account of the Workstream’s production cell before this approval. That says nothing of what a build action of the pipeline did.';
+
+export interface BeforeApproval {
+  lead: string;
+  /** The API's sentences, each closed with a full stop and with any account id masked. Empty when it says that nothing was deployed. */
+  sentences: string[];
+}
+
+/**
+ * What the execution that waits deployed before the approval, as the API says it
+ * (`pending_approval.deployed_before`): one sentence for each deployment action that
+ * succeeded where the Workstream's production cell is, and a rejection takes none of it back.
+ * Null when the API does not say (the field is absent, null, or not a list of sentences): the
+ * page then says nothing of it, and never that nothing was deployed.
+ */
+export function beforeApproval(pending: PendingApproval | null | undefined): BeforeApproval | null {
+  const raw = pending?.deployed_before;
+  if (!Array.isArray(raw)) return null;
+  const sentences = raw.filter((line): line is string => typeof line === 'string' && line.trim() !== '').map((line) => asSentence(maskAccountIds(line)));
+  // A list with entries that are no sentences says nothing, which is not the same as an empty list.
+  if (sentences.length !== raw.length) return null;
+  return sentences.length === 0 ? { lead: NOTHING_DEPLOYED_BEFORE, sentences: [] } : { lead: DEPLOYED_BEFORE_LEAD, sentences };
+}
 
 /** Whose name the pipeline keeps, and where the person's is. */
 export const RECORD_NOTE =
@@ -133,7 +206,9 @@ export const NO_EVIDENCE_NOTE =
 export const NO_CELL_NOTE =
   'The API did not name the cell whose pipeline holds this approval, so no decision can be sent from here.';
 export const JUST_DECIDED_NOTE =
-  'A decision on this execution was sent from this page a moment ago, and the pipeline still lists its approval as waiting. Read the evidence again in a moment.';
+  'A decision on this execution was sent from this page, and the pipeline still lists its approval as waiting. Read the evidence again to see whether it still does.';
+/** Said beside the decision while the evidence is read again: nothing is decided on an answer that is about to be replaced. */
+export const READING_AGAIN_NOTE = 'The evidence is being read again. A decision can be taken on what it shows then.';
 
 export const ATTEST_LABEL = 'I have reviewed the evidence above and state so, in place of an evaluation gate.';
 export const ATTEST_HINT =
@@ -157,6 +232,69 @@ export interface OfferedRelease {
 
 const NOT_OFFERED: OfferedRelease = { decide: false, approve: false, reject: false, attest: false, note: null, approveNote: null };
 
+/** A decision that was sent from this page and that the pipeline took. */
+export interface SentDecision {
+  /** The execution whose approval was answered. */
+  executionId: string;
+  /** When the pipeline service took the answer, as the API says it (ISO-8601, UTC). Null when it did not say. */
+  decidedAt: string | null;
+  /** When the answer to the decision arrived, by this browser's clock, in milliseconds. */
+  sentAt: number;
+  /**
+   * True once the decision is behind the page: a read that followed it no longer listed its
+   * approval as waiting, or the time a read can be behind for has passed.
+   */
+  settled: boolean;
+}
+
+/**
+ * How long a second decision is held back at most while reads still list the approval that
+ * was answered as waiting. A read can be behind the decision for a moment: the pipeline's
+ * state is not updated in the instant of the answer. It is not behind for minutes, so a
+ * person who reads the evidence again after that long is offered what waits. Should the
+ * approval have been answered all the same, the pipeline refuses the second answer.
+ */
+export const JUST_DECIDED_HOLD_MS = 120_000;
+
+/**
+ * Whether the approval that waits is still the one a decision was sent for from this page:
+ * the read can be older than the decision, and would offer the decision a second time. It is
+ * no longer that approval once a read has shown it gone (`settled`), and when it began to wait
+ * after the pipeline took the answer: the stage was retried, and the same execution asks again.
+ */
+export function awaitsSentDecision(sent: SentDecision | null | undefined, runs: Pick<EvalRuns, 'pending_approval' | 'release_approval'> | null | undefined): boolean {
+  if (!sent || sent.settled) return false;
+  const pending = pendingApproval(runs);
+  if (releaseState(runs) !== 'waiting' || !pending || pending.execution_id !== sent.executionId) return false;
+  const since = Date.parse(pending.waiting_since ?? '');
+  const taken = Date.parse(sent.decidedAt ?? '');
+  // Both times are needed to tell a new approval from the one that was answered.
+  return !(Number.isFinite(since) && Number.isFinite(taken) && since > taken);
+}
+
+/**
+ * The decision that was sent, as it stands when the person asks for the evidence again at
+ * `now` (this browser's clock, in milliseconds): settled once the hold has passed.
+ */
+export function afterHold(sent: SentDecision | null, now: number): SentDecision | null {
+  if (!sent || sent.settled) return sent;
+  return now - sent.sentAt >= JUST_DECIDED_HOLD_MS ? { ...sent, settled: true } : sent;
+}
+
+/**
+ * The decision that was sent, as it stands after a read of the evidence. It is settled once
+ * the read says that nothing waits, or that what waits is not the approval that was answered.
+ * A read that does not say whether an approval waits (it failed, the state is not readable or
+ * not known, an approval is in progress that cannot be told from this one) settles nothing.
+ */
+export function afterRead(sent: SentDecision | null, runs: Pick<EvalRuns, 'pending_approval' | 'release_approval'> | null | undefined): SentDecision | null {
+  if (!sent || sent.settled) return sent;
+  // Only these two states say whether an approval waits, and which.
+  const state = releaseState(runs);
+  if (state !== 'none' && state !== 'waiting') return sent;
+  return awaitsSentDecision(sent, runs) ? sent : { ...sent, settled: true };
+}
+
 function refusal(lead: string, raw: string | null | undefined): string | null {
   const said = asSentence(raw ?? '');
   return said ? `${lead} ${said}` : null;
@@ -173,13 +311,13 @@ export function offeredRelease(input: {
   features: ReleaseFeatures | null | undefined;
   user: { can_approve_release?: unknown } | null | undefined;
   runs: Pick<EvalRuns, 'pending_approval' | 'release_evidence' | 'release_approval'> | null | undefined;
-  /** The execution a decision was sent for from this page, when one was. */
-  decidedExecution?: string | null;
+  /** The decision that was sent from this page, when one was. */
+  sent?: SentDecision | null;
 }): OfferedRelease {
   const { features, user, runs } = input;
   const pending = pendingApproval(runs);
   if (releaseState(runs) !== 'waiting' || !pending) return NOT_OFFERED;
-  if (input.decidedExecution && input.decidedExecution === pending.execution_id) return { ...NOT_OFFERED, note: JUST_DECIDED_NOTE };
+  if (awaitsSentDecision(input.sent, runs)) return { ...NOT_OFFERED, note: JUST_DECIDED_NOTE };
   if (!releaseEnabled(features)) return { ...NOT_OFFERED, note: NOT_ENABLED_NOTE };
   const approval: Partial<ReleaseApproval> = runs?.release_approval ?? {};
   const said = typeof approval.can_approve === 'boolean' || typeof approval.can_reject === 'boolean';
@@ -244,6 +382,61 @@ export function releaseRequest(
       ...(decision === 'approve' && attested ? { evidence_attested: true } : {}),
     },
   };
+}
+
+// --- What a person entered, and the approval it was entered for ----------------------------------
+
+/**
+ * Names exactly what a person is shown beside a decision: the execution that waits and the
+ * evidence of it. Null when nothing waits, or when the evidence carries no well-formed
+ * reference: there is then nothing a statement could be about.
+ */
+export function evidenceKey(runs: Pick<EvalRuns, 'pending_approval' | 'release_evidence'> | null | undefined): string | null {
+  const pending = pendingApproval(runs);
+  const raw = runs?.release_evidence?.evidence_sha256;
+  const hash = typeof raw === 'string' ? raw.trim() : '';
+  return pending && shortSha256(hash) !== null ? `${pending.execution_id}\u0000${hash}` : null;
+}
+
+/**
+ * The reason and the statement a person entered, each with what it was entered for. They are
+ * held this way, and not as a text and a tick of their own, so that neither can be carried to
+ * an approval it was not given for: a page that reads the evidence again can find another
+ * execution waiting, with other evidence.
+ */
+export interface DecisionEntry {
+  /** The execution the reason was typed for. Null: none was typed. */
+  reasonFor: string | null;
+  reason: string;
+  /** The evidence the statement was ticked for (`evidenceKey`). Null: it is not ticked. */
+  attestedFor: string | null;
+}
+
+export const NO_ENTRY: DecisionEntry = { reasonFor: null, reason: '', attestedFor: null };
+
+/**
+ * What was entered, as far as it was entered for the approval that is shown now. The reason
+ * belongs to the execution: it stays while the same execution waits. The statement that the
+ * evidence was reviewed belongs to that evidence: it stands only for the same execution with
+ * the same evidence reference, so evidence that changed has to be reviewed, and stated, again.
+ */
+export function enteredFor(entry: DecisionEntry, runs: Pick<EvalRuns, 'pending_approval' | 'release_evidence'> | null | undefined): { reason: string; attested: boolean } {
+  const execution = pendingApproval(runs)?.execution_id ?? null;
+  const evidence = evidenceKey(runs);
+  return {
+    reason: execution !== null && entry.reasonFor === execution ? entry.reason : '',
+    attested: evidence !== null && entry.attestedFor === evidence,
+  };
+}
+
+/** The entry after the person typed a reason for the approval that is shown. */
+export function withReason(entry: DecisionEntry, runs: Pick<EvalRuns, 'pending_approval' | 'release_evidence'> | null | undefined, reason: string): DecisionEntry {
+  return { ...entry, reasonFor: pendingApproval(runs)?.execution_id ?? null, reason };
+}
+
+/** The entry after the person ticked, or unticked, the statement for the evidence that is shown. */
+export function withAttestation(entry: DecisionEntry, runs: Pick<EvalRuns, 'pending_approval' | 'release_evidence'> | null | undefined, ticked: boolean): DecisionEntry {
+  return { ...entry, attestedFor: ticked ? evidenceKey(runs) : null };
 }
 
 // --- The evidence beside the decision -----------------------------------------------------------
@@ -433,15 +626,23 @@ export interface ReleaseMessage {
  * for a decision the pipeline accepted, and says `outcome: "allowed"`; an answer without that
  * word is read the same way. Any other word is shown as recorded and nothing is claimed.
  */
-export function releaseMessage(decision: 'approve' | 'reject', result: Pick<ReleaseDecisionResult, 'outcome'> | null | undefined): ReleaseMessage {
+export function releaseMessage(
+  decision: 'approve' | 'reject',
+  result: Pick<ReleaseDecisionResult, 'outcome'> | null | undefined,
+  /** What the API said was deployed before the approval the decision was sent for, when it said. */
+  before?: BeforeApproval | null,
+): ReleaseMessage {
   const outcome = (result?.outcome ?? '').trim().toLowerCase();
   if (outcome === '' || outcome === 'allowed') {
+    if (decision === 'approve') {
+      return { tone: 'done', text: 'The approval was handed to the pipeline. The execution goes on with what follows the approval in the production stage.' };
+    }
+    // A rejection takes nothing back. What the API said was deployed before it is said again, in the API's words.
+    const rejected = `The rejection was handed to the pipeline. The execution fails at the approval, and ${REJECTION_HOLDS}`;
+    if (!before) return { tone: 'done', text: rejected };
     return {
       tone: 'done',
-      text:
-        decision === 'approve'
-          ? 'The approval was handed to the pipeline. The execution goes on with what follows the approval in the production stage.'
-          : 'The rejection was handed to the pipeline. The execution fails at the approval, and nothing of it is deployed to production.',
+      text: before.sentences.length === 0 ? `${rejected} ${before.lead}` : `${rejected} As the API read this execution before the decision: ${before.sentences.join(' ')}`,
     };
   }
   return {
@@ -466,8 +667,10 @@ export interface ReleaseHistoryRow {
   action: string;
   /** `allowed`, `denied`, `failed`, or `incomplete` for an intent with no result. */
   outcome: string;
-  /** What the pipeline was told, in words. Empty when the event does not say. */
+  /** What the pipeline was told: `Approved` or `Rejected`. Empty for an answer it did not take, or is not known to have taken. */
   told: string;
+  /** What else the event says of the pipeline, in words: that it did not take the answer, or that it is not known whether it did. */
+  pipelineNote: string;
   execution: string;
   reason: string;
 }
@@ -478,6 +681,32 @@ export const HISTORY_SCOPE_NOTE =
 
 /** Said of a decision of which it is not known whether the pipeline received it. */
 export const NOT_CONFIRMED = 'Not known whether the pipeline received it';
+/** Said of an answer the pipeline service refused: the approval was left as it was, waiting. */
+export const NOT_TAKEN = 'The pipeline refused this answer, and the approval was left waiting';
+/** Said of a failure that carries no status: the approval was not there to be answered any more. */
+export const NOT_DECIDED = 'Nothing was decided by this request';
+
+const ANSWERS: Record<string, string> = { approved: 'Approved', rejected: 'Rejected' };
+
+/**
+ * What an event says of the pipeline. `status_after` is what became of the approval, never
+ * what the pipeline was told: the pipeline was told an answer only by a decision it took, a
+ * result that says `allowed` and carries the answer. A failure records `InProgress` when the
+ * pipeline service refused the answer and the approval still waited, `unknown` when it is not
+ * known whether the answer arrived, and nothing when the approval was not there to be
+ * answered any more (somebody else answered it, it expired, or the pipeline no longer has
+ * it). Any other word is shown as recorded.
+ */
+function pipelineWord(event: ReleaseDecisionEvent): { told: string; note: string } {
+  const after = (event.status_after ?? '').trim();
+  const word = after.toLowerCase();
+  if (word === '') return { told: '', note: event.phase === 'result' && event.outcome === 'failed' ? NOT_DECIDED : '' };
+  if (word === 'unknown') return { told: '', note: NOT_CONFIRMED };
+  const answer = Object.prototype.hasOwnProperty.call(ANSWERS, word) ? ANSWERS[word] : null;
+  if (answer && event.phase === 'result' && event.outcome === 'allowed') return { told: answer, note: '' };
+  if (word === 'inprogress') return { told: '', note: NOT_TAKEN };
+  return { told: '', note: `Status recorded: ${after}` };
+}
 
 /**
  * One row per decision. A decision the function allowed is written as an intent and a result
@@ -491,7 +720,7 @@ export function releaseHistoryRows(events: readonly ReleaseDecisionEvent[] | nul
   return list
     .filter((e) => e.phase === 'result' || !withResult.has(answered(e)))
     .map((e) => {
-      const after = (e.status_after ?? '').trim();
+      const pipeline = pipelineWord(e);
       return {
         key: e.event_id,
         at: e.at,
@@ -499,7 +728,8 @@ export function releaseHistoryRows(events: readonly ReleaseDecisionEvent[] | nul
         role: e.actor_role ?? '',
         action: e.action,
         outcome: e.phase === 'result' ? e.outcome : 'incomplete',
-        told: after.toLowerCase() === 'unknown' ? NOT_CONFIRMED : after,
+        told: pipeline.told,
+        pipelineNote: pipeline.note,
         execution: (e.execution_id ?? '').trim(),
         reason: e.reason ?? '',
       };

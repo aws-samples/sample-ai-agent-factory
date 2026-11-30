@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT-0
 import { Navigate, useNavigate, useParams } from 'react-router-dom';
 import { AgentsTable } from '../governance/AgentsList';
+import { catalogPath } from '../shared/pagePaths';
 import { Page, PageHeader, TabBar } from '../shared/ui';
 import { CatalogModels, CatalogTools } from './CatalogTables';
 import { CATALOG_SECTIONS, resolveCatalogSection } from './catalogSections';
@@ -27,7 +28,7 @@ export default function GovernanceCatalog() {
         tabs={CATALOG_SECTIONS}
         active={section.id}
         label="Catalog sections"
-        onSelect={(id) => navigate(`/catalog/${id}`)}
+        onSelect={(id) => navigate(catalogPath(id))}
       />
       <p className="text-sm text-slate-600 mb-4">{section.blurb}</p>
       {section.id === 'agents' ? (

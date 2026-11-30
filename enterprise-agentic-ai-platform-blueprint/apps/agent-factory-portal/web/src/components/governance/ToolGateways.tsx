@@ -23,6 +23,7 @@ import {
 } from './gatewayView';
 import { mcpEndpoint } from './mcpServerDetailTabs';
 import { resolveTenantName } from './tenantUi';
+import { toolGatewayPath } from '../shared/pagePaths';
 import { isScoped, scopeWording } from '../shared/readScope';
 import { Badge, CARD, ErrorCard, NOT_SET, Page, PageHeader, TABLE_HEAD, TD, TH } from '../shared/ui';
 import { useAsync } from '../shared/useAsync';
@@ -119,7 +120,7 @@ export default function ToolGateways() {
                       <div className="flex items-start gap-2.5">
                         <AgentAvatar name={m.name} size="sm" />
                         <div className="min-w-0 leading-tight">
-                          <Link to={`/tool-gateways/${encodeURIComponent(m.id)}`} className="font-medium text-blue-700 hover:underline">
+                          <Link to={toolGatewayPath(m.id)} className="font-medium text-blue-700 hover:underline">
                             <BreakableName name={m.name} />
                           </Link>
                           {read ? (

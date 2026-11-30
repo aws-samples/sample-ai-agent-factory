@@ -22,7 +22,12 @@ export function readsFleetCost(role: string | null | undefined): boolean {
 }
 
 interface CostReader {
-  role?: string | null;
+  /**
+   * The API's own role word (`portal_role` of `GET /users/me`), in which its lists of roles are
+   * written. `role` of the same answer is the console's three-level word (`admin`, `operator`,
+   * `viewer`) and names none of them, so it is not read here.
+   */
+  portal_role?: unknown;
   can_read_fleet_cost?: unknown;
 }
 
@@ -31,11 +36,13 @@ interface CostReader {
  *
  * The API says so itself (`can_read_fleet_cost` of `GET /users/me`), and its word decides. It
  * looks at every group of the caller: a member of a finops group whose role is another one is
- * still shown the cost. Only when the profile carries no such word does the role stand in.
+ * still shown the cost. Only when the profile carries no such word does the role stand in,
+ * and then the role as the API names it (`portal_role`).
  */
 export function isShownFleetCost(user: CostReader | null | undefined): boolean {
   if (!user) return false;
-  return typeof user.can_read_fleet_cost === 'boolean' ? user.can_read_fleet_cost : readsFleetCost(user.role);
+  if (typeof user.can_read_fleet_cost === 'boolean') return user.can_read_fleet_cost;
+  return readsFleetCost(typeof user.portal_role === 'string' ? user.portal_role : null);
 }
 
 /**

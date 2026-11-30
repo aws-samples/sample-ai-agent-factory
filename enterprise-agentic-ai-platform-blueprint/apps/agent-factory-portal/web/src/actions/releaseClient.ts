@@ -1,7 +1,8 @@
 // Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 // SPDX-License-Identifier: MIT-0
 import client, { ApiRequestError } from '../api/client';
-import { classifyFailure, type ActionFailure } from './registrationsClient';
+import { refusedHeading, saidByApi } from './decisionRules';
+import { FORBIDDEN_TITLE, classifyFailure, type ActionFailure } from './registrationsClient';
 
 /**
  * Release approval: a person's answer to the production approval of an agent's Workload
@@ -78,13 +79,41 @@ export const RELEASE_INVALID_TITLE = 'The API did not accept this decision';
  *   it. The sentence says which, and whether anything was decided.
  * - 422: the request was not well-formed. The page checks a decision before it sends one, so
  *   this is not expected; what the API objects to is shown with the field it names.
+ * - 403: headed as a matter of authority only where the rule is about who asks (the role,
+ *   `REL-01-N`; the proposer of an approved change, `REL-03-N`). An evaluation gate that did
+ *   not succeed and a missing attestation (`REL-04-N`) are about the release, and are headed
+ *   as a refusal. A 403 the API did not send (its gateway, the firewall) keeps the heading of
+ *   what was asked for.
  */
 export function classifyReleaseFailure(err: unknown, fallback: string): ActionFailure {
   const failure = classifyFailure(err, fallback);
+  if (failure.kind === 'forbidden') {
+    return { ...failure, title: refusedHeading({ message: failure.message, saidByApi: saidByApi(err), authority: FORBIDDEN_TITLE, fallback }) };
+  }
   if (failure.kind === 'conflict') return { ...failure, title: RELEASE_CHANGED_TITLE };
   if (failure.kind === 'not_found') return { ...failure, title: RELEASE_NOT_FOUND_TITLE };
   if (err instanceof ApiRequestError && err.status === 502) return { ...failure, title: RELEASE_NOT_CONFIRMED_TITLE };
   // The fields of a registration do not apply here: the objection is shown whole, with the field's name.
   if (failure.kind === 'validation') return { ...failure, title: RELEASE_INVALID_TITLE, fieldErrors: {}, otherErrors: err instanceof Error && err.message ? [err.message] : [] };
   return failure;
+}
+
+/**
+ * Whether a decision that failed says, or may mean, that what waits is no longer what the
+ * person was shown. The evidence is then read again at once, so that no decision stays offered
+ * on an answer the API has just contradicted:
+ *
+ * - 409: the release changed (another execution waits, the approval was answered or expired);
+ * - 403 and 404 with a sentence of the API: the read said that the decision was open, and the
+ *   function, which reads the pipeline and the proposals again, says that it is not;
+ * - 502: the pipeline may have taken the answer, or could not be read.
+ *
+ * Every other failure says nothing about the release (the audit trail was not writable, the
+ * request was not well-formed, too many requests, no answer at all, a refusal by the gateway
+ * or the firewall): the evidence stays on screen, with the way to read it again.
+ */
+export function rereadsEvidence(err: unknown): boolean {
+  if (!(err instanceof ApiRequestError)) return false;
+  if (err.status === 409 || err.status === 502) return true;
+  return (err.status === 403 || err.status === 404) && saidByApi(err);
 }

@@ -3,6 +3,7 @@
 import { Link } from 'react-router-dom';
 import { agentsApi } from '../api/client';
 import { RETIRED_FOLLOW_UP, RETIRED_LIFECYCLE, retiredRuntimeReason } from '../components/governance/inventory';
+import { agentPath } from '../components/shared/pagePaths';
 import { useAsync } from '../components/shared/useAsync';
 
 /**
@@ -22,7 +23,7 @@ export default function RetiredFollowUp({ recordId }: { recordId: string }) {
       <p className="text-sm font-medium text-slate-900">{reason}</p>
       <p className="text-sm text-slate-800 mt-1">{RETIRED_FOLLOW_UP}</p>
       <p className="text-sm mt-1">
-        <Link to={`/agents/${encodeURIComponent(agent.id)}`} className="text-blue-700 hover:underline">
+        <Link to={agentPath(agent.id)} className="text-blue-700 hover:underline">
           Open the agent
         </Link>
       </p>

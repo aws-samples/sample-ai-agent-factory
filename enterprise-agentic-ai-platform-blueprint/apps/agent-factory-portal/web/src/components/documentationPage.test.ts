@@ -82,6 +82,24 @@ describe('the Documentation route', () => {
   });
 });
 
+describe('what the portal says of signing in and of the groups in the profile menu', () => {
+  it('says whose groups the profile menu lists, and that they can be ids', async () => {
+    const page = await documentationAt('/docs');
+    // The menu lists what the API's profile holds. With workforce sign-in those are what the
+    // organization's identity source sent, which are ids with some sources: the page says so,
+    // so that a person who is shown ids knows what they are.
+    expect(page).toContain(
+      'You sign in through the identity provider your organization configured for this deployment. The API decides your role and which tenants you can see.',
+    );
+    expect(page).toContain(
+      'Your profile menu lists the groups the API read for you, as the identity provider sent them: names, or ids where it sends ids. They are shown for reference.',
+    );
+    // It names no product of the sign-in: which one a deployment uses is the deployment's.
+    const section = page.slice(page.indexOf('Signing in and roles'));
+    expect(section).not.toMatch(/Cognito|Entra|SAML|Identity Center/);
+  });
+});
+
 describe('what the portal says the evidence document holds', () => {
   const CONTENTS =
     'the agent, its registration and decisions, reviews, containment, risk, tool gateway policy hashes, the latest release, security posture, data access, and what could not be read.';

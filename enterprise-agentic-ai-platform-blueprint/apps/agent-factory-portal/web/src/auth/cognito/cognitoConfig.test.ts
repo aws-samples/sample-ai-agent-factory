@@ -4,10 +4,11 @@ import { describe, expect, it } from 'vitest';
 import {
   buildCognitoLogoutUrl,
   buildCognitoOidcSettings,
-  cognitoGroups,
   isSignInCallback,
   safeReturnPath,
+  sessionUser,
 } from './cognitoConfig';
+import providerSrc from './CognitoProvider.tsx?raw';
 
 const COGNITO = {
   authority: 'https://cognito-idp.eu-west-1.amazonaws.com/eu-west-1_EXAMPLE',
@@ -47,16 +48,38 @@ describe('buildCognitoLogoutUrl', () => {
   });
 });
 
-describe('cognitoGroups', () => {
-  it('reads the cognito:groups claim', () => {
-    expect(cognitoGroups({ 'cognito:groups': ['platform-engineering', 'finops'] })).toEqual(['platform-engineering', 'finops']);
+describe('sessionUser', () => {
+  it('takes the address and the name from the ID token, and nothing else', () => {
+    expect(sessionUser({ expired: false, profile: { sub: 's-1', email: 'lee@example.com', name: 'Lee Example' } })).toEqual({ username: 'lee@example.com', name: 'Lee Example' });
+    expect(sessionUser({ profile: { sub: 's-1', email: 'lee@example.com' } })).toEqual({ username: 'lee@example.com', name: undefined });
+    // The token subject and the pool username are opaque identifiers and are never a label.
+    expect(sessionUser({ profile: { sub: 's-1', 'cognito:username': 'workforce_lee' } })).toEqual({ username: '', name: undefined });
+    expect(sessionUser({ profile: { email: 7, name: {} } })).toEqual({ username: '', name: undefined });
   });
 
-  it('answers an empty list for a missing or malformed claim', () => {
-    expect(cognitoGroups(undefined)).toEqual([]);
-    expect(cognitoGroups({})).toEqual([]);
-    expect(cognitoGroups({ 'cognito:groups': 'admins' })).toEqual([]);
-    expect(cognitoGroups({ 'cognito:groups': ['ok', 7, '', null] })).toEqual(['ok']);
+  it('carries no groups: what the token names as groups is not what a person is shown', () => {
+    // A federated person's ID token: `cognito:groups` holds the group the user pool keeps for
+    // the identity provider, which is no group of the person, and `custom:groups` holds what
+    // the identity provider sent. The profile menu shows what the API's profile lists.
+    const federated = sessionUser({
+      profile: { email: 'dana@example.com', 'cognito:groups': ['eu-west-1_EXAMPLE_workforce'], 'custom:groups': '[1a2b3c4d-1111-4222-8333-a1b2c3d4e5f6]' },
+    });
+    expect(federated).toEqual({ username: 'dana@example.com', name: undefined });
+    expect(Object.keys(federated ?? {}).sort()).toEqual(['name', 'username']);
+    // Twin: a user of the user pool itself is read the same way.
+    const local = sessionUser({ profile: { email: 'lee@example.com', 'cognito:groups': ['platform-engineering', 'finops'] } });
+    expect(Object.keys(local ?? {}).sort()).toEqual(['name', 'username']);
+  });
+
+  it('is no user without a session, or with one that has expired', () => {
+    expect(sessionUser(null)).toBeNull();
+    expect(sessionUser(undefined)).toBeNull();
+    expect(sessionUser({ expired: true, profile: { email: 'lee@example.com' } })).toBeNull();
+  });
+
+  it('is what the provider hands the pages', () => {
+    expect(providerSrc).toContain('const authUser = sessionUser(user);');
+    expect(providerSrc).not.toMatch(/groups/);
   });
 });
 

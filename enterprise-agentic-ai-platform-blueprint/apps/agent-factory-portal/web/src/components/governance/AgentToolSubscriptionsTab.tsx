@@ -9,6 +9,7 @@ import { useUser } from '../../contexts/UserContext';
 import { computeDrift, type DriftState } from './mcpDrift';
 import { PROPOSAL_ENTRY_NOTE, offersProposal, proposalFormPath } from './proposalAccess';
 import ToolAccessPanel from './ToolAccessPanel';
+import { toolGatewayPath } from '../shared/pagePaths';
 import { Badge, CARD, ErrorCard, Loading, TABLE_HEAD, TD, TH } from '../shared/ui';
 import { useAsync } from '../shared/useAsync';
 
@@ -30,8 +31,9 @@ const STATE_VIEW: Record<DriftState, { label: string; cls: string; hint: string 
 export default function AgentToolSubscriptionsTab({ agent }: { agent: Agent }) {
   const features = useFeatures();
   const { user } = useUser();
-  // A link to the form, where the deployment takes change proposals and the caller may make this one.
-  const proposable = offersProposal(features, user, 'tool_subscription');
+  // A link to the form, where the deployment takes change proposals and the caller may make
+  // this one for the agent's tenant.
+  const proposable = offersProposal(features, user, 'tool_subscription', agent.tenant_id);
   const { data, loading, error, reload } = useAsync(
     () => agentMcpGrantsApi.list(agent.id),
     [agent.id],
@@ -85,7 +87,7 @@ export default function AgentToolSubscriptionsTab({ agent }: { agent: Agent }) {
                 return (
                   <tr key={row.id}>
                     <td className={TD}>
-                      <Link to={`/tool-gateways/${encodeURIComponent(row.id)}`} className="font-medium text-blue-700 hover:underline">
+                      <Link to={toolGatewayPath(row.id)} className="font-medium text-blue-700 hover:underline">
                         {row.name}
                       </Link>
                     </td>

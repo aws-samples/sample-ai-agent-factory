@@ -3,6 +3,7 @@
 import { Link } from 'react-router-dom';
 import { BreakableName } from '../components/governance/agentUi';
 import { useUser } from '../contexts/UserContext';
+import { registrationPath } from '../components/shared/pagePaths';
 import { Badge, CARD, EmptyCard, ErrorCard, Loading, Page, PageHeader, TABLE_HEAD, TD, TH, formatDate } from '../components/shared/ui';
 import { useAsync } from '../components/shared/useAsync';
 import { registrationsApi, type RegistrationDetail } from './registrationsClient';
@@ -72,7 +73,7 @@ export default function Approvals() {
                   <td className={`${TD} text-slate-600 whitespace-nowrap`}>{formatDate(r.submitted_at)}</td>
                   <td className={`${TD} text-right`}>
                     <Link
-                      to={`/registrations/${encodeURIComponent(r.record_id)}`}
+                      to={registrationPath(r.record_id)}
                       className="text-sm font-medium text-blue-700 hover:underline"
                       aria-label={`Review ${r.agent_id || r.name || r.record_id}`}
                     >

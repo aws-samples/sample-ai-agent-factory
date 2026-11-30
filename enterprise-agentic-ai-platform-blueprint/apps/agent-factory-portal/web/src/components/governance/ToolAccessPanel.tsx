@@ -5,6 +5,7 @@ import { agentsApi, isRouteNotServed } from '../../api/client';
 import type { GatewayToolAccess } from '../../api/client';
 import { enforcementLabel } from './cedarPosture';
 import { DataNotes } from './agent-tabs/ObsEmptyCard';
+import { toolGatewayPath } from '../shared/pagePaths';
 import { Badge, CARD, ErrorCard, Loading, TABLE_HEAD, TD, TH, formatDate } from '../shared/ui';
 import { useAsync } from '../shared/useAsync';
 import {
@@ -35,7 +36,7 @@ function GatewayTools({ gateway }: { gateway: GatewayToolAccess }) {
       <div className="p-4">
         <div className="flex flex-wrap items-center gap-2">
           <h3 className="text-sm font-semibold text-slate-900">
-            <Link to={`/tool-gateways/${encodeURIComponent(gateway.mcp_id)}`} className="text-blue-700 hover:underline">{gateway.mcp_name || gateway.mcp_id}</Link>
+            <Link to={toolGatewayPath(gateway.mcp_id)} className="text-blue-700 hover:underline">{gateway.mcp_name || gateway.mcp_id}</Link>
           </h3>
           <Badge cls="bg-slate-100 text-slate-700" label={enforcementLabel(gateway.enforcement_mode)} />
         </div>

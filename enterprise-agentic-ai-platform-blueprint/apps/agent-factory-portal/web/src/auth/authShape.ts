@@ -2,25 +2,28 @@
 // Derived from Agentic Governance Platform (Apache-2.0); modified for the Agent Factory Portal.
 
 /**
- * What an authentication provider exposes through `useAuth()`.
- *
- * The portal never manages credentials itself: sign-in and sign-out are redirects to the
- * configured identity provider. Tokens are not part of this shape; API calls obtain them from
- * `tokenBroker.ts`.
+ * What the session itself says of the person: an address and a name, for the label of the
+ * person where the API's profile (`GET /users/me`) has neither. Nothing else of a token is
+ * displayed. The role, the tenants and the groups a person is shown are the profile's: a
+ * token can name a group that the API does not count as one of the person's.
  */
 export interface AuthUser {
   username: string;
   name?: string;
-  /** Identity provider groups, for display only. The back end decides the caller's role. */
-  groups?: string[];
 }
 
+/**
+ * What an authentication provider exposes through `useAuth()`.
+ *
+ * The portal never manages credentials itself: sign-in and sign-out are redirects to the
+ * configured identity provider. Tokens are not part of this shape; API calls obtain them from
+ * `tokenBroker.ts`. How the sign-in page is worded is not part of it either: that follows
+ * from the configuration (`signInLabel` in `providerSelection.ts`).
+ */
 export interface AuthState {
   isAuthenticated: boolean;
   isLoading: boolean;
   user: AuthUser | null;
-  /** Human-readable provider name, used on the sign-in button. */
-  providerLabel: string;
   /** The in-app path to open after the sign-in redirect: the page the user asked for, or `/`. */
   postSignInPath: string;
   /** A sign-in or session error worth showing on the sign-in page. */

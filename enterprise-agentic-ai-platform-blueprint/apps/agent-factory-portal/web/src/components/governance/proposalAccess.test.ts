@@ -9,6 +9,8 @@ import {
   PROPOSAL_ENTRY_NOTE,
   PROPOSAL_KINDS,
   PROPOSE_ROLES,
+  actingTenants,
+  actsForTenant,
   mayDecide,
   mayPropose,
   offersProposal,
@@ -120,16 +122,51 @@ describe('where the proposals are offered', () => {
   });
 
   it('offers the way to the form by kind: only what the caller may propose, and only with the feature', () => {
-    expect(offersProposal(ON, proposer, 'tool_subscription')).toBe(true);
-    expect(offersProposal(ON, proposer, 'policy_mode')).toBe(false);
-    expect(offersProposal(ON, decider, 'tool_subscription')).toBe(false);
-    expect(offersProposal({ governedActions: true }, proposer, 'tool_subscription')).toBe(false);
+    expect(offersProposal(ON, proposer, 'tool_subscription', 'ws1')).toBe(true);
+    expect(offersProposal(ON, proposer, 'policy_mode', 'ws1')).toBe(false);
+    expect(offersProposal(ON, decider, 'tool_subscription', 'ws1')).toBe(false);
+    expect(offersProposal({ governedActions: true }, proposer, 'tool_subscription', 'ws1')).toBe(false);
   });
 
-  it('is asked on the two pages that lead to the form, each for its own kind', () => {
-    expect(policiesSrc).toContain("const proposable = (known === 'log_only' || known === 'enforce') && offersProposal(features, user, 'policy_mode');");
+  it('reads the tenants the caller acts for from the profile: null for every tenant, and when the profile does not say', () => {
+    expect(actingTenants({ registration_tenants: ['ws1', 'ws2'] })).toEqual(['ws1', 'ws2']);
+    expect(actingTenants({ registration_tenants: ['*'] })).toBeNull();
+    expect(actingTenants({ registration_tenants: null })).toBeNull();
+    expect(actingTenants({})).toBeNull();
+    expect(actingTenants(null)).toBeNull();
+    expect(actingTenants({ registration_tenants: [] })).toEqual([]);
+    expect(actingTenants({ registration_tenants: ['ws1', 7, null] })).toEqual(['ws1']);
+  });
+
+  it('offers the way to the form only for a tenant the caller acts for (W5R-03)', () => {
+    // A security group whose tenant map holds ws1 reads the fleet, and proposes for ws1 only: the
+    // API answers a proposal for any other tenant with 404, so the link to it would lead to a refusal.
+    const security = { can_propose: true, portal_role: 'security', registration_tenants: ['ws1'] };
+    expect(offersProposal(ON, security, 'policy_mode', 'ws1')).toBe(true);
+    expect(offersProposal(ON, security, 'policy_mode', 'ws2')).toBe(false);
+    expect(offersProposal(ON, security, 'policy_mode', 'hub9')).toBe(false);
+    // A gateway or an agent that names no tenant is nobody's the caller acts for.
+    for (const tenant of [null, undefined, '', '  ']) expect(offersProposal(ON, security, 'policy_mode', tenant)).toBe(false);
+    expect(actsForTenant(security, ' ws1 ')).toBe(true);
+    expect(actsForTenant(security, 'ws2')).toBe(false);
+    // A caller who acts for no tenant at all is offered nothing.
+    expect(offersProposal(ON, { ...security, registration_tenants: [] }, 'policy_mode', 'ws1')).toBe(false);
+  });
+
+  it('does not narrow by tenant what it cannot judge: every tenant, or a profile that does not say (W5R-03)', () => {
+    // Twins of the refusal above: the platform role acts for every tenant, and a profile without the list says nothing.
+    for (const registration_tenants of [['*'], null, undefined]) {
+      const platform = { can_propose: true, portal_role: 'platform', registration_tenants };
+      expect(offersProposal(ON, platform, 'policy_mode', 'ws2')).toBe(true);
+      expect(offersProposal(ON, platform, 'tool_subscription', null)).toBe(true);
+      expect(actsForTenant(platform, 'anything')).toBe(true);
+    }
+  });
+
+  it('is asked on the two pages that lead to the form, each for its own kind and for the tenant of what is shown', () => {
+    expect(policiesSrc).toContain("const proposable = (known === 'log_only' || known === 'enforce') && offersProposal(features, user, 'policy_mode', mcp.tenant_id);");
     expect(policiesSrc).toContain("proposalFormPath('policy_mode', { tenantId: mcp.tenant_id, gatewayId: mcp.id })");
-    expect(subscriptionsSrc).toContain("const proposable = offersProposal(features, user, 'tool_subscription');");
+    expect(subscriptionsSrc).toContain("const proposable = offersProposal(features, user, 'tool_subscription', agent.tenant_id);");
     expect(subscriptionsSrc).toContain("proposalFormPath('tool_subscription', { tenantId: agent.tenant_id, agentRef: agent.id })");
     // Both say beside the link what a proposal is, and neither page makes a request of the feature.
     for (const source of [policiesSrc, subscriptionsSrc]) {

@@ -162,6 +162,9 @@ production at a manual approval. The Release evidence of an agent (its tab on th
 and the Release evidence page) then shows, above the evaluation runs:
 
 - **What waits**: the approval action and stage, the pipeline, the execution and since when.
+  Where the API does not say since when (`waiting_since` is `null`, absent, or no time) the
+  panel says "When it began to wait is not known." in that place, and the API's own note
+  under the panel says why.
   When nothing waits the panel says so; when the pipeline's state could not be read, or an
   approval is in progress that the pipeline gives no token for, it says that, with the API's
   sentence. It never reads one of these as "nothing waits".
@@ -179,22 +182,44 @@ and the Release evidence page) then shows, above the evaluation runs:
   its release, and can still reject it. A pipeline without an evaluation gate needs a
   statement that the evidence was reviewed, which the page asks for before it sends an
   approval.
+- **What was entered belongs to the approval it was entered for.** The statement that the
+  evidence was reviewed counts only for the execution and the evidence it was ticked for,
+  and the reason only for its execution. When the evidence, read again, shows another
+  execution or other evidence, the box is empty and the statement has to be given for what
+  is shown now. Evidence that comes back unchanged keeps both.
 - **What is said before a decision**: approving lets the execution go on with what follows
-  the approval in the production stage, and the pipeline deploys, not the portal; rejecting fails the execution at the approval; an
+  the approval in the production stage, and the pipeline deploys, not the portal; rejecting
+  fails the execution at the approval, nothing that follows the approval in the production
+  stage then runs, and what the pipeline deployed before the approval stays as it is; an
   approval nobody answers fails in the same way when the pipeline's time limit runs out
   (seven days unless the pipeline sets another); and the pipeline's own record names the
   portal's function role with a summary of the portal's reference, the role and the reason,
-  while the person is in the portal's audit trail under the same reference.
-- **The decisions taken before** through the portal, refusals included. An approval that
+  while the person is in the portal's audit trail under the same reference. The page never
+  says that a rejection leaves production untouched: the Workload pipeline of a Workstream
+  with a Tool Gateway deploys the Workstream's production roles in a stage before the
+  approval. What this execution deployed before the approval is said where the API says it
+  (`pending_approval.deployed_before`), in the API's words; where the API cannot tell, or
+  does not send the field, the page says nothing of it.
+- **The decisions taken before** through the portal, refusals included. "Pipeline told" is
+  said only of an answer the pipeline took; an answer the pipeline service refused reads
+  "The pipeline refused this answer, and the approval was left waiting". An approval that
   was answered in the AWS CodePipeline console is not among them, and the panel says so.
 
 A decision is addressed to the cell of the approval (`pending_approval.cell`), not to the
-agent's id in the inventory. A 409 reads "The release changed since this page read it" and
-offers to read the evidence again. After a decision the evidence is read again and what the
-decision did stays on screen, also when that read fails: a decision the pipeline took is not
-left looking as if it had failed. The wording is in `src/actions/releaseView.ts`; a test
-(`src/api/decisionContract.test.ts`) holds the fields, the state words, the reason length
-and the roles equal to the API's source.
+agent's id in the inventory. A 409 reads "The release changed since this page read it". A
+403 is headed "You do not hold the authority for this action" only where the API's rule is
+about who asks (the role, the proposer of an approved change); a gate that did not succeed
+reads "The API refused this request". After a refusal that can mean that what waits is no
+longer what was shown (409, 502, and a 403 or 404 of the API) the evidence is read again at
+once, the refusal stays on screen, and no decision can be sent while it is read. After a
+decision the evidence is read again and what the decision did stays on screen, also when
+that read fails: a decision the pipeline took is not left looking as if it had failed. A
+second decision on the approval that was answered is held back while a read still lists it
+as waiting, for two minutes at most, and is offered again when the same execution waits
+anew. The wording is in
+`src/actions/releaseView.ts`; a test (`src/api/decisionContract.test.ts`) holds the fields,
+the state words, the reason length, the roles and the rules that are about authority equal
+to the API's source.
 
 **Change proposals** (`features.changeProposals`). A person proposes a change of a
 Workstream's policy mode (between logging and enforcing) or of its tool subscriptions; a
@@ -214,22 +239,48 @@ second person approves or rejects it; the proposer may withdraw it while it wait
 - **Where a proposal starts**: "Propose a change" on the Proposals page, "Propose a change
   of the policy mode" on a tool gateway's Policies tab, "Request a change of tool
   subscriptions" on an agent's Tool subscriptions tab. The two tabs only draw a link.
-- **The form** lists the Workstreams of the cells the caller is shown and, for a change of
-  mode, the tool gateways of the tenant with their mode. A promotion to enforcing is proposed
-  beside the promotion check of each gateway of the tenant that only logs, with a checkbox
-  that acknowledges calls that would have been denied; the API runs the check itself when
-  the proposal is made and again when it is decided. Tools to add are the approved tools of
-  the catalog; tools to remove are the catalog tools a gateway of the tenant serves now.
+- **The form** lists the Workstreams of the tenants the caller acts for
+  (`registration_tenants`), which can be fewer than the cells the caller is shown: the
+  security role reads the fleet and acts for the tenants its groups are mapped to, and the
+  API answers a proposal for any other tenant as for a Workstream that does not exist. For
+  a change of mode it lists the tool gateways of the Workstream with their mode: the ones
+  whose own tags name it (`tenant_id` and `agent_id`), which are the ones the API checks
+  the proposal against. A promotion to enforcing is proposed beside the promotion check of
+  each of those gateways that only logs, with a checkbox that acknowledges calls that would
+  have been denied; the API runs the check itself when the proposal is made and again when
+  it is decided. The acknowledgement is let go when another Workstream is chosen. Tools to
+  add are the approved tools of the catalog; tools to remove are the catalog tools a
+  gateway of the Workstream serves now.
 - **Who is offered what** follows the profile (`can_propose`, `can_decide_proposals`,
-  narrowed by `portal_role` to the kinds the role may propose or decide). The proposer is
-  never offered a decision on their own proposal. Every reader of a proposal that waits is
-  told who decides it: a second person, of which roles, who holds the tenant of the
-  Workstream.
+  narrowed by `portal_role` to the kinds the role may propose or decide, and by
+  `registration_tenants` to the tenants the caller acts for). The two links that lead to
+  the form are drawn only on a gateway or an agent of such a tenant. The proposer is never
+  offered a decision on their own proposal. Every reader of a proposal that waits is told
+  who decides it: a second person, of which roles, who holds the tenant of the Workstream.
+- **A refusal is worded as what it is.** A 404 of a proposal that is being made reads "This
+  Workstream was not found, or you do not act for its tenant". A 403 is headed "You do not
+  hold the authority for this action" only where the API's rule is about who asks; a tool,
+  a promotion check and the number of proposals that wait read "The API refused this
+  request", with the API's sentence, and a refusal for want of the acknowledgement names
+  the checkbox.
+- **What an action did stays on screen** when the proposal cannot be read again afterwards:
+  the outcome or the refusal, and after an approval the descriptor, above the failure of
+  the read.
+- **The proposal's page** shows the promotion check as it stood when the proposal was made
+  and, once approved, as it stood at the approval, each with the Tool Gateway every verdict
+  is about, and for a withdrawn proposal when and why it was taken back.
+- **The list** asks the API for the status that is chosen, and says so when the API left
+  proposals out of an answer (`X-Portal-List-Truncated`): a list that was cut is never
+  drawn as the whole. Under every list the page says which proposals of a Workstream it
+  holds (the newest 100, and every older one that still waits), so the list does not read
+  as the whole history.
 
-The API for proposals was not in the tree when the screens were written: the shapes the
-front end reads and sends are in `API_CONTRACT.md`, taken from the design and from the routes
-the portal stack builds. Against an API that does not serve them the Proposals page says
-that change proposals are not available here.
+The API's contract for proposals is `../api/PROPOSALS_CONTRACT.md`; what the front end
+reads and sends is in `API_CONTRACT.md`. Tests hold the shapes to the API's models
+(`src/api/decisionContract.test.ts`) and run the page's rules on the answers the API's own
+suite records (`src/actions/proposalsWire.test.ts`). Against an API that does not serve
+proposals, or in a deployment that does not take them, the Proposals page says that change
+proposals are not available here.
 
 ## Security posture, data access and shared accounts
 
@@ -368,7 +419,9 @@ state by state):
 - Where the API sends a sentence (`detail`, `what_to_do`, `note`, `lag_note`, `basis`,
   `warnings`) the page shows that sentence; its own stand in only where none is sent.
 - No account id is shown in full: the API masks it, and the page draws it as the rest of
-  the portal does.
+  the portal does. The value of a tag (an agent, a tenant, an application, a cost centre)
+  is drawn as it was sent: a cost centre code of twelve digits is a label, not an account
+  id, and two such values that end alike must not read as one.
 - The budget on an agent's card is the cell's, and is worded so.
 - The figure of an agent is the cost that carries the two tags of its Runtime (`agent-id`
   and `tenant-id`) in the Runtime's account. What the agent uses in another account, such as
@@ -448,6 +501,13 @@ infrastructure next to the bundle, and the application loads it before it render
 - `apiBaseUrl`: the same-origin path `/api/v1` (what the portal stack writes), or an `https`
   URL for an API on another origin. See "Reaching the API" below.
 - `authProvider`: `cognito` or `entra`. Only the matching block is required.
+- `federatedSignIn`: optional, at the top of the file. The boolean `true`, which the portal
+  stack writes when sign-in is Amazon Cognito with the SAML option on
+  (`agenticai/portalSamlMetadataUrl`) and leaves out otherwise, says that people sign in at
+  their organization's own identity source. The sign-in button then reads "Sign in with
+  your organization's account" and names no user pool. It is read only beside
+  `authProvider: "cognito"`, it words the button and changes nothing else, and anything
+  else, a missing key included, leaves the button worded for the provider by name.
 - `environment`: `nonprod` or `prod`; shown in the sidebar.
 - `features.governedActions`: `true` enables the registration and approval screens, the review
   and retirement of a registration (also from the agent page), and the Containment tab.
@@ -557,9 +617,28 @@ The provider is chosen by `authProvider`, and only that provider's library is do
   The ID token is sent to the API as the bearer token, because the API checks the app client
   id as the audience: at its gateway, and again in each of its functions, which verify the
   token themselves. Sign-out goes to
-  `<domain>/logout?client_id=…&logout_uri=…`. Groups from the `cognito:groups` claim are shown in
-  the profile menu for reference; the API decides the role.
+  `<domain>/logout?client_id=…&logout_uri=…`.
 - **Microsoft Entra ID** (MSAL): the access token for `entra.apiScope` is sent to the API.
+
+**The sign-in page** carries one button, worded by the configuration and not by the
+provider's code (`signInLabel` in `src/auth/providerSelection.ts`): "Sign in with Amazon
+Cognito" for a user pool with its own users, "Sign in with Microsoft Entra ID", and "Sign in
+with your organization's account" when `/config.json` says `federatedSignIn: true`. With
+workforce sign-in over SAML the hosted sign-in passes the person straight on to the
+organization's identity source, so the person never sees a page of the user pool, and the
+button does not name one. The key words the button and nothing else: the redirect the
+button starts is the same with it and without it. Signing out ends the portal's session and
+the user pool's; it does not end a session at the organization's identity source.
+
+**The groups in the profile menu are the API's.** The menu lists `groups` of the profile
+(`GET /users/me`): the groups the API read for the caller, which the role and the tenants
+follow from. No claim of the token is read for them. With workforce sign-in the token's
+`cognito:groups` holds the group the user pool keeps for the identity provider, which is no
+group of the person; the API leaves it out and lists what the identity provider sent (ids,
+with AWS IAM Identity Center). With Microsoft Entra ID the list holds the app roles and the
+groups of the token. A profile without groups has no such line, and a long list scrolls
+inside the menu so that Sign out stays in reach (`userGroups` in
+`src/components/userLabel.ts`, `ProfileMenu` in `src/components/Sidebar.tsx`).
 
 After sign-in the portal reads the caller's profile (`GET /users/me`) and draws nothing until
 it has answered, because the role in that answer decides what each page offers, and because
@@ -645,9 +724,32 @@ npm test            # vitest, unit tests in src/**/*.test.ts
 npm run build       # typecheck, then vite build into dist/
 ```
 
-`dist/` is static: upload it to the site bucket and write `/config.json` beside it. The host
-must answer unknown paths with `index.html`. The application calls only the configured API and
-identity provider; it loads no font, script or image from a third party.
+`dist/` is static: upload it to the site bucket and write `/config.json` beside it. The
+application calls only the configured API and identity provider; it loads no font, script or
+image from a third party.
+
+The host must answer every path that is not a file of the bundle with `index.html`: the
+application is one document, and every page is an address in it. That includes an address
+whose last segment holds a dot: the id of a proposal is `<tenant>.<agent id>.<serial>`, and
+a host that takes every dotted last segment for a file cannot load such a page again, open
+it from a link or return to it after a session has ended. The files are `/index.html`,
+`/config.json`, `/favicon.svg` and what is under `/assets/`; the blueprint's distribution
+tells a file by the extension of its last segment (a dot, then one of the extensions the
+bundle holds).
+
+The application does its part from its side, so that its own links do not depend on how a
+host tells a file. Every page address with an id is written by one module
+(`src/components/shared/pagePaths.ts`): the id is encoded as one segment, and where it
+holds a dot the address ends in a slash after it. The page of a proposal is
+`/proposals/<tenant>.<agent id>.<serial>/`, whose last segment is empty, and the same page
+opens from the address without the slash wherever the host serves the application for it.
+A dot cannot be encoded away instead: a browser built on Chromium decodes `%2E` in a path
+to a dot before it sends the request. A test lists every route that takes an id and holds
+each address against the routes the application declares and against three ways a host
+tells a file (`src/components/shared/pagePaths.test.ts`). One of the three is the
+distribution's own: the module holds its rule for the name of a file (the line
+`const FILE_NAME`), and the blueprint's conformance suite reads that line and holds it
+equal to the rule of the distribution, so the line keeps its form.
 
 The first download holds what every visit needs. The agent page, the access graph, the
 observability screen, the Cost page, the onboarding intake, the Documentation page, the
@@ -738,7 +840,8 @@ Every request the front end makes, with its response type, is listed in
 src/
   main.tsx                 loads /config.json, selects the sign-in provider, renders
   config/                  runtime configuration loader and the error page
-  auth/                    provider-neutral context, token broker, and the caller header's
+  auth/                    provider-neutral context, token broker, the wording of the
+                           sign-in button (providerSelection.ts), and the caller header's
                            name with the rule for where it may be sent
     cognito/               Amazon Cognito provider (the only importer of oidc-client-ts), and
                            the session a page load starts with (cognitoStartup.ts)
@@ -770,7 +873,8 @@ src/
     governance/agent-tabs/ the tabs of an agent, among them Security posture and Data access
     shared/                pieces every screen uses; sentence.ts closes a cause that is shown
                            beside a sentence of the portal's own; PageBoundary.tsx is the
-                           boundary around the pages
+                           boundary around the pages; pagePaths.ts writes the address of
+                           every page that is opened for an id
 scripts/
   sync-wire-fixtures.mjs   copies the API's own answers into src/api/wireFixtures.ts and
                            src/api/costWireFixtures.ts

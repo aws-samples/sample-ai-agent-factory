@@ -7,7 +7,7 @@ import { type AccountInfo, InteractionRequiredAuthError } from '@azure/msal-brow
 import type { RuntimeConfig } from '../../config/runtimeConfig';
 import { AuthStateContext } from '../AuthContext';
 import type { AuthState } from '../authShape';
-import { AUTH_PROVIDER_LABEL, type AuthProviderComponent } from '../providerSelection';
+import type { AuthProviderComponent } from '../providerSelection';
 import { registerTokenSource } from '../tokenBroker';
 import { completeRedirect } from './entraStartup';
 import { createEntraTokenSource } from './entraTokenSource';
@@ -89,7 +89,6 @@ function EntraAuthInner({
     isAuthenticated,
     isLoading,
     user: account ? { username: account.username, name: account.name } : null,
-    providerLabel: AUTH_PROVIDER_LABEL.entra,
     // MSAL returns to the page that started the sign-in by itself.
     postSignInPath: '/',
     error,

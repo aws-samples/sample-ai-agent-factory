@@ -15,6 +15,7 @@ import {
 } from '../components/developer/goldenPathView';
 import { useUser } from '../contexts/UserContext';
 import { ONBOARDING_STATE_KEY } from '../onboarding/intake';
+import { registrationPath } from '../components/shared/pagePaths';
 import { withCause } from '../components/shared/sentence';
 import { CARD, ErrorCard, Loading, Page, PageHeader } from '../components/shared/ui';
 import { useAsync } from '../components/shared/useAsync';
@@ -265,7 +266,7 @@ export default function RegistrationForm() {
     'Failed to load the agent.',
   );
 
-  const backTo = recordId ? `/registrations/${encodeURIComponent(recordId)}` : '/registrations';
+  const backTo = recordId ? registrationPath(recordId) : '/registrations';
 
   if (!userLoading && !who.registrar) {
     return (
@@ -394,7 +395,7 @@ function RegistrationEditor({
         setAuditGap(result.request_id);
         summaryRef.current?.focus();
       } else if (savedId) {
-        navigate(`/registrations/${encodeURIComponent(savedId)}`);
+        navigate(registrationPath(savedId));
       } else {
         navigate('/registrations');
       }

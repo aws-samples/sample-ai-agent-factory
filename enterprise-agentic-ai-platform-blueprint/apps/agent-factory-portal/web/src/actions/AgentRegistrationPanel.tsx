@@ -4,6 +4,7 @@ import { useState } from 'react';
 import { Link } from 'react-router-dom';
 import type { Agent } from '../api/client';
 import { isNotFound } from '../api/client';
+import { registrationPath } from '../components/shared/pagePaths';
 import { Badge, CARD, ErrorCard, Loading } from '../components/shared/ui';
 import { useAsync } from '../components/shared/useAsync';
 import { useUser } from '../contexts/UserContext';
@@ -70,7 +71,7 @@ export default function AgentRegistrationPanel({
               {record.record_version && <span>Version {record.record_version}</span>}
             </p>
           </div>
-          <Link to={`/registrations/${encodeURIComponent(record.record_id)}`} className={SECONDARY}>
+          <Link to={registrationPath(record.record_id)} className={SECONDARY}>
             Open the registration
           </Link>
         </div>

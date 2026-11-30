@@ -42,3 +42,18 @@ export function userEmail(apiUser: ApiUser | null | undefined, providerUser: Pro
   const candidate = usable(apiUser?.email) ?? usable(providerUser?.username);
   return candidate && candidate.includes('@') ? candidate : null;
 }
+
+/**
+ * The groups line of the profile menu: the caller's groups as the API's profile lists them
+ * (`GET /users/me`, `groups`), in its order. They are the groups the API read on the token it
+ * verified, and the ones the role and the tenants follow from. The session's token is not
+ * asked: what it names as groups is not what the API counts as the person's (see
+ * `sessionUser` in `auth/cognito/cognitoConfig.ts`).
+ *
+ * An empty list where the profile lists none or does not say: the menu then has no such line.
+ */
+export function userGroups(apiUser: { groups?: unknown } | null | undefined): string[] {
+  const listed = apiUser?.groups;
+  if (!Array.isArray(listed)) return [];
+  return listed.filter((group): group is string => typeof group === 'string' && group.trim() !== '').map((group) => group.trim());
+}

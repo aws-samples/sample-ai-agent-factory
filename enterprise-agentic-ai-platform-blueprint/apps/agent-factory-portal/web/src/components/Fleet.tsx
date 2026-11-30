@@ -27,6 +27,7 @@ import { resolveTenantName } from './governance/tenantUi';
 import SharedAccountsCard from './SharedAccountsCard';
 import OmniLink, { OMNI_NOTE } from './shared/OmniLink';
 import { Badge, CARD, ErrorCard, Loading, Page, PageHeader, TABLE_HEAD, TD, TH, formatDate } from './shared/ui';
+import { agentPath } from './shared/pagePaths';
 import { documentScoped, scopeWording } from './shared/readScope';
 import { useAsync } from './shared/useAsync';
 
@@ -66,7 +67,7 @@ function AttentionRow({ agent, tenants }: { agent: Agent; tenants: UserTenant[] 
     <li className="px-5 py-3">
       <div className="flex flex-wrap items-center gap-2">
         <span>
-          <Link to={`/agents/${encodeURIComponent(agent.id)}`} className="font-medium text-blue-700 hover:underline">
+          <Link to={agentPath(agent.id)} className="font-medium text-blue-700 hover:underline">
             <BreakableName name={agent.name} />
           </Link>
           {/* Two agents can carry one name: the tenant and the account tell them apart. */}
@@ -225,7 +226,7 @@ export default function Fleet() {
                       <td className={TD}>
                         <span className="inline-flex flex-wrap items-center gap-1.5">
                           {cell.agent_ref ? (
-                            <Link to={`/agents/${encodeURIComponent(cell.agent_ref)}`} className="font-medium text-blue-700 hover:underline">
+                            <Link to={agentPath(cell.agent_ref)} className="font-medium text-blue-700 hover:underline">
                               <BreakableName name={agent?.name ?? cell.agent_id} />
                             </Link>
                           ) : (
@@ -327,7 +328,7 @@ export default function Fleet() {
                               <Badge cls={tag.cls} label={tag.label} title={tag.hint} />
                               {service.matched_agent_id && (
                                 <span>
-                                  <Link to={`/agents/${encodeURIComponent(service.matched_agent_id)}`} className="text-blue-700 underline">
+                                  <Link to={agentPath(service.matched_agent_id)} className="text-blue-700 underline">
                                     <BreakableName name={match?.name ?? service.matched_agent_id} />
                                   </Link>
                                   {matchContext && <span className="text-slate-600"> · {matchContext}</span>}

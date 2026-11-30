@@ -1,7 +1,7 @@
 // Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 // SPDX-License-Identifier: MIT-0
 import type { CognitoConfig } from '../../config/runtimeConfig';
-import { AUTH_CALLBACK_PATH } from '../authShape';
+import { AUTH_CALLBACK_PATH, type AuthUser } from '../authShape';
 
 /** The subset of oidc-client-ts settings the portal sets. Kept pure so it can be unit tested. */
 export interface CognitoOidcSettings {
@@ -40,11 +40,26 @@ export function buildCognitoLogoutUrl(cognito: CognitoConfig, origin: string): s
   return `${cognito.domain}/logout?${params.toString()}`;
 }
 
-/** Reads the `cognito:groups` claim. For display only; the back end decides the role. */
-export function cognitoGroups(profile: Record<string, unknown> | null | undefined): string[] {
-  const raw = profile?.['cognito:groups'];
-  if (!Array.isArray(raw)) return [];
-  return raw.filter((g): g is string => typeof g === 'string' && g.trim() !== '');
+/**
+ * What the portal shows of a session: the address and the name of the ID token, and nothing
+ * else of it. Null without a session, and for one that has expired.
+ *
+ * The groups of the token are not read. For a person who signs in through the organization's
+ * identity source, `cognito:groups` holds the group the user pool keeps for that identity
+ * provider (`<user pool id>_<provider name>`), which every such person is in and which is no
+ * group of the person, and the groups the identity provider sent are in another claim
+ * (`custom:groups`). The API reads both on the token it has verified and says which groups
+ * are the person's (`GET /users/me`, `groups`): the profile menu shows those.
+ */
+export function sessionUser(user: { expired?: boolean; profile: object } | null | undefined): AuthUser | null {
+  if (!user || user.expired) return null;
+  const profile = user.profile as Record<string, unknown>;
+  const email = typeof profile.email === 'string' ? profile.email : undefined;
+  return {
+    // The token subject and the pool username are opaque identifiers and are never displayed.
+    username: email ?? '',
+    name: typeof profile.name === 'string' ? profile.name : undefined,
+  };
 }
 
 /**

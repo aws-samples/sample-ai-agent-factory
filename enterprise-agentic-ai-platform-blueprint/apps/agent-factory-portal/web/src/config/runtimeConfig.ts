@@ -57,6 +57,15 @@ export interface RuntimeConfig {
   authProvider: AuthProviderName;
   cognito?: CognitoConfig;
   entra?: EntraConfig;
+  /**
+   * People sign in at their organization's own identity source, and the user pool only passes
+   * them on (workforce sign-in over SAML): nobody signs in at a page of the user pool itself.
+   * Present, and `true`, only when the file says the boolean `true` beside
+   * `authProvider: "cognito"`, which the portal stack writes with the SAML option on. It
+   * decides how the sign-in page is worded and nothing else: the sign-in is the same redirect
+   * with it and without it.
+   */
+  federatedSignIn?: boolean;
   environment: PortalEnvironment;
   features: {
     readOnly: boolean;
@@ -277,6 +286,12 @@ export function parseRuntimeConfig(raw: unknown): { config: RuntimeConfig } | { 
     errors.push('authProvider: must be "cognito" or "entra".');
   }
 
+  // The wording of the sign-in page, and nothing else. Anything other than the boolean `true`
+  // leaves it off, a missing key included: the page is then worded for the provider by name.
+  // It qualifies the user pool only, so it is not carried beside Microsoft Entra ID, which is
+  // the organization's own identity source already and is named as such.
+  const federatedSignIn = raw.federatedSignIn === true;
+
   let environment: PortalEnvironment = 'nonprod';
   if (raw.environment !== undefined) {
     if (raw.environment === 'nonprod' || raw.environment === 'prod') environment = raw.environment;
@@ -306,6 +321,7 @@ export function parseRuntimeConfig(raw: unknown): { config: RuntimeConfig } | { 
       authProvider: provider as AuthProviderName,
       ...(cognito ? { cognito } : {}),
       ...(entra ? { entra } : {}),
+      ...(provider === 'cognito' && federatedSignIn ? { federatedSignIn: true } : {}),
       environment,
       features: {
         readOnly,

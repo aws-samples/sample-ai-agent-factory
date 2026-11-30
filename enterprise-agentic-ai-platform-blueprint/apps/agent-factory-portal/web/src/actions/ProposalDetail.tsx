@@ -3,16 +3,26 @@
 import { useState } from 'react';
 import { Link, useParams } from 'react-router-dom';
 import { isNotFound } from '../api/client';
+import { maskAccountIds } from '../components/shared/arnDisplay';
 import { saveFile } from '../components/shared/download';
-import { Badge, CARD, CopyButton, ErrorCard, Field, Loading, Page, TABLE_HEAD, TD, TH, formatDate } from '../components/shared/ui';
+import { Badge, CARD, CopyButton, EmptyCard, ErrorCard, Field, Loading, Page, TABLE_HEAD, TD, TH, formatDate } from '../components/shared/ui';
 import { useAsync } from '../components/shared/useAsync';
 import { useFeatures } from '../config/features';
 import { useUser } from '../contexts/UserContext';
 import ActionFailurePanel from './ActionFailurePanel';
 import { REASON_MAX, reasonError } from './decisionRules';
-import { classifyProposalFailure, proposalsApi, type ChangeDescriptor, type Proposal, type ProposalDecision } from './proposalsClient';
+import {
+  PROPOSALS_NOT_SERVED,
+  classifyProposalFailure,
+  isProposalsNotServed,
+  proposalsApi,
+  type ChangeDescriptor,
+  type Proposal,
+  type ProposalDecision,
+} from './proposalsClient';
 import {
   ACKNOWLEDGED_NOTE,
+  CHECK_HEADING,
   DESCRIPTOR_IS_NOTE,
   DESCRIPTOR_LINK_HINT,
   DIRECTIONS,
@@ -36,7 +46,9 @@ import {
   settledStatus,
   statusView,
   toolChanges,
+  withdrawalView,
   workstreamLabel,
+  type CheckView,
 } from './proposalView';
 import type { ActionFailure } from './registrationsClient';
 import { AUDIT_INCOMPLETE_NOTE, HISTORY_TRUNCATED_NOTE, outcomeView } from './registrationView';
@@ -53,13 +65,11 @@ const FAILED = {
   withdraw: 'The proposal could not be withdrawn',
 } as const;
 
-/** The promotion check the API stored with a promotion: what the proposer, and then the decider, was shown. */
-function StoredCheck({ proposal }: { proposal: Proposal }) {
-  const view = checkView(proposal.check);
-  if (!view) return null;
+/** One promotion check the API stored with a promotion, with the Tool Gateway each of its verdicts is about. */
+function StoredCheck({ id, heading, view }: { id: string; heading: string; view: CheckView }) {
   return (
-    <section aria-labelledby="proposal-check" className={`${CARD} ${view.verdict.ring} p-5`}>
-      <h2 id="proposal-check" className="text-sm font-semibold text-slate-900">Promotion check stored with this proposal</h2>
+    <section aria-labelledby={id} className={`${CARD} ${view.verdict.ring} p-5`}>
+      <h2 id={id} className="text-sm font-semibold text-slate-900">{heading}</h2>
       <div className="mt-2 flex items-center gap-2">
         <span className={`inline-block h-2.5 w-2.5 rounded-full ${view.verdict.dot}`} aria-hidden="true" />
         <h3 className="text-sm font-semibold text-slate-900">{view.verdict.heading}</h3>
@@ -73,9 +83,29 @@ function StoredCheck({ proposal }: { proposal: Proposal }) {
           </div>
         ))}
       </dl>
+      {view.gateways.length > 0 && (
+        <div className="mt-3">
+          <h3 className="text-xs font-semibold text-slate-800">By Tool Gateway of the Workstream</h3>
+          <ul className="mt-1 space-y-1.5 text-sm text-slate-700">
+            {view.gateways.map((row) => (
+              <li key={row.key}>
+                <span className="font-medium text-slate-900 break-words">
+                  {row.name}
+                  {row.environment ? ` (${row.environment})` : ''}
+                </span>
+                : {row.verdict.heading}
+                <span className="block text-xs text-slate-600">{row.totals.map((total) => `${total.label} ${total.value}`).join(' · ')}</span>
+                {row.warnings.map((warning) => (
+                  <span key={warning} className="block text-xs text-amber-900 break-words">{maskAccountIds(warning)}</span>
+                ))}
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
       {view.acknowledged && <p className="text-sm text-amber-900 bg-amber-50 border border-amber-200 rounded-lg px-3 py-2 mt-3">{ACKNOWLEDGED_NOTE}</p>}
       <p className="text-xs text-slate-600 mt-3">
-        The API runs the check when a promotion is proposed and again when it is decided. The counts name no caller.
+        The API runs the check when a promotion is proposed and again when it is approved. The counts name no caller.
         {view.reference && (
           <>
             {' '}Check reference: <span className="font-mono">{view.reference}</span>.
@@ -83,6 +113,39 @@ function StoredCheck({ proposal }: { proposal: Proposal }) {
         )}
       </p>
     </section>
+  );
+}
+
+/**
+ * The promotion checks a promotion holds: the one it was made on, which the proposer and then
+ * the decider were shown, and, once it is approved, the one the API ran at the approval. The
+ * counts of the second are the ones the descriptor repeats. Nothing for any other proposal.
+ */
+export function ProposalChecks({ proposal }: { proposal: Pick<Proposal, 'check' | 'decision_check'> }) {
+  const made = checkView(proposal.check);
+  const approved = checkView(proposal.decision_check);
+  if (!made && !approved) return null;
+  return (
+    <>
+      {made && <StoredCheck id="proposal-check" heading={CHECK_HEADING.made} view={made} />}
+      {approved && <StoredCheck id="proposal-decision-check" heading={CHECK_HEADING.approved} view={approved} />}
+    </>
+  );
+}
+
+/** Why and when a proposal was taken back, on the proposal itself. Nothing for a proposal that was not withdrawn. */
+export function Withdrawal({ proposal }: { proposal: Pick<Proposal, 'status' | 'withdrawn_at' | 'withdrawal_reason'> }) {
+  const view = withdrawalView(proposal);
+  if (!view) return null;
+  return (
+    <div className={`${CARD} p-5`}>
+      <h2 className="text-sm font-semibold text-slate-900">Withdrawal</h2>
+      <p className="text-sm text-slate-700 mt-1 break-words">{view.reason || 'No reason was recorded.'}</p>
+      {/* Only the person who made a proposal can take it back. */}
+      <p className="text-xs text-slate-600 mt-1">
+        Withdrawn by the person who made the proposal{view.at ? ` · ${formatDate(view.at)}` : ''}
+      </p>
+    </div>
   );
 }
 
@@ -180,6 +243,96 @@ function History({ proposal }: { proposal: Proposal }) {
   );
 }
 
+/** What an action made on this page did, or why it was refused. */
+interface Outcome {
+  message: string | null;
+  /** The reference of a decision whose result could not be written to the audit trail. Null: no gap. */
+  auditGap: string | null;
+  failure: ActionFailure | null;
+  /** Reads the proposal again, from the refusal that says its state changed. */
+  onRefresh?: () => void;
+}
+
+/** What an action did, the gap in its audit trail if there is one, and a refusal with the API's sentence. */
+function ActionOutcome({ message, auditGap, failure, onRefresh }: Outcome) {
+  return (
+    <>
+      {message && (
+        <p className="text-sm text-slate-900 bg-emerald-50 border border-emerald-200 rounded-lg px-3 py-2" role="status">
+          {message}
+        </p>
+      )}
+      {auditGap !== null && (
+        <p className="text-sm text-amber-900 bg-amber-50 border border-amber-200 rounded-lg px-3 py-2" role="alert">
+          {AUDIT_INCOMPLETE_NOTE}
+          {auditGap && (
+            <>
+              {' '}Reference: <span className="font-mono break-all">{auditGap}</span>
+            </>
+          )}
+        </p>
+      )}
+      <ActionFailurePanel failure={failure} onRefresh={onRefresh} />
+    </>
+  );
+}
+
+/**
+ * The page when there is no proposal to show: it is being read, the read failed, the proposal
+ * was not found, or the API does not serve proposals. After an action made on this page, the
+ * read that follows it can fail (a request budget, a fault): what the action did is then
+ * still said, above the failure of the read, and the descriptor an approval handed out can
+ * still be downloaded. A decision the API took is not left looking as if it had failed, and
+ * its refusal keeps its sentence and its reference.
+ */
+export function UnreadProposal({
+  kind,
+  error,
+  message,
+  auditGap,
+  failure,
+  subject,
+  approved,
+  onRetry,
+  onRefresh,
+}: Outcome & {
+  kind: 'reading' | 'failed' | 'not_found' | 'not_served';
+  /** The failure of the read, in words. */
+  error: string | null;
+  /** The proposal as it was shown when an action was sent from this page. Null when none was. */
+  subject: Proposal | null;
+  /** What an approval made here handed out. Null when no approval was answered here. */
+  approved: { descriptor: ChangeDescriptor | null | undefined } | null;
+  onRetry: () => void;
+}) {
+  const unread =
+    kind === 'reading' ? (
+      <Loading label="Loading the proposal…" />
+    ) : kind === 'not_served' ? (
+      <EmptyCard title={PROPOSALS_NOT_SERVED.title} body={PROPOSALS_NOT_SERVED.body} />
+    ) : kind === 'not_found' ? (
+      <p className="text-sm text-slate-600">
+        This proposal was not found. <Link to="/proposals" className="text-blue-700 hover:underline">Back to proposals</Link>.
+      </p>
+    ) : (
+      <ErrorCard title="Couldn’t load the proposal" message={error ?? 'No data was returned.'} onRetry={onRetry} />
+    );
+  const acted = message !== null || auditGap !== null || failure !== null || approved !== null;
+  if (!acted) return <Page>{unread}</Page>;
+  return (
+    <Page>
+      <Link to="/proposals" className="text-xs text-slate-600 hover:text-slate-800">← Proposals</Link>
+      {/* The page is still about the proposal the action was sent for, and says which. */}
+      <h1 className="mt-2 mb-4 text-xl font-semibold text-slate-900 break-words">{subject ? changeSummary(subject) : 'Proposal'}</h1>
+      <div className="space-y-5">
+        <ActionOutcome message={message} auditGap={auditGap} failure={failure} onRefresh={onRefresh} />
+        {subject && approved && <Descriptor proposal={subject} descriptor={approved.descriptor} />}
+        {unread}
+      </div>
+    </Page>
+  );
+}
+
 /** One proposal, by the id in the address. What an action on one proposal left on screen is not carried to another. */
 export default function ProposalDetail() {
   const { id = '' } = useParams();
@@ -201,6 +354,9 @@ function ProposalPage({ id }: { id: string }) {
   // The answer to an approval made on this page carries the descriptor. It stands in until the
   // proposal, read again, carries its own.
   const [decided, setDecided] = useState<{ id: string; answer: ProposalDecision } | null>(null);
+  // The proposal as it was shown when an action was sent from this page: what the page is still
+  // about when the proposal cannot be read again afterwards.
+  const [actedOn, setActedOn] = useState<Proposal | null>(null);
 
   const refresh = () => {
     setFailure(null);
@@ -218,6 +374,7 @@ function ProposalPage({ id }: { id: string }) {
     setFailure(null);
     setMessage(null);
     setAuditGap(null);
+    setActedOn(proposal);
     try {
       const answer = await proposalsApi[action](id, reason.trim());
       setDecided({ id, answer });
@@ -234,31 +391,31 @@ function ProposalPage({ id }: { id: string }) {
     }
   };
 
+  const answered = decided && decided.id === id ? decided.answer : null;
+  // What an action made here did stays on screen when the proposal cannot be read again
+  // afterwards, with the descriptor an approval handed out.
+  const kept = {
+    message,
+    auditGap,
+    failure,
+    subject: actedOn,
+    approved: proposalState(answered?.status) === 'approved' ? { descriptor: answered?.descriptor } : null,
+    onRetry: reload,
+    onRefresh: refresh,
+  };
   if (loading && !proposal) {
-    return (
-      <Page>
-        <Loading label="Loading the proposal…" />
-      </Page>
-    );
+    return <UnreadProposal kind="reading" error={null} {...kept} />;
+  }
+  if (isProposalsNotServed(cause)) {
+    return <UnreadProposal kind="not_served" error={null} {...kept} />;
   }
   if (isNotFound(cause)) {
-    return (
-      <Page>
-        <p className="text-sm text-slate-600">
-          This proposal was not found. <Link to="/proposals" className="text-blue-700 hover:underline">Back to proposals</Link>.
-        </p>
-      </Page>
-    );
+    return <UnreadProposal kind="not_found" error={null} {...kept} />;
   }
   if (error || !proposal) {
-    return (
-      <Page>
-        <ErrorCard title="Couldn’t load the proposal" message={error ?? 'No data was returned.'} onRetry={reload} />
-      </Page>
-    );
+    return <UnreadProposal kind="failed" error={error} {...kept} />;
   }
 
-  const answered = decided && decided.id === id ? decided.answer : null;
   // What a decision made on this page answered stands until the proposal, read again, agrees:
   // a read that still says "waiting" right after the decision would offer the decision again.
   const shownStatus = settledStatus(proposal.status, answered?.status);
@@ -288,22 +445,7 @@ function ProposalPage({ id }: { id: string }) {
       <div className="space-y-5">
         <p className="text-sm text-slate-700 bg-slate-100 rounded-lg px-3 py-2">{effectNote(proposal.kind)}</p>
 
-        {message && (
-          <p className="text-sm text-slate-900 bg-emerald-50 border border-emerald-200 rounded-lg px-3 py-2" role="status">
-            {message}
-          </p>
-        )}
-        {auditGap !== null && (
-          <p className="text-sm text-amber-900 bg-amber-50 border border-amber-200 rounded-lg px-3 py-2" role="alert">
-            {AUDIT_INCOMPLETE_NOTE}
-            {auditGap && (
-              <>
-                {' '}Reference: <span className="font-mono break-all">{auditGap}</span>
-              </>
-            )}
-          </p>
-        )}
-        <ActionFailurePanel failure={failure} onRefresh={refresh} />
+        <ActionOutcome message={message} auditGap={auditGap} failure={failure} onRefresh={refresh} />
 
         {(state === 'approved' || state === 'rejected') && (proposal.decision_reason || proposal.decided_by_label || proposal.decided_at) && (
           <div className={`${CARD} p-5`}>
@@ -315,6 +457,8 @@ function ProposalPage({ id }: { id: string }) {
             </p>
           </div>
         )}
+
+        <Withdrawal proposal={proposal} />
 
         {offered.note && (
           <p className="text-sm text-amber-900 bg-amber-50 border border-amber-200 rounded-lg px-3 py-2" role="status">
@@ -416,7 +560,7 @@ function ProposalPage({ id }: { id: string }) {
           </dl>
         </section>
 
-        <StoredCheck proposal={proposal} />
+        <ProposalChecks proposal={proposal} />
 
         {state === 'approved' && <Descriptor proposal={proposal} descriptor={descriptor} />}
 

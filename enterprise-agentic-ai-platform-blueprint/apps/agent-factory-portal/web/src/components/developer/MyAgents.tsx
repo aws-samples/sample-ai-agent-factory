@@ -5,6 +5,7 @@ import { isNotFound, userApi } from '../../api/client';
 import type { MyAgent } from '../../api/client';
 import { lifecycleBadge } from '../governance/agentUi';
 import { InventoryStateBadge, RiskBadge } from '../governance/InventoryBadges';
+import { agentPath } from '../shared/pagePaths';
 import { Badge, CARD, EmptyCard, ErrorCard, Loading, Page, PageHeader, TABLE_HEAD, TD, TH, formatDate } from '../shared/ui';
 import { useAsync } from '../shared/useAsync';
 import { supportClassChip } from './goldenPathView';
@@ -84,7 +85,7 @@ export default function MyAgents() {
                     return (
                       <tr key={agent.agent_id} className="align-top">
                         <td className={`${TD} min-w-[11rem]`}>
-                          <Link to={`/agents/${encodeURIComponent(agent.agent_id)}`} className="font-medium text-blue-700 hover:underline break-words">
+                          <Link to={agentPath(agent.agent_id)} className="font-medium text-blue-700 hover:underline break-words">
                             {agent.name || agent.agent_id}
                           </Link>
                           {agent.environment && <span className="block text-xs text-slate-600">{agent.environment}</span>}

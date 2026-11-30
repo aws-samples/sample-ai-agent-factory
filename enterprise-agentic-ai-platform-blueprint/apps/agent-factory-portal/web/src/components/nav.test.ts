@@ -188,37 +188,53 @@ describe('who the menu offers the Cost page to', () => {
 
   it('takes the API’s own word for it, which looks at every group of the caller', () => {
     // A member of a finops group whose role is another one is shown the cost of the fleet.
-    expect(isShownFleetCost({ role: 'approver', can_read_fleet_cost: true })).toBe(true);
-    expect(isShownFleetCost({ role: 'developer', can_read_fleet_cost: true })).toBe(true);
+    expect(isShownFleetCost({ portal_role: 'approver', can_read_fleet_cost: true })).toBe(true);
+    expect(isShownFleetCost({ portal_role: 'developer', can_read_fleet_cost: true })).toBe(true);
     // And the API's refusal stands whatever the role reads.
-    expect(isShownFleetCost({ role: 'finops', can_read_fleet_cost: false })).toBe(false);
-    expect(isShownFleetCost({ role: 'platform', can_read_fleet_cost: false })).toBe(false);
+    expect(isShownFleetCost({ portal_role: 'finops', can_read_fleet_cost: false })).toBe(false);
+    expect(isShownFleetCost({ portal_role: 'platform', can_read_fleet_cost: false })).toBe(false);
   });
 
   it('falls back on the role only when the profile carries no such word', () => {
-    expect(isShownFleetCost({ role: 'finops' })).toBe(true);
-    expect(isShownFleetCost({ role: 'developer' })).toBe(false);
+    expect(isShownFleetCost({ portal_role: 'finops' })).toBe(true);
+    expect(isShownFleetCost({ portal_role: 'developer' })).toBe(false);
     // Anything but a boolean is no word of the API.
     for (const value of ['true', 1, null, undefined]) {
-      expect(isShownFleetCost({ role: 'developer', can_read_fleet_cost: value })).toBe(false);
-      expect(isShownFleetCost({ role: 'platform', can_read_fleet_cost: value })).toBe(true);
+      expect(isShownFleetCost({ portal_role: 'developer', can_read_fleet_cost: value })).toBe(false);
+      expect(isShownFleetCost({ portal_role: 'platform', can_read_fleet_cost: value })).toBe(true);
     }
     for (const user of [null, undefined, {}]) expect(isShownFleetCost(user)).toBe(false);
   });
 
+  it('reads the role where the profile carries the API’s own role word, not the console’s three-level word (W5R-09)', () => {
+    // `/users/me` says `role: "viewer"` and `portal_role: "finops"` for a member of a finops group:
+    // the lists of the API's authorities are written in the second word.
+    const profile = (fields: Record<string, unknown>) => fields;
+    expect(isShownFleetCost(profile({ role: 'viewer', portal_role: 'finops' }))).toBe(true);
+    expect(isShownFleetCost(profile({ role: 'admin', portal_role: 'platform' }))).toBe(true);
+    expect(offersCostOverview({ cost: true }, profile({ role: 'viewer', portal_role: 'finops' }))).toBe(true);
+    // The console's word is not one of them, whatever it says: it never stands in for the role.
+    for (const role of ['finops', 'platform', 'admin', 'viewer']) {
+      expect(isShownFleetCost(profile({ role }))).toBe(false);
+      expect(isShownFleetCost(profile({ role, portal_role: 'developer' }))).toBe(false);
+    }
+    // A role word that is not a text names no role.
+    for (const portal_role of [7, null, undefined, {}]) expect(isShownFleetCost({ portal_role })).toBe(false);
+  });
+
   it('needs the deployment to collect cost and the caller to be shown it: either alone is not enough', () => {
-    expect(offersCostOverview({ cost: true }, { role: 'finops', can_read_fleet_cost: true })).toBe(true);
-    expect(offersCostOverview({ cost: true }, { role: 'approver', can_read_fleet_cost: true })).toBe(true);
-    expect(offersCostOverview({ cost: true }, { role: 'platform' })).toBe(true);
+    expect(offersCostOverview({ cost: true }, { portal_role: 'finops', can_read_fleet_cost: true })).toBe(true);
+    expect(offersCostOverview({ cost: true }, { portal_role: 'approver', can_read_fleet_cost: true })).toBe(true);
+    expect(offersCostOverview({ cost: true }, { portal_role: 'platform' })).toBe(true);
     // The caller without the feature, and the feature without the caller.
-    expect(offersCostOverview({ cost: false }, { role: 'finops', can_read_fleet_cost: true })).toBe(false);
-    expect(offersCostOverview({}, { role: 'platform', can_read_fleet_cost: true })).toBe(false);
-    expect(offersCostOverview({ cost: true }, { role: 'developer', can_read_fleet_cost: false })).toBe(false);
-    expect(offersCostOverview({ cost: true }, { role: 'security' })).toBe(false);
+    expect(offersCostOverview({ cost: false }, { portal_role: 'finops', can_read_fleet_cost: true })).toBe(false);
+    expect(offersCostOverview({}, { portal_role: 'platform', can_read_fleet_cost: true })).toBe(false);
+    expect(offersCostOverview({ cost: true }, { portal_role: 'developer', can_read_fleet_cost: false })).toBe(false);
+    expect(offersCostOverview({ cost: true }, { portal_role: 'security' })).toBe(false);
     // Only the boolean true switches it on, and a caller who is not known is offered nothing.
-    for (const value of ['true', 1, 'yes', {}]) expect(offersCostOverview({ cost: value }, { role: 'finops', can_read_fleet_cost: true })).toBe(false);
+    for (const value of ['true', 1, 'yes', {}]) expect(offersCostOverview({ cost: value }, { portal_role: 'finops', can_read_fleet_cost: true })).toBe(false);
     for (const user of [null, undefined, {}]) expect(offersCostOverview({ cost: true }, user)).toBe(false);
-    for (const features of [null, undefined]) expect(offersCostOverview(features, { role: 'finops' })).toBe(false);
+    for (const features of [null, undefined]) expect(offersCostOverview(features, { portal_role: 'finops' })).toBe(false);
   });
 
   // An API that does not serve the cost overview names no such list, and there is nothing to compare with.

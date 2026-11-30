@@ -4,12 +4,14 @@ import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import client, { ApiRequestError } from '../api/client';
-import type { EvalRuns, ReleaseApproval, ReleaseDecisionEvent, ReleaseEvidence } from '../api/client';
+import type { EvalRuns, PendingApproval, ReleaseApproval, ReleaseDecisionEvent, ReleaseEvidence } from '../api/client';
+import { FIREWALL_BLOCKED_MESSAGE, GATEWAY_FORBIDDEN_MESSAGE } from '../api/gatewayErrors';
 import tabSrc from '../components/governance/agent-tabs/EvaluationsTab.tsx?raw';
 import { NOTHING_READ, explainsNoEvidence, showsReleaseApproval } from '../components/governance/agent-tabs/evaluationsLogic';
 import { FeaturesProvider, type PortalFeatures } from '../config/features';
 import { UserProvider } from '../contexts/UserContext';
 import { REFRESH_HINT } from './ActionFailurePanel';
+import { REFUSED_TITLE, refusalRule } from './decisionRules';
 import ReleaseApprovalPanel from './ReleaseApprovalPanel';
 import panelSrc from './ReleaseApprovalPanel.tsx?raw';
 import { CONFLICT_TITLE, FORBIDDEN_TITLE } from './registrationsClient';
@@ -19,13 +21,20 @@ import {
   RELEASE_NOT_FOUND_TITLE,
   classifyReleaseFailure,
   releaseApi,
+  rereadsEvidence,
 } from './releaseClient';
 import {
   ATTEST_HINT,
   ATTEST_MISSING,
   DECISION_EFFECTS,
+  DEPLOYED_BEFORE_LEAD,
   JUST_DECIDED_NOTE,
+  NOTHING_DEPLOYED_BEFORE,
   NOT_CONFIRMED,
+  NOT_DECIDED,
+  NOT_TAKEN,
+  NO_ENTRY,
+  READING_AGAIN_NOTE,
   NOT_ENABLED_NOTE,
   NOT_KNOWN,
   NO_AUTHORITY_NOTE,
@@ -33,9 +42,17 @@ import {
   NO_EVIDENCE_NOTE,
   RECORD_NOTE,
   TWO_PERSON_NOTE,
+  WAITING_SINCE_NOT_KNOWN,
   WAITING_UNNAMED_NOTE,
   WHO_DECIDES_RELEASE,
+  JUST_DECIDED_HOLD_MS,
+  afterHold,
+  afterRead,
   approvalName,
+  awaitsSentDecision,
+  beforeApproval,
+  enteredFor,
+  evidenceKey,
   evidenceRows,
   factLabel,
   offeredRelease,
@@ -48,6 +65,10 @@ import {
   releaseRequest,
   releaseState,
   stateNote,
+  waitingSince,
+  withAttestation,
+  withReason,
+  type SentDecision,
 } from './releaseView';
 
 const SHA = 'cd'.repeat(32);
@@ -137,6 +158,54 @@ describe('releaseApi', () => {
     expect(classifyReleaseFailure(new ApiRequestError('The audit trail could not be written', 503), 'fallback')).toMatchObject({ kind: 'unavailable', title: 'Nothing was changed' });
     expect(classifyReleaseFailure(new Error('offline'), 'The release could not be approved')).toMatchObject({ kind: 'other', title: 'The release could not be approved' });
   });
+
+  /** A 403 as the API client hands it to a page. */
+  const refused = (detail: string) => new ApiRequestError(detail, 403, detail, { detail, action: 'release_approve', request_id: 'req-9' });
+
+  it('heads a 403 as a matter of authority only where the rule is about who asks (W5R-05)', () => {
+    const role = "a release decision requires the approver, security or platform role; principal holds 'developer' (REL-01-N)";
+    const proposer = 'the proposer of a change that was approved for this Workstream in the last 30 days cannot approve its release; another person approves, and the proposer may still reject (REL-03-N)';
+    for (const detail of [role, proposer]) {
+      expect(classifyReleaseFailure(refused(detail), 'The release could not be approved')).toMatchObject({ kind: 'forbidden', title: FORBIDDEN_TITLE, message: detail, requestId: 'req-9' });
+    }
+    // The evaluation gate and the missing statement are about the release, not about the person: who holds the authority is not told that they do not.
+    const gate = 'the evaluation gate of this execution is Failed; an approval needs it to have succeeded (REL-04-N)';
+    const attest = 'this pipeline has no evaluation gate, so an approval needs evidence_attested: the person states that the evidence was reviewed (REL-04-N)';
+    for (const detail of [gate, attest]) {
+      const failure = classifyReleaseFailure(refused(detail), 'The release could not be approved');
+      expect(failure).toMatchObject({ kind: 'forbidden', title: REFUSED_TITLE, message: detail, requestId: 'req-9' });
+      expect(failure.title).not.toBe(FORBIDDEN_TITLE);
+    }
+    expect(REFUSED_TITLE).toBe('The API refused this request');
+    // A sentence of the API that names no rule this page knows is not read as one about authority either.
+    expect(classifyReleaseFailure(refused('No portal role is mapped to your groups.'), 'fallback').title).toBe(REFUSED_TITLE);
+    expect(refusalRule(gate)).toBe('REL-04');
+    expect(refusalRule(role)).toBe('REL-01');
+    expect(refusalRule('Agent not found')).toBeNull();
+  });
+
+  it('heads a 403 the API did not send (the gateway, the firewall) with the action’s own heading (W5R-05)', () => {
+    // Neither says anything of the person's authority: nothing reached the function that decides it.
+    const gateway = classifyReleaseFailure(new ApiRequestError(GATEWAY_FORBIDDEN_MESSAGE, 403, undefined, { message: 'Forbidden' }), 'The release could not be rejected');
+    expect(gateway).toMatchObject({ kind: 'forbidden', title: 'The release could not be rejected', message: GATEWAY_FORBIDDEN_MESSAGE });
+    const firewall = classifyReleaseFailure(new ApiRequestError(FIREWALL_BLOCKED_MESSAGE, 403, undefined, '<html>blocked</html>'), 'The release could not be approved');
+    expect(firewall).toMatchObject({ kind: 'forbidden', title: 'The release could not be approved', message: FIREWALL_BLOCKED_MESSAGE });
+  });
+
+  it('reads the evidence again at once after an answer that says, or may mean, that what waits is no longer what was shown (W5R-02)', () => {
+    const said = (status: number, detail: string) => new ApiRequestError(detail, status, detail, { detail });
+    expect(rereadsEvidence(said(409, 'the production approval that waits is for another execution than the one that was reviewed (REL-02-N)'))).toBe(true);
+    expect(rereadsEvidence(said(403, 'the evaluation gate of this execution is Failed (REL-04-N)'))).toBe(true);
+    expect(rereadsEvidence(said(404, 'Agent not found'))).toBe(true);
+    expect(rereadsEvidence(said(502, 'It is not known whether the pipeline received the decision (InternalFailure).'))).toBe(true);
+    // Twins: an answer that says nothing of the release leaves the evidence on screen, with the way to read it again.
+    expect(rereadsEvidence(said(503, 'The audit trail could not be written'))).toBe(false);
+    expect(rereadsEvidence(said(422, 'reason: String should have at least 10 characters'))).toBe(false);
+    expect(rereadsEvidence(said(429, 'Too many requests'))).toBe(false);
+    expect(rereadsEvidence(new ApiRequestError(GATEWAY_FORBIDDEN_MESSAGE, 403, undefined, { message: 'Forbidden' }))).toBe(false);
+    expect(rereadsEvidence(new ApiRequestError('Not Found', 404, undefined, { message: 'Not Found' }))).toBe(false);
+    expect(rereadsEvidence(new Error('offline'))).toBe(false);
+  });
 });
 
 describe('whether an approval waits', () => {
@@ -203,6 +272,30 @@ describe('whether an approval waits', () => {
     expect(stateNote(runs({ pending_approval: null }, { state: 'not_active', detail: 'Release approval is not switched on in this deployment.' }))).toBeNull();
     expect(stateNote(runs({ pending_approval: null }, { state: 'no_pipeline', detail: 'No pipeline name is configured for this agent’s cell.' }))).toBeNull();
     expect(stateNote(NOTHING)).toBeNull();
+  });
+});
+
+describe('since when an approval waits', () => {
+  it('is the time the API sends, and nothing else', () => {
+    expect(waitingSince({ waiting_since: '2026-11-30T03:00:00Z' })).toBe('2026-11-30T03:00:00Z');
+    expect(waitingSince({ waiting_since: ' 2026-11-30T03:00:00+00:00 ' })).toBe('2026-11-30T03:00:00+00:00');
+    expect(waitingSince(runs().pending_approval)).toBe('2026-11-30T03:00:00Z');
+  });
+
+  it('is not known where the API sends null, no field, or something that is no time', () => {
+    for (const value of [null, undefined, '', '   ', 'soon', 'InProgress', 1764471600, {}, []]) {
+      expect(waitingSince({ waiting_since: value as never })).toBeNull();
+    }
+    expect(waitingSince({})).toBeNull();
+    expect(waitingSince(null)).toBeNull();
+    expect(waitingSince(undefined)).toBeNull();
+  });
+
+  it('is drawn by the panel through that rule, with the sentence for a time that is not known beside it', () => {
+    expect(panelSrc).toContain('const since = waitingSince(pending);');
+    expect(panelSrc).toContain('{WAITING_SINCE_NOT_KNOWN}');
+    // The panel reads the field nowhere itself: what is no time never reaches the page as one.
+    expect(panelSrc).not.toMatch(/pending\.waiting_since/);
   });
 });
 
@@ -346,10 +439,80 @@ describe('who is offered the decision', () => {
     }
   });
 
+  /** A decision the pipeline took a minute after the approval of the fixture began to wait. */
+  const SENT_AT = Date.parse('2026-11-30T03:01:01Z');
+  const SENT: SentDecision = { executionId: EXECUTION, decidedAt: '2026-11-30T03:01:00Z', sentAt: SENT_AT, settled: false };
+  const waitingAt = (waiting_since: string | null): EvalRuns => runs({ pending_approval: { ...(runs().pending_approval as PendingApproval), waiting_since } });
+
   it('does not offer a second decision on the execution a decision was just sent for', () => {
-    expect(offeredRelease({ features: ON, user, runs: runs(), decidedExecution: EXECUTION })).toMatchObject({ decide: false, note: JUST_DECIDED_NOTE });
+    expect(offeredRelease({ features: ON, user, runs: runs(), sent: SENT })).toMatchObject({ decide: false, note: JUST_DECIDED_NOTE });
     // Another execution that waits by now is offered as usual.
-    expect(offeredRelease({ features: ON, user, runs: runs(), decidedExecution: '99999999-2222-4333-8444-555555555555' }).decide).toBe(true);
+    expect(offeredRelease({ features: ON, user, runs: runs(), sent: { ...SENT, executionId: '99999999-2222-4333-8444-555555555555' } }).decide).toBe(true);
+    // Twin: a page that sent nothing offers as usual.
+    expect(offeredRelease({ features: ON, user, runs: runs(), sent: null }).decide).toBe(true);
+  });
+
+  it('offers the decision again when the approval of the same execution waits anew: the stage was retried (REL-WEB-2)', () => {
+    // The approval began to wait after the pipeline took the answer, so it is another approval of the same execution.
+    const retried = waitingAt('2026-11-30T09:30:00Z');
+    expect(awaitsSentDecision(SENT, retried)).toBe(false);
+    expect(offeredRelease({ features: ON, user, runs: retried, sent: SENT })).toMatchObject({ decide: true, approve: true, reject: true, note: null });
+    // Twins: the approval that was answered (it waits since before the answer), and one whose time is not known, stay held back.
+    expect(awaitsSentDecision(SENT, runs())).toBe(true);
+    expect(awaitsSentDecision(SENT, waitingAt(null))).toBe(true);
+    expect(offeredRelease({ features: ON, user, runs: waitingAt(null), sent: SENT })).toMatchObject({ decide: false, note: JUST_DECIDED_NOTE });
+    // Without the time the pipeline took the answer at, the two times cannot be compared, and the decision stays held back.
+    expect(awaitsSentDecision({ ...SENT, decidedAt: null }, retried)).toBe(true);
+  });
+
+  it('lets go of the decision it sent once a read no longer lists its approval as waiting (REL-WEB-2)', () => {
+    const nothingWaits = runs({ pending_approval: null, release_evidence: null }, { state: 'none', can_approve: false, can_reject: false });
+    const settled = afterRead(SENT, nothingWaits);
+    expect(settled).toEqual({ ...SENT, settled: true });
+    // The same execution waits again later, whenever that is and whatever its time says: the decision is offered.
+    expect(awaitsSentDecision(settled, waitingAt(null))).toBe(false);
+    expect(offeredRelease({ features: ON, user, runs: waitingAt(null), sent: settled })).toMatchObject({ decide: true, note: null });
+    // Another execution that waits says the same of the one that was answered.
+    const other = runs({ pending_approval: { ...(runs().pending_approval as PendingApproval), execution_id: '99999999-2222-4333-8444-555555555555' } });
+    expect(afterRead(SENT, other)?.settled).toBe(true);
+    // Twin: a read that still lists the approval that was answered settles nothing.
+    expect(afterRead(SENT, runs())).toBe(SENT);
+    expect(afterRead(SENT, waitingAt(null))).toBe(SENT);
+  });
+
+  it('settles nothing on an answer that does not say whether the approval waits (REL-WEB-2)', () => {
+    // The evidence could not be read again, or the state is not known: neither says that the approval is gone.
+    expect(afterRead(SENT, NOTHING)).toBe(SENT);
+    expect(afterRead(SENT, null)).toBe(SENT);
+    for (const state of ['not_readable', 'not_decidable', 'not_active', 'no_pipeline', 'paused']) {
+      expect(afterRead(SENT, runs({ pending_approval: null, release_evidence: null }, { state }))).toBe(SENT);
+    }
+    expect(afterRead(null, runs())).toBeNull();
+  });
+
+  it('holds a decision back for a limited time only: a person who reads again after it is offered what waits (REL-WEB-2)', () => {
+    // The approval's time is not known, and every read still lists the same execution as waiting:
+    // the page cannot tell a read that is behind from an approval that waits anew, and must not
+    // hold the decision back for as long as the tab stays open.
+    expect(JUST_DECIDED_HOLD_MS).toBe(120_000);
+    const later = afterHold(SENT, SENT_AT + JUST_DECIDED_HOLD_MS);
+    expect(later).toEqual({ ...SENT, settled: true });
+    expect(offeredRelease({ features: ON, user, runs: waitingAt(null), sent: later })).toMatchObject({ decide: true, note: null });
+    // Twins: within the time a read that is behind is still what it most likely is, and the decision stays held back.
+    expect(afterHold(SENT, SENT_AT + JUST_DECIDED_HOLD_MS - 1)).toBe(SENT);
+    expect(afterHold(SENT, SENT_AT)).toBe(SENT);
+    expect(offeredRelease({ features: ON, user, runs: waitingAt(null), sent: afterHold(SENT, SENT_AT + 5_000) })).toMatchObject({ decide: false, note: JUST_DECIDED_NOTE });
+    expect(afterHold(null, SENT_AT)).toBeNull();
+    // The time is looked at when the person asks for the evidence again, and the page then reads it.
+    expect(panelSrc).toContain('setSent((was) => afterHold(was, askedAt));');
+    expect(panelSrc).toContain('sentAt: answeredAt,');
+  });
+
+  it('says how long ago the decision was no longer than it knows, and offers the way to read again (REL-WEB-2)', () => {
+    expect(JUST_DECIDED_NOTE).toBe('A decision on this execution was sent from this page, and the pipeline still lists its approval as waiting. Read the evidence again to see whether it still does.');
+    expect(JUST_DECIDED_NOTE).not.toContain('a moment ago');
+    // The note asks for a read, so the page offers one beside it.
+    expect(panelSrc).toContain('{offered.note === JUST_DECIDED_NOTE && (');
   });
 
   it('offers nothing when nothing waits', () => {
@@ -476,8 +639,82 @@ describe('what is said before and after a decision', () => {
   it('says what each decision does, and that an unanswered approval fails too', () => {
     expect(DECISION_EFFECTS).toHaveLength(3);
     expect(DECISION_EFFECTS[0]).toContain('The pipeline deploys; the portal only hands over the decision.');
-    expect(DECISION_EFFECTS[1]).toContain('nothing of it is deployed to production');
+    expect(DECISION_EFFECTS[1]).toContain('Rejecting fails the execution at this approval');
     expect(DECISION_EFFECTS[2]).toContain('seven days, unless the pipeline sets another');
+    expect(panelSrc).toContain('{DECISION_EFFECTS.map((effect) => (');
+  });
+
+  it('says of a rejection only what holds for every pipeline, and never that production is untouched (REL-WEB-1)', () => {
+    // A Workstream with a Tool Gateway has its production roles deployed by a stage before this
+    // approval (ProdGatewayApproval), so "nothing of it is deployed to production" is not true of it.
+    expect(DECISION_EFFECTS[1]).toBe(
+      'Rejecting fails the execution at this approval, and nothing that follows the approval in the production stage runs. What the pipeline deployed before the approval stays as it is. A later execution asks for approval again.',
+    );
+    const said = [...DECISION_EFFECTS, releaseMessage('reject', { outcome: 'allowed' }).text].join(' ');
+    expect(said).not.toMatch(/nothing of it|is deployed to production|production is untouched/i);
+    // The same is drawn for both approval actions of the Workload pipeline: the name of the action is not read for it.
+    const drawnFor = (action: string) =>
+      renderToStaticMarkup(
+        createElement(
+          UserProvider,
+          null,
+          createElement(FeaturesProvider, { value: ON }, createElement(ReleaseApprovalPanel, { runs: runs({ pending_approval: { ...(runs().pending_approval as PendingApproval), action } }), onDecided: () => undefined })),
+        ),
+      );
+    for (const action of ['ProdGatewayApproval', 'ProdApproval']) {
+      expect(drawnFor(action)).toContain(DECISION_EFFECTS[1]);
+      expect(drawnFor(action)).not.toMatch(/nothing of it is deployed to production/);
+    }
+    // Twin: what an approval is said to do is unchanged.
+    expect(DECISION_EFFECTS[0]).toBe('Approving lets the execution go on with what follows the approval in the production stage. The pipeline deploys; the portal only hands over the decision.');
+  });
+
+  /** What the API says of a Workstream with a Tool Gateway: its roles stage runs before the approval. */
+  const ROLES = 'The stage RegistryRoles of this execution has already deployed the roles of the Workstream in the production account';
+
+  it('says what this execution deployed before the approval only where the API says it, in the API’s words (REL-WEB-1)', () => {
+    const gateway = { execution_id: EXECUTION, stage: 'Prod', action: 'ProdGatewayApproval', deployed_before: [ROLES, `It ran in account ${'5'.repeat(12)}.`] };
+    expect(beforeApproval(gateway)).toEqual({
+      lead: DEPLOYED_BEFORE_LEAD,
+      // Shown as sent: closed as a sentence, and with an account id masked.
+      sentences: [`${ROLES}.`, 'It ran in account ••••5555.'],
+    });
+    expect(DEPLOYED_BEFORE_LEAD).toBe('Before this approval, this execution has already done the following, which a rejection does not take back:');
+    // The API says that nothing was: the page says so as the API's word, and not as its own.
+    expect(beforeApproval({ execution_id: EXECUTION, action: 'ProdApproval', deployed_before: [] })).toEqual({ lead: NOTHING_DEPLOYED_BEFORE, sentences: [] });
+    expect(NOTHING_DEPLOYED_BEFORE).toBe(
+      'The API reports no deployment action of this execution that succeeded in the account of the Workstream’s production cell before this approval. That says nothing of what a build action of the pipeline did.',
+    );
+  });
+
+  it('claims nothing about what was deployed before the approval when the API does not say (REL-WEB-1)', () => {
+    // An API that does not send the field, whatever the approval action is called: the name alone says nothing the page relies on.
+    for (const action of ['ProdGatewayApproval', 'ProdApproval']) {
+      expect(beforeApproval({ execution_id: EXECUTION, stage: 'Prod', action })).toBeNull();
+      expect(beforeApproval({ execution_id: EXECUTION, stage: 'Prod', action, deployed_before: null })).toBeNull();
+    }
+    expect(beforeApproval(null)).toBeNull();
+    // A value that is not a list of sentences is not read as "nothing was deployed".
+    for (const value of ['none', 0, {}, [null], [''], [7]]) {
+      expect(beforeApproval({ execution_id: EXECUTION, deployed_before: value as never })).toBeNull();
+    }
+  });
+
+  it('repeats after a rejection what the API said was deployed before it, and nothing when it said nothing (REL-WEB-1)', () => {
+    const base = 'The rejection was handed to the pipeline. The execution fails at the approval, and nothing that follows the approval in the production stage runs. What the pipeline deployed before the approval stays as it is.';
+    expect(releaseMessage('reject', { outcome: 'allowed' }, beforeApproval({ execution_id: EXECUTION, deployed_before: [ROLES] })).text).toBe(
+      `${base} As the API read this execution before the decision: ${ROLES}.`,
+    );
+    expect(releaseMessage('reject', { outcome: 'allowed' }, beforeApproval({ execution_id: EXECUTION, deployed_before: [] })).text).toBe(`${base} ${NOTHING_DEPLOYED_BEFORE}`);
+    expect(releaseMessage('reject', { outcome: 'allowed' }, null).text).toBe(base);
+    expect(releaseMessage('reject', { outcome: 'allowed' }).text).toBe(base);
+    // An approval undoes nothing either, and its message says nothing of it.
+    expect(releaseMessage('approve', { outcome: 'allowed' }, beforeApproval({ execution_id: EXECUTION, deployed_before: [ROLES] })).text).toBe(
+      'The approval was handed to the pipeline. The execution goes on with what follows the approval in the production stage.',
+    );
+    // The page keeps what the API said of the approval it sent the decision for.
+    expect(panelSrc).toContain('before: beforeApproval(pending),');
+    expect(panelSrc).toContain('releaseMessage(decided.decision, decided.result, decided.before)');
   });
 
   it('states the two-person rule beside every decision, and whose name the pipeline keeps', () => {
@@ -494,7 +731,7 @@ describe('what is said before and after a decision', () => {
     expect(releaseMessage('approve', { outcome: 'allowed' })).toEqual({ tone: 'done', text: 'The approval was handed to the pipeline. The execution goes on with what follows the approval in the production stage.' });
     expect(releaseMessage('reject', { outcome: 'allowed' })).toEqual({
       tone: 'done',
-      text: 'The rejection was handed to the pipeline. The execution fails at the approval, and nothing of it is deployed to production.',
+      text: 'The rejection was handed to the pipeline. The execution fails at the approval, and nothing that follows the approval in the production stage runs. What the pipeline deployed before the approval stays as it is.',
     });
     expect(releaseMessage('approve', {}).tone).toBe('done');
     // Any other word is shown as recorded, and nothing is claimed.
@@ -514,8 +751,111 @@ describe('what is said before and after a decision', () => {
     expect(panelSrc).toContain('releaseApi.approve(request.agentId, request.body) : releaseApi.reject(request.agentId, request.body)');
     expect(panelSrc).not.toMatch(/client\.(post|put|delete)|fetch\(/);
     // The attestation is asked for before an approval is sent, never after.
-    expect(panelSrc).toContain("const unattested = decision === 'approve' && offered.attest && !attested;");
+    expect(panelSrc).toContain("const unattested = decision === 'approve' && offered.attest && !entered.attested;");
     expect(panelSrc).toContain('if (problem || unattested) return;');
+  });
+});
+
+describe('what a person entered, and the approval it was entered for (W5R-02)', () => {
+  const OTHER_EXECUTION = '99999999-2222-4333-8444-555555555555';
+  const OTHER_SHA = 'ef'.repeat(32);
+  /** A pipeline with no evaluation gate: an approval needs the statement that the evidence was reviewed. */
+  const first = runs({}, { attestation_required: true });
+  /** What a read shows after the first execution was answered: another execution waits, with evidence of its own. */
+  const second = runs(
+    {
+      pending_approval: { ...(first.pending_approval as PendingApproval), execution_id: OTHER_EXECUTION },
+      release_evidence: { ...EVIDENCE, execution_id: OTHER_EXECUTION, source_revision: 'ffff0000', evidence_sha256: OTHER_SHA },
+    },
+    { attestation_required: true },
+  );
+  /** The person ticks the statement and types a reason while the first execution is shown. */
+  const ticked = () => withAttestation(withReason(NO_ENTRY, first, REASON), first, true);
+
+  it('names what a person is shown by the execution and the evidence beside it', () => {
+    expect(evidenceKey(first)).toBe(`${EXECUTION}\u0000${SHA}`);
+    expect(evidenceKey(second)).toBe(`${OTHER_EXECUTION}\u0000${OTHER_SHA}`);
+    // Nothing waits, or the evidence carries no well-formed reference: there is nothing a statement could be about.
+    expect(evidenceKey(NOTHING)).toBeNull();
+    expect(evidenceKey(runs({ release_evidence: null }))).toBeNull();
+    expect(evidenceKey(runs({ release_evidence: { ...EVIDENCE, evidence_sha256: 'not a hash' } }))).toBeNull();
+    expect(evidenceKey(null)).toBeNull();
+  });
+
+  it('holds the statement and the reason for the approval they were given for', () => {
+    expect(enteredFor(ticked(), first)).toEqual({ reason: REASON, attested: true });
+    expect(releaseRequest('approve', first, enteredFor(ticked(), first).reason, enteredFor(ticked(), first).attested)?.body).toMatchObject({
+      execution_id: EXECUTION,
+      evidence_sha256: SHA,
+      evidence_attested: true,
+    });
+    expect(enteredFor(NO_ENTRY, first)).toEqual({ reason: '', attested: false });
+  });
+
+  it('carries neither the statement nor the reason to another execution’s evidence', () => {
+    // The first execution was answered meanwhile (409, REL-02-N), and the evidence, read again, is the second one's.
+    expect(enteredFor(ticked(), second)).toEqual({ reason: '', attested: false });
+    // So no request is built until a reason is typed for it, and the one built then carries no statement: it has to be given again.
+    expect(releaseRequest('approve', second, enteredFor(ticked(), second).reason, enteredFor(ticked(), second).attested)).toBeNull();
+    const body = releaseRequest('approve', second, REASON, enteredFor(ticked(), second).attested)?.body;
+    expect(body).toMatchObject({ execution_id: OTHER_EXECUTION, evidence_sha256: OTHER_SHA });
+    expect(body).not.toHaveProperty('evidence_attested');
+    // Given again for the second execution, it is sent with the second execution.
+    const again = withAttestation(withReason(ticked(), second, REASON), second, true);
+    expect(enteredFor(again, second)).toEqual({ reason: REASON, attested: true });
+    // And it is then no longer a statement about the first.
+    expect(enteredFor(again, first)).toEqual({ reason: '', attested: false });
+  });
+
+  it('drops the statement, and keeps the reason, when the evidence of the same execution changed', () => {
+    const changed = runs({ release_evidence: { ...EVIDENCE, contained: true, evidence_sha256: OTHER_SHA } }, { attestation_required: true });
+    expect(enteredFor(ticked(), changed)).toEqual({ reason: REASON, attested: false });
+  });
+
+  it('keeps both when the same evidence comes back: a read that changed nothing costs the person nothing', () => {
+    const same = runs({}, { attestation_required: true });
+    expect(same).not.toBe(first);
+    expect(enteredFor(ticked(), same)).toEqual({ reason: REASON, attested: true });
+  });
+
+  it('takes no statement about evidence that has no reference, and unticks only what was ticked', () => {
+    const unnamed = runs({ release_evidence: { ...EVIDENCE, evidence_sha256: '' } }, { attestation_required: true });
+    expect(enteredFor(withAttestation(NO_ENTRY, unnamed, true), unnamed).attested).toBe(false);
+    expect(enteredFor(withAttestation(ticked(), first, false), first)).toEqual({ reason: REASON, attested: false });
+    // Typing a reason leaves a statement given for the same evidence as it is.
+    expect(enteredFor(withReason(ticked(), first, `${REASON} Checked twice.`), first)).toEqual({ reason: `${REASON} Checked twice.`, attested: true });
+  });
+
+  it('is what the panel draws and sends: the box and the reason follow the approval that is shown', () => {
+    expect(panelSrc).toContain('const entered = enteredFor(entry, runs);');
+    expect(panelSrc).toContain('checked={entered.attested}');
+    expect(panelSrc).toContain('value={entered.reason}');
+    expect(panelSrc).toContain('setEntry((held) => withAttestation(held, runs, e.target.checked));');
+    expect(panelSrc).toContain('setEntry((held) => withReason(held, runs, e.target.value));');
+    expect(panelSrc).toContain('const request = releaseRequest(decision, runs, entered.reason, entered.attested);');
+    // The panel keeps no tick and no reason of its own beside them.
+    expect(panelSrc).not.toMatch(/useState\(false\);\s*\/\/ attested|setAttested\(|setReason\(/);
+  });
+
+  it('reads the evidence again by itself after a refusal, and offers nothing on the answer the refusal contradicted while it does', () => {
+    expect(panelSrc).toContain('if (rereadsEvidence(err)) onDecided();');
+    // While the evidence is read again both buttons are disabled, and the page says why.
+    const markup = renderToStaticMarkup(
+      createElement(UserProvider, null, createElement(FeaturesProvider, { value: ON }, createElement(ReleaseApprovalPanel, { runs: first, reading: true, onDecided: () => undefined }))),
+    );
+    const drawnButtons = [...markup.matchAll(/<button\b([^>]*)>([^<]*)<\/button>/g)].map((m) => `${m[2]}${/\sdisabled=""/.test(m[1]) ? ' (disabled)' : ''}`);
+    expect(drawnButtons).toEqual(['Approve release (disabled)', 'Reject release (disabled)']);
+    expect(markup).toContain(READING_AGAIN_NOTE);
+    expect(READING_AGAIN_NOTE).toBe('The evidence is being read again. A decision can be taken on what it shows then.');
+    expect(panelSrc).toContain('if (busy || reading) return;');
+    // Twin: an answer that is not being read again offers both, and says nothing of the kind.
+    const idle = renderToStaticMarkup(
+      createElement(UserProvider, null, createElement(FeaturesProvider, { value: ON }, createElement(ReleaseApprovalPanel, { runs: first, onDecided: () => undefined }))),
+    );
+    expect(idle).not.toContain(READING_AGAIN_NOTE);
+    expect([...idle.matchAll(/<button\b([^>]*)>([^<]*)<\/button>/g)].filter((m) => /\sdisabled=""/.test(m[1]))).toEqual([]);
+    // The view tells the panel when it reads again.
+    expect(tabSrc).toContain('reading={loading}');
   });
 });
 
@@ -543,17 +883,54 @@ describe('the decisions taken so far', () => {
       event({ event_id: 'e2', request_id: 'r1' }),
       event({ event_id: 'e1', request_id: 'r1', phase: 'intent', status_after: null }),
     ]);
-    expect(rows.map((row) => [row.key, row.action, row.outcome, row.told])).toEqual([
-      ['e5', 'release_approve', 'incomplete', ''],
-      ['e4', 'release_approve', 'denied', ''],
-      ['e3', 'release_reject', 'failed', NOT_CONFIRMED],
-      ['e2', 'release_approve', 'allowed', 'Approved'],
+    expect(rows.map((row) => [row.key, row.action, row.outcome, row.told, row.pipelineNote])).toEqual([
+      ['e5', 'release_approve', 'incomplete', '', ''],
+      ['e4', 'release_approve', 'denied', '', ''],
+      ['e3', 'release_reject', 'failed', '', NOT_CONFIRMED],
+      ['e2', 'release_approve', 'allowed', 'Approved', ''],
     ]);
     expect(rows[3]).toMatchObject({ actor: 'lee@example.com', role: 'approver', execution: EXECUTION, reason: REASON });
     expect(releaseHistoryRows(null)).toEqual([]);
     expect(releaseActionLabel('release_approve')).toBe('Approve release');
     expect(releaseActionLabel('release_reject')).toBe('Reject release');
     expect(releaseActionLabel('release')).toBe('release');
+  });
+
+  it('says that the pipeline was told only of an answer the pipeline took (REL-WEB-3)', () => {
+    // The pipeline service refused the answer (an SCP, a throttle, a validation error, or the approval
+    // is gone): the function records the failure with what the approval still was, "InProgress".
+    const refused = event({ event_id: 'e9', request_id: 'r9', outcome: 'failed', status_after: 'InProgress', reason: 'The pipeline service refused the answer (AccessDeniedException). Nothing was decided.' });
+    const [row] = releaseHistoryRows([refused]);
+    expect(row).toMatchObject({ outcome: 'failed', told: '', pipelineNote: NOT_TAKEN });
+    expect(NOT_TAKEN).toBe('The pipeline refused this answer, and the approval was left waiting');
+    // Twins: the two answers the pipeline can be told, on a decision it took.
+    expect(releaseHistoryRows([event({ status_after: 'Approved' })])[0]).toMatchObject({ told: 'Approved', pipelineNote: '' });
+    expect(releaseHistoryRows([event({ action: 'release_reject', status_after: 'Rejected' })])[0]).toMatchObject({ told: 'Rejected', pipelineNote: '' });
+    // An answer of which it is not known whether it arrived is not one the pipeline was told.
+    expect(releaseHistoryRows([event({ outcome: 'failed', status_after: 'unknown' })])[0]).toMatchObject({ told: '', pipelineNote: NOT_CONFIRMED });
+  });
+
+  it('never reads a word as an answer the pipeline was told unless the decision was taken (REL-WEB-3)', () => {
+    // A failure or a refusal that carries "Approved" is not an approval; the word is shown as recorded.
+    for (const outcome of ['failed', 'denied']) {
+      expect(releaseHistoryRows([event({ outcome, status_after: 'Approved' })])[0]).toMatchObject({ told: '', pipelineNote: 'Status recorded: Approved' });
+    }
+    // A word this page does not know is shown as recorded too, and an event that says nothing says nothing.
+    expect(releaseHistoryRows([event({ status_after: 'Superseded' })])[0]).toMatchObject({ told: '', pipelineNote: 'Status recorded: Superseded' });
+    for (const status_after of [null, undefined, '', '  ']) {
+      expect(releaseHistoryRows([event({ status_after })])[0]).toMatchObject({ told: '', pipelineNote: '' });
+    }
+  });
+
+  it('says of a failure that carries no status that nothing was decided by it (REL-WEB-3)', () => {
+    // Somebody else answered the approval, it expired, or the pipeline no longer has it: the API records the failure without a status.
+    for (const status_after of [null, undefined, '']) {
+      expect(releaseHistoryRows([event({ outcome: 'failed', status_after })])[0]).toMatchObject({ outcome: 'failed', told: '', pipelineNote: NOT_DECIDED });
+    }
+    expect(NOT_DECIDED).toBe('Nothing was decided by this request');
+    // Twins: a refusal and an intent whose result never arrived say what they are by their outcome alone.
+    expect(releaseHistoryRows([event({ outcome: 'denied', status_after: null })])[0].pipelineNote).toBe('');
+    expect(releaseHistoryRows([event({ phase: 'intent', status_after: null })])[0]).toMatchObject({ outcome: 'incomplete', pipelineNote: '' });
   });
 });
 
@@ -592,6 +969,39 @@ describe('the panel as it is drawn', () => {
     expect(page).toContain(RECORD_NOTE);
     // The approval token of the pipeline is nowhere in what is drawn, and neither is a full hash.
     expect(markup).not.toContain(SHA);
+  });
+
+  it('says in words that it is not known since when the approval waits, where the API does not say: never an empty place', () => {
+    const waiting = runs().pending_approval as PendingApproval;
+    const lead = 'Waiting for approval ProdGatewayApproval in stage Prod of ws1-orders-workload waits for an answer';
+    // Null is what the API sends when it could not read the time. An absent field, an empty text and a text that is no time say as little.
+    for (const waiting_since of [null, undefined, '', '   ', 'soon']) {
+      const page = textOf(drawn(runs({ pending_approval: { ...waiting, waiting_since } })));
+      expect(page.startsWith(`${lead}. ${WAITING_SINCE_NOT_KNOWN} Execution ${EXECUTION}.`)).toBe(true);
+      expect(page).not.toContain(', since');
+    }
+    expect(WAITING_SINCE_NOT_KNOWN).toBe('When it began to wait is not known.');
+    // Twin: a time the API sends is said as a time, and nothing is said to be unknown.
+    const timed = textOf(drawn(runs()));
+    expect(timed.startsWith(`${lead}, since `)).toBe(true);
+    expect(timed).toContain(`. Execution ${EXECUTION}.`);
+    expect(timed).not.toContain(WAITING_SINCE_NOT_KNOWN);
+    // The decision is offered either way: the time decides nothing.
+    expect(buttons(drawn(runs({ pending_approval: { ...waiting, waiting_since: null } })))).toEqual(['Approve release', 'Reject release']);
+  });
+
+  it('draws what the API says this execution deployed before the approval, and nothing of the kind when it does not say (REL-WEB-1)', () => {
+    const said = 'The stage RegistryRoles of this execution has already deployed the roles of the Workstream in the production account.';
+    const waiting = runs().pending_approval as PendingApproval;
+    const withRoles = textOf(drawn(runs({ pending_approval: { ...waiting, deployed_before: [said] } })));
+    expect(withRoles).toContain(`${DEPLOYED_BEFORE_LEAD} ${said}`);
+    expect(textOf(drawn(runs({ pending_approval: { ...waiting, deployed_before: [] } })))).toContain(NOTHING_DEPLOYED_BEFORE);
+    // An API that does not send the field: the general sentence stands alone.
+    const silent = textOf(drawn(runs()));
+    expect(silent).toContain('What the pipeline deployed before the approval stays as it is.');
+    expect(silent).not.toContain(DEPLOYED_BEFORE_LEAD);
+    expect(silent).not.toContain(NOTHING_DEPLOYED_BEFORE);
+    expect(silent).not.toMatch(/nothing of it is deployed to production/);
   });
 
   it('draws Approve disabled with the API’s reason beside it when only rejecting is open: the two-person rule', () => {
@@ -641,6 +1051,18 @@ describe('the panel as it is drawn', () => {
     expect(page).toContain('lee@example.com approver Reject release Pipeline told: Rejected Allowed');
     expect(page).toContain('Only decisions taken through the portal are listed. An approval that was answered in the AWS CodePipeline console is not in this history.');
     expect(page).toContain('Only the newest entries are listed. Older entries exist and are not shown here.');
+  });
+
+  it('draws an answer the pipeline refused as one it did not take, never as one it was told (REL-WEB-3)', () => {
+    const decisions: ReleaseDecisionEvent[] = [
+      { event_id: 'e3', request_id: 'r3', at: '2026-11-29T12:00:00Z', phase: 'result', action: 'release_approve', outcome: 'failed', reason: 'The pipeline service refused the answer (AccessDeniedException). Nothing was decided.', actor_label: 'lee@example.com', actor_role: 'approver', status_after: 'InProgress', execution_id: EXECUTION },
+      { event_id: 'e2', request_id: 'r2', at: '2026-11-29T11:00:00Z', phase: 'result', action: 'release_reject', outcome: 'failed', reason: 'It is not known whether the pipeline received the decision (InternalFailure).', actor_label: 'lee@example.com', actor_role: 'approver', status_after: 'unknown', execution_id: EXECUTION },
+    ];
+    const page = textOf(drawn(runs({ pending_approval: null, release_evidence: null, release_decisions: decisions }, { state: 'none' })));
+    expect(page).toContain('lee@example.com approver Approve release The pipeline refused this answer, and the approval was left waiting Failed');
+    expect(page).toContain('lee@example.com approver Reject release Not known whether the pipeline received it Failed');
+    expect(page).not.toContain('Pipeline told');
+    expect(page).not.toContain('InProgress');
   });
 
   it('draws nothing at all when there is nothing of a release approval to say', () => {

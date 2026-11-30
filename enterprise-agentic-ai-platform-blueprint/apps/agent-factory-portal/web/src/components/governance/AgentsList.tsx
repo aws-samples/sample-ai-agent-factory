@@ -30,6 +30,7 @@ import {
 import { resolveTenantName } from './tenantUi';
 import { platformLabelOr } from './platformLabels';
 import { saveFile } from '../shared/download';
+import { agentPath } from '../shared/pagePaths';
 import { agentsShownLine, downloadScoped, exportSavedMessage, isScoped, scopeWording } from '../shared/readScope';
 import { withCause } from '../shared/sentence';
 import { Badge, CARD, ErrorCard, Page, PageHeader, TABLE_HEAD, errorMessage } from '../shared/ui';
@@ -93,7 +94,7 @@ function ExportControl() {
  * risk, account and lifecycle. Search and filters run in the browser; the filters are kept in
  * the address so a count on the fleet page can link straight to the agents it counts.
  */
-export function AgentsTable({ linkBase = '/agents' }: { linkBase?: string }) {
+export function AgentsTable() {
   const { user } = useUser();
   const [searchParams, setSearchParams] = useSearchParams();
   const filters = filtersFromSearch(searchParams);
@@ -245,7 +246,7 @@ export function AgentsTable({ linkBase = '/agents' }: { linkBase?: string }) {
                         <AgentAvatar name={a.name} size="sm" />
                         <div className="min-w-0 leading-tight">
                           <span className="flex flex-wrap items-center gap-1.5">
-                            <Link to={`${linkBase}/${encodeURIComponent(a.id)}`} className="font-medium text-blue-700 hover:underline">
+                            <Link to={agentPath(a.id)} className="font-medium text-blue-700 hover:underline">
                               <BreakableName name={a.name} />
                             </Link>
                             <ContainedBadge agent={a} />

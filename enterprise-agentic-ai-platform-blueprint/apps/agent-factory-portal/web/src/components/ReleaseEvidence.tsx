@@ -7,6 +7,7 @@ import EvaluationsTab from './governance/agent-tabs/EvaluationsTab';
 import { agentContext, isContained } from './governance/inventory';
 import { resolveTenantName } from './governance/tenantUi';
 import { useUser } from '../contexts/UserContext';
+import { releaseEvidencePath } from './shared/pagePaths';
 import { CARD, EmptyCard, ErrorCard, Loading, Page, PageHeader } from './shared/ui';
 import { useAsync } from './shared/useAsync';
 
@@ -42,7 +43,7 @@ export default function ReleaseEvidence() {
             <select
               id="evidence-agent"
               value={agentId ?? ''}
-              onChange={(e) => navigate(e.target.value ? `/release-evidence/${encodeURIComponent(e.target.value)}` : '/release-evidence')}
+              onChange={(e) => navigate(e.target.value ? releaseEvidencePath(e.target.value) : '/release-evidence')}
               className="w-full max-w-md px-3 py-1.5 text-sm rounded-lg border border-slate-300 bg-white"
             >
               <option value="">Select an agent…</option>

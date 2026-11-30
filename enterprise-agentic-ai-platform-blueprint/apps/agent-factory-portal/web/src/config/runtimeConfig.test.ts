@@ -1,6 +1,7 @@
 // Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 // SPDX-License-Identifier: MIT-0
 import { describe, expect, it, vi } from 'vitest';
+import configSrc from './runtimeConfig.ts?raw';
 import {
   CONFIG_PATHS,
   DEFAULT_ONBOARDING_BRANCH,
@@ -129,6 +130,35 @@ describe('parseRuntimeConfig', () => {
     expect(ok({ ...VALID, features: { releaseApproval: true, changeProposals: true } }).features.governedActions).toBe(false);
   });
 
+  it('carries that people sign in at their organization’s identity source only for the boolean true beside the user pool, and no such key otherwise', () => {
+    // The portal stack writes `federatedSignIn: true` at the top of the file when sign-in is the
+    // user pool with the SAML option on, and no key in every other case.
+    expect(ok({ ...VALID, federatedSignIn: true })).toEqual({
+      apiBaseUrl: '/api/v1',
+      authProvider: 'cognito',
+      cognito: COGNITO,
+      federatedSignIn: true,
+      environment: 'nonprod',
+      features: { readOnly: true, governedActions: false },
+    });
+    // Twins: a file without the key (a user pool with local users), and every value that is not the boolean `true`.
+    expect('federatedSignIn' in ok(VALID)).toBe(false);
+    for (const value of [false, 'true', 1, 'yes', null, {}, undefined]) {
+      expect('federatedSignIn' in ok({ ...VALID, federatedSignIn: value })).toBe(false);
+    }
+    // It qualifies the user pool only: Microsoft Entra ID sign-in is not reworded by it.
+    const entra = ok({ apiBaseUrl: '/api/v1', authProvider: 'entra', entra: ENTRA, federatedSignIn: true });
+    expect('federatedSignIn' in entra).toBe(false);
+    // The key is read at the top of the file, where the stack writes it, not among the features.
+    expect('federatedSignIn' in ok({ ...VALID, features: { readOnly: true, federatedSignIn: true } })).toBe(false);
+    expect(ok({ ...VALID, federatedSignIn: true }).features).toEqual({ readOnly: true, governedActions: false });
+    // It is never an error of the file, and it changes nothing else of what is read.
+    expect(errors({ ...VALID, federatedSignIn: 'workforce' })).toEqual([]);
+    const { federatedSignIn: _flag, ...rest } = ok({ ...VALID, federatedSignIn: true });
+    void _flag;
+    expect(rest).toEqual(ok(VALID));
+  });
+
   it('rejects a non-object', () => {
     expect(errors(null)).toHaveLength(1);
     expect(errors([])).toHaveLength(1);
@@ -196,6 +226,25 @@ describe('parseRuntimeConfig', () => {
     for (const raw of [undefined, 0, { cognito: 1 }, { authProvider: {}, apiBaseUrl: {} }, { ...VALID, cognito: [] }]) {
       expect(() => parseRuntimeConfig(raw)).not.toThrow();
     }
+  });
+});
+
+// The portal stack's own source, when it is in the tree beside the front end: it writes the file this module reads.
+const stackSources = import.meta.glob('../../../../platform-account/lib/agent-factory-portal-stack.ts', { query: '?raw', import: 'default', eager: true }) as Record<string, string>;
+const stackSrc = Object.values(stackSources)[0] ?? '';
+
+describe('the key for workforce sign-in, as the portal stack writes it', () => {
+  it('is read in one line, in the form the feature flags are read in', () => {
+    // Anything but the boolean `true` is off. The blueprint's conformance suite reads the lines of
+    // this form for the feature flags; this one keeps the same form, so it can be read the same way.
+    expect(configSrc).toContain('const federatedSignIn = raw.federatedSignIn === true;');
+    expect(configSrc).toContain("...(provider === 'cognito' && federatedSignIn ? { federatedSignIn: true } : {}),");
+  });
+
+  it.skipIf(stackSrc === '')('has the name the stack exports for it', () => {
+    const key = /^export const PORTAL_FEDERATED_SIGN_IN_KEY = "([A-Za-z]+)";$/m.exec(stackSrc)?.[1];
+    expect(key).toBe('federatedSignIn');
+    expect(ok({ ...VALID, [String(key)]: true }).federatedSignIn).toBe(true);
   });
 });
 

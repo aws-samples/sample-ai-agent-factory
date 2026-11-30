@@ -7,6 +7,7 @@ import {
   DECIDE_ROLES,
   PROPOSAL_EFFECT_NOTE,
   PROPOSE_ROLES,
+  actingTenants,
   mayDecide,
   type ProposalCaller,
   type ProposalKind,
@@ -15,10 +16,10 @@ import {
 import { totalRows, verdictView, type TotalRow, type VerdictView } from '../components/governance/promotionView';
 import type { OnboardingRepository } from '../config/runtimeConfig';
 import { pullRequestUrl } from '../onboarding/intake';
-import { reasonError, rolesPhrase, shortSha256 } from './decisionRules';
+import { reasonError, refusalRule, rolesPhrase, shortSha256 } from './decisionRules';
 import { PATTERNS } from './governanceSchema';
 import type { ChangeDescriptor, Proposal, ProposalChange, ProposalCheck, ProposalInput } from './proposalsClient';
-import type { AuditEvent } from './registrationsClient';
+import type { ActionFailure, AuditEvent } from './registrationsClient';
 
 /**
  * Pure view rules for change proposals: wording, the form's checks, which decision a caller is
@@ -44,12 +45,11 @@ export function kindLabel(raw: string | null | undefined): string {
 export type ProposalState = 'proposed' | 'approved' | 'rejected' | 'withdrawn';
 
 /**
- * Narrows a status. `descriptor` is what an approval answers where the portal opens no pull
- * request, and reads as approved. Anything else is null: not a state this page acts on.
+ * Narrows a status to one of the four the API sends. Anything else is null: not a state this
+ * page acts on, and never read as an approval.
  */
 export function proposalState(raw: string | null | undefined): ProposalState | null {
   const word = (raw ?? '').trim().toLowerCase();
-  if (word === 'descriptor') return 'approved';
   return word === 'proposed' || word === 'approved' || word === 'rejected' || word === 'withdrawn' ? word : null;
 }
 
@@ -172,12 +172,8 @@ export const DECIDE_KIND_NOTE: Record<ProposalKind, string> = {
   tool_subscription: `A change of tool subscriptions is decided by ${rolesPhrase(DECIDE_ROLES.tool_subscription)}, which is not your role.`,
 };
 
-/** The tenants the caller acts for, from `/users/me`: null means every tenant, or not known. */
-export function actingTenants(user: { registration_tenants?: unknown } | null | undefined): string[] | null {
-  const raw = user?.registration_tenants;
-  const list = Array.isArray(raw) ? raw.filter((t): t is string => typeof t === 'string') : null;
-  return list === null || list.includes('*') ? null : list;
-}
+// The tenants the caller acts for are read where the two entry links are decided, outside this folder.
+export { actingTenants };
 
 export interface OfferedProposalActions {
   /** Approve and Reject are offered. */
@@ -196,7 +192,7 @@ export interface OfferedProposalActions {
  */
 export function offeredProposalActions(
   proposal: Pick<Proposal, 'status' | 'kind' | 'tenant_id' | 'proposed_by_me'>,
-  user: (ProposalCaller & { registration_tenants?: unknown }) | null | undefined,
+  user: ProposalCaller | null | undefined,
 ): OfferedProposalActions {
   const none: OfferedProposalActions = { decide: false, withdraw: false, note: null };
   if (proposalState(proposal.status) !== 'proposed') return none;
@@ -250,18 +246,54 @@ export function workstreamsOf(cells: readonly Pick<FleetCell, 'tenant_id' | 'age
 }
 
 /**
- * The Workstream the form starts with: the one of the agent the person came from, else the
- * only one of the tenant they came from, else the only one there is. Empty when none of
- * these singles one out: the person then chooses.
+ * The Workstreams the caller can propose a change for: those of the tenants the caller acts
+ * for. A caller can be shown the cells of more tenants than that (the security role reads the
+ * fleet), and the API answers a proposal for any other tenant as for a Workstream that does
+ * not exist. Not narrowed for a caller who acts for every tenant, or whose profile does not say.
  */
-export function initialWorkstream(list: readonly Workstream[], start: ProposalStart = {}): string {
+export function proposableWorkstreams(list: readonly Workstream[], user: { registration_tenants?: unknown } | null | undefined): Workstream[] {
+  const tenants = actingTenants(user);
+  return tenants === null ? [...list] : list.filter((w) => tenants.includes(w.tenantId));
+}
+
+/**
+ * The Workstream the form starts with, from where the person came from:
+ *
+ * - from an agent: the Workstream whose cells link to that agent, and no other. An agent no
+ *   cell links to singles out none, also when its tenant has one Workstream: that one is
+ *   another agent's;
+ * - from a Tool Gateway that names its Workstream (`agent_id`): that Workstream, and no other;
+ * - else the only Workstream of the tenant they came from, or the only one there is.
+ *
+ * Empty when none of these singles one out: the person then chooses.
+ */
+export function initialWorkstream(list: readonly Workstream[], start: ProposalStart = {}, gateways?: readonly McpServer[] | null): string {
   const agentRef = (start.agentRef ?? '').trim();
-  const byAgent = agentRef ? list.filter((w) => w.agentRefs.includes(agentRef)) : [];
-  if (byAgent.length === 1) return workstreamKey(byAgent[0]);
+  if (agentRef) {
+    const byAgent = list.filter((w) => w.agentRefs.includes(agentRef));
+    return byAgent.length === 1 ? workstreamKey(byAgent[0]) : '';
+  }
   const tenant = (start.tenantId ?? '').trim();
+  const gatewayId = (start.gatewayId ?? '').trim();
+  const gateway = gatewayId ? (gateways ?? []).find((g) => g.id === gatewayId) : undefined;
+  const named = typeof gateway?.agent_id === 'string' ? gateway.agent_id.trim() : '';
+  if (gateway && named) {
+    const byGateway = list.filter((w) => w.tenantId === (gateway.tenant_id ?? '').trim() && w.agentId === named);
+    return byGateway.length === 1 ? workstreamKey(byGateway[0]) : '';
+  }
   const byTenant = tenant ? list.filter((w) => w.tenantId === tenant) : [];
   if (byTenant.length === 1) return workstreamKey(byTenant[0]);
-  return !agentRef && !tenant && list.length === 1 ? workstreamKey(list[0]) : '';
+  return !tenant && list.length === 1 ? workstreamKey(list[0]) : '';
+}
+
+/** Said on the form opened from an agent that none of the listed Workstreams' cells link to. */
+export const AGENT_WITHOUT_WORKSTREAM_NOTE =
+  'The agent you came from is linked to no Workstream cell you can propose a change for, so no Workstream is chosen here. A change is proposed for a Workstream, not for a single agent.';
+
+/** What the form says about where the person came from, or null when there is nothing to say. */
+export function startNote(list: readonly Workstream[], start: ProposalStart = {}): string | null {
+  const agentRef = (start.agentRef ?? '').trim();
+  return agentRef && !list.some((w) => w.agentRefs.includes(agentRef)) ? AGENT_WITHOUT_WORKSTREAM_NOTE : null;
 }
 
 // --- The Tool Gateways and the tools the form shows -------------------------------------------
@@ -274,31 +306,82 @@ export interface TenantGateway {
   environment: string;
 }
 
+/** The Tool Gateways of one tenant that a reader read. A reference and a gateway no reader read say nothing of the tenant's mode or tools. */
+function readGatewaysOf(gateways: readonly McpServer[] | null | undefined, tenantId: string | null | undefined): McpServer[] {
+  const tenant = (tenantId ?? '').trim();
+  if (!tenant) return [];
+  return (gateways ?? []).filter((g) => g.kind === 'gateway' && g.tenant_id === tenant && !gatewayReference(g) && gatewayRead(g));
+}
+
+const asTenantGateway = (g: McpServer): TenantGateway => ({ id: g.id, name: g.name || g.id, mode: toEnforcementMode(g.cedar_enforcement_mode), environment: (g.environment ?? '').trim() });
+const byGatewayName = (a: TenantGateway, b: TenantGateway) => a.name.localeCompare(b.name) || a.id.localeCompare(b.id);
+
 /**
- * The Tool Gateways of one tenant that a reader read. A gateway carries its tenant and not its
- * Workstream, so the form says "of this tenant". A reference (a gateway of another tenant) and
- * a gateway no reader read are left out: neither says anything about this tenant's mode.
+ * The Tool Gateways of one tenant that a reader read, whichever Workstream of the tenant each
+ * is of. A reference (a gateway of another tenant) and a gateway no reader read are left out:
+ * neither says anything about this tenant's mode.
  */
 export function tenantGateways(gateways: readonly McpServer[] | null | undefined, tenantId: string): TenantGateway[] {
-  const tenant = tenantId.trim();
-  if (!tenant) return [];
-  return (gateways ?? [])
-    .filter((g) => g.kind === 'gateway' && g.tenant_id === tenant && !gatewayReference(g) && gatewayRead(g))
-    .map((g) => ({ id: g.id, name: g.name || g.id, mode: toEnforcementMode(g.cedar_enforcement_mode), environment: (g.environment ?? '').trim() }))
-    .sort((a, b) => a.name.localeCompare(b.name) || a.id.localeCompare(b.id));
+  return readGatewaysOf(gateways, tenantId).map(asTenantGateway).sort(byGatewayName);
 }
 
 /**
- * Said under the choice of mode when the gateways of the tenant are read and none of them is
- * in the mode the proposal starts from: the API refuses a proposal whose `from` is not the
- * mode the reader reports now. Null when one is, or when no gateway is known.
+ * Whose gateways a list is: `workstream` when the API says which Workstream each gateway is of
+ * (`agent_id`), so the list is the one the API applies its rules to; `tenant` when it does not
+ * say, and the list is every gateway of the tenant.
  */
-export function modeMismatch(direction: Direction | '', gateways: readonly TenantGateway[]): string | null {
+export type GatewayScope = 'workstream' | 'tenant';
+
+/**
+ * The gateways of a Workstream as the API takes them when it checks a proposal: those whose
+ * own tags name the tenant and the agent id of the Workstream. A gateway whose tags name no
+ * Workstream (`agent_id` null) is nobody's and is not looked at. Only against an API that
+ * does not send `agent_id` at all is the tenant all there is to go by.
+ */
+function serversOf(gateways: readonly McpServer[] | null | undefined, workstream: Pick<Workstream, 'tenantId' | 'agentId'> | null | undefined): { scope: GatewayScope; servers: McpServer[] } {
+  const ofTenant = readGatewaysOf(gateways, workstream?.tenantId);
+  if (ofTenant.length > 0 && ofTenant.every((g) => g.agent_id === undefined)) return { scope: 'tenant', servers: ofTenant };
+  const agentId = (workstream?.agentId ?? '').trim();
+  return { scope: 'workstream', servers: ofTenant.filter((g) => g.agent_id === undefined || (g.agent_id ?? '').trim() === agentId) };
+}
+
+export interface WorkstreamGateways {
+  scope: GatewayScope;
+  gateways: TenantGateway[];
+}
+
+/** The Tool Gateways a proposal for the Workstream is checked against, as far as the API says whose each gateway is. */
+export function workstreamGateways(
+  gateways: readonly McpServer[] | null | undefined,
+  workstream: Pick<Workstream, 'tenantId' | 'agentId'> | null | undefined,
+): WorkstreamGateways {
+  const { scope, servers } = serversOf(gateways, workstream);
+  return { scope, gateways: servers.map(asTenantGateway).sort(byGatewayName) };
+}
+
+/**
+ * Said under the choice of mode when the API would refuse the mode the proposal starts from
+ * (`PRO-08`): `from` must be the mode the reader reports now for every Tool Gateway of the
+ * Workstream. Where the gateways are known to be the Workstream's, one gateway in another mode
+ * is said, by name. Where only the tenant's gateways are known, the warning is raised only
+ * when none of them is in that mode: another one may belong to another Workstream. Null when
+ * nothing speaks against the proposal, when no change is chosen, and when no gateway is known.
+ */
+export function modeMismatch(direction: Direction | '', gateways: readonly TenantGateway[], scope: GatewayScope = 'tenant'): string | null {
   if (!direction || gateways.length === 0) return null;
   const wanted = direction === 'promote' ? 'log_only' : 'enforce';
-  if (gateways.some((g) => g.mode === wanted)) return null;
   const now = direction === 'promote' ? 'logging only' : 'enforcing';
-  return `No Tool Gateway of this tenant is read as ${now} now. The proposal is refused unless that is the mode the reader reports for the Workstream.`;
+  const others = gateways.filter((g) => g.mode !== wanted);
+  if (others.length === 0) return null;
+  if (scope === 'tenant') {
+    return others.length < gateways.length
+      ? null
+      : `No Tool Gateway of this tenant is read as ${now} now. The proposal is refused unless that is the mode the reader reports for the Workstream.`;
+  }
+  const refused = 'The proposal is refused unless that is the mode the reader reports for every Tool Gateway of the Workstream.';
+  if (others.length === gateways.length) return `No Tool Gateway of this Workstream is read as ${now} now. ${refused}`;
+  const named = others.map((g) => `${g.name}${g.environment ? ` (${g.environment})` : ''}`);
+  return `Not every Tool Gateway of this Workstream is read as ${now} now: ${named.join(', ')} ${named.length === 1 ? 'is' : 'are'} not. ${refused}`;
 }
 
 export interface ToolChoice {
@@ -316,12 +399,15 @@ export function approvedTools(catalog: readonly CatalogTool[] | null | undefined
     .sort(byToolId);
 }
 
-/** The tools that can be removed: the catalog tools the Tool Gateways of the tenant serve now. */
-export function servedTools(gateways: readonly McpServer[] | null | undefined, tenantId: string): ToolChoice[] {
-  const tenant = tenantId.trim();
+/**
+ * The tools that can be removed: the catalog tools the Tool Gateways of the Workstream serve
+ * now. The API refuses to remove a tool no gateway of the Workstream serves (`PRO-04`), so a
+ * tool of another Workstream of the same tenant is not offered where the API says whose a
+ * gateway is.
+ */
+export function servedTools(gateways: readonly McpServer[] | null | undefined, workstream: Pick<Workstream, 'tenantId' | 'agentId'> | null | undefined): ToolChoice[] {
   const found = new Map<string, ToolChoice>();
-  for (const gateway of gateways ?? []) {
-    if (!tenant || gateway.tenant_id !== tenant || gatewayReference(gateway) || !gatewayRead(gateway)) continue;
+  for (const gateway of serversOf(gateways, workstream).servers) {
     for (const tool of gateway.available_tools ?? []) {
       const toolId = (tool.tool_id ?? '').trim();
       if (toolId && !found.has(toolId)) found.set(toolId, { toolId, name: tool.name || toolId });
@@ -347,6 +433,25 @@ export const EMPTY_PROPOSAL: ProposalDraft = { kind: '', workstream: '', directi
 
 export type ProposalField = 'kind' | 'workstream' | 'direction' | 'tools' | 'reason';
 export type ProposalErrors = Partial<Record<ProposalField, string>>;
+
+/** The draft after another kind was chosen: what was chosen for the kind before is let go. */
+export function withKind(draft: ProposalDraft, kind: ProposalKind): ProposalDraft {
+  return { ...draft, kind, direction: '', add: [], remove: [], acknowledgeDenies: false };
+}
+
+/**
+ * The draft after another Workstream was chosen. Two things belonged to the Workstream before
+ * and are let go: the tools chosen to remove (its gateways serve them), and the
+ * acknowledgement (it was of the promotion check of its gateways, not of the ones shown now).
+ */
+export function withWorkstream(draft: ProposalDraft, workstream: string): ProposalDraft {
+  return { ...draft, workstream, remove: [], acknowledgeDenies: false };
+}
+
+/** The draft after another change of mode was chosen: an acknowledgement goes with a promotion that was looked at. */
+export function withDirection(draft: ProposalDraft, direction: Direction): ProposalDraft {
+  return { ...draft, direction, acknowledgeDenies: false };
+}
 
 /** The tenant and the agent id of a `tenant/agent` key, or null when it is not one. */
 export function workstreamOf(key: string): { tenantId: string; agentId: string } | null {
@@ -416,31 +521,85 @@ export function proposalServerErrors(detail: unknown): ProposalErrors & { other:
 export const ACKNOWLEDGE_LABEL =
   'I have read the promotion check. Where it reports calls that would have been denied, I propose the change all the same.';
 export const ACKNOWLEDGE_HINT =
-  'Needed only when the check of a Tool Gateway of the Workstream reports calls that would have been denied: without it the proposal is then refused. A check that finds no traffic, or that cannot be read, is refused either way. The API runs the check itself when the proposal is made and again when it is decided.';
+  'Needed only when the check of a Tool Gateway of the Workstream reports calls that would have been denied: without it the proposal is then refused. A check that finds no traffic, or that cannot be read, is refused either way. The API runs the check itself when the proposal is made and again when it is decided. It records the acknowledgement only with a check that counted such calls: ticked beside a check that counted none, it acknowledges nothing.';
+
+/** Said under a refusal that asks for the acknowledgement by the name of its API field: which control of the form that is. */
+export const ACKNOWLEDGE_REMEDY =
+  'To propose the change all the same, tick the statement under the promotion check that begins “I have read the promotion check”, and send the proposal again.';
+
+/**
+ * A refusal of a promotion for want of the acknowledgement, with the way to give it. The API
+ * names its field (`acknowledge_denies`), which the form shows as a checkbox. Any other
+ * refusal, and one the API gave advice for itself, is returned as it is.
+ */
+export function withAcknowledgeRemedy(failure: ActionFailure): ActionFailure {
+  const asksForIt = refusalRule(failure.message) === 'PRO-05' && failure.message.includes('acknowledge_denies');
+  return asksForIt && !failure.hint ? { ...failure, hint: ACKNOWLEDGE_REMEDY } : failure;
+}
 
 export const NOT_OFFERED_MODES_NOTE =
   'Only the change between logging and enforcing can be proposed. Attaching a policy engine, or removing one, needs the role names of each account and stays with the people who operate the pipeline.';
 
 // --- The promotion check stored with a proposal -----------------------------------------------
 
+/** The check of one Tool Gateway of the Workstream, inside the check of a proposal. */
+export interface CheckGatewayRow {
+  key: string;
+  /** The gateway's name, else its id. */
+  name: string;
+  environment: string;
+  verdict: VerdictView;
+  totals: TotalRow[];
+  warnings: string[];
+}
+
 export interface CheckView {
   verdict: VerdictView;
   totals: TotalRow[];
   acknowledged: boolean;
   reference: string | null;
+  /** Which Tool Gateway each verdict is about. Empty when the API names none. */
+  gateways: CheckGatewayRow[];
 }
 
 export const ACKNOWLEDGED_NOTE = 'The proposer acknowledged the calls that would have been denied.';
 
+/** The headings of the two checks a promotion can hold: the one it was made on, and the one it was approved on. */
+export const CHECK_HEADING = {
+  made: 'Promotion check when the proposal was made',
+  approved: 'Promotion check when the proposal was approved',
+} as const;
+
 /** The check the API stored with a promotion, worded like the check on the gateway's page. Null when it stored none. */
 export function checkView(check: ProposalCheck | null | undefined): CheckView | null {
   if (!check || typeof check !== 'object') return null;
+  const gateways = Array.isArray(check.gateways) ? check.gateways.filter((row) => typeof row === 'object' && row !== null) : [];
   return {
     verdict: verdictView(check.verdict),
     totals: totalRows(check.totals),
     acknowledged: check.acknowledged === true,
     reference: shortSha256(check.check_sha256),
+    gateways: gateways.map((row, index) => {
+      const id = (row.gateway_id ?? '').trim();
+      return {
+        key: `${id}/${index}`,
+        name: (row.gateway_name ?? '').trim() || id || 'A Tool Gateway',
+        environment: (row.environment ?? '').trim(),
+        verdict: verdictView(row.verdict),
+        totals: totalRows(row.totals),
+        warnings: Array.isArray(row.warnings) ? row.warnings.filter((note): note is string => typeof note === 'string' && note.trim() !== '') : [],
+      };
+    }),
   };
+}
+
+/**
+ * The withdrawal of a proposal: why and when its proposer took it back. Null for a proposal
+ * that was not withdrawn. A reason or a time the API did not send is empty or null, never made up.
+ */
+export function withdrawalView(proposal: Pick<Proposal, 'status' | 'withdrawn_at' | 'withdrawal_reason'>): { reason: string; at: string | null } | null {
+  if (proposalState(proposal.status) !== 'withdrawn') return null;
+  return { reason: (proposal.withdrawal_reason ?? '').trim(), at: (proposal.withdrawn_at ?? '').trim() || null };
 }
 
 // --- The change descriptor of an approved proposal --------------------------------------------

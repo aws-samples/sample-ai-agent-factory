@@ -94,8 +94,9 @@ export default function CedarPoliciesTab({ mcp }: { mcp: McpServer }) {
   const known = toEnforcementMode(mode);
   const modeKnown = known !== null;
   const why = (enforcement.data?.detail ?? '').trim();
-  // Only the change between logging and enforcing can be proposed, so only from one of the two.
-  const proposable = (known === 'log_only' || known === 'enforce') && offersProposal(features, user, 'policy_mode');
+  // Only the change between logging and enforcing can be proposed, so only from one of the two,
+  // and only for a gateway of a tenant the caller acts for.
+  const proposable = (known === 'log_only' || known === 'enforce') && offersProposal(features, user, 'policy_mode', mcp.tenant_id);
 
   return (
     <div className="space-y-4">

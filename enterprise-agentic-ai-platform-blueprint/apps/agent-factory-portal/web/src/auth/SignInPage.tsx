@@ -3,9 +3,14 @@
 import { useState } from 'react';
 import { useAuth } from './AuthContext';
 
-/** Neutral sign-in page. The button names the configured provider and carries no logo. */
-export default function SignInPage({ environment }: { environment: string }) {
-  const { signInRedirect, providerLabel, error: sessionError } = useAuth();
+/**
+ * Neutral sign-in page. The button says where the person signs in and carries no logo: the
+ * configured provider by name, or the organization's own sign-in in a deployment that
+ * federates. The wording is the configuration's (`signInLabel` in `providerSelection.ts`); the
+ * redirect the button starts is the provider's, and is the same whatever the button says.
+ */
+export default function SignInPage({ environment, signInLabel }: { environment: string; signInLabel: string }) {
+  const { signInRedirect, error: sessionError } = useAuth();
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
 
@@ -43,7 +48,7 @@ export default function SignInPage({ environment }: { environment: string }) {
           disabled={loading}
           className="w-full py-3 px-4 bg-blue-600 text-white text-sm font-semibold rounded-lg hover:bg-blue-700 disabled:opacity-50 transition-all flex items-center justify-center gap-2 focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 focus-visible:ring-offset-2"
         >
-          {loading ? 'Redirecting…' : `Sign in with ${providerLabel}`}
+          {loading ? 'Redirecting…' : signInLabel}
         </button>
 
         <p className="mt-6 text-xs text-center text-slate-600">Environment: {environment}</p>

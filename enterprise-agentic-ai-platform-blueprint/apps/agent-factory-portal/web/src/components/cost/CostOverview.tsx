@@ -5,6 +5,7 @@ import { Link } from 'react-router-dom';
 import { costApi, isRouteNotServed } from '../../api/client';
 import type { CostSummary } from '../../api/client';
 import { DataNotes } from '../governance/agent-tabs/ObsEmptyCard';
+import { agentPath } from '../shared/pagePaths';
 import { Badge, CARD, EmptyCard, ErrorCard, Loading, Page, PageHeader, TABLE_HEAD, TD, TH, TabBar, formatDate } from '../shared/ui';
 import { useAsync } from '../shared/useAsync';
 import {
@@ -138,7 +139,7 @@ function Split({ summary, id }: { summary: CostSummary; id: Dimension['id'] }) {
               <tr key={row.key}>
                 <td className={`${TD} text-slate-800 break-words`}>
                   {row.agentRef ? (
-                    <Link to={`/agents/${encodeURIComponent(row.agentRef)}?tab=cost`} className="text-blue-700 hover:underline">{row.value}</Link>
+                    <Link to={`${agentPath(row.agentRef)}?tab=cost`} className="text-blue-700 hover:underline">{row.value}</Link>
                   ) : (
                     row.value
                   )}
