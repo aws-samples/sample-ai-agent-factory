@@ -27,6 +27,10 @@ Every refusal has its positive twin in the same run:
     caller does not read             -> never               every row is an agent of GET /agents
   a version whose support has ended  -> `unsupported`, no   a version with no end published ->
                                         days left              `supported`, days left null
+  a version announced for a later
+    day                              -> `not_released`,     a version that is out -> one of the
+                                        never the latest,      other three statuses, and the one
+                                        no days left           released last is the latest
 
 It reads, and changes nothing but its own users: five users whose names
 carry a per-run marker are created and exactly those are deleted. They are
@@ -93,7 +97,7 @@ _SPEC.loader.exec_module(support)
 REGION = support.required("PORTAL_REGION")
 POOL = support.required("PORTAL_USER_POOL_ID")
 CLIENT = support.required("PORTAL_CLIENT_ID")
-CLASSES = ("supported", "deprecated", "unsupported", "not_in_catalog", "not_declared")
+CLASSES = ("supported", "deprecated", "unsupported", "not_released", "not_in_catalog", "not_declared")
 PIPELINE_STATES = ("ok", "no_cell", "no_pipeline_configured", "no_executions", "unreadable")
 EXPECT_BLUEPRINT_CATALOG = support.opted_in("PORTAL_DEVELOPER_EXPECT_BLUEPRINT_CATALOG")
 EXPECT_CLASSES = json.loads(os.environ.get("PORTAL_DEVELOPER_EXPECT_CLASSES") or "{}")
@@ -116,7 +120,7 @@ GROUPS = {
 }
 EVERYONE = ("security", "platform", "developer", "readonly")
 KINDS = {"task", "chatbot", "langgraph", "crewai", "multi-agent"}
-STATUSES = {"supported", "deprecated", "unsupported"}
+STATUSES = {"supported", "deprecated", "unsupported", "not_released"}
 NOTE = (
     "This list is a filter over the agents you are shown, not an access rule. It holds the agents whose owner "
     "group is one of your groups, and the agents of the tenants your groups hold by name."
@@ -220,10 +224,20 @@ def test_the_catalog_says_for_every_version_whether_it_is_supported_today(live):
             until = dt.date.fromisoformat(version["supported_until"]) if version["supported_until"] else None
             assert version["status"] in STATUSES and isinstance(version["latest"], bool) and isinstance(version["notes"], str), version
             assert isinstance(version["agents"], int) and version["agents"] >= 0, version
+            if abs((released - today).days) > 1:
+                # Worked out for the day of the request, in UTC. A version the catalog announces for a
+                # later day is not there yet, whatever else the catalog says of it: it is never the
+                # latest and nothing counts down. Within a day of its release either side is accepted.
+                ahead = released > today
+                assert (version["status"] == "not_released") == ahead, (path["name"], version)
+                if ahead:
+                    assert version["latest"] is False and version["days_left"] is None, (path["name"], version)
+                    listed[(path["name"], version["version"])] = {"released": released, "until": until, "status": version["status"]}
+                    continue
             if until is None:
                 # No end of support is published: the version is supported, and nothing counts down.
-                assert version["status"] in ("supported", "deprecated") and version["days_left"] is None, (path["name"], version)
-            elif abs((until - today).days) > 1:
+                assert version["status"] in ("supported", "deprecated", "not_released") and version["days_left"] is None, (path["name"], version)
+            elif abs((until - today).days) > 1 and version["status"] != "not_released":
                 # Worked out for the day of the request, in UTC: the last day of support is still
                 # supported. Within a day of that end either side of midnight is accepted.
                 ended = until < today
@@ -238,6 +252,9 @@ def test_the_catalog_says_for_every_version_whether_it_is_supported_today(live):
         out = [dt.date.fromisoformat(version["released"]) for version in versions if dt.date.fromisoformat(version["released"]) <= today]
         if out:
             assert len(latest) == 1 and dt.date.fromisoformat(latest[0]["released"]) == max(out), (path["name"], [v["version"] for v in latest])
+        elif all((dt.date.fromisoformat(version["released"]) - today).days > 1 for version in versions):
+            # A path whose versions are all announced for later has no latest version.
+            assert not latest, (path["name"], [v["version"] for v in latest])
     live["report"]["catalog"] = {
         "paths": {path["name"]: {version["version"]: version["status"] for version in path["versions"]} for path in paths},
         "warnings": catalog["warnings"],
@@ -289,7 +306,9 @@ def test_the_adoption_counts_are_the_callers_own_agents_and_add_up(live):
             named = {row["agent_id"]: (row["declared"]["name"], row["declared"]["version"]) for row in adoption["not_in_catalog"]}
             assert len(named) == min(len(unlisted), MAX_NOT_IN_CATALOG), (persona, named)
             assert all(unlisted.get(agent_id) == stated for agent_id, stated in named.items()), (persona, named)
-            listed = ("supported", "deprecated", "unsupported")
+            # An agent is counted on the version it declares whenever the catalog lists that version,
+            # also one that is not released yet.
+            listed = ("supported", "deprecated", "unsupported", "not_released")
             per_version = collections.Counter(_declared(agent) for agent in counted if agent["golden_path_support"] in listed)
             for path in catalog["paths"]:
                 for version in path["versions"]:

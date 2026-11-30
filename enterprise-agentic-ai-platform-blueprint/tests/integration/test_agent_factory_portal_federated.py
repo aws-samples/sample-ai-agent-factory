@@ -678,8 +678,15 @@ def test_roles_follow_the_groups_and_no_group_means_no_access(deployment, federa
         assert me["can_contain"] is (role == "security"), (name, me)
         assert me["identity_provider"] == "cognito", me
         roles[name] = role
-    # A person in both groups has the higher of the two roles, and the API read both groups.
-    assert len(_me(_tokens(federated, "both")["id_token"])[1]["groups"]) == 2
+    # A person in both groups has the higher of the two roles, and the API read both groups. Amazon
+    # Cognito also puts every federated user into a group of the user pool that is named after the
+    # pool and the provider (`<user pool id>_workforce`), and the token carries it in cognito:groups.
+    # The API lists it with the others, so the two groups are looked for and not counted.
+    both = _tokens(federated, "both")["id_token"]
+    sent = support.product("portal_api.identity.provider").parse_saml_groups(support.claims_of(both)[GROUPS_ATTRIBUTE])
+    read = _me(both)[1]["groups"]
+    assert len(sent) == 2 and set(sent) <= set(read), (sent, read)
+    assert set(read) - set(sent) <= {f"{deployment['pool']}_{PROVIDER}"}, read
     # A person the application lets in and no mapped group names. Either the user pool signs them
     # in and the API refuses them, or the sign-in itself ends without tokens; both are no access.
     nobody = federated["results"]["nogroup"]

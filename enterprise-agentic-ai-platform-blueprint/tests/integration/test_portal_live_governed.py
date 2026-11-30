@@ -1,0 +1,642 @@
+# Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
+# SPDX-License-Identifier: MIT-0
+"""Tests for what the live modules of the governed decisions add to portal_live_support.py and portal_live_recover.py.
+
+No network, no AWS call, no credentials: the pipeline service here is the
+stand-in of portal_live_stand_in.py. Not a live module: it needs no opt-in
+and runs anywhere.
+
+What is proven is the part of the release approval module that must hold
+whatever the portal does: it starts, decides and stops executions of a
+fixture pipeline only, the approval token is never printed, a start can be
+repeated without starting twice, a run stops what it started and nothing
+else, and what a killed run left waiting is stopped from its state file.
+And the same of change proposals: only a proposal that waits and names the
+run is settled, withdrawn by the person who made it or rejected by another,
+and what a killed run left waiting is rejected from its state file by a
+user that is made for it and deleted.
+
+Every refusal has its positive twin: a pipeline without the tag and one
+with it, a tagged pipeline that would release something and one that only
+waits, an execution of this run and one of somebody else, a proposal of
+this run and one of somebody else, a state file that names what a run does
+not make and one a run wrote.
+"""
+from __future__ import annotations
+
+import importlib.util
+import json
+import os
+import shutil
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+import pytest
+
+HERE = Path(__file__).resolve().parent
+
+
+def _load(name: str):
+    spec = importlib.util.spec_from_file_location(name, HERE / f"{name}.py")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+recover = _load("portal_live_recover")
+support = recover.support
+stand_ins = _load("portal_live_stand_in")
+
+ACCOUNT = "111111111111"
+REGION = "eu-west-1"
+API = "https://portal.example/api/v1"
+RUN = "portal-live-0123456789"
+FIXTURE = "agenticai-portal-release-fixture-nonprod"
+STAGE, ACTION = support.RELEASE_APPROVAL_STAGE, support.RELEASE_APPROVAL_ACTIONS[0]
+TAGS = [{"key": support.RELEASE_FIXTURE_TAG[0], "value": support.RELEASE_FIXTURE_TAG[1]}]
+
+
+@pytest.fixture(autouse=True, scope="session")
+def _require_live_aws():
+    """These tests make no AWS call: the session guard of the live tests in conftest.py does not apply to them."""
+
+
+@pytest.fixture(autouse=True)
+def no_session_of_the_sdk(monkeypatch):
+    """Whatever a test does, no session is built from this machine's credentials."""
+
+    def refuse(prefix, region, recorded=None):
+        raise AssertionError(f"a test asked for a session with the {prefix} credentials of this machine")
+
+    monkeypatch.setattr(support, "session_for", refuse)
+
+
+class Clock:
+    """Time as a counter: a wait of minutes passes at once."""
+
+    def __init__(self) -> None:
+        self.now = 1_800_000_000.0
+        self.slept: list[float] = []
+
+    def time(self) -> float:
+        return self.now
+
+    def monotonic(self) -> float:
+        return self.now - 1_700_000_000.0
+
+    def sleep(self, seconds: float) -> None:
+        self.slept.append(seconds)
+        self.now += seconds
+
+
+@pytest.fixture
+def clock(monkeypatch):
+    fake = Clock()
+    for name in ("time", "monotonic", "sleep"):
+        monkeypatch.setattr(time, name, getattr(fake, name))
+    return fake
+
+
+def _stage(name: str, action: str, category: str, provider: str) -> dict:
+    return {"name": name, "actions": [{"name": action, "actionTypeId": {"category": category, "owner": "AWS", "provider": provider, "version": "1"}}]}
+
+
+def _declaration(name: str = FIXTURE, extra: list | None = None, mode: str = "SUPERSEDED") -> dict:
+    """A fixture as the local helper makes one: a source, one manual approval in the stage named as production."""
+    stages = [_stage("Source", "Source", "Source", "S3"), *(extra or []), _stage(STAGE, ACTION, "Approval", "Manual")]
+    return {"name": name, "roleArn": f"arn:aws:iam::{ACCOUNT}:role/fixture", "pipelineType": "V2", "executionMode": mode, "stages": stages}
+
+
+@pytest.fixture
+def pipelines():
+    service = stand_ins.PipelineService(ACCOUNT, REGION)
+    service.create_pipeline(pipeline=_declaration(), tags=TAGS)
+    return service
+
+
+def _calls(service, operation: str) -> int:
+    return len([1 for called, _caller in service.calls if called == operation])
+
+
+# --- a value that is never printed ---------------------------------------------------------------
+
+
+def test_a_withheld_value_is_replaced_in_everything_that_is_printed_and_a_short_one_is_not_taken(capsys):
+    token = "0f1e2d3c-4b5a-4978-8695-a4b3c2d1e0f9"
+    # Twin: before it is withheld it is an identifier like any other, and is printed.
+    assert support.redact(f"token {token}") == f"token {token}"
+    support.withhold(token, support.APPROVAL_TOKEN_PLACEHOLDER)
+    assert support.redact(f"token {token} and again {token}") == "token <approval token> and again <approval token>"
+    support.tell(f"decided with {token}")
+    assert token not in capsys.readouterr().out
+    assert support.scrub({"answer": [token], token: 1}) == {"answer": ["<approval token>"], "<approval token>": 1}
+    # Another copy of the helper, as each live module has one, replaces it too.
+    spec = importlib.util.spec_from_file_location("portal_live_support_second_copy", HERE / "portal_live_support.py")
+    second = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(second)
+    assert second.redact(token) == "<approval token>"
+    # A short word is not taken, and neither is something that is not text: replacing `Prod` would garble every line.
+    support.withhold("Prod")
+    support.withhold(None)
+    support.withhold(12345678901234567890)
+    assert support.redact("stage Prod") == "stage Prod"
+
+
+_PROBE = '''
+import importlib.util
+from pathlib import Path
+
+import pytest
+
+# Loaded as a live module loads it, and not registered: conftest.py then loads a copy of its own.
+_SPEC = importlib.util.spec_from_file_location("probe_support", Path(__file__).with_name("portal_live_support.py"))
+support = importlib.util.module_from_spec(_SPEC)
+_SPEC.loader.exec_module(support)
+TOKEN = "{token}"
+
+
+@pytest.fixture(autouse=True, scope="session")
+def _require_live_aws():
+    """No AWS here."""
+
+
+def test_that_fails_with_an_approval_token_in_its_locals_and_its_message():
+    support.withhold(TOKEN, support.APPROVAL_TOKEN_PLACEHOLDER)
+    waiting = {{"status": "InProgress", "token": TOKEN}}
+    print("captured:", waiting)
+    assert waiting == {{}}, (409, waiting)
+'''
+
+
+def test_what_pytest_shows_of_a_live_module_holds_no_approval_token(tmp_path):
+    for name in ("conftest.py", "portal_live_support.py"):
+        shutil.copy(HERE / name, tmp_path / name)
+    token = "3c2d1e0f-5a4b-4c6d-9e8f-0a1b2c3d4e5f"
+    (tmp_path / "test_agent_factory_portal_probe.py").write_text(_PROBE.format(token=token))
+    # Twin: a module that is not one of the portal's live modules is shown as pytest shows it.
+    (tmp_path / "test_other_probe.py").write_text(_PROBE.format(token=token))
+
+    def run(module: str) -> str:
+        environment = {k: v for k, v in os.environ.items() if not k.startswith("PORTAL_")}
+        ended = subprocess.run(
+            [sys.executable, "-m", "pytest", "-p", "no:cacheprovider", "-rA", "-vv", "--tb=long", "--showlocals", module],
+            cwd=tmp_path, capture_output=True, text=True, env=environment, timeout=120,
+        )  # fmt: skip
+        assert "1 failed" in ended.stdout, ended.stdout + ended.stderr
+        return ended.stdout + ended.stderr
+
+    shown = run("test_agent_factory_portal_probe.py")
+    assert token not in shown and shown.count(support.APPROVAL_TOKEN_PLACEHOLDER) >= 3, shown
+    assert token in run("test_other_probe.py")
+
+
+# --- only a fixture is touched -------------------------------------------------------------------
+
+
+def test_a_pipeline_without_the_fixture_tag_is_refused_and_one_with_it_is_not(pipelines):
+    declaration = support.require_fixture_pipeline(pipelines, FIXTURE)
+    assert [stage["name"] for stage in declaration["stages"]] == ["Source", STAGE]
+    pipelines.create_pipeline(pipeline=_declaration("agenticai-workload-ws1-agent"), tags=[{"key": "tenant-id", "value": "ws1"}])
+    with pytest.raises(support.Refused, match="not tagged purpose=portal-release-validation"):
+        support.require_fixture_pipeline(pipelines, "agenticai-workload-ws1-agent")
+    # The value counts, not the key alone.
+    pipelines.create_pipeline(pipeline=_declaration("other-purpose"), tags=[{"key": "purpose", "value": "release"}])
+    with pytest.raises(support.Refused, match="not tagged"):
+        support.require_fixture_pipeline(pipelines, "other-purpose")
+    with pytest.raises(support.Refused, match="does not exist"):
+        support.require_fixture_pipeline(pipelines, "no-such-pipeline")
+    for name in ("", "a/b", "name with space", None, "x" * 101):
+        with pytest.raises(support.Refused, match="not the name of a pipeline"):
+            support.require_fixture_pipeline(pipelines, name)
+
+
+def test_a_tagged_pipeline_that_would_release_something_is_refused(pipelines):
+    """The tag alone is not enough: a pipeline with a build or a deployment after its approval releases it when approved."""
+    build, deploy = _stage("Build", "EvaluationGate", "Build", "CodeBuild"), _stage("Deploy", "Deploy", "Deploy", "CloudFormation")
+    pipelines.create_pipeline(pipeline=_declaration("tagged-and-deploys", [build, deploy]), tags=TAGS)
+    with pytest.raises(support.Refused, match="holds actions of the categories Build, Deploy"):
+        support.require_fixture_pipeline(pipelines, "tagged-and-deploys")
+    with pytest.raises(support.Refused):
+        support.start_execution(pipelines, "tagged-and-deploys", "request-1")
+    with pytest.raises(support.Refused):
+        support.stop_executions(pipelines, "tagged-and-deploys", since=0)
+    assert _calls(pipelines, "StartPipelineExecution") == 0 and _calls(pipelines, "StopPipelineExecution") == 0
+    # A pipeline that runs its executions in parallel hands out no approval token in its state.
+    pipelines.create_pipeline(pipeline=_declaration("tagged-and-parallel", mode="PARALLEL"), tags=TAGS)
+    with pytest.raises(support.Refused, match="in parallel"):
+        support.require_fixture_pipeline(pipelines, "tagged-and-parallel")
+    # Twin: a second approval is still a fixture.
+    pipelines.create_pipeline(pipeline=_declaration("two-approvals", [_stage("Review", "Review", "Approval", "Manual")]), tags=TAGS)
+    assert support.require_fixture_pipeline(pipelines, "two-approvals")["name"] == "two-approvals"
+
+
+# --- the approval, and its token -----------------------------------------------------------------
+
+
+def test_the_names_of_the_approval_a_fixture_is_made_with_are_the_ones_the_portal_answers():
+    """The release approval function answers the production approval of a Workload pipeline by name and nothing else.
+
+    Read from the product's own source as text, so that this needs none of
+    the API's dependencies: a fixture made with any other name would wait
+    for a decision the portal can never take.
+    """
+    import ast
+
+    names = {}
+    for node in ast.parse((support.API_SOURCE / "portal_api" / "release.py").read_text()).body:
+        if isinstance(node, ast.Assign) and isinstance(node.targets[0], ast.Name) and node.targets[0].id in ("APPROVAL_STAGE", "APPROVAL_ACTIONS"):
+            names[node.targets[0].id] = ast.literal_eval(node.value)
+    assert names["APPROVAL_STAGE"] == support.RELEASE_APPROVAL_STAGE
+    assert set(names["APPROVAL_ACTIONS"]) == set(support.RELEASE_APPROVAL_ACTIONS) and len(support.RELEASE_APPROVAL_ACTIONS) == 2
+    # The fixture's own default is the approval of a Workstream that has no Tool Gateway.
+    assert support.RELEASE_APPROVAL_ACTIONS[0] == "ProdApproval"
+
+
+def test_the_approval_token_is_handed_on_for_a_check_and_never_printed(pipelines, capsys):
+    waiting = support.waiting_approval(pipelines, FIXTURE, STAGE, ACTION)
+    assert waiting is not None and waiting["status"] == "InProgress" and support.EXECUTION_ID.fullmatch(waiting["execution_id"])
+    token = waiting["token"]
+    assert support.EXECUTION_ID.fullmatch(token), "a token has the form of an identifier, which is why it is withheld by value"
+    support.tell(f"the approval: {waiting}")
+    assert token not in capsys.readouterr().out and support.redact(json.dumps(waiting, default=str)).count("<approval token>") == 1
+    # An action the pipeline does not have, and one of another stage.
+    assert support.approval_of(pipelines, FIXTURE, STAGE, "ProdGatewayApproval") is None
+    assert support.approval_of(pipelines, FIXTURE, "Source", ACTION) is None
+    # It waits for the execution that is named, and for no other.
+    assert support.waiting_approval(pipelines, FIXTURE, STAGE, ACTION, waiting["execution_id"]) is not None
+    assert support.waiting_approval(pipelines, FIXTURE, STAGE, ACTION, "9a7b6c5d-1234-4abc-8def-0123456789ab") is None
+    # Once it is decided nothing waits, and what was decided is told with who decided it.
+    portal = pipelines.client(f"arn:aws:sts::{ACCOUNT}:assumed-role/AgenticAI-PortalReleaseApprover-nonprod/function")
+    portal.put_approval_result(pipelineName=FIXTURE, stageName=STAGE, actionName=ACTION, result={"status": "Approved", "summary": "request 1"}, token=token)
+    assert support.waiting_approval(pipelines, FIXTURE, STAGE, ACTION) is None
+    decided = support.approval_of(pipelines, FIXTURE, STAGE, ACTION)
+    assert (decided["status"], decided["summary"], decided["token"]) == ("Succeeded", "request 1", None)
+    assert decided["last_updated_by"].endswith("assumed-role/AgenticAI-PortalReleaseApprover-nonprod/function")
+    assert support.execution_status(pipelines, FIXTURE, waiting["execution_id"]) == "Succeeded"
+    # The token decides one approval once.
+    with pytest.raises(stand_ins.ServiceFailure, match="InvalidApprovalTokenException"):
+        portal.put_approval_result(pipelineName=FIXTURE, stageName=STAGE, actionName=ACTION, result={"status": "Rejected", "summary": "again"}, token=token)
+
+
+def test_a_start_that_is_repeated_with_the_same_request_token_starts_one_execution(pipelines):
+    first = support.start_execution(pipelines, FIXTURE, f"{RUN}-1")
+    assert support.start_execution(pipelines, FIXTURE, f"{RUN}-1") == first
+    second = support.start_execution(pipelines, FIXTURE, f"{RUN}-2")
+    assert second != first and len(pipelines.pipelines[FIXTURE]["executions"]) == 3  # the one of the pipeline's creation, and two
+    # A stage holds one execution: the approval waits for the oldest, and the others wait before the stage.
+    waiting = support.waiting_approval(pipelines, FIXTURE, STAGE, ACTION)
+    assert waiting["execution_id"] not in (first, second)
+    assert support.waiting_approval(pipelines, FIXTURE, STAGE, ACTION, first) is None
+
+
+# --- a run stops what it started, and nothing else -------------------------------------------------
+
+
+def test_only_this_runs_executions_are_stopped_and_one_that_has_ended_is_left_as_it_ended(pipelines, clock):
+    earlier = support.waiting_approval(pipelines, FIXTURE, STAGE, ACTION)["execution_id"]  # somebody else's, from before the run
+    since = pipelines._now().timestamp() + 0.5
+    mine = support.start_execution(pipelines, FIXTURE, f"{RUN}-1")
+    never_answered = pipelines.start_pipeline_execution(name=FIXTURE)["pipelineExecutionId"]  # started by the run; its id was never learned
+    assert sorted(support.running_executions(pipelines, FIXTURE, [mine])) == [mine]
+    assert sorted(support.running_executions(pipelines, FIXTURE, [], since)) == sorted([mine, never_answered])
+    stopped = support.stop_executions(pipelines, FIXTURE, [mine], since, "left by a run")
+    assert sorted(stopped) == sorted([mine, never_answered])
+    assert support.execution_status(pipelines, FIXTURE, mine) == "Stopped"
+    # The one from before the run still waits at its approval: it is not this run's to stop.
+    assert support.execution_status(pipelines, FIXTURE, earlier) == "InProgress"
+    assert support.waiting_approval(pipelines, FIXTURE, STAGE, ACTION, earlier) is not None
+    # Asked again there is nothing to stop, and nothing is asked of the service to stop.
+    before = _calls(pipelines, "StopPipelineExecution")
+    assert support.stop_executions(pipelines, FIXTURE, [mine], since) == [] and _calls(pipelines, "StopPipelineExecution") == before
+    # An execution that ended by itself between the look and the stop is left as it ended.
+    third = support.start_execution(pipelines, FIXTURE, f"{RUN}-3")
+    real = pipelines.stop_pipeline_execution
+
+    def ended_meanwhile(**arguments):
+        real(**arguments)
+        raise stand_ins.ServiceFailure("PipelineExecutionNotStoppableException", "already in a final state")
+
+    pipelines.stop_pipeline_execution = ended_meanwhile
+    assert support.stop_executions(pipelines, FIXTURE, [third]) == []
+    del pipelines.stop_pipeline_execution
+
+
+def test_what_started_before_a_runs_first_start_is_told_from_the_runs_own(pipelines, clock):
+    """An approval that waited when the run began was not started by it, however little earlier: it is not stopped at the end."""
+    earlier = support.waiting_approval(pipelines, FIXTURE, STAGE, ACTION)["execution_id"]
+    before = support.newest_start(pipelines, FIXTURE)
+    assert before == pipelines.pipelines[FIXTURE]["executions"][0]["started"].timestamp()
+    since = before + 0.001  # as the release module sets it: after everything that had started
+    mine = support.start_execution(pipelines, FIXTURE, f"{RUN}-1")
+    assert support.running_executions(pipelines, FIXTURE, [], since) == [mine]
+    assert support.stop_executions(pipelines, FIXTURE, [], since) == [mine]
+    assert support.execution_status(pipelines, FIXTURE, earlier) == "InProgress"
+    # Twin: a moment that reaches back before it takes the earlier one for the run's.
+    assert earlier in support.running_executions(pipelines, FIXTURE, [], before - 1)
+    # A pipeline that has had no execution has no such moment.
+    pipelines.pipelines[FIXTURE]["executions"].clear()
+    assert support.newest_start(pipelines, FIXTURE) is None
+
+
+def test_an_execution_that_cannot_be_stopped_is_said_and_another_failure_is_raised(pipelines, clock):
+    mine = support.start_execution(pipelines, FIXTURE, f"{RUN}-1")
+    pipelines.stop_pipeline_execution = lambda **_arguments: {}  # the service takes the stop, and the execution goes on
+    with pytest.raises(RuntimeError, match="still on their way"):
+        support.stop_executions(pipelines, FIXTURE, [mine], timeout=60)
+    assert sum(clock.slept) >= 60, "it was waited for"
+    pipelines.stop_pipeline_execution = lambda **_arguments: (_ for _ in ()).throw(stand_ins.ServiceFailure("AccessDeniedException"))
+    with pytest.raises(stand_ins.ServiceFailure, match="AccessDeniedException"):
+        support.stop_executions(pipelines, FIXTURE, [mine])
+    # A reason longer than the service takes is cut, not refused.
+    del pipelines.stop_pipeline_execution
+    assert support.stop_executions(pipelines, FIXTURE, [mine], reason="x" * 500) == [mine]
+
+
+# --- what a killed run left waiting is stopped from its state file ---------------------------------
+
+
+def _killed(tmp_path: Path, pipelines, ids: list[str], since: float, pipeline: str = FIXTURE):
+    journal = support.Journal("release", RUN, {"api": API, "region": REGION, "pool": "pool", "platform_account": ACCOUNT}, directory=tmp_path)
+    journal.intend("executions", "pipeline_execution", pipeline=pipeline, execution_ids=ids, since=since)
+    asked: list[tuple[str, str, str]] = []
+
+    def client(account: str, service: str, region: str):
+        asked.append((account, service, region))
+        assert service == "codepipeline", service
+        return pipelines
+
+    def run(execute: bool) -> tuple[int, list[str]]:
+        said: list[str] = []
+        return recover.recover(support.Journal.read(journal.path), client, execute, True, said.append, limit=60), said
+
+    return journal, asked, run
+
+
+def test_a_recovery_stops_the_executions_a_killed_run_left_waiting(pipelines, clock, tmp_path):
+    earlier = support.waiting_approval(pipelines, FIXTURE, STAGE, ACTION)["execution_id"]
+    since = pipelines._now().timestamp() + 0.5
+    mine = support.start_execution(pipelines, FIXTURE, f"{RUN}-1")
+    journal, asked, run = _killed(tmp_path, pipelines, [mine], since)
+    # Without --execute: what is pending and how to do it by hand, and no call.
+    code, said = run(False)
+    text = "\n".join(said)
+    assert code == 0 and asked == [] and "1 pending" in said[0] and "dry run: nothing was changed" in said[-1]
+    assert f"aws codepipeline stop-pipeline-execution --pipeline-name {FIXTURE}" in text and "--abandon" in text and mine in text
+    assert support.execution_status(pipelines, FIXTURE, mine) == "InProgress" and ACCOUNT not in text
+    # With it: this run's execution is stopped, the earlier one is not, and the file is removed.
+    code, said = run(True)
+    assert code == 0 and not journal.path.exists(), said
+    assert support.execution_status(pipelines, FIXTURE, mine) == "Stopped" and support.execution_status(pipelines, FIXTURE, earlier) == "InProgress"
+    assert asked == [("platform", "codepipeline", REGION)] and "1 stopped" in "\n".join(said)
+    assert recover.needed_accounts(journal) == ["platform"]
+
+
+def test_a_recovery_finds_an_execution_whose_start_was_never_answered_by_when_it_started(pipelines, clock, tmp_path):
+    since = pipelines._now().timestamp() + 0.5
+    never_answered = pipelines.start_pipeline_execution(name=FIXTURE)["pipelineExecutionId"]
+    journal, _asked, run = _killed(tmp_path, pipelines, [], since)
+    code, said = run(False)
+    assert "not known by id" in "\n".join(said)
+    code, said = run(True)
+    assert code == 0 and support.execution_status(pipelines, FIXTURE, never_answered) == "Stopped" and not journal.path.exists()
+    # Run again on a file of a run whose execution had ended by itself: nothing is stopped, and the file is removed.
+    again, _asked, run = _killed(tmp_path, pipelines, [never_answered], since)
+    before = _calls(pipelines, "StopPipelineExecution")
+    assert run(True)[0] == 0 and _calls(pipelines, "StopPipelineExecution") == before and not again.path.exists()
+
+
+def test_a_recovery_does_not_stop_an_execution_of_a_pipeline_without_the_fixture_tag(pipelines, clock, tmp_path):
+    pipelines.create_pipeline(pipeline=_declaration("agenticai-workload-ws1-agent"), tags=[{"key": "tenant-id", "value": "ws1"}])
+    waiting = support.approval_of(pipelines, "agenticai-workload-ws1-agent", STAGE, ACTION)["execution_id"]
+    journal, _asked, run = _killed(tmp_path, pipelines, [waiting], 0, pipeline="agenticai-workload-ws1-agent")
+    code, said = run(True)
+    assert code == 1 and journal.path.exists() and _calls(pipelines, "StopPipelineExecution") == 0
+    assert any(line.startswith("GIVEN UP") and "not tagged purpose=portal-release-validation" in line for line in said)
+    assert support.execution_status(pipelines, "agenticai-workload-ws1-agent", waiting) == "InProgress"
+    assert clock.slept == [], "a refusal that waiting does not change is given up at once"
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"pipeline": "a pipeline/Prod/ProdApproval"},
+        {"pipeline": None},
+        {"execution_ids": ["*"]},
+        {"execution_ids": "all"},
+        {"execution_ids": [None]},
+        {"since": "yesterday"},
+        {"since": None},
+    ],
+)
+def test_a_state_file_that_names_what_a_run_does_not_start_is_refused_before_anything_is_stopped(pipelines, clock, tmp_path, change):
+    mine = support.start_execution(pipelines, FIXTURE, f"{RUN}-1")
+    journal, asked, run = _killed(tmp_path, pipelines, [mine], 0)
+    document = json.loads(journal.path.read_text())
+    document["pending"]["executions"].update(change)
+    journal.path.write_text(json.dumps(document))
+    with pytest.raises(support.Refused, match="Nothing was changed"):
+        run(True)
+    assert asked == [] and support.execution_status(pipelines, FIXTURE, mine) == "InProgress"
+
+
+
+# --- change proposals: what a run left waiting is settled, and nothing else ---------------------------
+
+TENANT, WORKSTREAM = "ws1", "alpha-agent"
+
+
+class Proposals:
+    """A portal's proposals as far as settling them goes: the list, a withdrawal and a rejection. A token is the person's name."""
+
+    def __init__(self, taken: bool = True) -> None:
+        self.items: dict[str, dict] = {}
+        self.asked: list[tuple[str, str, str]] = []
+        self.taken = taken  # False: the deployment does not take proposals
+        self.refuses: int | None = None  # the status every decision is answered with, when the portal refuses them all
+
+    def add(self, name: str, by: str, reason: str, status: str = "proposed", tenant: str = TENANT, agent: str = WORKSTREAM) -> str:
+        proposal_id = f"{tenant}.{agent}.20261130T0600{len(self.items):02d}Z-{len(self.items):012x}"
+        self.items[name] = {"proposal_id": proposal_id, "tenant_id": tenant, "agent_id": agent, "status": status, "reason": reason, "by": by}
+        return proposal_id
+
+    def status(self, name: str) -> str:
+        return self.items[name]["status"]
+
+    def call(self, api, method, path, token=None, body=None, timeout=40, tries=1):
+        assert api == API, api
+        self.asked.append((method, path.split("?")[0], token))
+        if method == "GET":
+            if not self.taken:
+                return 404, {"detail": "Change proposals are not switched on in this deployment."}
+            wanted = dict(part.split("=") for part in path.split("?")[1].split("&"))
+            asked_for = (wanted["tenant_id"], wanted["agent_id"], wanted["status"])
+            found = [item for item in self.items.values() if (item["tenant_id"], item["agent_id"], item["status"]) == asked_for]
+            return 200, [{**{key: value for key, value in item.items() if key != "by"}, "proposed_by_me": item["by"] == token} for item in found]
+        _, _, proposal_id, action = path.split("/")
+        item = next(item for item in self.items.values() if item["proposal_id"] == proposal_id)
+        assert body and len(body["reason"]) >= 10, body
+        if self.refuses:
+            return self.refuses, {"detail": "refused"}
+        if item["status"] != "proposed":
+            return 409, {"detail": "this proposal is settled"}
+        if (item["by"] == token) is not (action == "withdraw"):
+            return 403, {"detail": "not this person's to settle"}
+        item["status"], item["settled_by"] = ("withdrawn" if action == "withdraw" else "rejected"), token
+        return 200, {"status": item["status"]}
+
+
+@pytest.fixture
+def portal(monkeypatch):
+    proposals = Proposals()
+    monkeypatch.setattr(support, "api_call", proposals.call)
+    proposals.add("mine", f"{RUN}-platform@example.com", f"Live validation {RUN}: proposed by platform.")
+    proposals.add("settled", f"{RUN}-platform@example.com", f"Live validation {RUN}: an earlier one.", status="approved")
+    proposals.add("somebody's", "ann@example.com", "The agents of the tenant need the second tool.")
+    proposals.add("elsewhere", f"{RUN}-platform@example.com", f"Live validation {RUN}: of another Workstream.", agent="beta-agent")
+    return proposals
+
+
+def test_only_a_proposal_that_waits_and_names_the_run_is_found_and_it_is_settled_by_who_may(portal):
+    maker, second, where = f"{RUN}-platform@example.com", f"{RUN}-platform_b@example.com", (TENANT, WORKSTREAM, RUN)
+    found = support.waiting_proposals(API, second, *where)
+    # Not the one that is settled, not the one of another Workstream, and never the one a person made.
+    assert [item["proposal_id"] for item in found] == [portal.items["mine"]["proposal_id"]]
+    for marker in ("portal-live-", "", "*", "The agents"):
+        with pytest.raises(support.Refused, match="not the marker of a run"):
+            support.waiting_proposals(API, second, TENANT, WORKSTREAM, marker)
+    with pytest.raises(support.Refused, match="named by its tenant and its agent id"):
+        support.waiting_proposals(API, second, "ws1&status=approved", WORKSTREAM, RUN)
+    with pytest.raises(support.Refused, match="not by 'approve'"):
+        support.settle_proposals(API, second, *where, "approve")
+    # A withdrawal is its maker's, and a rejection another person's: neither is asked of the wrong one.
+    before = len(portal.asked)
+    assert support.settle_proposals(API, second, *where, "withdraw") == [] and support.settle_proposals(API, maker, *where, "reject") == []
+    assert [method for method, _path, _who in portal.asked[before:]] == ["GET", "GET"] and portal.status("mine") == "proposed"
+    assert support.settle_proposals(API, maker, *where, "withdraw") == [portal.items["mine"]["proposal_id"]]
+    assert portal.status("mine") == "withdrawn" and portal.status("somebody's") == "proposed" and portal.status("elsewhere") == "proposed"
+    # Twin: one of the run that another of its people rejects.
+    portal.add("left", maker, f"Live validation {RUN}: left waiting.")
+    assert support.settle_proposals(API, second, *where, "reject") == [portal.items["left"]["proposal_id"]]
+    assert portal.items["left"]["settled_by"] == second and portal.status("somebody's") == "proposed"
+    assert support.waiting_proposals(API, second, *where) == []
+
+
+def test_a_proposal_that_was_settled_meanwhile_is_left_and_a_refusal_is_raised_to_be_tried_again(portal, monkeypatch):
+    maker, where = f"{RUN}-platform@example.com", (TENANT, WORKSTREAM, RUN)
+    portal.refuses = 409  # settled by somebody else between the list and the request
+    assert support.settle_proposals(API, maker, *where, "withdraw") == []
+    portal.refuses = 403
+    with pytest.raises(RuntimeError, match="was answered 403"):
+        support.settle_proposals(API, maker, *where, "withdraw")
+    # A deployment that takes no proposals: none can wait there, and nothing is asked for.
+    monkeypatch.setattr(support, "api_call", Proposals(taken=False).call)
+    assert support.waiting_proposals(API, maker, *where) == [] and support.settle_proposals(API, maker, *where, "reject") == []
+
+
+class Pool:
+    """A user pool as far as the recovery uses one: users are made, put into a group and deleted."""
+
+    def __init__(self, users: tuple[str, ...] = ()) -> None:
+        self.users: dict[str, str | None] = dict.fromkeys(users)
+        self.asked: list[tuple[str, str]] = []
+
+    def admin_create_user(self, UserPoolId, Username, **_more):  # noqa: N803 - the SDK's own names
+        self.asked.append(("create", Username))
+        self.users[Username] = None
+
+    def admin_set_user_password(self, **_asked):
+        pass
+
+    def admin_add_user_to_group(self, UserPoolId, Username, GroupName):  # noqa: N803
+        self.users[Username] = GroupName
+
+    def admin_delete_user(self, UserPoolId, Username):  # noqa: N803
+        self.asked.append(("delete", Username))
+        if Username not in self.users:
+            raise stand_ins.ServiceFailure("UserNotFoundException")
+        del self.users[Username]
+
+
+def _killed_while_proposing(tmp_path: Path, users: Pool, api: str = API, **changed):
+    people = [f"{RUN}-platform@example.com", f"{RUN}-platform_b@example.com"]
+    users.users.update(dict.fromkeys(people, "platform-engineering"))
+    journal = support.Journal("proposals", RUN, {"api": api, "region": REGION, "pool": "pool", "platform_account": ACCOUNT}, directory=tmp_path)
+    journal.intend("users", "users", pool="pool", usernames=people)
+    entry = {"tenant_id": TENANT, "agent_id": WORKSTREAM, "pool": "pool", "client": "client", "group": "platform-engineering", **changed}
+    journal.intend("proposals", "proposals", **entry)
+    asked: list[tuple[str, str, str]] = []
+
+    def client(account: str, service: str, region: str):
+        asked.append((account, service, region))
+        assert service == "cognito-idp", service
+        return users
+
+    def run(execute: bool) -> tuple[int, list[str]]:
+        said: list[str] = []
+        return recover.recover(support.Journal.read(journal.path), client, execute, True, said.append, limit=60), said
+
+    return journal, asked, run
+
+
+def test_a_recovery_rejects_the_proposals_a_killed_run_left_waiting_as_a_user_it_makes_and_deletes(portal, clock, tmp_path, monkeypatch):
+    pool = Pool()
+    # The user the recovery makes is signed in as itself: its token is its name here.
+    monkeypatch.setattr(support, "sign_in_local", lambda idp, pool_id, client, username, secret: {"IdToken": username})
+    journal, asked, run = _killed_while_proposing(tmp_path, pool)
+    # Without --execute: what is pending and how to do it by hand, and nothing is asked of the pool or of the portal.
+    code, said = run(False)
+    text = "\n".join(said)
+    assert code == 0 and asked == [] and portal.asked == [] and "2 pending" in said[0], said
+    assert f"reject every proposal that waits and whose reason names {RUN}" in text and API in text and ACCOUNT not in text
+    # With it: the run's proposal is rejected by a second person, made in the group the run recorded and deleted again.
+    code, said = run(True)
+    made = f"{RUN}-recover@example.com"
+    assert code == 0 and not journal.path.exists(), said
+    assert portal.status("mine") == "rejected" and portal.items["mine"]["settled_by"] == made
+    # Neither a proposal of a person nor one of another Workstream was touched, and none was withdrawn or approved.
+    assert (portal.status("somebody's"), portal.status("elsewhere"), portal.status("settled")) == ("proposed", "proposed", "approved")
+    assert {path.rsplit("/", 1)[-1] for method, path, _who in portal.asked if method == "POST"} == {"reject"}
+    # The proposals first, while the people who may have made them exist, then the users: the pool is left without any of the run.
+    assert ("create", made) in pool.asked and pool.asked.index(("create", made)) < pool.asked.index(("delete", f"{RUN}-platform@example.com"))
+    assert pool.users == {} and "1 rejected" in "\n".join(said)
+
+
+def test_a_recovery_that_cannot_settle_a_proposal_says_so_keeps_the_file_and_leaves_no_user_of_its_own(portal, clock, tmp_path, monkeypatch):
+    pool = Pool()
+    monkeypatch.setattr(support, "sign_in_local", lambda idp, pool_id, client, username, secret: {"IdToken": username})
+    journal, _asked, run = _killed_while_proposing(tmp_path, pool)
+    portal.refuses = 503
+    code, said = run(True)
+    left = json.loads(journal.path.read_text())["pending"]
+    assert code == 1 and sorted(left) == ["proposals"], (said, left)
+    assert any(line.startswith("GIVEN UP") and "reject every proposal that waits" in line for line in said), said
+    # Tried again and again with a user made anew each time, and none of them is left: not in the pool, not in the file.
+    assert portal.status("mine") == "proposed" and pool.users == {} and sum(clock.slept) >= 60
+    # Twin: when the portal takes the decision again, the same command finishes.
+    portal.refuses = None
+    code, said = run(True)
+    assert code == 0 and not journal.path.exists() and portal.status("mine") == "rejected"
+
+
+@pytest.mark.parametrize(
+    "api, change",
+    [
+        ("http://portal.example/api/v1", {}),
+        ("https://portal.example/api/v1?next=https://elsewhere.example", {}),
+        ("", {}),
+        (API, {"tenant_id": "ws1/../ws2"}),
+        (API, {"agent_id": None}),
+        (API, {"group": ""}),
+        (API, {"client": None}),
+        (API, {"pool": 7}),
+    ],
+)
+def test_a_state_file_that_names_no_portal_or_no_workstream_is_refused_before_a_user_is_made(portal, clock, tmp_path, api, change):
+    pool = Pool()
+    journal, asked, run = _killed_while_proposing(tmp_path, pool, api, **change)
+    with pytest.raises(support.Refused, match="Nothing was changed"):
+        run(True)
+    assert asked == [] and portal.asked == [] and not [name for what, name in pool.asked if what == "create"] and journal.path.exists()

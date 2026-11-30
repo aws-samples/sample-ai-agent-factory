@@ -71,10 +71,55 @@ changed must be put back whatever ends the step. Four things here see to it:
                            a step that outlasts temporary AWS keys is refused
                            before it changes anything.
 
-Nothing these modules print holds an account id, a token, a password or a
-caller key: `tell`, `announce` and `write_report` pass what they are given
-through `redact`, and `conftest.py` does the same with what pytest shows of
-them.
+A FIXTURE PIPELINE. The release approval module has approvals of a pipeline
+decided through the portal. It is pointed at a pipeline that releases
+nothing, and the helpers here hold it to that:
+
+  require_fixture_pipeline  refuses a pipeline that does not carry the tag
+                            `purpose=portal-release-validation`, that holds
+                            an action which is neither a source nor a manual
+                            approval, or that runs its executions in
+                            parallel. `start_execution` and `stop_executions`
+                            ask it first, so nothing here starts or stops an
+                            execution of a pipeline that releases an agent.
+  RELEASE_APPROVAL_STAGE, RELEASE_APPROVAL_ACTIONS
+                            the names of the production approval of a
+                            Workload pipeline (stage `Prod`, action
+                            `ProdApproval` or `ProdGatewayApproval`). The
+                            portal answers an approval of these names and no
+                            other, so a fixture is made with them.
+  approval_of               what the pipeline service says of one approval
+                            action. The approval token it hands on is
+                            withheld from everything that is printed
+                            (`withhold`): whoever holds it and may call the
+                            pipeline service can decide the approval.
+  newest_start, running_executions, stop_executions
+                            tell the executions a run started from those
+                            that were there before, and stop the run's own
+                            that still wait. A start is on record in the
+                            state file before it is made (kind
+                            `pipeline_execution`), and the recovery stops
+                            what a killed run left waiting.
+
+CHANGE PROPOSALS. The proposals module, and the release approval module
+where it shows the two-person rule, record proposals in a Workstream's
+history through the portal. A history is never shortened, so what a run
+leaves is settled, not removed:
+
+  waiting_proposals        the proposals of a Workstream that wait for a
+                           decision and whose reason names the run's marker.
+                           No other proposal is ever looked at or touched.
+  settle_proposals         withdraws them as their proposer, or rejects them
+                           as a second person, and raises while one is left.
+                           That a run proposes is on record in the state file
+                           before its first proposal (kind `proposals`), and
+                           the recovery rejects what a killed run left
+                           waiting, as a user it makes for that and deletes.
+
+Nothing these modules print holds an account id, a token, a password, a
+caller key or a value a module asked to be withheld: `tell`, `announce` and
+`write_report` pass what they are given through `redact`, and `conftest.py`
+does the same with what pytest shows of them.
 """
 from __future__ import annotations
 
@@ -237,19 +282,43 @@ _CALLERS: dict[str, Any] = _process_wide(
 )
 
 
+# Other values that are never printed, each with what stands in its place: value -> placeholder
+# (`withhold`). Kept for the whole process like the caller keys, and under the same lock.
+_WITHHELD: dict[str, str] = _process_wide("withheld", dict)
+
+
 def redact(text: str) -> str:
-    """The same text with every token, generated password, 12-digit account id and caller key replaced: what may be printed.
+    """The same text with every token, generated password, 12-digit account id, caller key and withheld value replaced: what may be printed.
 
     A caller key has no form that tells it from other text, so the ones that
-    are replaced are the ones this process was handed.
+    are replaced are the ones this process was handed. The same goes for a
+    value a module asked to be withheld (`withhold`).
     """
     text = _ACCOUNT_ID.sub("<account>", _PASSWORD.sub("<password>", _TOKEN.sub("<token>", text)))
     with _CALLERS["seen_lock"]:
         handed_out = tuple(_CALLERS["seen"])
+        withheld = tuple(_WITHHELD.items())
     for key in handed_out:
         if key in text:
             text = text.replace(key, CALLER_KEY_PLACEHOLDER)
+    for value, placeholder in withheld:
+        if value in text:
+            text = text.replace(value, placeholder)
     return text
+
+
+def withhold(value: Any, placeholder: str = "<withheld>") -> None:
+    """From now on `redact` replaces this value with `placeholder`, in every copy of this file in the process.
+
+    For a value that lets its holder do something and has no form that tells
+    it from other text: the approval token of a pipeline, which is an
+    identifier like any other to look at. A value of fewer than 16
+    characters is not taken: replacing a short word would garble what is
+    printed and hide nothing worth hiding.
+    """
+    if isinstance(value, str) and len(value) >= 16:
+        with _CALLERS["seen_lock"]:
+            _WITHHELD[value] = placeholder
 
 
 def scrub(value: Any) -> Any:
@@ -1657,3 +1726,249 @@ def take_out_when_set_aside(
     except Exception:  # noqa: BLE001 - not known, so not said
         return removed, others, "pending"
     return removed, others, "none" if nothing_to_come else "pending"
+
+
+# --- the fixture pipeline of the release approval module -------------------------------------
+
+# The tag a pipeline must carry before a live module starts an execution of it, has one of its
+# approvals decided through the portal, or stops one of its executions.
+RELEASE_FIXTURE_TAG = ("purpose", "portal-release-validation")
+# What a fixture may hold: something to start from and something to wait at. A pipeline with an
+# action of any other category builds, tests or deploys something, and approving it releases that.
+FIXTURE_CATEGORIES = frozenset({"Source", "Approval"})
+# The production approval of a Workload pipeline, by the names the blueprint's pipeline gives it:
+# its stage, and its action without and with a Tool Gateway. The portal's release approval
+# function answers an approval of these names and no other (apps/agent-factory-portal/api/
+# portal_api/release.py), so a fixture is made with them.
+RELEASE_APPROVAL_STAGE = "Prod"
+RELEASE_APPROVAL_ACTIONS = ("ProdApproval", "ProdGatewayApproval")
+APPROVAL_TOKEN_PLACEHOLDER = "<approval token>"
+PIPELINE_NAME = re.compile(r"[A-Za-z0-9.@_-]{1,100}", re.ASCII)
+EXECUTION_ID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", re.ASCII)
+# An execution that is still on its way, and the answers that say an execution cannot be stopped
+# because it has ended, is being stopped already, or is not there.
+EXECUTION_RUNNING = ("InProgress", "Stopping")
+NOT_TO_STOP = frozenset({"PipelineExecutionNotStoppableException", "DuplicatedStopRequestException", "PipelineExecutionNotFoundException"})
+# The pipeline service takes a reason of at most 200 characters for a stop.
+STOP_REASON_LIMIT = 200
+
+
+def require_fixture_pipeline(codepipeline: Any, name: str) -> dict[str, Any]:
+    """Refuse a pipeline that is not a fixture for the release approval checks. Its declaration when it is one.
+
+    Every step that starts, decides or stops an execution asks first. A
+    fixture carries the tag, holds no action but sources and manual
+    approvals (so that an approval releases nothing), and does not run its
+    executions in parallel: for such a pipeline the pipeline service hands
+    out no approval token where the portal reads it.
+    """
+    if not isinstance(name, str) or not PIPELINE_NAME.fullmatch(name):
+        raise Refused(f"{name!r} is not the name of a pipeline")
+    try:
+        found = codepipeline.get_pipeline(name=name)
+    except Exception as error:  # noqa: BLE001
+        if error_code(error) == "PipelineNotFoundException":
+            raise Refused(f"the pipeline {name} does not exist in this account and Region") from error
+        raise
+    tagged = codepipeline.list_tags_for_resource(resourceArn=found["metadata"]["pipelineArn"]).get("tags", [])
+    if {tag.get("key"): tag.get("value") for tag in tagged}.get(RELEASE_FIXTURE_TAG[0]) != RELEASE_FIXTURE_TAG[1]:
+        raise Refused(
+            f"refusing to touch the pipeline {name}: it is not tagged {RELEASE_FIXTURE_TAG[0]}={RELEASE_FIXTURE_TAG[1]}. "
+            "Point this module at a fixture pipeline, never at one that releases an agent."
+        )
+    declaration = found["pipeline"]
+    others = sorted(
+        {action["actionTypeId"]["category"] for stage in declaration.get("stages", []) for action in stage.get("actions", [])} - FIXTURE_CATEGORIES
+    )
+    if others:
+        raise Refused(
+            f"refusing to touch the pipeline {name}: it carries the tag and holds actions of the categories {', '.join(others)}. "
+            "A fixture holds a source and manual approvals, and nothing an approval would release."
+        )
+    if declaration.get("executionMode") == "PARALLEL":
+        raise Refused(f"the pipeline {name} runs its executions in parallel: the pipeline service hands out no approval token for it in its state")
+    return declaration
+
+
+def approval_of(codepipeline: Any, name: str, stage: str, action: str) -> dict[str, Any] | None:
+    """What the pipeline service says of one approval action now, or None when the pipeline's state holds no such action.
+
+    `status` is None for an action that has run in no execution yet,
+    `InProgress` while it waits for a decision, `Succeeded` when it was
+    approved, `Failed` when it was rejected or its time ran out, and
+    `Abandoned` when its execution was stopped. `execution_id` is the
+    execution the action's stage holds, `summary` what was said with the
+    decision, and `last_updated_by` the ARN of who decided.
+
+    `token` is the approval token of an action that waits. Whoever holds it
+    and may call the pipeline service can decide the approval, so it is
+    withheld from everything this file prints. It is handed on so that a
+    check can show that no answer of the portal holds it.
+    """
+    state = codepipeline.get_pipeline_state(name=name)
+    for stage_state in state.get("stageStates", []):
+        if stage_state.get("stageName") != stage:
+            continue
+        for action_state in stage_state.get("actionStates", []):
+            if action_state.get("actionName") != action:
+                continue
+            latest = action_state.get("latestExecution") or {}
+            withhold(latest.get("token"), APPROVAL_TOKEN_PLACEHOLDER)
+            return {
+                "status": latest.get("status"),
+                "execution_id": (stage_state.get("latestExecution") or {}).get("pipelineExecutionId"),
+                "token": latest.get("token"),
+                "summary": latest.get("summary"),
+                "last_updated_by": latest.get("lastUpdatedBy"),
+                "changed_at": latest.get("lastStatusChange"),
+            }
+    return None
+
+
+def waiting_approval(codepipeline: Any, name: str, stage: str, action: str, execution_id: str | None = None) -> dict[str, Any] | None:
+    """The approval action when it waits for a decision (of `execution_id`, when one is named), else None."""
+    found = approval_of(codepipeline, name, stage, action)
+    if found is None or found["status"] != "InProgress" or not found["token"]:
+        return None
+    return found if execution_id in (None, found["execution_id"]) else None
+
+
+def start_execution(codepipeline: Any, name: str, request_token: str) -> str:
+    """Start one execution of a fixture pipeline. Its id.
+
+    `request_token` makes the start idempotent: asked again with the same
+    one, the pipeline service starts nothing new, so a start whose answer
+    was lost can be repeated.
+    """
+    require_fixture_pipeline(codepipeline, name)
+    return codepipeline.start_pipeline_execution(name=name, clientRequestToken=request_token)["pipelineExecutionId"]
+
+
+def execution_status(codepipeline: Any, name: str, execution_id: str) -> str:
+    return codepipeline.get_pipeline_execution(pipelineName=name, pipelineExecutionId=execution_id)["pipelineExecution"]["status"]
+
+
+def _started_at(summary: dict[str, Any]) -> float:
+    started = summary.get("startTime")
+    return started.timestamp() if hasattr(started, "timestamp") else float("-inf")
+
+
+def newest_start(codepipeline: Any, name: str) -> float | None:
+    """When the newest execution of a pipeline started (as time.time counts), or None when it has had none.
+
+    A run that is about to start executions asks first: what started before
+    is not the run's, and is told from the run's own by this moment.
+    """
+    listed = codepipeline.list_pipeline_executions(pipelineName=name, maxResults=100).get("pipelineExecutionSummaries", [])
+    starts = [_started_at(summary) for summary in listed]
+    return max(starts) if starts and max(starts) > float("-inf") else None
+
+
+def running_executions(codepipeline: Any, name: str, execution_ids: Iterable[str] = (), since: float | None = None) -> list[str]:
+    """The executions of a pipeline that are still on their way and are named, or started at or after `since` (time.time).
+
+    The pipeline's 100 most recent executions are looked at. A fixture has
+    never more than a few that are not ended.
+    """
+    wanted = set(execution_ids)
+    listed = codepipeline.list_pipeline_executions(pipelineName=name, maxResults=100).get("pipelineExecutionSummaries", [])
+    return [
+        summary["pipelineExecutionId"]
+        for summary in listed
+        if summary.get("status") in EXECUTION_RUNNING
+        and (summary["pipelineExecutionId"] in wanted or (since is not None and _started_at(summary) >= since))
+    ]
+
+
+def stop_executions(
+    codepipeline: Any, name: str, execution_ids: Iterable[str] = (), since: float | None = None, reason: str = "", timeout: float = 180
+) -> list[str]:
+    """Stop the executions of a fixture pipeline that a run started and that are still on their way. The ones that were stopped.
+
+    An execution that waits at an approval is abandoned: nothing follows the
+    approval in a fixture, so nothing is left half done. One that has ended
+    by itself is left as it ended. Raises when one of them is still on its
+    way after `timeout` seconds, so that the caller tries again.
+    """
+    require_fixture_pipeline(codepipeline, name)
+    execution_ids = list(execution_ids)
+    stopped = []
+    for execution_id in running_executions(codepipeline, name, execution_ids, since):
+        try:
+            codepipeline.stop_pipeline_execution(
+                pipelineName=name,
+                pipelineExecutionId=execution_id,
+                abandon=True,
+                reason=(reason or "Stopped by the live validation run that started it.")[:STOP_REASON_LIMIT],
+            )
+        except Exception as error:  # noqa: BLE001
+            if error_code(error) not in NOT_TO_STOP:
+                raise
+            continue
+        stopped.append(execution_id)
+    ended = wait_until(lambda: not running_executions(codepipeline, name, execution_ids, since), timeout=timeout, every=5)
+    if not ended:
+        raise RuntimeError(f"executions of the pipeline {name} are still on their way: {running_executions(codepipeline, name, execution_ids, since)}")
+    return stopped
+
+
+# --- change proposals: what a run made and left waiting ---------------------------------------
+
+# A proposal that waits for a decision, as the portal's read names its status.
+PROPOSAL_WAITING = "proposed"
+# A tenant or an agent id of a Workstream, as the portal's configuration holds them.
+WORKSTREAM_PART = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,127}", re.ASCII)
+PROPOSAL_ACTIONS = ("withdraw", "reject")
+
+
+def waiting_proposals(api: str, token: Token, tenant_id: str, agent_id: str, marker: str) -> list[dict[str, Any]]:
+    """The proposals of one Workstream that wait for a decision and whose reason names a run's marker.
+
+    As the person of `token` is shown them: a person who does not read the
+    Workstream's tenant is shown none, and nobody is shown any where the
+    deployment does not take proposals. A proposal that names no marker of a
+    run is somebody's own, and is never among them.
+    """
+    if not RUN_MARKER.fullmatch(marker):
+        raise Refused(f"{marker!r} is not the marker of a run")
+    if not all(isinstance(part, str) and WORKSTREAM_PART.fullmatch(part) for part in (tenant_id, agent_id)):
+        raise Refused("a Workstream is named by its tenant and its agent id")
+    status, listed = api_call(api, "GET", f"/proposals?tenant_id={tenant_id}&agent_id={agent_id}&status={PROPOSAL_WAITING}", token, tries=3)
+    if status == 404:
+        # The read's answer in a deployment that does not take proposals: none can wait there.
+        return []
+    if status != 200 or not isinstance(listed, list):
+        raise RuntimeError(f"the list of proposals was answered {status}")
+    return [
+        item
+        for item in listed
+        if isinstance(item, dict)
+        and item.get("status") == PROPOSAL_WAITING
+        and (item.get("tenant_id"), item.get("agent_id")) == (tenant_id, agent_id)
+        and marker in str(item.get("reason") or "")
+    ]
+
+
+def settle_proposals(api: str, token: Token, tenant_id: str, agent_id: str, marker: str, action: str) -> list[str]:
+    """Settle the proposals of a run that still wait, as the person of `token`. The ids that were settled.
+
+    `action` is `withdraw`, which takes back the ones that person made, or
+    `reject`, which decides the ones somebody else made. Nothing is removed:
+    a Workstream's history is never shortened. A proposal that was settled
+    in the meantime is left as it is. Raises when the portal refuses, so
+    that the caller tries again.
+    """
+    if action not in PROPOSAL_ACTIONS:
+        raise Refused(f"a proposal is settled by one of {', '.join(PROPOSAL_ACTIONS)}, not by {action!r}")
+    settled = []
+    for item in waiting_proposals(api, token, tenant_id, agent_id, marker):
+        if bool(item.get("proposed_by_me")) is not (action == "withdraw"):
+            continue
+        said = f"Left waiting by the live validation run {marker}, and settled when the run ended."
+        status, answer = api_call(api, "POST", f"/proposals/{item['proposal_id']}/{action}", token, {"reason": said})
+        if status == 200:
+            settled.append(item["proposal_id"])
+        elif status != 409:
+            # 409: settled by somebody else since the list was read. Anything else is for the caller to try again.
+            raise RuntimeError(f"the request to {action} a proposal of this run was answered {status}")
+    return settled

@@ -402,3 +402,281 @@ class StandIn:
         if target.startswith("/assets/"):
             return 404, b"not found", {"content-type": "text/plain"}
         return 200, b"<!doctype html><html><body>portal</body></html>", {"content-type": "text/html", **SITE_HEADERS}
+
+
+# --- the pipeline service, as far as a release approval meets it ------------------------------
+
+
+class ServiceFailure(Exception):
+    """An answer of a service that refuses, in the form the SDK raises one: a code and what the service said."""
+
+    def __init__(self, code: str, message: str = "") -> None:
+        super().__init__(f"{code}: {message}" if message else code)
+        self.response = {"Error": {"Code": code, "Message": message}}
+
+
+class _Pages:
+    """A paginator that has one page."""
+
+    def __init__(self, call: Any) -> None:
+        self.call = call
+
+    def paginate(self, **arguments: Any) -> list[dict[str, Any]]:
+        return [self.call(**arguments)]
+
+
+class PipelineService:
+    """A stand-in for AWS CodePipeline as the release approval checks meet it. No network.
+
+    It behaves as the service's documentation says, as far as that goes: a
+    pipeline that is made starts an execution; a stage holds one execution
+    at a time; a manual approval waits with a token that only the
+    pipeline's state hands out, and takes one decision; a decision with a
+    token that is not the waiting one's is refused; an execution that waits
+    can be stopped and one that has ended cannot. What it shows of an
+    approval after a decision (status, summary, who decided) is what the
+    documentation lists for an action's latest execution. Executions that
+    wait before a stage are let in oldest first: that a newer one overtakes
+    an older one there is not modelled. It proves that the callers' own
+    logic holds together, and nothing about the service.
+
+    One object stands for the pipelines of one account and Region.
+    `client(caller)` is the same object seen by another caller: what that
+    caller decides is on record under its ARN.
+    """
+
+    def __init__(self, account: str = "111111111111", region: str = "eu-west-1", caller: str | None = None, shared: dict[str, Any] | None = None) -> None:
+        self.account, self.region = account, region
+        self.caller = caller or f"arn:aws:iam::{account}:user/operator"
+        self._shared = shared if shared is not None else {"pipelines": {}, "tokens": {}, "calls": [], "clock": [1_800_000_000.0]}
+        self.pipelines: dict[str, dict[str, Any]] = self._shared["pipelines"]
+        self.calls: list[tuple[str, str]] = self._shared["calls"]  # (operation, caller), in the order they came
+
+    def client(self, caller: str) -> PipelineService:
+        return PipelineService(self.account, self.region, caller, self._shared)
+
+    # --- what a test sets up and looks at -------------------------------------------------------
+
+    def _now(self) -> Any:
+        import datetime as dt
+
+        self._shared["clock"][0] += 1.0
+        return dt.datetime.fromtimestamp(self._shared["clock"][0], dt.timezone.utc)  # noqa: UP017 - also on a Python older than 3.11
+
+    def _called(self, operation: str) -> None:
+        self.calls.append((operation, self.caller))
+
+    def _pipeline(self, name: str) -> dict[str, Any]:
+        if name not in self.pipelines:
+            raise ServiceFailure("PipelineNotFoundException", f"Account '{self.account}' does not have a pipeline with name '{name}'")
+        return self.pipelines[name]
+
+    def approvals(self, name: str) -> list[tuple[str, str]]:
+        """(stage, action) of every manual approval of a pipeline, in the order an execution meets them."""
+        return [
+            (stage["name"], action["name"])
+            for stage in self.pipelines[name]["declaration"]["stages"]
+            for action in stage["actions"]
+            if action["actionTypeId"]["category"] == "Approval"
+        ]
+
+    def expire(self, name: str) -> None:
+        """The time of every approval that waits has run out: it fails, as an approval nobody decided does."""
+        for execution in self.pipelines[name]["executions"]:
+            if execution["status"] == "InProgress" and execution["waiting"] is not None:
+                self._decide(self.pipelines[name], execution, "Failed", None, None)
+
+    # --- the operations ---------------------------------------------------------------------------
+
+    def create_pipeline(self, pipeline: dict[str, Any], tags: list[dict[str, str]] | None = None) -> dict[str, Any]:
+        self._called("CreatePipeline")
+        if pipeline["name"] in self.pipelines:
+            raise ServiceFailure("PipelineNameInUseException", "A pipeline with this name already exists")
+        if len(pipeline["stages"]) < 2 or pipeline["stages"][0]["actions"][0]["actionTypeId"]["category"] != "Source":
+            raise ServiceFailure("InvalidStructureException", "A pipeline has at least two stages, and the first holds its sources")
+        self.pipelines[pipeline["name"]] = {"declaration": {**pipeline, "version": 1}, "tags": list(tags or []), "executions": [], "decided": {}}
+        # A pipeline that is made starts an execution by itself.
+        self._start(self.pipelines[pipeline["name"]], "CreatePipeline")
+        return {"pipeline": pipeline, "tags": list(tags or [])}
+
+    def delete_pipeline(self, name: str) -> dict[str, Any]:
+        self._called("DeletePipeline")
+        self.pipelines.pop(name, None)
+        return {}
+
+    def get_pipeline(self, name: str) -> dict[str, Any]:
+        self._called("GetPipeline")
+        pipeline = self._pipeline(name)
+        return {"pipeline": pipeline["declaration"], "metadata": {"pipelineArn": f"arn:aws:codepipeline:{self.region}:{self.account}:{name}"}}
+
+    def list_tags_for_resource(self, resourceArn: str) -> dict[str, Any]:  # noqa: N803 - the SDK's own name
+        self._called("ListTagsForResource")
+        return {"tags": list(self._pipeline(resourceArn.rsplit(":", 1)[-1])["tags"])}
+
+    def _start(self, pipeline: dict[str, Any], trigger: str) -> dict[str, Any]:
+        execution = {
+            "id": str(uuid.uuid4()),
+            "status": "InProgress",
+            "started": self._now(),
+            "updated": None,
+            "trigger": trigger,
+            "waiting": None,  # (stage, action) of the approval it waits at
+            "next": 0,  # which of the pipeline's approvals it meets next
+        }
+        execution["updated"] = execution["started"]
+        pipeline["executions"].append(execution)
+        self._advance(pipeline)
+        return execution
+
+    def _advance(self, pipeline: dict[str, Any]) -> None:
+        """Let every execution go as far as it can: a stage holds one execution at a time, and the oldest goes first."""
+        approvals = [
+            (stage["name"], action["name"])
+            for stage in pipeline["declaration"]["stages"]
+            for action in stage["actions"]
+            if action["actionTypeId"]["category"] == "Approval"
+        ]
+        for execution in pipeline["executions"]:
+            if execution["status"] != "InProgress" or execution["waiting"] is not None:
+                continue
+            if execution["next"] >= len(approvals):
+                execution["status"], execution["updated"] = "Succeeded", self._now()
+                continue
+            stage, action = approvals[execution["next"]]
+            held = [other for other in pipeline["executions"] if other["status"] == "InProgress" and other["waiting"] and other["waiting"][0] == stage]
+            if held:
+                continue  # it waits before the stage
+            execution["waiting"] = (stage, action)
+            token = str(uuid.uuid4())
+            self._shared["tokens"][token] = (pipeline["declaration"]["name"], execution["id"], stage, action)
+            pipeline["decided"][(stage, action)] = {
+                "execution_id": execution["id"],
+                "latest": {"actionExecutionId": str(uuid.uuid4()), "status": "InProgress", "lastStatusChange": self._now(), "token": token},
+            }
+
+    def _decide(self, pipeline: dict[str, Any], execution: dict[str, Any], status: str, summary: str | None, by: str | None) -> None:
+        stage, action = execution["waiting"]
+        latest = pipeline["decided"][(stage, action)]["latest"]
+        self._shared["tokens"].pop(latest.pop("token", None), None)
+        latest.update(status=status, lastStatusChange=self._now())
+        if summary is not None:
+            latest["summary"] = summary
+        if by is not None:
+            latest["lastUpdatedBy"] = by
+        execution["waiting"] = None
+        if status == "Succeeded":
+            execution["next"] += 1
+        else:
+            execution["status"], execution["updated"] = ("Stopped" if status == "Abandoned" else "Failed"), self._now()
+        self._advance(pipeline)
+
+    def start_pipeline_execution(self, name: str, clientRequestToken: str | None = None) -> dict[str, Any]:  # noqa: N803
+        self._called("StartPipelineExecution")
+        pipeline = self._pipeline(name)
+        started = pipeline.setdefault("requests", {})
+        if clientRequestToken and clientRequestToken in started:
+            return {"pipelineExecutionId": started[clientRequestToken]}
+        execution = self._start(pipeline, "StartPipelineExecution")
+        if clientRequestToken:
+            started[clientRequestToken] = execution["id"]
+        return {"pipelineExecutionId": execution["id"]}
+
+    def stop_pipeline_execution(self, pipelineName: str, pipelineExecutionId: str, abandon: bool = False, reason: str = "") -> dict[str, Any]:  # noqa: N803
+        self._called("StopPipelineExecution")
+        pipeline = self._pipeline(pipelineName)
+        if len(reason) > 200:
+            raise ServiceFailure("ValidationException", "reason: at most 200 characters")
+        found = [execution for execution in pipeline["executions"] if execution["id"] == pipelineExecutionId]
+        if not found:
+            raise ServiceFailure("PipelineExecutionNotFoundException", "The pipeline execution was not found")
+        if found[0]["status"] != "InProgress":
+            raise ServiceFailure("PipelineExecutionNotStoppableException", "The pipeline execution is already in a final state")
+        if found[0]["waiting"] is not None:
+            self._decide(pipeline, found[0], "Abandoned", None, None)
+        else:
+            found[0]["status"], found[0]["updated"] = "Stopped", self._now()
+            self._advance(pipeline)
+        return {"pipelineExecutionId": pipelineExecutionId}
+
+    def _summary(self, execution: dict[str, Any]) -> dict[str, Any]:
+        return {
+            "pipelineExecutionId": execution["id"],
+            "status": execution["status"],
+            "startTime": execution["started"],
+            "lastUpdateTime": execution["updated"],
+            "sourceRevisions": [{"actionName": "Source", "revisionId": "stand-in-revision", "revisionSummary": "Stand-in source"}],
+            "trigger": {"triggerType": execution["trigger"]},
+        }
+
+    def list_pipeline_executions(self, pipelineName: str, maxResults: int = 100, **_more: Any) -> dict[str, Any]:  # noqa: N803
+        self._called("ListPipelineExecutions")
+        newest_first = sorted(self._pipeline(pipelineName)["executions"], key=lambda execution: execution["started"], reverse=True)
+        return {"pipelineExecutionSummaries": [self._summary(execution) for execution in newest_first[:maxResults]]}
+
+    def get_pipeline_execution(self, pipelineName: str, pipelineExecutionId: str) -> dict[str, Any]:  # noqa: N803
+        self._called("GetPipelineExecution")
+        for execution in self._pipeline(pipelineName)["executions"]:
+            if execution["id"] == pipelineExecutionId:
+                return {"pipelineExecution": {"pipelineName": pipelineName, "pipelineExecutionId": pipelineExecutionId, "status": execution["status"]}}
+        raise ServiceFailure("PipelineExecutionNotFoundException", "The pipeline execution was not found")
+
+    def list_action_executions(self, pipelineName: str, filter: dict[str, Any] | None = None, **_more: Any) -> dict[str, Any]:  # noqa: A002, N803
+        """The approval actions an execution has met. A fixture has no other action worth listing."""
+        self._called("ListActionExecutions")
+        pipeline = self._pipeline(pipelineName)
+        wanted = (filter or {}).get("pipelineExecutionId")
+        details = []
+        for (stage, action), decided in pipeline["decided"].items():
+            if wanted in (None, decided["execution_id"]):
+                latest = decided["latest"]
+                details.append(
+                    {
+                        "pipelineExecutionId": decided["execution_id"],
+                        "actionExecutionId": latest["actionExecutionId"],
+                        "stageName": stage,
+                        "actionName": action,
+                        "status": latest["status"],
+                        "lastUpdateTime": latest["lastStatusChange"],
+                        "updatedBy": latest.get("lastUpdatedBy"),
+                        "output": {"executionResult": {"externalExecutionSummary": latest.get("summary")}},
+                    }
+                )
+        return {"actionExecutionDetails": details}
+
+    def get_paginator(self, operation: str) -> _Pages:
+        return _Pages(getattr(self, operation))
+
+    def get_pipeline_state(self, name: str) -> dict[str, Any]:
+        self._called("GetPipelineState")
+        pipeline = self._pipeline(name)
+        stages = []
+        for stage in pipeline["declaration"]["stages"]:
+            actions, holder = [], None
+            for action in stage["actions"]:
+                state: dict[str, Any] = {"actionName": action["name"]}
+                decided = pipeline["decided"].get((stage["name"], action["name"]))
+                if decided is not None:
+                    state["latestExecution"] = dict(decided["latest"])
+                    holder = decided["execution_id"]
+                actions.append(state)
+            stage_state: dict[str, Any] = {"stageName": stage["name"], "inboundTransitionState": {"enabled": True}, "actionStates": actions}
+            if holder is not None:
+                execution = next(e for e in pipeline["executions"] if e["id"] == holder)
+                stage_state["latestExecution"] = {"pipelineExecutionId": holder, "status": execution["status"]}
+            stages.append(stage_state)
+        return {"pipelineName": name, "pipelineVersion": 1, "stageStates": stages}
+
+    def put_approval_result(self, pipelineName: str, stageName: str, actionName: str, result: dict[str, str], token: str) -> dict[str, Any]:  # noqa: N803
+        self._called("PutApprovalResult")
+        pipeline = self._pipeline(pipelineName)
+        if result.get("status") not in ("Approved", "Rejected") or len(result.get("summary", "")) > 512:
+            raise ServiceFailure("ValidationException", "result: status is Approved or Rejected, and summary has at most 512 characters")
+        if (stageName, actionName) not in self.approvals(pipelineName):
+            raise ServiceFailure("ActionNotFoundException", "The specified action cannot be found")
+        # The token of the approval that waits, and no other: one that was used or belongs elsewhere is refused.
+        waits = self._shared["tokens"].get(token)
+        if waits is None or waits[0] != pipelineName or waits[2:] != (stageName, actionName):
+            raise ServiceFailure("InvalidApprovalTokenException", "The approval request already received a response or has expired")
+        execution = next(e for e in pipeline["executions"] if e["id"] == waits[1])
+        self._decide(pipeline, execution, "Succeeded" if result["status"] == "Approved" else "Failed", result["summary"], self.caller)
+        return {"approvedAt": self._now()}

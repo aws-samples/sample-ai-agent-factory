@@ -3,9 +3,9 @@
 # SPDX-License-Identifier: MIT-0
 """Put back what a live module of the Agent Factory Portal changed and could not put back itself.
 
-The operations, scale and federated live modules write every change they are
-about to make into a state file, before they make it, and take it out again
-when it was put back. A run that ends normally leaves no file. A run that was
+The live modules that change something write every change they are about to
+make into a state file, before they make it, and take it out again when it
+was put back. A run that ends normally leaves no file. A run that was
 killed outright (`kill -9`, a machine that went to sleep, AWS credentials
 that ended) leaves the file as it was at that moment. This command reads it
 and puts back what it lists:
@@ -18,6 +18,14 @@ and puts back what it lists:
                       waiting for it if it has not been set aside yet (never
                       a purge)
     alarm             sets an alarm back to OK if it still holds the run's reason
+    pipeline_execution
+                      stops the executions of the release fixture pipeline that
+                      the run started and that still wait at their approval
+    proposals         rejects the change proposals of the run that still wait
+                      for a decision, through the portal, as a user it makes
+                      for that in a group that may decide, and deletes again.
+                      Nothing is removed: a Workstream's history is never
+                      shortened
     users             deletes the run's users from the portal's user pool
     federated_users   deletes the user pool profiles of the run's test people
 
@@ -37,7 +45,9 @@ checked against the accounts of the run before anything is changed.
 
 The command refuses a state file that names something a run of these modules
 does not make: a user without the run's marker, a Runtime without the
-validation tag, a mapping of another function. It prints no account id.
+validation tag, a mapping of another function, a pipeline without the fixture
+tag, a portal that is not reached over TLS. It touches no proposal whose
+reason does not name the run. It prints no account id.
 
 Exit code: 0 when nothing is left (or nothing was asked to be changed), 1
 when something is still pending, 2 when the file or the credentials are
@@ -61,7 +71,11 @@ _SPEC.loader.exec_module(support)
 
 # The order in which changes are put back: what keeps an environment's background sweeps off
 # first, the people's leftovers last.
-ORDER = ("mapping", "containment", "dead_letter", "alarm", "users", "federated_users")
+ORDER = ("mapping", "containment", "dead_letter", "alarm", "pipeline_execution", "proposals", "users", "federated_users")
+# The state file's key of the user a recovery makes to reject what a run left waiting.
+RECOVERY_USER = "recovery_user"
+# Where a portal's API is reached: over TLS, or on this machine (an offline rehearsal).
+_API = re.compile(r"https://[A-Za-z0-9.-]+(:[0-9]+)?(/[A-Za-z0-9._~/-]*)?|http://127\.0\.0\.1:[0-9]+(/[A-Za-z0-9._~/-]*)?", re.ASCII)
 _UUID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
 # Said by `undo` for a message that has not been set aside yet and was not waited for.
 STILL_TO_COME = "still to come"
@@ -111,6 +125,21 @@ def checked(journal: Any) -> list[tuple[str, dict[str, Any]]]:
                 raise _refuse(key, "does not say until when its message can arrive")
         elif kind == "alarm" and not (isinstance(entry.get("name"), str) and entry["name"]):
             raise _refuse(key, "does not name an alarm")
+        elif kind == "pipeline_execution":
+            ids, pipeline = entry.get("execution_ids"), entry.get("pipeline")
+            if not (isinstance(pipeline, str) and support.PIPELINE_NAME.fullmatch(pipeline)) or not isinstance(entry.get("since"), (int, float)):
+                raise _refuse(key, "does not name a pipeline and the moment from which the run started its executions")
+            if not isinstance(ids, list) or not all(isinstance(i, str) and support.EXECUTION_ID.fullmatch(i) for i in ids):
+                raise _refuse(key, "names something that is not the id of a pipeline execution")
+        elif kind == "proposals":
+            parts = (entry.get("tenant_id"), entry.get("agent_id"))
+            if not all(isinstance(part, str) and support.WORKSTREAM_PART.fullmatch(part) for part in parts):
+                raise _refuse(key, "does not name a Workstream by its tenant and its agent id")
+            if not all(isinstance(entry.get(name), str) and entry[name] for name in ("pool", "client", "group")):
+                raise _refuse(key, "does not name the user pool, its app client and the group of a person who may decide")
+            # A token of a person who may decide is sent there, so it is not sent to anything a file can name.
+            if not _API.fullmatch(str(journal.document.get("api") or "")):
+                raise _refuse(key, "is of a run against something that is not a portal's API reached over TLS")
         entries.append((key, entry))
     return sorted(entries, key=lambda item: ORDER.index(item[1]["kind"]))
 
@@ -146,6 +175,22 @@ def describe(entry: dict[str, Any], document: dict[str, Any]) -> tuple[str, str]
             f'aws cloudwatch set-alarm-state --alarm-name {entry["name"]} --state-value OK --state-reason "restored by hand" '
             f"--region {region}",
         )
+    if kind == "pipeline_execution":
+        known = ", ".join(entry["execution_ids"]) or "not known by id: the start was not answered"
+        return (
+            f"executions of the release fixture pipeline {entry['pipeline']} that this run started and that may still wait "
+            f"at their approval ({known})",
+            f"aws codepipeline list-pipeline-executions --pipeline-name {entry['pipeline']} --region {region} shows the ones "
+            f"that are InProgress; for each: aws codepipeline stop-pipeline-execution --pipeline-name {entry['pipeline']} "
+            f'--pipeline-execution-id <id> --abandon --reason "left by a live validation run" --region {region}',
+        )
+    if kind == "proposals":
+        return (
+            f"change proposals of this run for the Workstream {entry['tenant_id']}/{entry['agent_id']} that may still wait "
+            f"for a decision (asked of the portal at {document.get('api')})",
+            "sign in to the portal as a person who may decide changes of that Workstream, and reject every proposal that "
+            f"waits and whose reason names {document['run']}",
+        )
     pool = entry.get("pool") or document.get("pool")
     by_hand = f"aws cognito-idp admin-delete-user --user-pool-id {pool} --username <each of them> --region {region}"
     if kind == "users":
@@ -158,7 +203,40 @@ def describe(entry: dict[str, Any], document: dict[str, Any]) -> tuple[str, str]
     )
 
 
-def undo(entry: dict[str, Any], document: dict[str, Any], client: Client, say: Callable[[str], None], wait: bool) -> str:
+def reject_what_waits(entry: dict[str, Any], document: dict[str, Any], idp: Any, journal: Any) -> str:
+    """Reject the proposals of a run that still wait, as a second person who is made for it and deleted again.
+
+    The run's own people cannot be signed in a second time: each set up a
+    second factor when the run signed them in, and it is gone with the run.
+    So one more user of the run is made in the group the run recorded, a
+    group whose people may decide. It is on record in the state file before
+    it exists, and is deleted whatever happens. Only a proposal that waits
+    and whose reason names the run is rejected.
+    """
+    run, pool = document["run"], entry["pool"]
+    people = support.LocalPersonas(idp, pool, entry["client"], run)
+    name = f"{run}-recover@example.com"
+    if journal is not None:
+        journal.intend(RECOVERY_USER, "users", pool=pool, usernames=[name])
+    try:
+        # One that an earlier try left has a second factor nobody holds: it is made anew.
+        support.delete_users(idp, pool, [name])
+        token = people.add("recover", entry["group"])["IdToken"]
+        where = (document["api"], token, entry["tenant_id"], entry["agent_id"], run)
+        rejected = support.settle_proposals(*where, "reject")
+        left = support.waiting_proposals(*where)
+        if left:
+            raise RuntimeError(f"{len(left)} proposals of this run still wait for a decision")
+    finally:
+        support.delete_users(idp, pool, [name])
+        if journal is not None:
+            journal.done(RECOVERY_USER)
+    return f"{len(rejected)} rejected; none of this run's proposals waits any more"
+
+
+def undo(
+    entry: dict[str, Any], document: dict[str, Any], client: Client, say: Callable[[str], None], wait: bool, journal: Any = None
+) -> str:
     """Put one change back. What was done; raises when it could not be done, so that it is tried again."""
     kind, region = entry["kind"], document.get("region")
     if kind == "mapping":
@@ -200,7 +278,19 @@ def undo(entry: dict[str, Any], document: dict[str, Any], client: Client, say: C
         raise RuntimeError("its message is not in the dead-letter queue yet, and the sweep queue still holds messages")
     if kind == "alarm":
         return support.restore_alarm(client("platform", "cloudwatch", region), entry["name"], document["run"])
+    if kind == "pipeline_execution":
+        # Only a pipeline that carries the fixture tag is touched: `stop_executions` asks first, and raises `Refused` otherwise.
+        stopped = support.stop_executions(
+            client("platform", "codepipeline", region),
+            entry["pipeline"],
+            entry["execution_ids"],
+            entry["since"],
+            f"Left by the live validation run {document['run']}, which ended without stopping it.",
+        )
+        return f"{len(stopped)} stopped; none of this run's executions is on its way any more"
     idp = client("platform", "cognito-idp", region)
+    if kind == "proposals":
+        return reject_what_waits(entry, document, idp, journal)
     pool = entry.get("pool") or document.get("pool")
     if kind == "users":
         support.delete_users(idp, pool, entry["usernames"])
@@ -232,7 +322,7 @@ def recover(
             continue
         try:
             outcome = support.insist(
-                lambda entry=entry: undo(entry, document, client, say, wait), f"putting back: {what}", say, f"By hand: {by_hand}", limit
+                lambda entry=entry: undo(entry, document, client, say, wait, journal), f"putting back: {what}", say, f"By hand: {by_hand}", limit
             )
         except Exception:  # noqa: BLE001 - said by `insist`; what comes next is still put back
             left.append(key)
