@@ -17,19 +17,29 @@ and not only that it was denied.
 
 What an agreement shows: how IAM reads the statements for a given request,
 including a principal without the tenant tag (a policy variable with no
-value), a Runtime or Gateway without it (an absent key), a create (asked on
-every resource, ``*``, as it is authorized) and a resource pattern with ``?``.
-A key a case does not hold is not supplied, so those answers are the
-simulator's treatment of a missing key.
+value), a Runtime or Gateway without it (an absent key), the family taken
+literally as a resource (which a pattern with ``??`` does not cover) and a
+create asked about on every resource (``*``). A key a case does not hold is
+not supplied, so those answers are the simulator's treatment of a missing
+key.
 
-What it cannot show, and what is measured live in a guarded account instead:
-the statements inside a service control policy, and which keys and which
-resource a service puts into a request. In particular, against what Amazon
-Bedrock AgentCore authorizes the tags of a create: nothing more than the
-create action, a tag request on the family taken literally (the cases on
-``runtime-family`` and ``gateway-family``), or a tag request on the new
-resource's own ARN (the cases on a Runtime or Gateway that carries no tenant
-tag).
+What it cannot show, and what is measured live instead: the statements
+inside a service control policy, and which keys and which resource a service
+puts into a request. The simulator is handed both. For a create they were
+measured on 2026-11-30, for a Runtime and for a Gateway: Amazon Bedrock
+AgentCore authorizes the create action against the family taken literally,
+and the tags of the create as a tag request on the same string, which
+carries the request's tags as the resource's own. The cases on
+``runtime-family`` and ``gateway-family`` hold a create that way, so a case
+that is the tag request supplies ``aws:ResourceTag/tenant-id`` with the
+tenant the request names. While those cases supplied no such key, the
+simulator agreed with every case, and the first and the third statement
+refused the tagged create of every principal without a tenant tag.
+
+A case that holds the tag in two spellings is not put to the simulator. IAM
+reads the name of a tag condition key in any spelling, so such a request
+hands it one key with two values, and which of them it reads is not
+documented. Those cases state what was measured on a live Runtime.
 
 Set ``AGENTICAI_SIMULATE_IAM=1`` with credentials that allow
 ``iam:SimulateCustomPolicy`` (any account; nothing is created) to run it:
@@ -75,6 +85,13 @@ CREATE_ACTIONS = [
     "bedrock-agentcore:CreateHarness",
     "bedrock-agentcore:CreateGateway",
 ]
+TAG_RESOURCE = "bedrock-agentcore:TagResource"
+# Where a create was measured to be authorized: the family taken literally, by the name the case table gives it.
+# A harness's create was not measured, and is asked about on every resource only.
+FAMILY_OF = {
+    "bedrock-agentcore:CreateAgentRuntime": "runtime-family",
+    "bedrock-agentcore:CreateGateway": "gateway-family",
+}
 SIMULATE = os.environ.get("AGENTICAI_SIMULATE_IAM") == "1"
 ALLOW_EVERYTHING = {"Version": "2012-10-17", "Statement": [{"Effect": "Allow", "Action": "*", "Resource": "*"}]}
 
@@ -85,6 +102,17 @@ def guard_statements() -> list[dict[str, Any]]:
 
 def guard_cases() -> dict[str, Any]:
     return json.loads(CASES.read_text())
+
+
+def holds_two_spellings(case: dict[str, Any]) -> bool:
+    """Whether a case's tags hold one key in two spellings, such as ``tenant-id`` and ``Tenant-Id``."""
+    keys = list(case.get("tags") or {})
+    return len({key.lower() for key in keys}) < len(keys)
+
+
+def simulated_cases(document: dict[str, Any]) -> list[dict[str, Any]]:
+    """The cases that are put to the simulator: all but those that hold a tag in two spellings."""
+    return [case for case in document["cases"] if not holds_two_spellings(case)]
 
 
 def policy_inputs(statements: list[dict[str, Any]]) -> list[str]:
@@ -172,18 +200,64 @@ def test_the_cases_ask_about_the_statements_the_management_stage_attaches() -> N
     for case in document["cases"]:
         if case["refusedBy"]:
             assert (case["action"], case["on"]) in passing, case["name"]
-    # A create is asked about on every resource, as it is authorized, and nothing else is.
+    # A create is asked about in two places: on every resource, where the create statement stands, and on the
+    # family taken literally, where a Runtime's and a Gateway's create were measured to be authorized. Nothing
+    # but a create is asked about on every resource, and a harness's create, which was not measured, nowhere else.
     assert document["resources"]["any"] == "*"
     for case in document["cases"]:
-        assert (case["on"] == "any") == (case["action"] in CREATE_ACTIONS), case["name"]
-    # Each kind of principal creates each of the three, and the two families are asked about.
+        create = case["action"] in CREATE_ACTIONS
+        if case["on"] == "any":
+            assert create, case["name"]
+        if create:
+            assert case["on"] in ("any", FAMILY_OF.get(case["action"])), case["name"]
+    # Each kind of principal creates each of the three.
     for action in CREATE_ACTIONS:
         senders = {case["principal"] is None for case in document["cases"] if case["action"] == action}
         assert senders == {True, False}, action
-    for family in ("runtime-family", "gateway-family"):
+    # Both halves of a create are asked about on each family, each with a refusal and a request that passes.
+    for action, family in FAMILY_OF.items():
         assert document["resources"][family].endswith("/*")
-        assert any(case["on"] == family and case["refusedBy"] for case in document["cases"])
-        assert any(case["on"] == family and not case["refusedBy"] for case in document["cases"])
+        for half in (action, TAG_RESOURCE):
+            answers = {bool(case["refusedBy"]) for case in document["cases"] if (case["on"], case["action"]) == (family, half)}
+            assert answers == {True, False}, (family, half)
+    # The tag request of a create carries the tenant it asks for as the resource's own, as the service sends it.
+    # The create action carries no resource tag.
+    for case in document["cases"]:
+        if case["on"] not in FAMILY_OF.values():
+            continue
+        if case["action"] == TAG_RESOURCE:
+            asked = [value for key, value in (case.get("tags") or {}).items() if key.lower() == document["tagKey"]]
+            assert case["resource"] == (asked[0] if asked else None), case["name"]
+        else:
+            assert case["resource"] is None, case["name"]
+    # A statement that reads the resource's tag names only what exists (an id of two characters or more): on
+    # the family taken literally it would read the tag a create asks for.
+    for statement in statements[: len(RESOURCE_SIDS)]:
+        resources = statement["Resource"] if isinstance(statement["Resource"], list) else [statement["Resource"]]
+        if "aws:ResourceTag/" in json.dumps(statement["Condition"]):
+            assert all(resource.endswith("/??*") for resource in resources), statement["Sid"]
+
+
+def test_a_case_that_holds_the_tag_in_two_spellings_is_not_put_to_the_simulator() -> None:
+    document = guard_cases()
+    twice = [case for case in document["cases"] if holds_two_spellings(case)]
+    assert [case["name"] for case in twice] == [
+        "the Runtime's own tenant sets its own tenant with another tenant under another spelling beside it",
+        "the Runtime's own tenant sets its own tenant under both spellings",
+    ]
+    # Both are what was measured: a tag request by its own tenant on a Runtime that exists.
+    for case in twice:
+        assert (case["action"], case["on"], case["principal"], case["resource"]) == (TAG_RESOURCE, "runtime", "tenant-a", "tenant-a")
+    simulated = simulated_cases(document)
+    assert len(simulated) == len(document["cases"]) - len(twice)
+    # Such a request would hand the simulator one condition key under two names.
+    for case in twice:
+        names = [entry["ContextKeyName"].lower() for entry in context_entries(case, document["tagKey"])]
+        assert len(names) == len(set(names)) + 1, case["name"]
+    # Twin: no case that is put to the simulator does.
+    for case in simulated:
+        names = [entry["ContextKeyName"].lower() for entry in context_entries(case, document["tagKey"])]
+        assert len(names) == len(set(names)), case["name"]
 
 
 def test_a_request_supplies_the_keys_a_case_holds_and_no_others() -> None:
@@ -219,7 +293,7 @@ def test_a_request_supplies_the_keys_a_case_holds_and_no_others() -> None:
     assert keys_of("a tenant principal creates a role without the tenant tag") == {
         "aws:PrincipalTag/tenant-id": ["tenant-b"]
     }
-    # A create names the tags of the request, on every resource: it has no ARN and no resource tag.
+    # A create on every resource, where the create statement stands: the tags of the request, and no resource tag.
     created = simulation_request(by_name["a tenant principal creates a Runtime for another tenant"], document, statements)
     assert created["ActionNames"] == ["bedrock-agentcore:CreateAgentRuntime"]
     assert created["ResourceArns"] == ["*"]
@@ -231,11 +305,35 @@ def test_a_request_supplies_the_keys_a_case_holds_and_no_others() -> None:
     assert "ContextEntries" not in simulation_request(
         by_name["a principal without a tenant creates a Runtime without tags"], document, statements
     )
-    # The tags of a create, as a tag request on the family taken literally.
-    family = simulation_request(
-        by_name["a create's tags on the Runtime family: a tenant principal with its own tenant"], document, statements
-    )
+    # The same create where it was measured to be authorized: the create action on the family taken literally.
+    name = "a create on the Runtime family: a tenant principal creates for another tenant"
+    measured = simulation_request(by_name[name], document, statements)
+    assert measured["ActionNames"] == ["bedrock-agentcore:CreateAgentRuntime"]
+    assert measured["ResourceArns"] == ["arn:aws:bedrock-agentcore:eu-west-1:444444444444:runtime/*"]
+    assert keys_of(name) == keys_of("a tenant principal creates a Runtime for another tenant")
+    # The tags of a create, as a tag request on the same string. It carries the tenant it asks for as the
+    # resource's own, which is what the service sends: the key the first and the third statement read while they
+    # named the whole family, and refused the stock pipeline's create by.
+    name = "a create's tags on the Runtime family: a principal without a tenant"
+    family = simulation_request(by_name[name], document, statements)
+    assert family["ActionNames"] == [TAG_RESOURCE]
     assert family["ResourceArns"] == ["arn:aws:bedrock-agentcore:eu-west-1:444444444444:runtime/*"]
+    assert keys_of(name) == {
+        "aws:ResourceTag/tenant-id": ["tenant-a"],
+        "aws:TagKeys": ["tenant-id"],
+        "aws:RequestTag/tenant-id": ["tenant-a"],
+    }
+    assert keys_of("a create's tags on the Gateway family: a tenant principal with another tenant") == {
+        "aws:PrincipalTag/tenant-id": ["tenant-b"],
+        "aws:ResourceTag/tenant-id": ["tenant-a"],
+        "aws:TagKeys": ["tenant-id"],
+        "aws:RequestTag/tenant-id": ["tenant-a"],
+    }
+    # A create that names no tenant sends a tag request that carries none.
+    assert keys_of("a create's tags on the Gateway family: a principal without a tenant, other tags only") == {
+        "aws:TagKeys": ["team"],
+        "aws:RequestTag/team": ["travel"],
+    }
     request = simulation_request(by_name["another tenant removes the tag"], document, statements)
     assert request["ActionNames"] == ["bedrock-agentcore:UntagResource"]
     assert request["ResourceArns"] == [document["resources"]["runtime"]]
@@ -289,7 +387,7 @@ def test_iam_refuses_and_allows_what_the_conformance_model_says() -> None:
     statements = guard_statements()
     document = guard_cases()
     disagreements = []
-    for case in document["cases"]:
+    for case in simulated_cases(document):
         decision, sids = refusing_sids(
             iam.simulate_custom_policy(**simulation_request(case, document, statements)), statements
         )

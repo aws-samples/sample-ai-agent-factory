@@ -426,7 +426,7 @@ That makes the tag an authority. Whoever can write it decides which tenant reads
 - Set the tag when the Runtime or Gateway is created.
 - Attach the tenant-tag guard. With an organization, the `management` stage attaches it as a service control policy, `AgenticAI-SCP-14-TenantTagGuard`, to exactly the accounts named and never to an organizational unit: `--context 'agenticai/tenantTagGuardAccountIds=["<ACCOUNT>"]'`. Without an organization, put the same statements in the permissions boundary of the account's roles.
 
-These are its statements, all nine (3,155 characters as one policy; a service control policy holds 5,120):
+These are its statements, all nine (3,163 characters as one policy; a service control policy holds 5,120):
 
 ```json
 [
@@ -434,7 +434,7 @@ These are its statements, all nine (3,155 characters as one policy; a service co
     "Sid": "TheTenantTagStaysWithItsTenant",
     "Effect": "Deny",
     "Action": ["bedrock-agentcore:TagResource", "bedrock-agentcore:UntagResource"],
-    "Resource": ["arn:aws:bedrock-agentcore:*:*:runtime/*", "arn:aws:bedrock-agentcore:*:*:gateway/*"],
+    "Resource": ["arn:aws:bedrock-agentcore:*:*:runtime/??*", "arn:aws:bedrock-agentcore:*:*:gateway/??*"],
     "Condition": {
       "ForAnyValue:StringEquals": { "aws:TagKeys": ["tenant-id"] },
       "Null": { "aws:ResourceTag/tenant-id": "false" },
@@ -455,7 +455,7 @@ These are its statements, all nine (3,155 characters as one policy; a service co
     "Sid": "OnlyATenantPrincipalChangesTheTenantTag",
     "Effect": "Deny",
     "Action": ["bedrock-agentcore:TagResource", "bedrock-agentcore:UntagResource"],
-    "Resource": ["arn:aws:bedrock-agentcore:*:*:runtime/*", "arn:aws:bedrock-agentcore:*:*:gateway/*"],
+    "Resource": ["arn:aws:bedrock-agentcore:*:*:runtime/??*", "arn:aws:bedrock-agentcore:*:*:gateway/??*"],
     "Condition": {
       "ForAnyValue:StringEquals": { "aws:TagKeys": ["tenant-id"] },
       "Null": { "aws:PrincipalTag/tenant-id": "true", "aws:ResourceTag/tenant-id": "false" }
@@ -540,12 +540,15 @@ What they let each kind of principal do to the `tenant-id` tag of a Runtime or G
 | Set or remove the tag of one that names another tenant | Refused | Refused |
 | Remove the tag of one that names its own tenant | Allowed | Does not apply |
 | Give a tenant to one that names none | Refused, its own tenant included | Allowed: it assigns tenants |
-| Name the tag under another spelling, such as `Tenant-Id` | Refused | Refused |
+| Name the tag only under another spelling, such as `Tenant-Id`, in a tag request or in the create of a Runtime or a Gateway | Refused | Refused |
 | Set or remove other tags | Allowed | Allowed |
+
+The table is what the statements answer once a change of the tag has been seen. That takes up to about two minutes: see "What the guard does not close" below.
 
 A principal without the tag is an administrator, or a deployment pipeline that serves several tenants. It is how a tenant is assigned to a Runtime, as it is to a role, so keep such roles out of a tenant's reach. A CloudFormation execution role without a tenant tag that tenants deploy through is such a principal: through it a tenant's stack can create a Runtime for another tenant. Where that must not be possible, give each tenant a deployment role of its own, tagged with its tenant. In the guarded account:
 
 - A role or user that a tenant principal creates must carry that tenant's `tenant-id`. The blueprint's stacks carry it as a stack tag.
+- Every role that a stack with the `tenant-id` stack tag creates carries the tag, and is a principal of that tenant for the guard: the roles of a tenant's pipeline, the role of a custom resource, and the portal's own roles when the portal's stack carries the tag. The portal's functions send no request that the guard binds.
 - A Runtime or Gateway that names no tenant belongs to no tenant for the portal (see above), and only a principal without a tenant tag can give it a tenant.
 - A principal without a tenant tag can no longer change or remove a `tenant-id` tag that is there, an administrator included.
 - Do not attach the guard to an account with one tenant: no principal there carries the tag, and nobody could change a tenant tag that is there.
@@ -553,10 +556,19 @@ A principal without the tag is an administrator, or a deployment pipeline that s
 What the guard does not close:
 
 - It binds the requests of the account's own principals. A role that a tenant lets a principal outside the account assume (another account, or an OIDC or SAML provider) can be assumed with another tenant's `tenant-id` as a session tag, and that session passes the statements as that tenant: it can remove that tenant's tag from a Runtime, and create for that tenant. It cannot take a Runtime over, because no tenant principal gives a tenant to what names none. No service control policy can refuse the outside caller. Watch for roles of a shared account that trust a principal outside it.
-- A request that holds the tag in two spellings is not refused when a Runtime's own tenant sends it, or on a create.
+- A request that holds the tag in two spellings (`tenant-id` and `Tenant-Id`). IAM reads one of the two values and does not say which. Measured on a Runtime that exists, sent by the Runtime's own tenant: with its own tenant in both spellings the request passes, and the Runtime then carries two tags; with another tenant's value under the other spelling it was refused. Not measured: another tenant's value under `tenant-id` beside its own under the other spelling, and any such request in a create.
+- A change of the tag is seen late. For up to about two minutes after a `tenant-id` tag is set or removed, the authorization of a tag request can still answer for the tag as it was. In that time a tenant that removed its tag can put it back, and a principal without a tenant tag can be refused on a Runtime whose tag was just removed. No way to take a Runtime over through it was found: while the earlier tag is seen, only that tenant can write, and only its own value. Wait two minutes after a change before you read an answer as the guard's.
 - A Runtime's own tenant can remove its tag. The Runtime then names no tenant.
 
-The statements were put to the IAM policy simulator, request by request (`tests/bootstrap`, with `AGENTICAI_SIMULATE_IAM=1`). They have not yet been measured inside a service control policy. Measure first, in the account you guard, that a Runtime and a Gateway can be created with the tag by each role that deploys: against which resource Amazon Bedrock AgentCore authorizes the tags of a create is not documented. An earlier form of the first two statements was checked on a live Runtime in a session policy: a principal of another tenant could neither set the tag to its own tenant nor remove it, a principal of the Runtime's tenant could not give the Runtime to another tenant and could set its own tenant again, and other tag keys were not affected.
+What was measured, and what was not. On 2026-11-30 the statements were measured on a live Runtime, a live Gateway and a role, as the identity policy of probe roles and not inside a service control policy:
+
+- Amazon Bedrock AgentCore authorizes the create of a Runtime or a Gateway against the family taken literally (`arn:aws:bedrock-agentcore:<REGION>:<ACCOUNT>:runtime/*`, or `gateway/*`), not against every resource and not against the new resource's own ARN. It authorizes the tags of the create as `bedrock-agentcore:TagResource` on the same string, and that request carries the tag the create asks for as the resource's own. That is why the first, the third and the fifth statement name `runtime/??*` and `gateway/??*`: an id of two characters or more, which every Runtime and Gateway has and that string does not. On `runtime/*` the first and the third refused every tagged create by a principal without a tenant tag. The second and the fourth statement name `runtime/*`, so they hold the tags of a create as well.
+- A tag request on a Runtime or Gateway that exists is authorized against that resource's own ARN.
+- Sent, each refusal beside a request that passes: the tag requests of the table on a Runtime and on a Gateway; creates of a Runtime and of a Gateway by a tenant principal (with its own tenant, with another tenant, and a Runtime under another spelling) and by a principal without a tenant tag (with a tenant, and a Gateway without the tag and under another spelling); and the requests of the three statements about a principal's own tag. They were sent while the first and the third statement still named `runtime/*` and `gateway/*`, where the tagged create of a principal without a tenant tag was refused. With the statements as shown here, five creates were sent again: a principal without a tenant tag creates a Runtime and a Gateway for a tenant and is refused a Gateway under another spelling, and a tenant principal creates a Gateway for its own tenant and is refused one for another tenant.
+- Before that, an earlier form of the first two statements was checked on a live Runtime in a session policy: a principal of another tenant could neither set the tag to its own tenant nor remove it, a principal of the Runtime's tenant could not give the Runtime to another tenant and could set its own tenant again, and other tag keys were not affected.
+- Not measured: the statements inside a service control policy, a harness, a Runtime endpoint that is created on its own with the tag, a create through CloudFormation with stack tags, and two spellings in a create.
+
+The requests of the conformance suite's case table can also be put to the IAM policy simulator (`tests/bootstrap`, with `AGENTICAI_SIMULATE_IAM=1`). The simulator says how IAM reads a statement, not what a service puts into a request. Before you attach the guard to an account, check there that each role that deploys still creates a Runtime and a Gateway with the tag.
 
 The portal reports, on the fleet page and on the Containment tab of an agent in such an account, whether the guard was found on a shared account:
 
@@ -1038,13 +1050,13 @@ Everything this release leaves open, in one place, by area. What has not been pr
 - **A session tagged from outside the account passes as the tenant it names.** No service control policy can refuse it. Such a session can remove that tenant's tag from a Runtime and create for that tenant; it cannot take a Runtime over. A resource control policy on session tagging could close it and is not part of the guard.
 - **A principal without a tenant tag is trusted.** A CloudFormation execution role without a tenant tag that several tenants deploy through creates for whatever tenant a stack names. Only a deployment role of its own, tagged with its tenant, keeps a tenant from creating for another.
 - **A principal without a tenant tag cannot change or remove a tag that is there**, an administrator included, and is also refused when it sends again the value a resource already has. Whether CloudFormation sends unchanged tags again on an update was not measured.
-- **Two spellings in one request** are not refused when a resource's own tenant sends them, or on a create. A tenant principal can also create with the tag under another spelling, for its own tenant only; the portal then reads no tenant for that resource.
+- **Two spellings in one request** are held only in part. Measured on a Runtime that exists: its own tenant's request passes with its own tenant in both spellings, and was refused with another tenant's value under the other spelling. The reverse, and any such request in a create, were not measured. A create of a Runtime or a Gateway that names the tag only under another spelling is refused, whoever sends it.
 - **A resource's own tenant can remove its tag.** The resource then names no tenant, and that tenant cannot put the tag back.
 - **The statements about a principal's own tag constrain the value, not the target.** A tenant principal that may tag another tenant's role can give that role its own tenant.
 - **A role that a tenant principal creates must carry that tenant's tag.** A stack that creates a role without it, for example through a custom resource, fails in a guarded account. `agenticai/tenantTagGuardProtectPrincipalTag=false` leaves those statements out, and the portal then reports the guard as not found.
 - **The guard holds the tag of a Runtime and of a Tool Gateway.** It does not hold the tag of a Memory, a knowledge base, a bucket or a policy engine. The portal decides nothing from those today.
 - **The statements name resources of the `aws` partition.** An organization in another partition needs them rendered for it; attached as rendered there, they are reported as not found.
-- **Not measured inside a service control policy.** How Amazon Bedrock AgentCore authorizes the tags of a create is not documented. If it authorizes them against the new resource's own ARN, a create by a role that carries a tenant tag is refused, with its own tenant too. Measure it in the account before the guard is attached.
+- **Not measured inside a service control policy.** The statements were measured as the identity policy of probe roles. Amazon Bedrock AgentCore authorizes a create and its tags against the family taken literally (`runtime/*`, `gateway/*`), which is why three of the statements name `runtime/??*` and `gateway/??*`. Before the guard is attached to an account, check there that each role that deploys still creates a Runtime and a Gateway with the tag.
 - **The portal's report needs AWS Organizations reads**, which AWS Organizations serves only to the management account and to a delegated administrator. Elsewhere, and for an account of another organization, the state is not checked.
 - **The readers of a shared account are one role for all its tenants.** Neither optional grant can be held to one tenant's findings or stores. What a tenant's reader is shown of them is decided in the API. A data store that an agent's role names in its own policy is read and shown whichever tenant's store it is: the store's own tenant tag is not checked.
 

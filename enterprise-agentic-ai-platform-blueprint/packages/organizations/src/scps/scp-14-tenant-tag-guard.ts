@@ -10,14 +10,17 @@
  * tenant of whoever writes it.
  *
  * Resource tag statements, on AgentCore Runtimes and Tool Gateways:
- *   - TheTenantTagStaysWithItsTenant: a tag that is there is set or removed
- *     only by a principal whose own `tenant-id` tag equals it.
+ *   - TheTenantTagStaysWithItsTenant: on one that exists, a tag that is
+ *     there is set or removed only by a principal whose own `tenant-id` tag
+ *     equals it.
  *   - TheTenantTagIsSetToItsOwnTenant: a tenant principal sets the tag only
- *     to its own tenant.
- *   - OnlyATenantPrincipalChangesTheTenantTag: a principal without a
- *     `tenant-id` tag does not set or remove a tag that is there.
+ *     to its own tenant, in a tag request and in the tags of a create.
+ *   - OnlyATenantPrincipalChangesTheTenantTag: on one that exists, a
+ *     principal without a `tenant-id` tag does not set or remove a tag that
+ *     is there.
  *   - TheTenantTagHasOneSpelling: nobody sets or removes the tag under
- *     another spelling, such as `Tenant-Id`.
+ *     another spelling, such as `Tenant-Id`, or creates a Runtime or a
+ *     Gateway with it.
  *   - NoTenantPrincipalClaimsWhatNamesNoTenant: a tenant principal gives no
  *     tenant, its own included, to a Runtime or Gateway that carries none.
  *   - ATenantPrincipalCreatesOnlyForItsOwnTenant: a tenant principal creates
@@ -50,23 +53,30 @@
  *     tenant, and give a tenant to one that names none. That is how a tenant
  *     is assigned, as it is for a role. It cannot change or remove a tag
  *     that is there.
+ *   - Nobody the SCP binds names the tag only under another spelling, in a
+ *     tag request or in the create of a Runtime or a Gateway.
  *   - A principal the SCP does not bind (the management account, a
  *     service-linked role): nothing here applies to it.
  * The conformance suite holds this table request by request
  * (tests/conformance/fixtures/tenant-tag-guard-cases.json).
  *
- * Why spelling matters. The AgentCore developer guide ("Tagging AgentCore
- * resources") says that tag keys are not case sensitive and that a tag with
- * an existing key overwrites its value, so a request that names `Tenant-Id`
- * writes the tenant tag. IAM reads a condition key such as
+ * Why spelling matters. IAM reads a condition key such as
  * `aws:RequestTag/tenant-id` or `aws:ResourceTag/tenant-id` in any spelling
  * of the tag key, and compares the tag keys of a request (`aws:TagKeys`)
- * exactly (IAM User Guide, "AWS global condition context keys"). The tag
- * keys of an IAM role or user are not case sensitive either. So:
+ * exactly (IAM User Guide, "AWS global condition context keys"). AgentCore
+ * keeps a tag in another spelling as a tag of its own: a Runtime that
+ * carries `tenant-id` and is sent `Tenant-Id` then carries both (measured
+ * 2026-11-30; its developer guide calls tag keys not case sensitive). The
+ * tag keys of an IAM role or user are not case sensitive: there the second
+ * spelling replaces the first. So:
  *   - a request that names the tag only as `Tenant-Id` is not seen by a
- *     statement that compares the request's keys exactly.
+ *     statement that compares the request's keys exactly, and what it
+ *     writes stands beside the tenant tag. A statement that reads
+ *     `aws:ResourceTag/tenant-id` then has two tags to read, and which of
+ *     them it reads is neither documented nor measured: another tenant's
+ *     value there could pass for the resource's tenant.
  *     TheTenantTagHasOneSpelling refuses every such request, whoever sends
- *     it, so no other tenant can write the tag under another spelling;
+ *     it, in a tag request and in the tags of a create;
  *   - a request that removes `TENANT-ID` from a role removes the role's
  *     tenant tag. The statement about removing reads the request's keys in
  *     any spelling.
@@ -87,20 +97,56 @@
  *     pipeline behind it must decide which tenant a stack names;
  *   - each tenant stack carries the `tenant-id` stack tag, as the
  *     blueprint's stacks do, so the roles a tenant principal creates carry
- *     it;
+ *     it. Every role such a stack creates is then a principal of that
+ *     tenant for this guard;
  *   - the tag is set when the Runtime or Gateway is created. One that names
  *     no tenant can be given one only by a principal without a tenant tag.
  *
- * What is documented, and what is not yet measured:
+ * What is documented, what was measured, and what was not:
  *   - Documented (Service Authorization Reference, read 2026-11-29):
  *     `TagResource` on a Runtime or a Gateway supports `aws:RequestTag`,
  *     `aws:ResourceTag` and `aws:TagKeys`, and `UntagResource` the last two.
- *     `CreateAgentRuntime`, `CreateHarness` and `CreateGateway` name no
- *     resource type, so they are authorized against `*`, with
- *     `aws:RequestTag` and `aws:TagKeys` and without `aws:ResourceTag`. A
- *     statement on a Runtime's ARN therefore never matches the create
- *     action, which is why the create statement stands on `*`.
- *   - Documented (same): `UpdateHarness` also authorizes
+ *     `CreateAgentRuntime`, `CreateHarness` and `CreateGateway` support
+ *     `aws:RequestTag` and `aws:TagKeys`, and name no resource type.
+ *   - Measured (2026-11-30, for a Runtime and for a Gateway, without an SCP:
+ *     the statements were the identity policy of probe roles): a create is
+ *     authorized against the family taken literally, `.../runtime/*` or
+ *     `.../gateway/*`. Not against `*`, and not against the new resource's
+ *     own ARN. That holds for the create action and for the `TagResource`
+ *     that authorizes its tags, and that tag request carries the request's
+ *     tags as the resource's own: `aws:ResourceTag/tenant-id` holds the
+ *     value the create asks for. So for IAM "a tag that is there" is also
+ *     true of a resource that is only being created. What follows for the
+ *     statements:
+ *       1. the first and the third statement and the claim statement name
+ *          ids of two characters or more (`runtime/??*`), which every id is
+ *          and the family taken literally is not. On the whole family the
+ *          first and the third refused the tagged create of every principal
+ *          without a tenant tag, a stock CloudFormation execution role
+ *          included;
+ *       2. the value statement and the spelling statement name the whole
+ *          family, so they hold the tags of a create as they hold a tag
+ *          request. A create that names the tag only under another spelling
+ *          is refused, whoever sends it;
+ *       3. the create statement stands on `*`, which covers the family and
+ *          whatever a harness's create is authorized against (not measured).
+ *   - Measured (same day): a tag request on a Runtime or Gateway that exists
+ *     is authorized against that resource's own ARN, which is the resource
+ *     the Service Authorization Reference lists for it. The first and the
+ *     third statement rest on that: a tag request that named the family for
+ *     a resource that exists would not be seen by them. The tag request for
+ *     the workload identity that a Runtime's create makes names that
+ *     workload identity's own ARN, which no statement here names.
+ *   - How far the measurement goes. The requests on a Runtime, a Gateway, a
+ *     role and a session were sent while the first and the third statement
+ *     still named the whole family. In the present form five creates were
+ *     measured again: a principal without a tenant tag creates a Runtime and
+ *     a Gateway for a tenant and is refused a Gateway under another
+ *     spelling, and a tenant principal creates a Gateway for its own tenant
+ *     and is refused one for another tenant. The requests on a resource that
+ *     exists were not sent again in the present form: they name an id, which
+ *     both forms cover.
+ *   - Documented (same reference): `UpdateHarness` also authorizes
  *     `CreateAgentRuntime`, and `UpdateGateway` `CreateGateway`. Such a check
  *     carries no tag, so the create statement binds only a request that
  *     names the tenant, and a create without the tag is let through.
@@ -112,30 +158,23 @@
  *     `${aws:PrincipalTag/tenant-id}` matches, so the first statement
  *     already refuses it on a tag that is there. The third says so without
  *     a variable.
- *   - Not documented: against which resource AgentCore authorizes the
- *     `TagResource` it lists for each create. For workload identities it was
- *     observed live (2026-09-23) to be the family taken literally,
- *     `.../workload-identity/*`. The statements are written for the three
- *     possibilities:
- *       1. no such check on a Runtime or Gateway: only the create statement
- *          applies to a create;
- *       2. a check on the literal `runtime/*` or `gateway/*`: the first and
- *          third statement need a tag that is there, and the claim statement
- *          names ids of two characters or more, which that string is not, so
- *          a create passes; the value and the spelling are still held;
- *       3. a check on the new resource's own ARN: the claim statement then
- *          refuses a tenant principal's create that carries the tag, while a
- *          principal without a tenant tag still creates. Should that be
- *          measured, tenants deploy through a role without a tenant tag, or
- *          the claim statement goes (the owner's decision).
- *     Measure it first in a guarded account.
- *   - Checked with the IAM policy simulator (`tests/bootstrap`, on request):
- *     how IAM reads each statement for the requests of
- *     `tests/conformance/fixtures/tenant-tag-guard-cases.json`.
- *   - Not measured: the statements inside an SCP (two earlier ones were
- *     measured in a session policy), what AgentCore does with a request that
- *     holds the tag in two spellings, and CloudFormation creating a role
- *     with stack tags under the principal tag statements.
+ *   - The IAM policy simulator answers how IAM reads each statement for the
+ *     requests of `tests/conformance/fixtures/tenant-tag-guard-cases.json`
+ *     (`tests/bootstrap`, on request). It does not say what a service puts
+ *     into a request, which is what was measured.
+ *   - Not measured: the statements inside an SCP; a create through
+ *     CloudFormation with stack tags (its handler sends the same create
+ *     under the execution role); a request that holds the tag in two
+ *     spellings in a create; and CloudFormation creating a role with stack
+ *     tags under the principal tag statements.
+ *   - Not measured either: against which resource the tags of a harness's
+ *     create, or of a Runtime endpoint that is created on its own, are
+ *     authorized. Only the create statement is known to see a harness's
+ *     create. Should such a tag request name an id (the Runtime a harness
+ *     manages, an endpoint under a Runtime's id) and carry the tag it asks
+ *     for, the first and the third statement refuse it for a principal
+ *     without a tenant tag, as they refused a Runtime's create on the whole
+ *     family.
  *
  * What it does not close:
  *   - The tenant tag of a principal is assigned by the account's principals
@@ -159,13 +198,28 @@
  *     guard.
  *   - The principal tag statements constrain the value a tenant principal
  *     writes, not which role it writes it to.
- *   - A request that holds the tag in two spellings: IAM reads one of the
- *     two values. Another tenant is refused before that matters; a
- *     resource's own tenant, or a create, is not.
- *   - A tenant principal can create with the tag under another spelling
- *     (its own tenant only). The portal then reads no tenant for it.
+ *   - A request that holds the tag in two spellings. IAM reads one of the
+ *     two values and does not say which (IAM User Guide: the condition
+ *     matches one spelling or the other, "but not both"). Measured on a
+ *     Runtime that exists, sent by its own tenant: with its own tenant in
+ *     both spellings the request passes, and the Runtime then carries two
+ *     tags; with another tenant's value under the other spelling it was
+ *     refused. Not measured: another tenant's value under `tenant-id` beside
+ *     its own under the other spelling, any such request in a create, and
+ *     which tag a statement reads on a resource that carries both spellings
+ *     with two values (a principal without a tenant tag can make that
+ *     state).
+ *   - A change of the tag is seen late. For up to about two minutes after a
+ *     tenant tag is set or removed, the authorization of a tag request can
+ *     still answer for the tag as it was (measured: the last such answer
+ *     came 119 seconds after the change). In that time a tenant that removed
+ *     its tag can put it back, and a principal without a tenant tag can be
+ *     refused on a resource whose tag was just removed. No way to take a
+ *     resource over through it was found: while the earlier tag is seen,
+ *     only that tenant writes, and only its own value.
  *   - A resource's own tenant can remove the tag from it. It then names no
- *     tenant, and that tenant cannot put the tag back.
+ *     tenant, and once the change is seen that tenant cannot put the tag
+ *     back.
  *   - The statements name `arn:aws:` resources: an organization in another
  *     partition needs them rendered for it.
  *
@@ -186,8 +240,11 @@ export const TENANT_TAG_GUARD_DEFAULT_TAG_KEY = "tenant-id";
 
 /**
  * Every AgentCore Runtime and Tool Gateway, in any account and Region the
- * SCP reaches. A Runtime's endpoints match the first pattern too; the portal
- * reads no tag of an endpoint.
+ * SCP reaches, and the family taken literally (`runtime/*`, `gateway/*`),
+ * which is the resource a create and its tags are authorized against. A
+ * Runtime's endpoints match the first pattern too; the portal reads no tag
+ * of an endpoint. The value statement and the spelling statement use these:
+ * they hold the tags of a create as they hold a tag request.
  */
 export const TENANT_TAG_GUARD_RESOURCES: readonly string[] = [
   "arn:aws:bedrock-agentcore:*:*:runtime/*",
@@ -196,11 +253,15 @@ export const TENANT_TAG_GUARD_RESOURCES: readonly string[] = [
 
 /**
  * Every Runtime and Gateway that exists: an id of two characters or more,
- * which every id is (a name, a hyphen and ten characters). What the patterns
- * leave out is the one string `runtime/*` or `gateway/*` taken literally. A
- * tag request on that string cannot be a claim of a resource that exists; it
- * is how AgentCore was seen to authorize the tags of a create (see the
- * header). Only the claim statement uses these.
+ * which every id is (a name, a hyphen and ten characters; by the patterns of
+ * the API reference the shortest id has twelve). What the patterns leave out
+ * is an id of fewer than two characters, and with it the string `runtime/*`
+ * or `gateway/*` taken literally. A tag request on that string is not about
+ * a resource that exists: it is how AgentCore authorizes the tags of a
+ * create, and it carries the tag the create asks for as the resource's own
+ * (measured, see the header). The three statements that ask whether a tag is
+ * there use these: the first, the third and the claim statement. On a
+ * resource that is only being created they would read the request's own tag.
  */
 export const TENANT_TAG_GUARD_CLAIMABLE_RESOURCES: readonly string[] = [
   "arn:aws:bedrock-agentcore:*:*:runtime/??*",
@@ -300,15 +361,21 @@ export function tenantTagGuardStatements(
   ];
 
   const statements: TenantTagGuardStatement[] = [
-    // Only for a tag that is there. A resource without one is the business of
-    // the claim statement, and a create has no tag yet: without the Null
-    // condition this statement would refuse every create that carries the
-    // tag, should AgentCore evaluate its tags as a tag request.
+    // On a Runtime or Gateway that exists, and only for a tag that is there.
+    // One that carries no tag is the business of the claim statement. The
+    // family taken literally is left out, because that is what the tag
+    // request of a create names, and it carries the tag it asks for as the
+    // resource's own (measured, see the header). The condition on the
+    // resource tag does not tell a create from a resource that exists; the
+    // resources do. On the whole family this statement refused every tagged
+    // create whose tenant was not the principal's own, and so every tagged
+    // create by a principal without a tenant tag. The value statement holds
+    // the tags of a create instead.
     {
       Sid: "TheTenantTagStaysWithItsTenant",
       Effect: "Deny",
       Action: [...tagActions],
-      Resource: [...TENANT_TAG_GUARD_RESOURCES],
+      Resource: [...TENANT_TAG_GUARD_CLAIMABLE_RESOURCES],
       Condition: {
         "ForAnyValue:StringEquals": namesTheTag,
         Null: { [resourceTag]: "false" },
@@ -318,7 +385,8 @@ export function tenantTagGuardStatements(
     // Binds a tenant principal only. A principal without a tenant tag names
     // no tenant of its own to compare with: it is refused on a tag that is
     // there by the statements around this one, and assigns a tenant to what
-    // names none.
+    // names none. On the whole family, the string taken literally included:
+    // this is the statement that sees the tags of a create.
     {
       Sid: "TheTenantTagIsSetToItsOwnTenant",
       Effect: "Deny",
@@ -330,12 +398,14 @@ export function tenantTagGuardStatements(
       },
     },
     // No variable here: a principal without the tag is refused whatever IAM
-    // makes of a variable that has no value.
+    // makes of a variable that has no value. On the resources of the first
+    // statement, for the same reason: on the whole family it refused the
+    // tagged create of every principal without a tenant tag.
     {
       Sid: "OnlyATenantPrincipalChangesTheTenantTag",
       Effect: "Deny",
       Action: [...tagActions],
-      Resource: [...TENANT_TAG_GUARD_RESOURCES],
+      Resource: [...TENANT_TAG_GUARD_CLAIMABLE_RESOURCES],
       Condition: {
         "ForAnyValue:StringEquals": namesTheTag,
         Null: { [principalTag]: "true", [resourceTag]: "false" },
@@ -343,7 +413,9 @@ export function tenantTagGuardStatements(
     },
     // A request that names the tag in some spelling and not in this one. The
     // two conditions are on the same key, so a request that names no tag at
-    // all (for which the second alone would hold) is not refused.
+    // all (for which the second alone would hold) is not refused. On the
+    // whole family: a create that names the tag only under another spelling
+    // is refused through its tag request, whoever sends it.
     {
       Sid: "TheTenantTagHasOneSpelling",
       Effect: "Deny",
@@ -367,9 +439,13 @@ export function tenantTagGuardStatements(
         Null: { [principalTag]: "false", [resourceTag]: "true" },
       },
     },
-    // A create is authorized against `*`, so no statement above sees it. A
-    // request without the tag is let through: the checks that an update of a
-    // harness or a Gateway makes under these action names carry none.
+    // The create action itself. The statements above name tag actions, so
+    // they see the tag request that comes with a create and not the create.
+    // A Runtime's and a Gateway's create were measured to be authorized
+    // against the family taken literally; `*` covers that, and whatever a
+    // harness's create is authorized against. A request without the tag is
+    // let through: the checks that an update of a harness or a Gateway makes
+    // under these action names carry none.
     {
       Sid: "ATenantPrincipalCreatesOnlyForItsOwnTenant",
       Effect: "Deny",
@@ -428,7 +504,7 @@ export function tenantTagGuardStatements(
 export function scp14TenantTagGuard(opts: Scp14Options = {}): ScpDefinition {
   const guard = renderTenantTagGuard(opts);
   // The tag key stands in every condition key and in the variable, so a long
-  // key makes a long policy. With the default key it is 3,155 characters.
+  // key makes a long policy. With the default key it is 3,163 characters.
   if (guard.bodyJson.length > SCP_BODY_HARD_LIMIT) {
     throw new Error(
       `SCP-14: with this tag key the policy is ${guard.bodyJson.length} characters, and AWS Organizations allows ${SCP_BODY_HARD_LIMIT}. Use a shorter tag key.`,

@@ -640,6 +640,16 @@ describe("Phase 30 — the guard's statements, as the portal looks for them", ()
         ),
       ),
     ).not.toBe(file);
+    // Nor the first and the third statement as they stood while they named the whole family (`runtime/*`), where they
+    // refused the tagged create of a principal without a tenant tag. A portal built from that form reports an account
+    // that carries this one as not found, and the reverse.
+    const onTheWholeFamily = before.map((statement) =>
+      ["TheTenantTagStaysWithItsTenant", "OnlyATenantPrincipalChangesTheTenantTag"].includes(statement.Sid)
+        ? { ...statement, Resource: ["arn:aws:bedrock-agentcore:*:*:runtime/*", "arn:aws:bedrock-agentcore:*:*:gateway/*"] }
+        : statement,
+    );
+    expect(onTheWholeFamily).not.toEqual(before);
+    expect(withStatements(onTheWholeFamily)).not.toBe(file);
   });
 
   // The portal API holds no copy of its own. If one appears beside its tests again, it is this file.
