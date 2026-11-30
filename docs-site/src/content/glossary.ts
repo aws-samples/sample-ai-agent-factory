@@ -633,7 +633,7 @@ export const glossary: GlossaryTerm[] = [
     id: 'scp',
     term: 'SCP (service control policy)',
     definition:
-      'An AWS Organizations policy that sets the maximum permissions for accounts in an organizational unit. The Blueprint ships 12; the workshop offers one optional region-fence SCP for self-hosted hardening.',
+      'An AWS Organizations policy that sets the maximum permissions for accounts in an organizational unit. The Blueprint ships 14, which its project page lists with a note on the two that are opt-in; the workshop offers one optional region-fence SCP for self-hosted hardening.',
     perProjectMeaning: [
       {
         projectId: 'blueprint',

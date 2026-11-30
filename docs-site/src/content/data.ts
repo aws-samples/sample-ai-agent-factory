@@ -254,7 +254,7 @@ export const projects: Project[] = [
     folder: 'enterprise-agentic-ai-platform-blueprint',
     route: '/projects/blueprint/',
     highlights: [
-      'AWS Organizations and 12 SCPs',
+      'AWS Organizations and 14 SCPs',
       'AgentCore Runtime, Gateway, Memory, Identity',
       'CDK Pipelines with an evaluation gate',
       'Cost attribution and OAM observability',

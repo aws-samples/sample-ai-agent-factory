@@ -143,13 +143,19 @@ describe('agent factory portal', () => {
     expect(new Set(labels).size).toBe(labels.length);
     for (const label of [
       'Status',
+      'Build validated',
       'Validated in',
       'How it was deployed',
       'Sign-in validated live',
       'Writes to a Workstream cell',
       'Reads',
       'API exposure',
+      'Billed cost (opt-in)',
+      'Release approval (opt-in)',
+      'Change proposals (opt-in)',
+      'Tenant-tag guard (opt-in)',
       'Live checks',
+      'Runs not repeated on that build',
       'Completion conditions',
     ]) {
       expect(labels, label).toContain(label);
@@ -171,6 +177,52 @@ describe('agent factory portal', () => {
     expect(value('Writes to a Workstream cell')).toMatch(/^None, except incident containment/);
     expect(value('Completion conditions')).toMatch(/no reviewed pipeline deployment/);
     expect(value('Completion conditions')).toMatch(/no rollback and re-run/);
+  });
+
+  it('names the build each validation was made on, as the README, the guide and the latest record name it', () => {
+    const value = (label: string): string => portal.portalFacts.find(row => row.label === label)?.fact.value ?? '';
+    const published = portal.PORTAL_PUBLISHED_BUILD;
+    const earlier = portal.PORTAL_EARLIER_BUILD;
+    // The three documents name the same commit as the build that is published.
+    expect(readRepoFile(blueprint.BLUEPRINT_README_PATH)).toContain(
+      `The build this branch publishes is the one made from commit \`${published}\``,
+    );
+    expect(readRepoFile(portal.PORTAL_GUIDE)).toContain(
+      `The build this guide describes is the one made from commit \`${published}\``,
+    );
+    expect(readRepoFile(portal.PORTAL_EVIDENCE_OPEN_ITEMS)).toContain(`the build of commit \`${published}\`, which this record`);
+    // Every row that says something was validated, or passed, says on which build.
+    for (const label of [
+      'Build validated',
+      'Sign-in validated live',
+      'Billed cost (opt-in)',
+      'Release approval (opt-in)',
+      'Change proposals (opt-in)',
+      'Live checks',
+      'Runs not repeated on that build',
+    ]) {
+      expect(value(label), label).toContain(published);
+    }
+    expect(value('Sign-in validated live')).toContain(`commits ${earlier} and ${published}`);
+    // A run on the earlier build that was not repeated is named as such.
+    expect(value('Runs not repeated on that build')).toContain(`commit ${earlier} and not repeated on ${published}`);
+    // No row attributes a run to a release in words.
+    for (const row of portal.portalFacts) expect(row.fact.value, row.label).not.toMatch(/\b(?:on|in|to) this release\b/i);
+  });
+
+  it('states the three further opt-ins, what was validated of each, and that the tenant-tag guard is not to be attached', () => {
+    const value = (label: string): string => portal.portalFacts.find(row => row.label === label)?.fact.value ?? '';
+    expect(value('Status')).toMatch(/billed cost, release approval and change proposals are opt-ins of their own/);
+    expect(value('Billed cost (opt-in)')).toMatch(/no request to the portal reaches AWS Cost Explorer/);
+    expect(value('Billed cost (opt-in)')).toMatch(/An allocation by tag is not validated/);
+    expect(value('Release approval (opt-in)')).toMatch(/The pipeline deploys/);
+    expect(value('Release approval (opt-in)')).toMatch(/against a fixture pipeline that deploys nothing, and not on a Workload pipeline/);
+    expect(value('Change proposals (opt-in)')).toMatch(/An approval yields a change descriptor and nothing else/);
+    expect(value('Change proposals (opt-in)')).toMatch(/for the addition of a tool/);
+    expect(value('A change that starts in the portal')).toMatch(/holds no repository credential and opens no pull request/);
+    expect(value('Tenant-tag guard (opt-in)')).toMatch(/not validated live and is not to be attached in this build/);
+    expect(portal.portalNotValidated[0].id).toBe('tenant-tag-guard-attached');
+    expect(portal.portalNotValidated[0].text).toMatch(/not to be attached/);
   });
 
   it('rules and not-validated items have unique ids and a quoted source each', () => {

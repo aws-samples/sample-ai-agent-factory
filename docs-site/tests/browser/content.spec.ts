@@ -123,10 +123,40 @@ test.describe('agent factory portal section', () => {
     expect(text).toMatch(/Microsoft Entra ID is covered by unit and conformance tests and is not validated live/);
     await expect(section.getByRole('heading', { level: 3, name: 'Not validated live' })).toBeVisible();
 
+    // The build that was validated is named, a run on an earlier build says so, and no run is
+    // attributed to a release in words.
+    expect(text).toMatch(/The build made from commit [0-9a-f]{7}\b/);
+    expect(text).toMatch(/Four runs were made on the build of commit [0-9a-f]{7} and not repeated on [0-9a-f]{7}/);
+    expect(text).not.toMatch(/validated (?:live )?(?:on|in|for) this release/i);
+    // The three further opt-ins, each with what was validated of it, and the guard that is not to be attached.
+    expect(text).toMatch(/against a fixture pipeline that deploys nothing, and not on a Workload pipeline/);
+    expect(text).toMatch(/An allocation by tag is not validated/);
+    expect(text).toMatch(/An approval yields a change descriptor and nothing else/);
+    expect(text).toMatch(/is not validated live and is not to be attached in this build/);
+
     // The guide and the evidence records are pages of this site, linked from the section.
     for (const route of PORTAL_DOC_ROUTES) {
       await expect(section.locator(`a[href="${href(route)}"]`), route).toHaveCount(1);
     }
+  });
+
+  test('/projects/blueprint/ lists every service control policy, with a note on the two that are opt-in', async ({ page }) => {
+    await page.goto(href('/projects/blueprint/'));
+    const section = page.locator('section#service-control-policies');
+    await expect(section).toHaveCount(1);
+    const items = section.locator('ol > li');
+    const count = await items.count();
+    const text = ((await section.textContent()) ?? '').replace(/\s+/g, ' ');
+    expect(text).toContain(`The Blueprint ships ${count} service control policies`);
+    for (let index = 0; index < count; index += 1) {
+      const item = ((await items.nth(index).textContent()) ?? '').replace(/\s+/g, ' ');
+      expect(item, `entry ${index + 1} is the policy of that number`).toContain(`SCP-${String(index + 1).padStart(2, '0')}`);
+      expect(await items.nth(index).locator('a[href^="https://github.com/"]').count(), `entry ${index + 1} links its file`).toBeGreaterThan(0);
+    }
+    // The tenant-tag guard is listed with its note: a reader of the list is told not to attach it.
+    const guard = items.filter({ hasText: 'SCP-14' });
+    await expect(guard).toHaveCount(1);
+    await expect(guard).toContainText('not to be attached in this build');
   });
 
   test('/reference/support-envelope/ says that the portal envelope is separate and links the section', async ({ page }) => {

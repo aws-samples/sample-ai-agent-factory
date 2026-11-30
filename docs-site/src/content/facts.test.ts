@@ -219,6 +219,35 @@ describe('content sources', () => {
     }
   });
 
+  it('the blueprint SCP list has one entry for each definition in the scps folder, and the site prints that count', () => {
+    const onDisk = readdirSync(join(REPO_ROOT, facts.BLUEPRINT_SCP_DIR))
+      .filter(name => /^scp-\d{2}-.+\.ts$/.test(name))
+      .sort();
+    expect(onDisk.length).toBeGreaterThan(0);
+    expect(facts.blueprintScps.map(scp => scp.file)).toEqual(onDisk.map(name => `${facts.BLUEPRINT_SCP_DIR}/${name}`));
+    expect(facts.blueprintScps.map(scp => scp.id)).toEqual(onDisk.map(name => `SCP-${name.slice(4, 6)}`));
+    // Every place that states how many the Blueprint ships states the length of that list.
+    const count = facts.blueprintScps.length;
+    expect(facts.facts.blueprint.iac.value).toContain(`${count} service control policies`);
+    expect(facts.facts.blueprint.authAndPolicy.value).toContain(`${count} SCPs`);
+    expect(data.projects.find(project => project.id === 'blueprint')?.highlights).toContain(
+      `AWS Organizations and ${count} SCPs`,
+    );
+    expect(tracks.sitePaths.find(path => path.id === 'evaluate-blueprint')?.whatYouGet).toContain(`${count} SCPs`);
+    expect(glossary.glossary.find(term => term.id === 'scp')?.definition).toContain(`The Blueprint ships ${count}`);
+    // The capability matrix counts the policies for the boundaries the README names, which are the
+    // first twelve: the two after them serve one purpose each, are opt-in, and carry a note.
+    const policy = matrix.capabilityMatrix.find(row => row.capabilityId === 'policy')?.cells.blueprint.text ?? '';
+    const boundary = facts.blueprintScps.filter(scp => scp.note === undefined);
+    expect(policy).toContain(`${boundary.length} SCPs for model, Region, Guardrail, Registry, Gateway and deployment boundaries`);
+    expect(boundary.map(scp => scp.id)).toEqual(facts.blueprintScps.slice(0, boundary.length).map(scp => scp.id));
+    // A policy that must not be used as shipped says so, with the repository text behind it.
+    expect(facts.blueprintScps.find(scp => scp.id === 'SCP-14')?.note?.text).toMatch(/not to be attached in this build/);
+    for (const scp of facts.blueprintScps) {
+      for (const source of scp.note?.sources ?? []) expect(source.quote, scp.id).toBeTruthy();
+    }
+  });
+
   it('every README bullet about the Agent Factory Portal outside the envelope is a limitation, word for word', () => {
     const readme = readRepoFile('enterprise-agentic-ai-platform-blueprint/README.md').split(/\r?\n/);
     const start = readme.indexOf('### Outside the current envelope');

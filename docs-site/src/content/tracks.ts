@@ -134,7 +134,7 @@ export const sitePaths: SitePath[] = [
     name: 'Evaluate the enterprise blueprint',
     who: 'Platform teams and architects planning a multi-account rollout for many delivery teams.',
     whatYouGet:
-      'A multi-account CDK reference with AWS Organizations, 12 SCPs, CDK Pipelines with an evaluation gate, OAM observability, and a documented support envelope.',
+      'A multi-account CDK reference with AWS Organizations, 14 SCPs, CDK Pipelines with an evaluation gate, OAM observability, and a documented support envelope.',
     source: {
       file: BLUEPRINT_README,
       heading: '15. Known limitations and support envelope',

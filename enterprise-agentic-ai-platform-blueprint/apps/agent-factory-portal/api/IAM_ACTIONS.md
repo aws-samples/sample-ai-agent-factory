@@ -346,7 +346,11 @@ Notes for the policy author:
   The code asks only for what names a Runtime's role, ARN, id or image, in
   the cell account, and returns of a finding its id, type, title, severity,
   status and time. The read function's role is the one that may assume the
-  reader, and is a protected authority of the Platform account. Neither
+  reader, unless the cell deployed its reader with
+  `agenticai/portalProposalChecks=true`: the roles of the two proposal
+  functions may then assume it as well (section 2c), and can use every read
+  it holds, these two grants included. Each of those roles is a protected
+  authority of the Platform account. Neither
   grant holds an action that reads the content of a data store, changes a
   finding or enables a service.
 - **One Region.** Every statement is held to the cell's Region. GuardDuty

@@ -132,7 +132,7 @@ export function BlueprintSections() {
       <Section id="service-control-policies" title="Service control policies">
         <p className={styles.prose}>
           The Blueprint ships {blueprintScps.length} service control policies as TypeScript definitions. Each entry
-          links to its source file.
+          links to its source file. Where an entry carries a note, read it before using that policy.
         </p>
         <NumberedSteps stage="scale" dense>
           {blueprintScps.map((scp) => (
@@ -144,7 +144,13 @@ export function BlueprintSections() {
                   <SourceLink source={{ file: scp.file }}>{scp.file.split('/').pop()}</SourceLink>
                 </span>
               }
-            />
+            >
+              {scp.note && (
+                <p>
+                  {scp.note.text} <Sources inline sources={scp.note.sources} />
+                </p>
+              )}
+            </NumberedSteps.Item>
           ))}
         </NumberedSteps>
       </Section>

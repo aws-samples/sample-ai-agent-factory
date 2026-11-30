@@ -297,7 +297,7 @@ export const limitations: Record<ProjectId, Limitation[]> = {
     {
       id: 'blueprint-portal-scope',
       title: 'Agent Factory Portal scope',
-      text: 'Agent Factory Portal: a production deployment, any Region other than `eu-west-1`, deployment through the Platform or Workload pipeline, and a rollback. The portal stages were validated in one nonproduction environment, deployed by operators through scoped CloudFormation execution roles.',
+      text: 'Agent Factory Portal: a production deployment, any Region other than `eu-west-1`, deployment through the Platform or Workload pipeline, and a rollback. The portal stages were validated in one nonproduction environment, deployed by operators through scoped CloudFormation execution roles. The portal envelope says of each run which build it was made on.',
       source: {
         file: BLUEPRINT_README,
         heading: BLUEPRINT_OUTSIDE,
@@ -317,7 +317,7 @@ export const limitations: Record<ProjectId, Limitation[]> = {
     {
       id: 'blueprint-portal-saml-sign-in',
       title: 'Portal workforce sign-in over SAML',
-      text: "Agent Factory Portal workforce sign-in over SAML beyond what was run: any provider other than AWS IAM Identity Center, containment by federated responders, turning the option off again, a person in more than two groups, the limit of 2,048 characters on a person's groups, and group values with spaces or punctuation.",
+      text: "Agent Factory Portal workforce sign-in over SAML beyond what was run: any provider other than AWS IAM Identity Center, containment by federated responders, turning the option off again, a person in more than two groups, the limit of 2,048 characters on a person's groups, and group values with spaces or punctuation. A key of the role map or of the tenant map that is named after Amazon Cognito's own group of federated users was not deployed either: that such a key gives nobody a role rests on unit tests.",
       source: {
         file: BLUEPRINT_README,
         heading: BLUEPRINT_OUTSIDE,
@@ -327,17 +327,17 @@ export const limitations: Record<ProjectId, Limitation[]> = {
     {
       id: 'blueprint-portal-containment-scale',
       title: 'Portal containment at scale',
-      text: "Agent Factory Portal containment at scale: a Runtime with thousands of live sessions (the sweeper's reach is calculated, not measured), and two tools changing one Runtime resource policy at the same moment.",
+      text: 'Agent Factory Portal containment at scale beyond what was run: a sweep that has to go through many thousands of ended sessions in the eight-hour window, and two tools changing one Runtime resource policy at the same moment. A Runtime with 2,200 live sessions was contained on the build of commit `4b082b8`, where one sweep went through 2,201 sessions in about 112 seconds; the reach of about 17,000 sessions for one sweep is derived from that rate and was not run.',
       source: {
         file: BLUEPRINT_README,
         heading: BLUEPRINT_OUTSIDE,
-        quote: 'Agent Factory Portal containment at scale: a Runtime with thousands of live sessions',
+        quote: 'Agent Factory Portal containment at scale beyond what was run',
       },
     },
     {
       id: 'blueprint-portal-request-flooding',
       title: 'Portal request flooding',
-      text: "Agent Factory Portal request flooding before the web ACL acts. It needed 18 to 46 seconds in the validation runs, and until then the route budgets are the bound, so one signed-in person who floods the read routes can make other people's reads fail. Several people behind one source address above its limit were not measured, and neither was a rotation of the origin secret on a deployed stack.",
+      text: "Agent Factory Portal request flooding before the web ACL acts. It needed 18 to 46 seconds in the validation runs, and until then the route budgets are the bound, so one signed-in person who floods the read routes can make other people's reads fail. Several people behind one source address above its limit were not measured. A burst at the API's own endpoint with a new origin header in each request is served to nobody; when few execution environments of the authorizer function are warm, part of it is answered 503 for about a second: 141 of 600 such requests on the build of commit `dc8da49`. What a signed-in person whose authorizer answer has to be made in that second is answered was not measured.",
       source: {
         file: BLUEPRINT_README,
         heading: BLUEPRINT_OUTSIDE,
@@ -345,9 +345,19 @@ export const limitations: Record<ProjectId, Limitation[]> = {
       },
     },
     {
+      id: 'blueprint-portal-origin-secret-rotation',
+      title: 'Portal rotation of the origin secret',
+      text: 'Agent Factory Portal rotation of the origin secret beyond one step: a second and a third rotation on one stack, and a step larger than one, were not run.',
+      source: {
+        file: BLUEPRINT_README,
+        heading: BLUEPRINT_OUTSIDE,
+        quote: 'Agent Factory Portal rotation of the origin secret beyond one step',
+      },
+    },
+    {
       id: 'blueprint-portal-shared-accounts',
       title: 'Portal in an account shared by several tenants',
-      text: 'Agent Factory Portal in an account that several tenants share. The `tenant-id` tag decides there who reads a Runtime or a Tool Gateway and who may contain a Runtime, so the tag is an authority. The opt-in tenant-tag guard (SCP-14) is not validated live. Its statements were checked in the IAM policy simulator, and a measurement made before the live run found that, as committed, they would refuse a create that carries the tag by a principal without a tenant tag. The run stopped before the guard was attached, and the statements are being corrected: do not attach the guard until the correction and its live run are recorded here.',
+      text: "Agent Factory Portal in an account that several tenants share. The `tenant-id` tag decides there who reads a Runtime or a Tool Gateway and who may contain a Runtime, so the tag is an authority. The opt-in tenant-tag guard (SCP-14) is not validated live and is not to be attached in this build: it has not been attached to any account, and the portal has not been seen reporting an account as verified. Its statements were measured twice before any attachment, as the identity policy of probe roles and not inside a service control policy. The first measurement found that they refused a create that carries the tag by a principal without a tenant tag, and the statements were corrected in the repository. The second measurement, of the corrected statements, found that a request with the tag in two spellings lets a tenant principal put another tenant's `tenant-id` on its own Runtime or Tool Gateway, and on a Tool Gateway it creates, and that a principal without a tenant tag is refused the create of a Runtime endpoint that carries the tag. Neither is corrected in this build: do not attach the guard until the corrections and a run with the guard attached are recorded here.",
       source: {
         file: BLUEPRINT_README,
         heading: BLUEPRINT_OUTSIDE,
@@ -357,7 +367,7 @@ export const limitations: Record<ProjectId, Limitation[]> = {
     {
       id: 'blueprint-portal-authorities',
       title: 'Portal authorities that IAM cannot narrow',
-      text: "Agent Factory Portal authorities that IAM cannot narrow. The permission that writes the containment statement could write any statement on a Runtime's resource policy in a cell that opted in, so the portal's functions, their code and their roles are protected authorities of the Platform account; and the two-person rule is as strong as the identity provider's guarantee of one subject per person.",
+      text: "Agent Factory Portal authorities that IAM cannot narrow. The permission that writes the containment statement could write any statement on a Runtime's resource policy in a cell that opted in, so the portal's functions, their code and their roles are protected authorities of the Platform account; and the two-person rule is as strong as the identity provider's guarantee of one subject per person. With the further opt-ins: the cost reader of an account can read every cost figure that AWS Cost Explorer has for it, which in a management account is the cost of every account of the organization; where a cell grants the proposal checks, the portal's two proposal functions can use every read of that cell's fleet reader; and whoever may invoke the cost collector starts a billed run.",
       source: {
         file: BLUEPRINT_README,
         heading: BLUEPRINT_OUTSIDE,
@@ -367,7 +377,7 @@ export const limitations: Record<ProjectId, Limitation[]> = {
     {
       id: 'blueprint-portal-checks-not-run',
       title: 'Portal checks that were not run',
-      text: 'Agent Factory Portal views and options whose live checks were not run, or had nothing to run against, in the validation environment: the read-scope opt-out, the pre-promotion check on a policy engine that only logs, verdicts of effective access per tool against a Tool Gateway whose policies are known in advance, Amazon Inspector\'s read of a container image, a GuardDuty finding on a Runtime\'s role, golden-path adoption for agents that declare a golden path, and the latest pipeline run in "my agents".',
+      text: 'Agent Factory Portal views and options whose live checks were not run, or had nothing to run against, in the validation environment: the read-scope opt-out, the pre-promotion check on a policy engine that only logs, verdicts of effective access per tool against a Tool Gateway whose policies are known in advance, Amazon Inspector\'s read of a container image, a GuardDuty finding on a Runtime\'s role, golden-path adoption for agents that declare a golden path, and the latest pipeline run in "my agents". On the build of commit `dc8da49` the check that an approver is sent the names of an agent\'s role and data stores was skipped as well, because no approver of that deployment\'s tenant map holds the agent\'s tenant; it passed on the build of commit `4b082b8`.',
       source: {
         file: BLUEPRINT_README,
         heading: BLUEPRINT_OUTSIDE,
@@ -385,13 +395,43 @@ export const limitations: Record<ProjectId, Limitation[]> = {
       },
     },
     {
-      id: 'blueprint-portal-work-in-progress',
-      title: 'Portal work in progress',
-      text: "Agent Factory Portal work in progress: billed cost by allocation tag, release approval with the evidence beside it, and proposals for a policy mode change or for tool subscriptions as change descriptors. None is described here or validated. A pull request opened by the portal is left out by a decision of the blueprint's owner: the portal holds no repository credential.",
+      id: 'blueprint-portal-billed-cost',
+      title: 'Portal billed cost',
+      text: "Agent Factory Portal billed cost beyond what was run: an allocation by tag, and an agent's billed figure. AWS Cost Explorer attributes cost by a tag only from the activation of the tag in the payer account on, unless a backfill is requested there. The tags of the validation accounts were activated on 2026-11-29, and at the final run on the build of commit `dc8da49` no cost carried a tag value yet. Also not run: a budget that exists, a cost reader in a management account, a portal without the billing tag reader, an account that several tenants hold, a reading that is cut at its page limit, a run that the schedule started, and the alarm of the cost collector reaching a topic.",
       source: {
         file: BLUEPRINT_README,
         heading: BLUEPRINT_OUTSIDE,
-        quote: 'Agent Factory Portal work in progress: billed cost by allocation tag, release approval',
+        quote: 'Agent Factory Portal billed cost beyond what was run: an allocation by tag',
+      },
+    },
+    {
+      id: 'blueprint-portal-release-approval',
+      title: 'Portal release approval',
+      text: 'Agent Factory Portal release approval on a Workload pipeline of the blueprint. The live check ran against a fixture pipeline that holds a source and one manual approval and deploys nothing. Not run: the approval action `ProdGatewayApproval`, a pipeline with an evaluation gate, a list of what was deployed before the approval that is not empty, a stage that was retried, a pipeline whose executions run in parallel, and an answer that the pipeline service refuses or does not reply to.',
+      source: {
+        file: BLUEPRINT_README,
+        heading: BLUEPRINT_OUTSIDE,
+        quote: 'Agent Factory Portal release approval on a Workload pipeline of the blueprint.',
+      },
+    },
+    {
+      id: 'blueprint-portal-change-proposals',
+      title: 'Portal change proposals',
+      text: "Agent Factory Portal change proposals beyond the addition of a tool: a change of the policy mode with its promotion check, the removal of a tool, the read of a cell through its fleet reader by the two proposal functions, the answer to a proposer of another tenant, the link to the new-file page of the repository host, and a merged descriptor applied by the operator of a pipeline. A pull request opened by the portal is left out by a decision of the blueprint's owner: the portal holds no repository credential. The pipeline change that would make a merged descriptor take effect by itself is not built either.",
+      source: {
+        file: BLUEPRINT_README,
+        heading: BLUEPRINT_OUTSIDE,
+        quote: 'Agent Factory Portal change proposals beyond the addition of a tool',
+      },
+    },
+    {
+      id: 'blueprint-portal-browser-decisions',
+      title: 'Portal decisions made in a browser',
+      text: 'Agent Factory Portal release decisions and change proposals made by a click in a browser. The browser run on the build of commit `dc8da49` looked at those screens; the decisions and the proposals of the live checks were sent to the API.',
+      source: {
+        file: BLUEPRINT_README,
+        heading: BLUEPRINT_OUTSIDE,
+        quote: 'Agent Factory Portal release decisions and change proposals made by a click in a browser.',
       },
     },
   ],

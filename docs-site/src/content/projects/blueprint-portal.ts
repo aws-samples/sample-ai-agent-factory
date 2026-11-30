@@ -7,7 +7,14 @@
  * file (20 to 120 characters) and every `heading` is a real heading of it
  * (checked by projects.test.ts). The envelope is narrower than the
  * Blueprint's own: the values here say only what the README subsection
- * "Agent Factory Portal envelope (opt-in)" and the three evidence records say.
+ * "Agent Factory Portal envelope (opt-in)", the operator guide and the three
+ * evidence records say.
+ *
+ * A value that says something was validated names the commit whose build the
+ * run was made on, as the README and the records do. The build the branch
+ * publishes is the one made from commit dc8da49; a run on the earlier commit
+ * 4b082b8 that was not repeated is named as such (projects.test.ts holds the
+ * rows that state a validation to that).
  */
 import type { Fact, Source } from '../facts';
 import { BLUEPRINT, BLUEPRINT_README_PATH } from './blueprint-golden-paths';
@@ -18,7 +25,7 @@ export const PORTAL_GUIDE = `${BLUEPRINT}/docs/AGENT_FACTORY_PORTAL.md`;
 export const PORTAL_EVIDENCE_READ_ONLY = `${BLUEPRINT}/docs/evidence/agent-factory-portal-read-only-milestone.md`;
 /** Evidence record: inventory, containment and life after approval. */
 export const PORTAL_EVIDENCE_CONTAINMENT = `${BLUEPRINT}/docs/evidence/agent-factory-portal-inventory-and-containment.md`;
-/** Evidence record: the items the second record left open. */
+/** Evidence record: the items the second record left open, the three further opt-ins, and the validation of the published build. */
 export const PORTAL_EVIDENCE_OPEN_ITEMS = `${BLUEPRINT}/docs/evidence/agent-factory-portal-open-items.md`;
 /** The portal's two applications (API and web). */
 export const PORTAL_APPS_DIR = `${BLUEPRINT}/apps/agent-factory-portal`;
@@ -29,6 +36,10 @@ export const PORTAL_ENVELOPE_HEADING = 'Agent Factory Portal envelope (opt-in)';
 export const PORTAL_ENVELOPE_ANCHOR = 'agent-factory-portal-envelope-opt-in';
 /** Heading of the record's own list of what is not validated. */
 export const PORTAL_NOT_VALIDATED_HEADING = 'Not validated yet';
+/** The commit whose build the branch publishes, as the README, the guide and the latest record name it. */
+export const PORTAL_PUBLISHED_BUILD = 'dc8da49';
+/** The earlier commit on whose build four runs were made that were not repeated on the published build. */
+export const PORTAL_EARLIER_BUILD = '4b082b8';
 
 /** Doc index ids (src/content/docs.ts) of the pages rendered from the portal's documents. */
 export const PORTAL_GUIDE_DOC_ID = 'blueprint/docs/agent-factory-portal';
@@ -70,11 +81,28 @@ export const portalFacts: PortalFact[] = [
     label: 'Status',
     fact: {
       value:
-        'Opt-in and read-only by default. Governed registration and approval, incident containment and two further reads per cell are opt-ins of their own.',
+        'Opt-in and read-only by default. Governed registration and approval, incident containment, two further reads per cell, billed cost, release approval and change proposals are opt-ins of their own, each off unless a deployment asks for it.',
       source: {
         file: PORTAL_GUIDE,
         quote: 'The portal is read-only by default: the agent inventory, assurance and operations views, and the governance catalog.',
       },
+      evidence: [{ file: PORTAL_GUIDE, quote: 'Each is off unless a deployment asks for it.' }],
+    },
+  },
+  {
+    label: 'Build validated',
+    fact: {
+      value: `The build made from commit ${PORTAL_PUBLISHED_BUILD}. Both application bundles were built from a clean checkout of that commit, and the deployed portal was updated to it. Every line of the validated list in the README names the commit whose build its run was made on, or says that its record names none.`,
+      source: {
+        ...ENVELOPE,
+        quote: 'The build this branch publishes is the one made from commit `dc8da49` of this repository',
+      },
+      evidence: [
+        {
+          file: PORTAL_EVIDENCE_OPEN_ITEMS,
+          quote: 'build this branch publishes: the build of commit `dc8da49`, which this record',
+        },
+      ],
     },
   },
   {
@@ -102,7 +130,7 @@ export const portalFacts: PortalFact[] = [
     label: 'How it was deployed',
     fact: {
       value:
-        'By operators, one stage at a time: the portal stage and the stages of the cell account through CloudFormation execution roles that hold only the rendered documents, and the two Registry stages with operator credentials. The Platform and Workload pipelines deployed no portal stage.',
+        'By operators, one stage at a time: the portal stage and the stages of the cell account through CloudFormation execution roles that hold only the rendered documents, the billing tag reader stage of the management account through a role that holds only its own document, and the two Registry stages with operator credentials. The Platform and Workload pipelines deployed no portal stage.',
       source: {
         ...ENVELOPE,
         quote: 'Neither the Platform pipeline nor the Workload pipeline deployed a portal stage.',
@@ -119,8 +147,7 @@ export const portalFacts: PortalFact[] = [
   {
     label: 'Sign-in validated live',
     fact: {
-      value:
-        'Amazon Cognito user pool with local users and TOTP. Workforce sign-in over SAML through AWS IAM Identity Center, on a second environment. Microsoft Entra ID is covered by unit and conformance tests and is not validated live.',
+      value: `Amazon Cognito user pool with local users and TOTP. Workforce sign-in over SAML through AWS IAM Identity Center, on a second environment, on the builds of commits ${PORTAL_EARLIER_BUILD} and ${PORTAL_PUBLISHED_BUILD}. Microsoft Entra ID is covered by unit and conformance tests and is not validated live.`,
       source: {
         file: PORTAL_GUIDE,
         heading: 'Sign-in options',
@@ -130,6 +157,14 @@ export const portalFacts: PortalFact[] = [
         {
           file: PORTAL_EVIDENCE_OPEN_ITEMS,
           quote: 'Workforce sign-in over SAML was then validated on 2026-11-30, 01:27 to 02:32',
+        },
+        {
+          file: PORTAL_EVIDENCE_OPEN_ITEMS,
+          quote: 'It was validated again on 2026-11-30, 12:38 to',
+        },
+        {
+          ...ENVELOPE,
+          quote: 'once on the build of commit `4b082b8` and once on the build of commit `dc8da49`',
         },
       ],
     },
@@ -174,18 +209,26 @@ export const portalFacts: PortalFact[] = [
     label: 'Containment timing',
     fact: {
       value:
-        'The portal states about 90 seconds for a contain to close and about 5 minutes for a release to reopen, from measurements on a live Runtime.',
+        'The portal states about 90 seconds for a contain to close and about 5 minutes for a release to reopen, from measurements on a live Runtime that were made on the portal release before this one.',
       source: {
         file: PORTAL_GUIDE,
         heading: 'Incident containment',
         quote: 'The portal therefore says "within about 90 seconds" for a contain and "about 5 minutes" for a release.',
       },
+      evidence: [
+        {
+          file: PORTAL_GUIDE,
+          heading: 'Incident containment',
+          quote: 'Measured on a live Runtime under steady calls, on the release before this one',
+        },
+      ],
     },
   },
   {
     label: 'Separation of duties',
     fact: {
-      value: 'The person who submitted a record cannot decide it, and the person who contained an agent cannot release it.',
+      value:
+        'The person who submitted a record cannot decide it, the person who contained an agent cannot release it, and the person who made a change proposal cannot decide it.',
       source: {
         file: PORTAL_GUIDE,
         heading: 'Governed registration and approval (opt-in)',
@@ -197,6 +240,11 @@ export const portalFacts: PortalFact[] = [
           heading: 'Incident containment',
           quote: 'The person who contained an agent cannot release it. A second person must.',
         },
+        {
+          file: PORTAL_GUIDE,
+          heading: 'Change proposals',
+          quote: 'The person who made a proposal does not decide it. The `platform` role does not bypass it',
+        },
       ],
     },
   },
@@ -204,11 +252,109 @@ export const portalFacts: PortalFact[] = [
     label: 'A change that starts in the portal',
     fact: {
       value:
-        'Leaves it as a descriptor for a pull request. The portal holds no repository credential and opens no pull request.',
+        'Leaves it as a descriptor for a pull request. The portal holds no repository credential and opens no pull request. The pipeline change that would make a merged descriptor take effect by itself is not built: the person who operates the pipeline applies it.',
       source: {
         file: PORTAL_GUIDE,
         quote: 'The portal holds no repository credential and opens no pull request',
       },
+      evidence: [
+        {
+          file: PORTAL_GUIDE,
+          heading: 'Change proposals',
+          quote: 'So merging a descriptor changes no run of the pipeline.',
+        },
+      ],
+    },
+  },
+  {
+    label: 'Billed cost (opt-in)',
+    fact: {
+      value: `The pages read a snapshot that a scheduled collector stores, so no request to the portal reaches AWS Cost Explorer. On the build of commit ${PORTAL_PUBLISHED_BUILD} the totals of an account equaled what AWS Cost Explorer answers when it is asked directly. An allocation by tag is not validated: the cost allocation tags were activated on 2026-11-29, and no cost carried a tag value at the final run.`,
+      source: {
+        file: PORTAL_GUIDE,
+        heading: 'Billed cost (opt-in)',
+        quote: 'No request to the portal reaches AWS Cost Explorer.',
+      },
+      evidence: [
+        {
+          file: PORTAL_EVIDENCE_OPEN_ITEMS,
+          heading: 'Billed cost',
+          quote: 'The totals of the cell account equal what AWS Cost Explorer answers when it is asked directly',
+        },
+        {
+          file: PORTAL_EVIDENCE_OPEN_ITEMS,
+          heading: PORTAL_NOT_VALIDATED_HEADING,
+          quote: 'figure. The cost allocation tags were activated on 2026-11-29, and no cost',
+        },
+      ],
+    },
+  },
+  {
+    label: 'Release approval (opt-in)',
+    fact: {
+      value: `A person who may decide it answers the production approval of the Workload pipeline of a cell in the portal, with the evidence of the release beside it. The pipeline deploys; the portal hands over the decision and records who took it. Validated on the build of commit ${PORTAL_PUBLISHED_BUILD} against a fixture pipeline that deploys nothing, and not on a Workload pipeline of the Blueprint.`,
+      source: {
+        file: PORTAL_GUIDE,
+        quote: 'The pipeline deploys; the portal hands over the decision and records who took it.',
+      },
+      evidence: [
+        {
+          file: PORTAL_EVIDENCE_OPEN_ITEMS,
+          heading: 'Checks',
+          quote: 'The release approval module passed 11 of 11 on the final build, with none skipped',
+        },
+        {
+          file: PORTAL_EVIDENCE_OPEN_ITEMS,
+          heading: PORTAL_NOT_VALIDATED_HEADING,
+          quote: '- Release approval on a Workload pipeline of the blueprint. The release check',
+        },
+      ],
+    },
+  },
+  {
+    label: 'Change proposals (opt-in)',
+    fact: {
+      value: `One person proposes a change to the policy mode of the Tool Gateways of a Workstream or to the tools it subscribes to, and a second person decides it. An approval yields a change descriptor and nothing else. Validated on the build of commit ${PORTAL_PUBLISHED_BUILD} for the addition of a tool.`,
+      source: {
+        file: PORTAL_GUIDE,
+        heading: 'Change proposals (opt-in)',
+        quote: 'An approval yields a change descriptor, a JSON document, and nothing else.',
+      },
+      evidence: [
+        {
+          file: PORTAL_EVIDENCE_OPEN_ITEMS,
+          heading: 'Checks',
+          quote: 'The change proposals module passed 8 checks on the final build, and 1 was skipped',
+        },
+        {
+          file: PORTAL_EVIDENCE_OPEN_ITEMS,
+          heading: PORTAL_NOT_VALIDATED_HEADING,
+          quote: '- Change proposals for the policy mode with their promotion check, and the',
+        },
+      ],
+    },
+  },
+  {
+    label: 'Tenant-tag guard (opt-in)',
+    fact: {
+      value:
+        'A service control policy for accounts that several tenants share. It is not validated live and is not to be attached in this build: it has not been attached to any account, and two measurements of its statements, each made before any attachment, found defects of which two are not corrected.',
+      source: {
+        file: PORTAL_GUIDE,
+        heading: 'Accounts shared by several tenants',
+        quote: '**Do not attach the guard of this build.** Its statements were measured twice on 2026-11-30',
+      },
+      evidence: [
+        {
+          file: PORTAL_EVIDENCE_OPEN_ITEMS,
+          heading: 'The tenant-tag guard, measured before any attachment',
+          quote: 'The guard has not been attached to any account at any time, and the portal has',
+        },
+        {
+          file: PORTAL_EVIDENCE_OPEN_ITEMS,
+          quote: 'Neither defect is corrected in the final build. The guard as committed at',
+        },
+      ],
     },
   },
   {
@@ -231,17 +377,45 @@ export const portalFacts: PortalFact[] = [
   {
     label: 'Live checks',
     fact: {
-      value:
-        'The six earlier live modules, run again through the distribution with the caller key: 88 passed and 2 opt-in checks were skipped. The edge module passed 10 of 10.',
+      value: `On the build of commit ${PORTAL_PUBLISHED_BUILD}: the six earlier live modules passed again through the distribution with the caller key, 88 passed and 2 opt-in checks skipped; the five feature modules passed 22 checks and 3 were skipped; the cost module passed 8 of 8, the release approval module 11 of 11, and the change proposals module 8 with 1 skipped. The edge module passed 9 of its 10 checks, and the tenth failed on a defect of the check.`,
       source: {
         file: PORTAL_EVIDENCE_OPEN_ITEMS,
         heading: 'Checks',
-        quote: '88 passed, 2 opt-in checks skipped, through the distribution and with the caller key',
+        quote: 'On the final build the six modules passed 88 checks again, and the same 2 opt-in checks were skipped',
       },
       evidence: [
         {
           file: PORTAL_EVIDENCE_OPEN_ITEMS,
-          quote: '`tests/integration/test_agent_factory_portal_edge.py` | | 10 of 10 passed',
+          heading: 'Checks',
+          quote: 'The five feature modules passed 22 checks on the final build, and 3 were skipped',
+        },
+        {
+          file: PORTAL_EVIDENCE_OPEN_ITEMS,
+          heading: 'Checks',
+          quote: 'The cost module passed 8 of 8 on the final build',
+        },
+        {
+          file: PORTAL_EVIDENCE_OPEN_ITEMS,
+          heading: 'Checks',
+          quote: '9 passed, 1 failed. The failure is a defect of the check',
+        },
+      ],
+    },
+  },
+  {
+    label: 'Runs not repeated on that build',
+    fact: {
+      value: `Four runs were made on the build of commit ${PORTAL_EARLIER_BUILD} and not repeated on ${PORTAL_PUBLISHED_BUILD}: the dead-letter path of the sweep queue with the backlog alarm, a Runtime with 2,200 live sessions, a rotation of the origin secret, and the flood at 50 requests a second. Between the two commits the sweeper, the sweep rules, the containment flow and rules, the sweep queue code, the cell roles, the gateway authorizer module, the token verification, the origin secret construct and the edge web ACL construct did not change.`,
+      source: {
+        file: PORTAL_EVIDENCE_OPEN_ITEMS,
+        heading: 'Runs on the build of commit `4b082b8`',
+        quote: 'These four were not repeated on the final build.',
+      },
+      evidence: [
+        {
+          file: PORTAL_EVIDENCE_OPEN_ITEMS,
+          heading: 'Runs on the build of commit `4b082b8`',
+          quote: 'edge web ACL construct did not change. `git diff --stat 4b082b8 dc8da49` on',
         },
       ],
     },
@@ -323,6 +497,28 @@ export const portalRules: PortalStatement[] = [
     ],
   },
   {
+    id: 'release-decision-not-deployment',
+    text: 'With release approval it answers the production approval of the Workload pipeline of a cell. The pipeline deploys, and an approval lets a release that the pipeline already built go on.',
+    sources: [
+      {
+        file: PORTAL_GUIDE,
+        heading: 'Operating-model rules it keeps',
+        quote: 'the pipeline deploys, and an approval lets a release that the pipeline already built go on',
+      },
+    ],
+  },
+  {
+    id: 'cost-readers-read-only',
+    text: 'The cost reader and the billing tag reader are read-only roles of their own, deployed by the accounts that grant them.',
+    sources: [
+      {
+        file: PORTAL_GUIDE,
+        heading: 'Operating-model rules it keeps',
+        quote: 'The cost reader and the billing tag reader are read-only roles of their own, with closed lists of actions.',
+      },
+    ],
+  },
+  {
     id: 'reading-wide-no-authority',
     text: 'Reading wide gives no authority: every action stays bound to the role and to the tenants a caller holds.',
     sources: [
@@ -366,18 +562,8 @@ const NOT_VALIDATED: Source = { file: PORTAL_EVIDENCE_OPEN_ITEMS, heading: PORTA
  */
 export const portalNotValidated: PortalStatement[] = [
   {
-    id: 'sweep-failure-and-alarms',
-    text: 'The dead-letter path of the sweep queue, and both alarms notifying a topic.',
-    sources: [{ ...NOT_VALIDATED, quote: '- The dead-letter path of the sweep queue, and both alarms notifying a topic.' }],
-  },
-  {
-    id: 'thousands-of-sessions',
-    text: 'A Runtime with thousands of live sessions.',
-    sources: [{ ...NOT_VALIDATED, quote: '- A Runtime with thousands of live sessions. Not started.' }],
-  },
-  {
     id: 'tenant-tag-guard-attached',
-    text: 'The tenant-tag guard attached to a shared account as a service control policy, and the portal reporting that account as verified.',
+    text: 'The tenant-tag guard attached to a shared account as a service control policy, and the portal reporting that account as verified. The guard has not been attached to any account, and the guard of this build is not to be attached.',
     sources: [{ ...NOT_VALIDATED, quote: '- The tenant-tag guard attached to a shared account as a service control' }],
   },
   {
@@ -386,14 +572,24 @@ export const portalNotValidated: PortalStatement[] = [
     sources: [{ ...NOT_VALIDATED, quote: '- Microsoft Entra ID sign-in: unit and conformance tests only, by a decision' }],
   },
   {
-    id: 'origin-secret-rotation',
-    text: 'A rotation of the origin secret on a deployed stack.',
-    sources: [{ ...NOT_VALIDATED, quote: '- A rotation of the origin secret (generation 1 to 2) on a deployed stack.' }],
+    id: 'billed-cost-tagged-spend',
+    text: 'Billed cost with tagged spend: an allocation by tag, and the billed figure of an agent. The cost allocation tags were activated on 2026-11-29, and no cost carried a tag value at the final run.',
+    sources: [{ ...NOT_VALIDATED, quote: "- Billed cost with tagged spend: an allocation by tag, and an agent's billed" }],
   },
   {
-    id: 'work-in-progress',
-    text: 'Cost, release approval and proposals, which were being implemented when the record was written.',
-    sources: [{ ...NOT_VALIDATED, quote: '- Cost, release approval and proposals. They were being implemented.' }],
+    id: 'release-approval-workload-pipeline',
+    text: 'Release approval on a Workload pipeline of the Blueprint. The live check ran against a fixture pipeline that deploys nothing.',
+    sources: [{ ...NOT_VALIDATED, quote: '- Release approval on a Workload pipeline of the blueprint. The release check' }],
+  },
+  {
+    id: 'proposals-policy-mode-and-removal',
+    text: 'Change proposals for the policy mode with their promotion check, and the removal of a tool. The live check proposes the addition of a tool.',
+    sources: [{ ...NOT_VALIDATED, quote: '- Change proposals for the policy mode with their promotion check, and the' }],
+  },
+  {
+    id: 'sweep-over-ended-sessions',
+    text: 'A sweep over many thousands of ended sessions in the eight-hour window. The reach of one sweep is derived from the measured rate.',
+    sources: [{ ...NOT_VALIDATED, quote: '- A sweep over many thousands of ended sessions in the eight-hour window. The' }],
   },
   {
     id: 'production-pipeline-rollback',

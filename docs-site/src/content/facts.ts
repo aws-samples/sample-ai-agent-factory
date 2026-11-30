@@ -78,6 +78,8 @@ export interface BlueprintScp {
   title: string;
   /** Repository-relative path to the TypeScript definition. */
   file: string;
+  /** What a reader must know before using the policy, with the repository text behind it. */
+  note?: { text: string; sources: Source[] };
 }
 
 /** Ordered fact keys, used to render the facts table in a stable order. */
@@ -475,7 +477,7 @@ export const facts: Record<ProjectId, ProjectFacts> = {
       note: 'README section 8 describes a two-layer cost model (shared Platform cost and Workstream cost) and recommended controls such as allocation tags, budgets and CUR reconciliation, but publishes no figure.',
     },
     iac: {
-      value: 'AWS CDK (TypeScript) with CDK Pipelines; 12 service control policies; Python and shell utilities',
+      value: 'AWS CDK (TypeScript) with CDK Pipelines; 14 service control policies; Python and shell utilities',
       source: {
         file: BLUEPRINT_README,
         quote: 'Infrastructure is authored in TypeScript AWS CDK, with Python and shell utilities',
@@ -491,7 +493,7 @@ export const facts: Record<ProjectId, ProjectFacts> = {
     },
     authAndPolicy: {
       value:
-        'AWS_IAM on the Workstream Tool Gateway; Cognito M2M and AgentCore Identity for inference; AgentCore PolicyEngine plus a retained Lambda Cedar wrapper; 12 SCPs',
+        'AWS_IAM on the Workstream Tool Gateway; Cognito M2M and AgentCore Identity for inference; AgentCore PolicyEngine plus a retained Lambda Cedar wrapper; 14 SCPs',
       source: {
         file: BLUEPRINT_README,
         heading: '10.1 Control summary',
@@ -537,14 +539,54 @@ const SCP_FILES: ReadonlyArray<readonly [stem: string, title: string]> = [
   ['scp-10-tool-invoke-allowlist', 'Tool-Invoke Allow-list'],
   ['scp-11-registry-mutation-lockdown', 'Agent Registry Mutation Lockdown'],
   ['scp-12-developer-platform-tag-deny', 'Developer Permission Set and Platform-Tag Mutation Deny'],
+  ['scp-13-omni-telemetry-lockdown', 'CloudWatch Omni Telemetry Lockdown'],
+  ['scp-14-tenant-tag-guard', 'Tenant-Tag Guard for Accounts That Several Tenants Share'],
 ];
 
-/** The 12 service control policies the Blueprint ships, in id order. */
-export const blueprintScps: BlueprintScp[] = SCP_FILES.map(([stem, title]) => ({
-  id: `SCP-${stem.slice(4, 6)}`,
-  title,
-  file: `enterprise-agentic-ai-platform-blueprint/packages/organizations/src/scps/${stem}.ts`,
-}));
+/** Folder that holds one TypeScript definition for each service control policy. */
+export const BLUEPRINT_SCP_DIR = 'enterprise-agentic-ai-platform-blueprint/packages/organizations/src/scps';
+
+/**
+ * What a reader must know about a policy before using it. Both policies below
+ * are opt-in. SCP-14 must not be attached in this build: the README says why.
+ */
+const SCP_NOTES: Readonly<Record<string, BlueprintScp['note']>> = {
+  'SCP-13': {
+    text: 'Opt-in. Its live denial twin is not exercised: the policy ships synth-validated.',
+    sources: [
+      {
+        file: 'enterprise-agentic-ai-platform-blueprint/packages/organizations/src/organization-construct.ts',
+        quote: 'Emit SCP-13 (CloudWatch Omni telemetry lockdown, ADR-15). Opt-in: it',
+      },
+      {
+        file: BLUEPRINT_README,
+        heading: 'Outside the current envelope',
+        quote: 'the live denial twin of SCP-13 (the Omni telemetry lockdown ships synth-validated)',
+      },
+    ],
+  },
+  'SCP-14': {
+    text: 'Opt-in, for accounts that several tenants share. It is not validated live and is not to be attached in this build.',
+    sources: [
+      {
+        file: BLUEPRINT_README,
+        heading: 'Outside the current envelope',
+        quote: 'The opt-in tenant-tag guard (SCP-14) is not validated live and is not to be attached in this build',
+      },
+    ],
+  },
+};
+
+/**
+ * The service control policies the Blueprint ships, in id order: one entry for
+ * each `scp-NN-*.ts` definition in the folder (facts.test.ts holds the list to
+ * the folder, so the count cannot fall behind it again).
+ */
+export const blueprintScps: BlueprintScp[] = SCP_FILES.map(([stem, title]) => {
+  const id = `SCP-${stem.slice(4, 6)}`;
+  const note = SCP_NOTES[id];
+  return { id, title, file: `${BLUEPRINT_SCP_DIR}/${stem}.ts`, ...(note ? { note } : {}) };
+});
 
 /** Get the fact set for a project. */
 export function getFacts(projectId: ProjectId): ProjectFacts {
