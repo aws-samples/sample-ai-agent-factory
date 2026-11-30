@@ -44,11 +44,13 @@ import { scp12DeveloperPlatformTagDeny } from "./scp-12-developer-platform-tag-d
 import { scp13OmniTelemetryLockdown } from "./scp-13-omni-telemetry-lockdown";
 
 export {
+  TENANT_TAG_GUARD_CLAIMABLE_RESOURCES,
+  TENANT_TAG_GUARD_CREATE_ACTIONS,
   TENANT_TAG_GUARD_DEFAULT_TAG_KEY,
   TENANT_TAG_GUARD_POLICY_NAME,
   TENANT_TAG_GUARD_PRINCIPAL_SIDS,
-  TENANT_TAG_GUARD_RUNTIME_RESOURCE,
-  TENANT_TAG_GUARD_RUNTIME_SIDS,
+  TENANT_TAG_GUARD_RESOURCES,
+  TENANT_TAG_GUARD_RESOURCE_SIDS,
   scp14TenantTagGuard,
   tenantTagGuardStatements,
   type Scp14Options,

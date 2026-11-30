@@ -14,8 +14,10 @@
  *     and organizational units, roots and service control policies by type,
  *     never `*`. No other role of the portal gets any of them;
  *   - without a shared account the stack holds no Organizations action;
- *   - the statements the portal looks for are one file, written from the
- *     TypeScript that renders the SCP, so the two cannot drift apart.
+ *   - the statements the portal looks for are written from the TypeScript
+ *     that renders the SCP, to a file beside that TypeScript (what the
+ *     portal's build packages) and to the conformance suite's own vector,
+ *     so the policy and what the portal looks for cannot drift apart.
  *
  * Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
  * SPDX-License-Identifier: MIT-0
@@ -29,6 +31,7 @@ import { Annotations, Match, Template } from "aws-cdk-lib/assertions";
 import { AwsSolutionsChecks, NIST80053R5Checks } from "cdk-nag";
 
 import {
+  PORTAL_API_GUARD_STATEMENTS_FILE,
   PORTAL_API_ORGANIZATIONS_ACTIONS,
   PortalCell,
   assertPortalReadOnlyAction,
@@ -38,6 +41,8 @@ import {
 import {
   TENANT_TAG_GUARD_DEFAULT_TAG_KEY,
   TENANT_TAG_GUARD_POLICY_NAME,
+  TENANT_TAG_GUARD_PRINCIPAL_SIDS,
+  TENANT_TAG_GUARD_RESOURCE_SIDS,
   scp14TenantTagGuard,
   tenantTagGuardStatements,
 } from "@agenticai/organizations";
@@ -58,6 +63,21 @@ const TENANT_MAP = { "product-teams": ["ws1", "ws2"] };
 
 /** The statements the portal looks for, as the conformance suite writes them from the TypeScript. */
 const VECTOR = path.join(__dirname, "fixtures", "tenant-tag-guard.json");
+/**
+ * The same statements beside the module that renders them: what the infrastructure package
+ * exports, and the file the portal API's build puts in its package and its reader looks for first
+ * in a checkout (`SOURCE_FILES` of portal_api/tenant_guard.py).
+ */
+const EXPORTED = path.join(
+  __dirname,
+  "..",
+  "..",
+  "packages",
+  "organizations",
+  "src",
+  "scps",
+  "scp-14-tenant-tag-guard.statements.json",
+);
 const VECTOR_SCHEMA = "agenticai.tenant-tag-guard/1.0";
 const PORTAL_API = path.join(__dirname, "..", "..", "apps", "agent-factory-portal", "api");
 
@@ -81,6 +101,10 @@ for (const name of [
   fs.writeFileSync(path.join(apiCode, name), "def handler(event, context):\n    return {}\n");
 }
 fs.writeFileSync(path.join(webDist, "index.html"), "<!doctype html><title>portal</title>\n");
+// The bundle of a portal that reports on shared accounts carries the guard's statements, as the
+// API's build packages them.
+fs.mkdirSync(path.join(apiCode, path.dirname(PORTAL_API_GUARD_STATEMENTS_FILE)));
+fs.copyFileSync(EXPORTED, path.join(apiCode, PORTAL_API_GUARD_STATEMENTS_FILE));
 afterAll(() => fs.rmSync(assets, { recursive: true, force: true }));
 
 function withNag(app: App): App {
@@ -123,6 +147,8 @@ function portal(cells: PortalCell[], governed = false): AgentFactoryPortalStack 
     apiCodePath: apiCode,
     webDistPath: webDist,
     groupTenantMap: TENANT_MAP,
+    // A deployment always says which generation of the origin secret it means; this is a first one.
+    originSecretGeneration: 1,
     ...(governed ? { governedActions: {}, agentRegistry: AGENT_REGISTRY } : {}),
   });
 }
@@ -392,6 +418,7 @@ describe("Phase 30 — the read API reads AWS Organizations only for a shared ac
       "agenticai/portalEnvironment": "nonprod",
       "agenticai/portalAccountId": PLATFORM,
       "agenticai/portalWebAclArn": WEB_ACL,
+      "agenticai/portalOriginSecretGeneration": 1,
       "agenticai/portalApiCodePath": apiCode,
       "agenticai/portalWebDistPath": webDist,
       "agenticai/portalGroupTenantMap": JSON.stringify(TENANT_MAP),
@@ -405,6 +432,41 @@ describe("Phase 30 — the read API reads AWS Organizations only for a shared ac
     const withTwoTenants = organizationsStatements(staged([entry("ws1", "a"), entry("ws2", "b")]));
     expect(withTwoTenants.map((s) => s.Sid)).toEqual(["PortalReadOrganizationPolicies"]);
     expect(organizationsStatements(staged([entry("ws1", "a"), entry("ws1", "b")]))).toEqual([]);
+  });
+
+  it("stops the portal stage on an API bundle without the guard's statements, when the cells name a shared account", () => {
+    // The read function reads the statements from its own bundle. A bundle built before they
+    // were packaged would deploy cleanly and report every shared account as unknown.
+    expect(PORTAL_API_GUARD_STATEMENTS_FILE).toBe("guard/tenant-tag-guard.json");
+    const older = fs.mkdtempSync(path.join(assets, "older-api-"));
+    for (const name of ["handler.py", "authorizer_handler.py"]) {
+      fs.writeFileSync(path.join(older, name), "def handler(event, context):\n    return {}\n");
+    }
+    const entry = (tenantId: string, agentId: string) => ({ tenantId, agentId, accountId: SHARED, region: REGION, externalId: EXTERNAL_ID });
+    const staged = (cells: unknown[]) => (): void => {
+      const app = new App({
+        context: {
+          "agenticai/portalEnvironment": "nonprod",
+          "agenticai/portalAccountId": PLATFORM,
+          "agenticai/portalWebAclArn": WEB_ACL,
+          "agenticai/portalOriginSecretGeneration": 1,
+          "agenticai/portalApiCodePath": older,
+          "agenticai/portalWebDistPath": webDist,
+          "agenticai/portalGroupTenantMap": JSON.stringify(TENANT_MAP),
+          "agenticai/portalCells": JSON.stringify(cells),
+        },
+      });
+      expect(addAgentFactoryPortalStage(app, "agent-factory-portal", REGION)).toBe(true);
+    };
+    const shared = [entry("ws1", "a"), entry("ws2", "b")];
+    expect(staged(shared)).toThrow(/has no guard\/tenant-tag-guard\.json, which this stack deploys.*Build it again/);
+    // Twin: with one tenant in every account nothing reads the file, and the same bundle deploys.
+    expect(staged([entry("ws1", "a"), entry("ws1", "b")])).not.toThrow();
+    expect(staged([])).not.toThrow();
+    // Twin: the bundle as the build makes it today.
+    fs.mkdirSync(path.join(older, "guard"));
+    fs.copyFileSync(EXPORTED, path.join(older, PORTAL_API_GUARD_STATEMENTS_FILE));
+    expect(staged(shared)).not.toThrow();
   });
 
   it("passes cdk-nag with and without a shared account, and says why the reads are named by type", () => {
@@ -426,13 +488,15 @@ describe("Phase 30 — the read API reads AWS Organizations only for a shared ac
 });
 
 describe("Phase 30 — the guard's statements, as the portal looks for them", () => {
-  /** What the file holds: the statements exactly as the SCP carries them, and what they belong to. */
+  /** What each file holds: the statements exactly as the SCP carries them, and what they belong to. */
   const expected = {
     schema: VECTOR_SCHEMA,
     description:
       "The statements of the tenant-tag guard (SCP-14), exactly as the management stage attaches them. " +
       "Written from tenantTagGuardStatements() in packages/organizations by the phase 30 conformance suite " +
       "(run it with AGENTICAI_WRITE_VECTORS=1 to rewrite the file after a change); never edited by hand. " +
+      "The same content stands in packages/organizations/src/scps/scp-14-tenant-tag-guard.statements.json, " +
+      "which the build of the portal API packages, and in tests/conformance/fixtures/tenant-tag-guard.json. " +
       "The portal reports a shared account as guarded when every one of them is found in a service control " +
       "policy on the account or on one of its parents.",
     policyName: TENANT_TAG_GUARD_POLICY_NAME,
@@ -440,20 +504,36 @@ describe("Phase 30 — the guard's statements, as the portal looks for them", ()
     statements: tenantTagGuardStatements(),
   };
   const rendered = `${JSON.stringify(expected, null, 2)}\n`;
+  const FILES: Array<[string, string]> = [
+    ["the file beside the module that renders the policy", EXPORTED],
+    ["the conformance suite's vector", VECTOR],
+  ];
 
-  it("is one file that equals what the TypeScript renders", () => {
-    if (process.env.AGENTICAI_WRITE_VECTORS === "1") fs.writeFileSync(VECTOR, rendered);
-    expect(fs.existsSync(VECTOR)).toBe(true);
+  it.each(FILES)("%s equals what the TypeScript renders", (_what, file) => {
+    if (process.env.AGENTICAI_WRITE_VECTORS === "1") fs.writeFileSync(file, rendered);
+    expect(fs.existsSync(file)).toBe(true);
     // Byte for byte, so the order of the statements and of their keys is part of the file.
-    expect(fs.readFileSync(VECTOR, "utf8")).toBe(rendered);
+    expect(fs.readFileSync(file, "utf8")).toBe(rendered);
   });
 
-  it("holds the seven statements of the policy the management stage attaches", () => {
-    const vector = JSON.parse(fs.readFileSync(VECTOR, "utf8")) as typeof expected;
+  it("is one guard in two places: the exported file and the vector are the same bytes", () => {
+    expect(fs.readFileSync(EXPORTED, "utf8")).toBe(fs.readFileSync(VECTOR, "utf8"));
+    // The exported file is where the portal API's build and its reader look first.
+    expect(path.relative(path.join(__dirname, "..", ".."), EXPORTED).split(path.sep).join("/")).toBe(
+      "packages/organizations/src/scps/scp-14-tenant-tag-guard.statements.json",
+    );
+  });
+
+  it("holds the nine statements of the policy the management stage attaches", () => {
+    const vector = JSON.parse(fs.readFileSync(EXPORTED, "utf8")) as typeof expected;
     expect(vector.schema).toBe("agenticai.tenant-tag-guard/1.0");
     expect(vector.policyName).toBe("AgenticAI-SCP-14-TenantTagGuard");
     expect(vector.tagKey).toBe("tenant-id");
-    expect(vector.statements).toHaveLength(7);
+    expect(vector.statements).toHaveLength(9);
+    expect((vector.statements as { Sid: string }[]).map((statement) => statement.Sid)).toEqual([
+      ...TENANT_TAG_GUARD_RESOURCE_SIDS,
+      ...TENANT_TAG_GUARD_PRINCIPAL_SIDS,
+    ]);
     expect(vector.statements).toEqual((scp14TenantTagGuard().body as { Statement: unknown[] }).Statement);
     // The same statements reach the organization: the stack's policy carries them unchanged.
     const stack = new OrgStack(new App(), "GuardVector", {
@@ -468,20 +548,103 @@ describe("Phase 30 — the guard's statements, as the portal looks for them", ()
     expect(deployed[0].Content.Statement).toEqual(vector.statements);
   });
 
+  it("holds what the portal API's reader accepts as a guard: a schema it knows, Deny statements, and no other structured part", () => {
+    // The reader (portal_api/tenant_guard.py, parse_guard) refuses a file it does not wholly
+    // understand, and then reports every shared account as unknown. So the file holds the
+    // statements and scalars, and nothing else that is structured.
+    const vector = JSON.parse(fs.readFileSync(EXPORTED, "utf8")) as Record<string, unknown>;
+    expect(Object.keys(vector)).toEqual(["schema", "description", "policyName", "tagKey", "statements"]);
+    expect(String(vector.schema).startsWith("agenticai.tenant-tag-guard/1.")).toBe(true);
+    for (const [key, value] of Object.entries(vector)) {
+      if (key !== "statements") expect(typeof value).toBe("string");
+    }
+    const statements = vector.statements as Record<string, unknown>[];
+    expect(statements.length).toBeLessThanOrEqual(50);
+    expect(fs.statSync(EXPORTED).size).toBeLessThan(64 * 1024);
+    const elements = ["Sid", "Effect", "Action", "Resource", "Condition"];
+    for (const statement of statements) {
+      expect(statement.Effect).toBe("Deny");
+      expect(Object.keys(statement)).toEqual(elements);
+    }
+    expect(new Set(statements.map((statement) => statement.Sid)).size).toBe(statements.length);
+    expect(new Set(statements.map((statement) => JSON.stringify({ ...statement, Sid: undefined }))).size).toBe(statements.length);
+  });
+
+  const reader = path.join(PORTAL_API, "portal_api", "tenant_guard.py");
+  (fs.existsSync(reader) ? it : it.skip)("is read by the portal API's own reader, statement for statement", () => {
+    // The reader is standard library only, so it runs here as the portal's build runs it.
+    const program = [
+      "import json, sys",
+      "sys.path.insert(0, sys.argv[1])",
+      "from portal_api import tenant_guard",
+      "guard = tenant_guard.load_file(sys.argv[2])",
+      "print(json.dumps({'sids': list(guard.sids), 'statements': list(guard.statements), 'tagKey': guard.tag_key, 'policyName': guard.policy_name}))",
+    ].join("\n");
+    for (const file of [EXPORTED, VECTOR]) {
+      const result = spawnSync("python3", ["-c", program, PORTAL_API, file], { encoding: "utf8" });
+      if (result.status !== 0) throw new Error(`The portal API's reader refused ${file}:\n${result.stderr}`);
+      const read = JSON.parse(result.stdout) as { sids: string[]; statements: unknown[]; tagKey: string; policyName: string };
+      expect(read.sids).toEqual([...TENANT_TAG_GUARD_RESOURCE_SIDS, ...TENANT_TAG_GUARD_PRINCIPAL_SIDS]);
+      expect(read.statements).toEqual(JSON.parse(JSON.stringify(tenantTagGuardStatements())));
+      expect(read.tagKey).toBe("tenant-id");
+      expect(read.policyName).toBe(TENANT_TAG_GUARD_POLICY_NAME);
+    }
+  });
+
+  const build = path.join(PORTAL_API, "build.sh");
+  (fs.existsSync(reader) && fs.existsSync(build) ? it : it.skip)(
+    "is the file the portal API's build packages, and the one its reader takes first in a checkout",
+    () => {
+      const exported = "packages/organizations/src/scps/scp-14-tenant-tag-guard.statements.json";
+      const vector = "tests/conformance/fixtures/tenant-tag-guard.json";
+      // The build: the exported file before the vector, copied into the package under one name.
+      const script = fs.readFileSync(build, "utf8");
+      const first = script.indexOf(`../../../${exported}`);
+      const second = script.indexOf(`../../../${vector}`);
+      expect(first).toBeGreaterThan(-1);
+      expect(second).toBeGreaterThan(first);
+      expect(script).toContain('cp "$GUARD_STATEMENTS_FILE" dist/guard/tenant-tag-guard.json');
+      // The reader: the same two files in the same order, and in this tree the exported one.
+      const program = [
+        "import json, sys",
+        "sys.path.insert(0, sys.argv[1])",
+        "from portal_api import tenant_guard",
+        "print(json.dumps({'sources': ['/'.join(parts) for parts in tenant_guard.SOURCE_FILES], 'found': str(tenant_guard.guard_file()), 'packaged': '/'.join(tenant_guard.PACKAGED_FILE)}))",
+      ].join("\n");
+      const result = spawnSync("python3", ["-c", program, PORTAL_API], { encoding: "utf8" });
+      if (result.status !== 0) throw new Error(`The portal API's reader could not be asked where it reads the guard:\n${result.stderr}`);
+      const answer = JSON.parse(result.stdout) as { sources: string[]; found: string; packaged: string };
+      expect(answer.sources).toEqual([exported, vector]);
+      expect(fs.realpathSync(answer.found)).toBe(fs.realpathSync(EXPORTED));
+      // In its bundle the reader looks where the portal stage asks for the file.
+      expect(answer.packaged).toBe(PORTAL_API_GUARD_STATEMENTS_FILE);
+    },
+  );
+
   it("differs from the file as soon as one statement changes", () => {
     // The comparison above is exact: the principal tag statements switched off, or another tag
     // key, is not what the portal looks for.
-    const file = fs.readFileSync(VECTOR, "utf8");
+    const file = fs.readFileSync(EXPORTED, "utf8");
     const withStatements = (statements: unknown): string => `${JSON.stringify({ ...expected, statements }, null, 2)}\n`;
     expect(withStatements(tenantTagGuardStatements())).toBe(file);
     expect(withStatements(tenantTagGuardStatements({ protectPrincipalTenantTag: false }))).not.toBe(file);
     expect(withStatements(tenantTagGuardStatements({ tagKey: "tenant" }))).not.toBe(file);
     expect(withStatements([...tenantTagGuardStatements()].reverse())).not.toBe(file);
+    // The statements as they stood before the Gateway and the create were held are not it either.
+    const before = JSON.parse(JSON.stringify(tenantTagGuardStatements())) as { Sid: string; Resource: unknown }[];
+    expect(withStatements(before.filter((statement) => statement.Sid !== "ATenantPrincipalCreatesOnlyForItsOwnTenant"))).not.toBe(file);
+    expect(
+      withStatements(
+        before.map((statement) =>
+          Array.isArray(statement.Resource) ? { ...statement, Resource: statement.Resource.filter((r) => !String(r).includes(":gateway/")) } : statement,
+        ),
+      ),
+    ).not.toBe(file);
   });
 
-  // The portal API may keep the statements next to its own tests. When it does, it is this file.
+  // The portal API holds no copy of its own. If one appears beside its tests again, it is this file.
   const apiCopy = path.join(PORTAL_API, "tests", "fixtures", "tenant-tag-guard.json");
   (fs.existsSync(apiCopy) ? it : it.skip)("is the file the portal API's tests hold, when they hold a copy", () => {
-    expect(fs.readFileSync(apiCopy, "utf8")).toBe(fs.readFileSync(VECTOR, "utf8"));
+    expect(fs.readFileSync(apiCopy, "utf8")).toBe(fs.readFileSync(EXPORTED, "utf8"));
   });
 });

@@ -11,7 +11,7 @@
  *     that rewrites or deletes), and the read API can only query it;
  *   - the read API role gains no mutating action;
  *   - every write route requires the portal's caller authorizer (origin
- *     secret, token, caller header) and goes to the function whose role holds
+ *     secret, token, caller key) and goes to the function whose role holds
  *     that authority;
  *   - without the opt-in, none of this exists.
  *
@@ -79,6 +79,8 @@ function portal(governed: boolean): AgentFactoryPortalStack {
     // Without governed actions the map is still needed: reads are scoped by tenant by default.
     groupTenantMap: governed ? undefined : { "product-teams": ["ws1"] },
     agentRegistry: governed ? { id: AGENT_REGISTRY_ID, arn: AGENT_REGISTRY_ARN } : undefined,
+    // A deployment always says which generation of the origin secret it means; this is a first one.
+    originSecretGeneration: 1,
   });
 }
 
@@ -197,6 +199,7 @@ describe("Phase 28 — separation of duties in IAM", () => {
           apiCodePath: apiCode,
           webDistPath: webDist,
           governedActions: { groupTenantMap: {} },
+          originSecretGeneration: 1,
         }),
     ).toThrow(/governed actions need the agent Registry/);
   });
@@ -223,7 +226,7 @@ describe("Phase 28 — write routes", () => {
   const template = Template.fromStack(portal(true));
   const json = template.toJSON() as { Resources: Record<string, { Type: string; Properties: Record<string, unknown> }> };
 
-  // The authorizer of the read API's data routes: origin secret, token and caller header.
+  // The authorizer of the read API's data routes: origin secret, token and caller key.
   const [callerAuthorizerId] = Object.entries(json.Resources)
     .filter(([, r]) => r.Type === "AWS::ApiGatewayV2::Authorizer" && r.Properties.Name === "PortalCaller")
     .map(([id]) => id);
@@ -231,30 +234,39 @@ describe("Phase 28 — write routes", () => {
   it("adds no authorizer of its own: the write routes use the one of the data routes", () => {
     expect(callerAuthorizerId).toBeDefined();
     const authorizers = Object.values(json.Resources).filter((r) => r.Type === "AWS::ApiGatewayV2::Authorizer");
-    expect(authorizers.map((a) => a.Properties.Name).sort()).toEqual(["PortalCaller", "PortalOrigin"]);
+    // The three of the read API, with or without governed actions.
+    expect(authorizers.map((a) => a.Properties.Name).sort()).toEqual(["PortalCaller", "PortalOrigin", "PortalSession"]);
     expect(json.Resources[callerAuthorizerId].Properties.IdentitySource).toEqual([
       "$request.header.x-origin-verify",
       "$request.header.Authorization",
       "$request.header.x-portal-caller",
     ]);
+    const routesOf = (authorizerName: string): unknown[] => {
+      const id = Object.entries(json.Resources).find(
+        ([, r]) => r.Type === "AWS::ApiGatewayV2::Authorizer" && r.Properties.Name === authorizerName,
+      )![0];
+      return Object.values(json.Resources)
+        .filter((r) => r.Type === "AWS::ApiGatewayV2::Route" && JSON.stringify(r.Properties.AuthorizerId) === JSON.stringify({ Ref: id }))
+        .map((r) => r.Properties.RouteKey);
+    };
     // Only the liveness route may do without a token.
-    const origin = Object.entries(json.Resources).find(
-      ([, r]) => r.Type === "AWS::ApiGatewayV2::Authorizer" && r.Properties.Name === "PortalOrigin",
-    )![0];
-    const withoutToken = Object.values(json.Resources).filter(
-      (r) => r.Type === "AWS::ApiGatewayV2::Route" && JSON.stringify(r.Properties.AuthorizerId) === JSON.stringify({ Ref: origin }),
-    );
-    expect(withoutToken.map((r) => r.Properties.RouteKey)).toEqual(["GET /api/v1/health"]);
+    expect(routesOf("PortalOrigin")).toEqual(["GET /api/v1/health"]);
+    // Only the profile read may do without a caller key: it is where a person is given it.
+    expect(routesOf("PortalSession")).toEqual(["GET /api/v1/users/me"]);
     // Every other route, read or write, names the caller authorizer: none is open and none
     // is left on an authorizer that verifies less.
     const routes = Object.values(json.Resources).filter((r) => r.Type === "AWS::ApiGatewayV2::Route");
-    expect(routes.length).toBeGreaterThan(2);
+    expect(routes.length).toBeGreaterThan(3);
     for (const route of routes) {
       expect(route.Properties.AuthorizationType).toBe("CUSTOM");
-      if (route.Properties.RouteKey !== "GET /api/v1/health") {
+      if (!["GET /api/v1/health", "GET /api/v1/users/me"].includes(String(route.Properties.RouteKey))) {
         expect(route.Properties.AuthorizerId).toEqual({ Ref: callerAuthorizerId });
       }
     }
+    // No route that changes anything is among the exceptions.
+    const writes = routes.filter((r) => !String(r.Properties.RouteKey).startsWith("GET "));
+    expect(writes.length).toBeGreaterThan(0);
+    for (const route of writes) expect(route.Properties.AuthorizerId).toEqual({ Ref: callerAuthorizerId });
     // The authorizer function serves no route: no integration names it.
     const [authorizerFunctionId] = Object.entries(json.Resources)
       .filter(([, r]) => r.Type === "AWS::Lambda::Function" && r.Properties.Handler === "authorizer_handler.handler")
@@ -345,7 +357,9 @@ describe("Phase 28 — write routes", () => {
       .filter((r) => r.Type === "AWS::ApiGatewayV2::Route")
       .map((r) => String(r.Properties.RouteKey))
       .filter((key) => functionOfRouteOrUndefined(key) === "handler.handler");
-    expect(readRoutes.sort()).toEqual(["GET /api/v1/health", "GET /api/v1/{proxy+}"]);
+    // The profile read has a route of its own (its authorizer asks for no caller key) and is
+    // served by the read function like every other read.
+    expect(readRoutes.sort()).toEqual(["GET /api/v1/health", "GET /api/v1/users/me", "GET /api/v1/{proxy+}"]);
   });
 
   function functionOfRouteOrUndefined(routeKey: string): string | undefined {
@@ -393,6 +407,7 @@ describe("Phase 28 — opt-in", () => {
       "agenticai/portalEnvironment": "nonprod",
       "agenticai/portalAccountId": PLATFORM,
       "agenticai/portalWebAclArn": WEB_ACL,
+      "agenticai/portalOriginSecretGeneration": 1,
       "agenticai/portalApiCodePath": apiCode,
       "agenticai/portalWebDistPath": webDist,
       "agenticai/portalGovernedActions": "true",

@@ -58,13 +58,44 @@ export const PORTAL_HEALTH_ROUTE_THROTTLE: PortalRouteThrottle = { rateLimit: 5,
 /** The budget every route without one of its own shares (the reads). */
 export const PORTAL_DEFAULT_ROUTE_THROTTLE: PortalRouteThrottle = { rateLimit: 25, burstLimit: 50 };
 
+/**
+ * The profile route (`GET /api/v1/users/me`), where a person is given their
+ * caller key. A request for it carries no caller key yet, so the edge web
+ * ACL counts it per source address only. The budget is the route's own, so
+ * a flood of profile reads does not take the budget the other reads share,
+ * and it is above what the web ACL lets one address send (a synthesis check
+ * in `assertPortalApiRateLimits`), so one address cannot use it up once the
+ * web ACL has begun to block.
+ */
+export const PORTAL_PROFILE_ROUTE_THROTTLE: PortalRouteThrottle = { rateLimit: 30, burstLimit: 60 };
+
 /** Route key of the liveness route, as the authorizer function compares it. */
 export const PORTAL_HEALTH_ROUTE_KEY = "GET /api/v1/health";
 
 /**
- * The header in which a caller names the subject of the token it sends. The
- * authorizer refuses a request whose header differs from the token, and the
- * edge web ACL counts requests per value of it.
+ * Route key of the profile route, as the authorizer function compares it
+ * (`PORTAL_SESSION_ROUTE_KEY` in its environment). On this route, and on no
+ * other, the authorizer asks for the origin secret and the token and for no
+ * caller key, and hands the person's caller key to the read function.
+ */
+export const PORTAL_SESSION_ROUTE_KEY = "GET /api/v1/users/me";
+
+/**
+ * The header in which a caller presents its caller key, and the header the
+ * edge web ACL counts a person's requests on.
+ *
+ * The caller key is a keyed hash of the token's subject, made by the
+ * authorizer function from a generation of the origin secret: 43 characters
+ * that do not contain the subject. A person is given their own key by the
+ * profile route, and it cannot be worked out without the origin secret, so,
+ * unlike a subject id, it is not something another signed-in person knows.
+ * On every route but the liveness route and the profile route the
+ * authorizer refuses a request whose header is not, byte for byte, the key
+ * of the token's subject.
+ *
+ * The web ACL cannot check the header, so a key is worth protecting: this
+ * stack writes it to no log, and the edge web ACL stores a hash in its
+ * place.
  */
 export const PORTAL_CALLER_HEADER = "x-portal-caller";
 
@@ -83,9 +114,11 @@ export const PORTAL_CALLER_HEADER = "x-portal-caller";
  *   - a cached allow is not a risk at any length: each function verifies the
  *     token again and decides the role itself, so an expired or revoked token
  *     is refused there whatever the gateway cached;
- *   - the cost is one authorizer invocation per signed-in person per minute,
- *     which is small next to that person's requests. A flood of distinct
- *     header values costs one invocation per value at any setting;
+ *   - the cost is one authorizer invocation per signed-in person per minute
+ *     (one more in a minute in which that person's profile is read, which
+ *     has an authorizer of its own), which is small next to that person's
+ *     requests. A flood of distinct header values costs one invocation per
+ *     value at any setting;
  *   - no caching at all would invoke the authorizer for every request: its
  *     concurrency would bound all traffic, and a flood that repeats one set
  *     of headers would cost an invocation each time instead of one a minute.
@@ -131,6 +164,15 @@ export const PORTAL_CALLER_IDENTITY_SOURCES: readonly string[] = [
   `$request.header.${PORTAL_ORIGIN_VERIFY_HEADER}`,
   "$request.header.Authorization",
   `$request.header.${PORTAL_CALLER_HEADER}`,
+];
+
+/**
+ * Identity sources of the authorizer of the profile route: the origin secret
+ * and the token. No caller key: this is the route that hands it out.
+ */
+export const PORTAL_SESSION_IDENTITY_SOURCES: readonly string[] = [
+  `$request.header.${PORTAL_ORIGIN_VERIFY_HEADER}`,
+  "$request.header.Authorization",
 ];
 
 /** Identity source of the authorizer of the liveness route. */
@@ -326,6 +368,16 @@ export interface PortalSharedAccount {
 }
 
 /**
+ * Where the built portal API carries the statements of the tenant-tag guard
+ * (SCP-14), relative to the bundle. Its build copies them from
+ * `packages/organizations/src/scps/scp-14-tenant-tag-guard.statements.json`,
+ * and the read function looks for them there when it reports whether an
+ * account that several tenants share is guarded. A bundle without the file
+ * reports every such account as unknown.
+ */
+export const PORTAL_API_GUARD_STATEMENTS_FILE = "guard/tenant-tag-guard.json";
+
+/**
  * The accounts and Regions that several tenants share: every account and
  * Region for which the cells name more than one tenant. There the account
  * does not say whose a Runtime is, and the portal takes the tenant from the
@@ -384,9 +436,16 @@ export interface PortalApiProps {
    */
   readonly allowedOrigins: readonly string[];
   /**
-   * Every generation of the origin secret the authorizer accepts (see
-   * PortalOriginSecrets). The authorizer function may read these and no other
-   * secret.
+   * Every generation of the origin secret the authorizer accepts, in the
+   * order of `PortalOriginSecrets.accepted`: the generation after the one
+   * CloudFront sends, the one after that, the one CloudFront sends, the one
+   * before. The authorizer function may read these and no other secret. It
+   * is handed their ARNs in this order and makes each person's caller key
+   * with the first one it has read, so the order decides which generation
+   * new keys are made with. The function's settings loader refuses a list
+   * longer than it is built for (`MAX_ORIGIN_SECRETS` in the API's
+   * `portal_api/config.py`); a conformance test holds that limit against
+   * the four generations the portal stack hands over.
    */
   readonly originSecrets: readonly ISecret[];
   /** Approved model catalogue shown by the portal. */
@@ -442,20 +501,38 @@ export interface PortalApiProps {
  * policy, so the one check that runs before a route is a Lambda authorizer:
  * the authorizer function refuses a request that does not carry the origin
  * secret CloudFront adds, verifies the token, and refuses a request whose
- * `x-portal-caller` header is not the token's subject. Measured: a request it
- * refuses, and one API Gateway refuses for a missing header, does not use up
- * a route budget.
+ * `x-portal-caller` header is not the caller key of the token's subject.
+ * Measured: a request it refuses, and one API Gateway refuses for a missing
+ * header, does not use up a route budget.
  *
- * The functions behind the routes do not rely on it: each verifies the token
- * again and takes nobody's role from the invocation event.
+ * One function stands behind three authorizers, and which check it makes
+ * follows from the route key of the request:
+ *
+ *   PortalOrigin   the liveness route             origin secret
+ *   PortalSession  the profile route              origin secret, token
+ *   PortalCaller   every other route              origin secret, token, caller key
+ *
+ * They are three authorizers and not three modes of one because API Gateway
+ * reuses a kept answer on every route of the same authorizer: an answer
+ * given without a token, or without a caller key, must never open a route
+ * that asks for one.
+ *
+ * The profile route is where a person is given their caller key. The
+ * authorizer puts it into the context of that route's request
+ * (`callerKey`), and the read function passes it on in its answer; no
+ * other route's context holds it, and the access log does not record it.
+ *
+ * The functions behind the routes do not rely on the authorizer: each
+ * verifies the token again and takes nobody's role from the invocation
+ * event.
  */
 export class PortalApi extends Construct {
   readonly role: Role;
   readonly handler: LambdaFunction;
   readonly httpApi: HttpApi;
-  /** The authorizer every data route uses (origin secret, token, caller header). */
+  /** The authorizer every data route uses (origin secret, token, caller key). */
   readonly authorizer: IHttpRouteAuthorizer;
-  /** The authorizer function behind both authorizers. */
+  /** The authorizer function behind the three authorizers. */
   readonly authorizerFunction: LambdaFunction;
   /**
    * The API's own endpoint, ending in `/api/v1`. It is an origin: the web
@@ -768,7 +845,7 @@ export class PortalApi extends Construct {
       ],
     });
     this.authorizerFunction = new LambdaFunction(this, "AuthorizerFunction", {
-      description: "Agent Factory Portal API authorizer: origin secret, token and caller header.",
+      description: "Agent Factory Portal API authorizer: origin secret, token and caller key.",
       runtime: Runtime.PYTHON_3_13,
       architecture: Architecture.ARM_64,
       handler: "authorizer_handler.handler",
@@ -781,16 +858,24 @@ export class PortalApi extends Construct {
       logGroup: authorizerLogs,
       // What the function's settings loader reads, and nothing else: the same
       // token settings as the functions behind it, where the origin secrets
-      // are, and which route needs no token.
+      // are, which route needs no token, and which route hands out the
+      // caller key.
       environment: {
         PORTAL_IDENTITY_PROVIDER: props.identityProvider,
         PORTAL_JWT_ISSUER: props.jwtIssuer,
         PORTAL_JWT_AUDIENCE: stack.toJsonString(props.jwtAudience),
         ...(props.jwksUrl ? { PORTAL_JWKS_URL: props.jwksUrl } : {}),
         // ARNs only. The values are read at start and never stand in the
-        // template or in the function's configuration.
+        // template or in the function's configuration. In the order given
+        // (`PortalOriginSecrets.accepted`, which is not by age): the
+        // function makes caller keys with the first generation it has read
+        // and accepts a key made with any of them.
         PORTAL_ORIGIN_SECRET_ARNS: stack.toJsonString(props.originSecrets.map((secret) => secret.secretArn)),
         PORTAL_HEALTH_ROUTE_KEY,
+        // The function's own default is this same key. It is handed over all
+        // the same, so that the key the function compares is the key of the
+        // route this stack makes, whatever either side's default becomes.
+        PORTAL_SESSION_ROUTE_KEY,
       },
     });
     this.authorizerFunction.node.addDependency(authorizerPolicy);
@@ -815,6 +900,17 @@ export class PortalApi extends Construct {
       responseTypes: [HttpLambdaResponseType.SIMPLE],
       resultsCacheTtl: cache,
     });
+    // The profile route needs the token and no caller key, because it is
+    // where a person is given the key. A third authorizer for the same
+    // reason as the second: an answer kept under the origin secret and the
+    // token alone must never open a route that also asks for the caller key.
+    const sessionAuthorizer = new HttpLambdaAuthorizer("PortalSession", this.authorizerFunction, {
+      authorizerName: "PortalSession",
+      identitySource: [...PORTAL_SESSION_IDENTITY_SOURCES],
+      // Simple responses ({"isAuthorized": ...}), which come with payload format 2.0.
+      responseTypes: [HttpLambdaResponseType.SIMPLE],
+      resultsCacheTtl: cache,
+    });
     // The read API serves GET only; any other method has no route unless the
     // governed actions add their own routes to their own functions.
     this.httpApi.addRoutes({
@@ -829,6 +925,17 @@ export class PortalApi extends Construct {
       integration,
       authorizer: originAuthorizer,
     });
+    // A route of its own for the profile read, served by the same function
+    // as every other read. Documented: API Gateway picks the route that
+    // matches a request in full before the greedy one, so this route, with
+    // its authorizer and its budget, is the one that answers the path. The
+    // path is the one in the route key the authorizer function is told.
+    const sessionRoutes = this.httpApi.addRoutes({
+      path: PORTAL_SESSION_ROUTE_KEY.slice(PORTAL_SESSION_ROUTE_KEY.indexOf(" ") + 1),
+      methods: [HttpMethod.GET],
+      integration,
+      authorizer: sessionAuthorizer,
+    });
 
     const stage = this.httpApi.defaultStage?.node.defaultChild as CfnStage;
     stage.accessLogSettings = {
@@ -840,6 +947,9 @@ export class PortalApi extends Construct {
         status: "$context.status",
         sourceIp: "$context.identity.sourceIp",
         // What the authorizer function verified ("-" on the liveness route).
+        // The subject and nothing else of the authorizer's context: on the
+        // profile route that context also holds the person's caller key,
+        // which is written to no log.
         subject: "$context.authorizer.subject",
         authorizerError: "$context.authorizer.error",
         integrationError: "$context.integrationErrorMessage",
@@ -853,6 +963,10 @@ export class PortalApi extends Construct {
     };
     // The one route that reaches the function without a token gets a small budget of its own.
     throttlePortalRoute(this.httpApi, healthRoutes, PORTAL_HEALTH_ROUTE_THROTTLE);
+    // The profile route is not under the web ACL's limit per person (a
+    // request for it has no caller key yet), so it does not draw on the
+    // budget the other reads share: a flood of it leaves them served.
+    throttlePortalRoute(this.httpApi, sessionRoutes, PORTAL_PROFILE_ROUTE_THROTTLE);
     accessLogs.grantWrite(new ServicePrincipal("apigateway.amazonaws.com"));
 
     this.originBaseUrl = `${this.httpApi.apiEndpoint}/api/v1`;

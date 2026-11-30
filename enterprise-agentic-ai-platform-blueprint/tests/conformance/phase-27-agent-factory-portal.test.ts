@@ -9,12 +9,22 @@
  *   - the fleet reader role trusts exactly the portal API role, with an
  *     external id;
  *   - every data route sits behind the portal's authorizer (origin secret,
- *     token, caller header) and only GET exists;
+ *     token, caller key) and only GET exists; the profile route, which hands
+ *     a person their caller key, has an authorizer and a budget of its own;
  *   - hosting is private S3 behind CloudFront with the edge web ACL, and the
  *     API is a second origin of the same distribution: its own endpoint is
  *     closed to a request without the origin secret, the web application
  *     calls it on its own origin, and the web ACL limits API requests per
  *     signed-in person and per source address;
+ *   - the web ACL stores no bearer token, cookie, origin secret or caller
+ *     key: it samples no request and protects those headers in everything
+ *     it hands on;
+ *   - a deployment always says which generation of the origin secret it
+ *     means: there is no default;
+ *   - the stack holds four generations of the origin secret and hands them to
+ *     the authorizer in an order that makes caller keys with a generation
+ *     both sides of a rotation hold and the distribution does not send; a
+ *     generation keeps its logical id, also from a stack that held three;
  *   - cdk-nag AwsSolutions and NIST 800-53 R5 report no unsuppressed error;
  *   - reads are scoped by tenant unless a deployment opts out, and synthesis
  *     stops when they are scoped and no tenant map is given;
@@ -29,6 +39,7 @@
  * SPDX-License-Identifier: MIT-0
  */
 import { spawnSync } from "node:child_process";
+import { isDeepStrictEqual } from "node:util";
 import * as fs from "fs";
 import * as os from "os";
 import * as path from "path";
@@ -47,15 +58,21 @@ import {
   PORTAL_AUTHORIZER_TIMEOUT_SECONDS,
   PORTAL_CALLER_HEADER,
   PORTAL_DEFAULT_ROUTE_THROTTLE,
+  PORTAL_EDGE_HASHED_HEADERS,
+  PORTAL_EDGE_SUBSTITUTED_HEADERS,
   PORTAL_HEALTH_ROUTE_KEY,
   PORTAL_HEALTH_ROUTE_THROTTLE,
   PORTAL_ORIGIN_VERIFY_HEADER,
+  PORTAL_OVERSIZE_BODY_LABEL,
+  PORTAL_PROFILE_ROUTE_THROTTLE,
   PORTAL_RATE_LIMITED_BODY,
+  PORTAL_SESSION_ROUTE_KEY,
   PORTAL_UNCACHED_ERROR_CODES,
   PortalApi,
   PortalOriginSecrets,
   PortalWebHosting,
   assertPortalApiRateLimits,
+  portalOriginSecretGenerations,
   portalOriginSecretName,
   PORTAL_GROUPS_ATTRIBUTE_MAX_LENGTH,
   PORTAL_LOCAL_CLIENT_ID,
@@ -85,6 +102,7 @@ import {
 } from "../../apps/platform-account/lib/agent-factory-portal-stack";
 import {
   AGENT_FACTORY_PORTAL_STAGES,
+  PORTAL_ORIGIN_SECRET_GENERATION_REQUIRED,
   addAgentFactoryPortalStage,
 } from "../../apps/platform-account/lib/agent-factory-portal-stages";
 import { AgentFactoryPortalFleetReaderStack } from "../../apps/workload-account/lib/agent-factory-portal-fleet-reader-stack";
@@ -169,6 +187,8 @@ function portalStack(
     webDistPath: webDist,
     // Reads are scoped by tenant unless a deployment says otherwise, and that needs the map.
     groupTenantMap: TENANT_MAP,
+    // A deployment always says which generation of the origin secret it means; this is a first one.
+    originSecretGeneration: 1,
     ...overrides,
   });
 }
@@ -333,7 +353,11 @@ describe("Phase 27 — portal stack (Platform account)", () => {
     const routes = Object.values(template.findResources("AWS::ApiGatewayV2::Route")).map(
       (r) => (r as { Properties: { RouteKey: string; AuthorizationType: string; AuthorizerId: unknown } }).Properties,
     );
-    expect(routes.map((r) => r.RouteKey).sort()).toEqual(["GET /api/v1/health", "GET /api/v1/{proxy+}"]);
+    expect(routes.map((r) => r.RouteKey).sort()).toEqual([
+      "GET /api/v1/health",
+      "GET /api/v1/users/me",
+      "GET /api/v1/{proxy+}",
+    ]);
     const authorizers = authorizerIds(template);
     const data = routes.find((r) => r.RouteKey === "GET /api/v1/{proxy+}")!;
     expect(data.AuthorizationType).toBe("CUSTOM");
@@ -344,6 +368,12 @@ describe("Phase 27 — portal stack (Platform account)", () => {
     expect(health.AuthorizationType).toBe("CUSTOM");
     expect(health.AuthorizerId).toEqual({ Ref: authorizers.PortalOrigin });
     expect(routes.filter((r) => JSON.stringify(r.AuthorizerId) === JSON.stringify(health.AuthorizerId))).toHaveLength(1);
+    // The profile route needs the token and no caller key, and it is the only route that uses
+    // that authorizer: an answer kept without a caller key opens no other route.
+    const profile = routes.find((r) => r.RouteKey === "GET /api/v1/users/me")!;
+    expect(profile.AuthorizationType).toBe("CUSTOM");
+    expect(profile.AuthorizerId).toEqual({ Ref: authorizers.PortalSession });
+    expect(routes.filter((r) => JSON.stringify(r.AuthorizerId) === JSON.stringify(profile.AuthorizerId))).toHaveLength(1);
     expect(routes.filter((r) => r.AuthorizationType !== "CUSTOM")).toEqual([]);
     template.hasResourceProperties("AWS::ApiGatewayV2::Stage", {
       AccessLogSettings: Match.objectLike({ DestinationArn: Match.anyValue() }),
@@ -433,7 +463,7 @@ describe("Phase 27 — Microsoft Entra ID sign-in", () => {
     );
     // The same authorizers as with Amazon Cognito: the provider changes what the function
     // verifies against, not how the gateway is wired.
-    expect(Object.keys(authorizerIds(template)).sort()).toEqual(["PortalCaller", "PortalOrigin"]);
+    expect(Object.keys(authorizerIds(template)).sort()).toEqual(["PortalCaller", "PortalOrigin", "PortalSession"]);
   });
 
   it("refuses incomplete Entra settings", () => {
@@ -449,6 +479,7 @@ describe("Phase 27 — Microsoft Entra ID sign-in", () => {
           cells: [],
           apiCodePath: apiCode,
           webDistPath: webDist,
+          originSecretGeneration: 1,
         }),
     ).toThrow(/tenantId must be a GUID/);
   });
@@ -473,9 +504,83 @@ describe("Phase 27 — edge web ACL", () => {
     template.hasResourceProperties("AWS::WAFv2::LoggingConfiguration", {
       RedactedFields: Match.arrayWith([{ SingleHeader: { Name: "authorization" } }]),
     });
-    // The log keeps no token, no cookie and no value of the origin header (a viewer has no
-    // reason to send one; if it is the secret, it is not written down). The caller header is
-    // kept: it says which person a limit acted on.
+  });
+
+  type Visibility = { SampledRequestsEnabled: boolean; CloudWatchMetricsEnabled: boolean; MetricName: string };
+  type Protection = {
+    Action: string;
+    Field: { FieldType: string; FieldKeys?: string[] };
+    ExcludeRuleMatchDetails?: boolean;
+    ExcludeRateBasedDetails?: boolean;
+  };
+  /** The headers a web ACL protects in what it stores, by how it protects them. */
+  const protectedHeaders = (acl: Record<string, unknown>): Record<string, string[]> => {
+    const protections = ((acl.DataProtectionConfig as { DataProtections?: Protection[] } | undefined)?.DataProtections ?? []).filter(
+      (p) => p.Field.FieldType === "SINGLE_HEADER",
+    );
+    return Object.fromEntries(protections.map((p) => [p.Action, [...(p.Field.FieldKeys ?? [])].sort()]));
+  };
+
+  it("samples no request: a sample would keep the bearer token of every API request where a read-only call returns it", () => {
+    // Since the API is behind the distribution, every API request passes the web ACL with
+    // `Authorization: Bearer <token>`. Documented: a sample holds the headers of up to 100
+    // requests that matched a rule and 100 more that got the default action, from the last
+    // three hours; GetSampledRequests returns each header's value; and the redaction of the
+    // log has no effect on a sample. So sampling is off for the web ACL (its flag governs the
+    // requests that got the default action, which is every request that is served) and for
+    // every rule, in both exposures.
+    for (const cidrs of [["198.51.100.0/24"], []]) {
+      const [acl] = resourcesOf(Template.fromStack(edgeStack(cidrs)), "AWS::WAFv2::WebACL");
+      const rules = acl.Rules as { Name: string; VisibilityConfig: Visibility }[];
+      const settings = [acl.VisibilityConfig as Visibility, ...rules.map((r) => r.VisibilityConfig)];
+      expect(settings).toHaveLength(rules.length + 1);
+      expect(settings.filter((v) => v.SampledRequestsEnabled !== false)).toEqual([]);
+      // Twin: what is switched off is the sample, not the metrics. Every rule and the web ACL
+      // still count, each under a name of its own.
+      expect(settings.filter((v) => v.CloudWatchMetricsEnabled !== true)).toEqual([]);
+      expect(new Set(settings.map((v) => v.MetricName)).size).toBe(settings.length);
+    }
+    // Nothing else in the edge stack turns it on again.
+    expect(JSON.stringify(Template.fromStack(edgeStack()).toJSON())).not.toContain('"SampledRequestsEnabled":true');
+  });
+
+  it("protects the token, cookies, the origin header and the caller key in everything the web ACL hands on", () => {
+    // Documented: data protection of a web ACL applies to all of its outputs (the log, a
+    // sample, what Amazon Security Lake collects); the log's own redaction reaches the log
+    // only. So the protection is on the web ACL, and it holds even if someone turns sampling
+    // on again or the account's logs are collected centrally.
+    const template = Template.fromStack(edgeStack());
+    const [acl] = resourcesOf(template, "AWS::WAFv2::WebACL");
+    expect(protectedHeaders(acl)).toEqual({
+      // Replaced with a fixed word. A viewer has no reason to send the origin header; if one
+      // does, it could be the secret.
+      SUBSTITUTION: ["authorization", "cookie", "x-origin-verify"],
+      // The caller key is hashed, not replaced: the log still tells one person's requests
+      // from another's and which key a limit acted on, and holds no value that could be sent
+      // to count against that person.
+      HASH: ["x-portal-caller"],
+    });
+    expect([...PORTAL_EDGE_SUBSTITUTED_HEADERS].sort()).toEqual(["authorization", "cookie", PORTAL_ORIGIN_VERIFY_HEADER]);
+    expect([...PORTAL_EDGE_HASHED_HEADERS]).toEqual([PORTAL_CALLER_HEADER]);
+    const protections = (acl.DataProtectionConfig as { DataProtections: Protection[] }).DataProtections;
+    expect(protections).toHaveLength(2);
+    for (const protection of protections) {
+      // By name, never a whole component, and with no exception: the rule match details and
+      // the rate-based rule details are protected too. With an exception for the latter the
+      // per-person rule would write the caller key it acted on into the log.
+      expect(protection.Field.FieldType).toBe("SINGLE_HEADER");
+      expect(protection.ExcludeRuleMatchDetails).toBe(false);
+      expect(protection.ExcludeRateBasedDetails).toBe(false);
+      expect(["SUBSTITUTION", "HASH"]).toContain(protection.Action);
+    }
+    // The header the per-person rule counts on is one of the protected ones, under the same name.
+    const perCaller = (acl.Rules as { Name: string; Statement: Record<string, unknown> }[]).find((r) => r.Name === "ApiRateLimitPerCaller")!;
+    expect(JSON.stringify(perCaller.Statement)).toContain(`"Name":"${protectedHeaders(acl).HASH[0]}"`);
+    // The same in a portal open to any address.
+    expect(protectedHeaders(resourcesOf(Template.fromStack(edgeStack([])), "AWS::WAFv2::WebACL")[0])).toEqual(protectedHeaders(acl));
+
+    // The log redacts the three replaced headers once more. The caller key is not redacted
+    // there: data protection has already put the hash in its place, and the log keeps the hash.
     const [logging] = resourcesOf(template, "AWS::WAFv2::LoggingConfiguration");
     expect(logging.RedactedFields).toEqual([
       { SingleHeader: { Name: "authorization" } },
@@ -483,6 +588,11 @@ describe("Phase 27 — edge web ACL", () => {
       { SingleHeader: { Name: "x-origin-verify" } },
     ]);
     expect(JSON.stringify(logging.RedactedFields)).not.toContain("x-portal-caller");
+    // Twin: nothing else is hidden. The address, the path and the other headers stay in the
+    // log, which is what an investigation reads now that there is no sample.
+    expect(JSON.stringify(acl.DataProtectionConfig)).not.toMatch(/QUERY_STRING|BODY|SINGLE_COOKIE|SINGLE_QUERY_ARGUMENT/);
+    expect(logging.LoggingFilter).toBeUndefined();
+    expect(logging.LogDestinationConfigs).toHaveLength(1);
   });
 
   type Rule = {
@@ -492,6 +602,7 @@ describe("Phase 27 — edge web ACL", () => {
     Statement: {
       RateBasedStatement?: Record<string, unknown>;
       ManagedRuleGroupStatement?: Record<string, unknown>;
+      AndStatement?: { Statements: Record<string, unknown>[] };
     };
   };
   const rulesOf = (stack: Stack): Rule[] => {
@@ -530,16 +641,21 @@ describe("Phase 27 — edge web ACL", () => {
       "RateLimitPerSource",
       "AWSManagedRulesAmazonIpReputationList",
       "AWSManagedRulesCommonRuleSet",
+      "BlockOversizeBodyOutsideApi",
       "AWSManagedRulesKnownBadInputsRuleSet",
     ]);
-    expect(rules.map((r) => r.Priority)).toEqual([0, 1, 2, 3, 4, 5, 6]);
+    expect(rules.map((r) => r.Priority)).toEqual([0, 1, 2, 3, 4, 5, 6, 7]);
     const byName = (name: string): Rule => rules.find((r) => r.Name === name)!;
 
     // The person is the caller header, never the Authorization header: a signed-in person can
-    // mint tokens at will, and the API's authorizer refuses a caller header that is not the
-    // token's subject. No path in the scope: a request is counted for the person it names
-    // however its path is written (CloudFront normalizes a path before it picks a behaviour;
-    // the web ACL sees the path as it was sent).
+    // mint tokens at will. The header carries the person's caller key, a keyed hash of the
+    // token's subject that only that person is given, and the API's authorizer refuses a
+    // header that is not that key. The value is counted as it was sent, with no text
+    // transformation, because the authorizer compares it byte for byte. No path in the scope:
+    // a request is counted for the key it carries however its path is written (CloudFront
+    // normalizes a path before it picks a behaviour; the web ACL sees the path as it was sent).
+    // A request without the header, such as the profile read that hands the key out, is not
+    // counted by this rule (documented for a header key) and is counted by the next one.
     const caller = byName("ApiRateLimitPerCaller");
     expect(caller.Statement.RateBasedStatement).toEqual({
       Limit: PORTAL_API_CALLER_RATE_LIMIT,
@@ -582,8 +698,10 @@ describe("Phase 27 — edge web ACL", () => {
     expect(JSON.parse(PORTAL_RATE_LIMITED_BODY)).toEqual({ detail: "Too many requests. Wait a minute and try again." });
   });
 
-  it("counts, and does not block, a body over 8 KB, and overrides no other managed rule", () => {
+  it("lets a body over 8 KB through for the API only, and overrides no other managed rule", () => {
     const rules = rulesOf(edgeStack());
+    // The managed rule itself only counts, for every request: a rule of a managed group cannot
+    // be given a scope of its own. Counting still labels the request (documented).
     const common = rules.find((r) => r.Name === "AWSManagedRulesCommonRuleSet")!;
     expect(common.Statement.ManagedRuleGroupStatement).toEqual({
       VendorName: "AWS",
@@ -594,6 +712,32 @@ describe("Phase 27 — edge web ACL", () => {
       const group = rules.find((r) => r.Name === name)!;
       expect(group.Statement.ManagedRuleGroupStatement).toEqual({ VendorName: "AWS", Name: name });
     }
+    // The limit is put back for everything that is not an API request: a request that carries
+    // the managed rule's label and whose path does not start with /api/ is blocked, with the
+    // plain 403 the managed rule would have answered. An API request with the label matches
+    // neither this rule nor any other for its size, so a registration over 8 KB is served.
+    const oversize = rules.find((r) => r.Name === "BlockOversizeBodyOutsideApi")!;
+    expect(oversize.Action).toEqual({ Block: {} });
+    expect(oversize.Statement).toEqual({
+      AndStatement: {
+        Statements: [
+          { LabelMatchStatement: { Scope: "LABEL", Key: "awswaf:managed:aws:core-rule-set:SizeRestrictions_Body" } },
+          { NotStatement: { Statement: API_PATH } },
+        ],
+      },
+    });
+    // The label as AWS documents it for SizeRestrictions_BODY. A label is matched as written:
+    // the rule's name ends in BODY and its label in Body.
+    expect(PORTAL_OVERSIZE_BODY_LABEL).toBe("awswaf:managed:aws:core-rule-set:SizeRestrictions_Body");
+    // A label exists only for the rules that run after the one that set it.
+    expect(oversize.Priority).toBe(common.Priority + 1);
+    // The exempt requests are told apart by the same test as the two per-address rules use,
+    // so "an API request" means one thing in the web ACL.
+    const exempt = (oversize.Statement.AndStatement!.Statements[1] as { NotStatement: { Statement: unknown } }).NotStatement.Statement;
+    expect(exempt).toEqual(rules.find((r) => r.Name === "ApiRateLimitPerSource")!.Statement.RateBasedStatement!.ScopeDownStatement);
+    // Twin: no other rule of the web ACL matches that label, and no other label is matched.
+    const labelled = rules.filter((r) => JSON.stringify(r.Statement).includes("LabelMatchStatement"));
+    expect(labelled.map((r) => r.Name)).toEqual(["BlockOversizeBodyOutsideApi"]);
   });
 
   it("keeps the API rules, in the same order, when the portal is open to any address", () => {
@@ -603,7 +747,10 @@ describe("Phase 27 — edge web ACL", () => {
       "ApiRateLimitPerSource",
       "RateLimitPerSource",
     ]);
-    expect(rules.map((r) => r.Priority)).toEqual([0, 1, 2, 3, 4, 5]);
+    expect(rules.map((r) => r.Priority)).toEqual([0, 1, 2, 3, 4, 5, 6]);
+    // The body limit outside the API does not depend on the allow list.
+    const names = rules.map((r) => r.Name);
+    expect(names.indexOf("BlockOversizeBodyOutsideApi")).toBe(names.indexOf("AWSManagedRulesCommonRuleSet") + 1);
   });
 
   it("takes the two limits from the operator and refuses ones that would not protect the API", () => {
@@ -620,6 +767,20 @@ describe("Phase 27 — edge web ACL", () => {
     expect(budget).toBe(1500);
     expect(() => assertPortalApiRateLimits(300, budget - 1)).not.toThrow();
     expect(() => edgeStack(undefined, { apiSourceRateLimit: budget })).toThrow(/must stay below the API's shared read budget/);
+    // Nor the whole budget of the profile route. That route is under no other limit of the web
+    // ACL: a request for it carries no caller key, so the per-person rule does not count it.
+    // With the stack's budgets the read budget is the tighter of the two, so every source
+    // limit that is accepted is below both.
+    expect(PORTAL_PROFILE_ROUTE_THROTTLE).toEqual({ rateLimit: 30, burstLimit: 60 });
+    expect(PORTAL_PROFILE_ROUTE_THROTTLE.rateLimit * 60).toBeGreaterThan(budget);
+    expect(PORTAL_PROFILE_ROUTE_THROTTLE.rateLimit * 60).toBeGreaterThan(PORTAL_API_SOURCE_RATE_LIMIT);
+    // The check holds the source limit against each budget on its own, so it still acts
+    // should the two ever be set the other way round.
+    const tight = { read: PORTAL_DEFAULT_ROUTE_THROTTLE, profile: { rateLimit: 10, burstLimit: 20 } };
+    expect(() => assertPortalApiRateLimits(300, 600, tight)).toThrow(
+      /source rate limit \(600 per 60 seconds\) must stay below the API's budget of the profile route \(10 per second, 600 per 60 seconds\)/,
+    );
+    expect(() => assertPortalApiRateLimits(300, 599, tight)).not.toThrow();
     // A rate-based rule accepts 10 or more.
     expect(() => assertPortalApiRateLimits(10, 10)).not.toThrow();
     expect(() => edgeStack(undefined, { apiCallerRateLimit: 9 })).toThrow(/caller rate limit must be a whole number of 10 or more/);
@@ -707,6 +868,7 @@ describe("Phase 27 — stage routing is opt-in", () => {
         "agenticai/portalEnvironment": "nonprod",
         "agenticai/portalAccountId": PLATFORM,
         "agenticai/portalWebAclArn": WEB_ACL,
+        "agenticai/portalOriginSecretGeneration": 1,
         "agenticai/portalApiCodePath": path.join(assets, "missing"),
         "agenticai/portalWebDistPath": webDist,
       },
@@ -729,6 +891,7 @@ describe("Phase 27 — stage routing is opt-in", () => {
             "agenticai/portalEnvironment": "nonprod",
             "agenticai/portalAccountId": PLATFORM,
             "agenticai/portalWebAclArn": WEB_ACL,
+            "agenticai/portalOriginSecretGeneration": 1,
             "agenticai/portalApiCodePath": apiCodePath,
             "agenticai/portalWebDistPath": webDist,
             "agenticai/portalGroupTenantMap": JSON.stringify(TENANT_MAP),
@@ -752,6 +915,7 @@ describe("Phase 27 — stage routing is opt-in", () => {
         "agenticai/portalEnvironment": "nonprod",
         "agenticai/portalAccountId": PLATFORM,
         "agenticai/portalWebAclArn": WEB_ACL,
+        "agenticai/portalOriginSecretGeneration": 1,
         "agenticai/portalApiCodePath": apiCode,
         "agenticai/portalWebDistPath": webDist,
         "agenticai/portalCells": JSON.stringify([
@@ -766,6 +930,87 @@ describe("Phase 27 — stage routing is opt-in", () => {
       Handler: "handler.handler",
       Tags: Match.arrayWith([{ Key: "application-id", Value: "agent-factory-portal" }]),
     });
+  });
+
+  it("stops synthesis when a deployment does not say which generation of the origin secret it means", () => {
+    // Synthesis cannot see the generation that is deployed. With a default of 1, a routine
+    // deployment of a portal at generation 4 that left the value out would hold generations 1,
+    // 2 and 3 while CloudFront still sends 4, and every API request would be refused until the
+    // distribution had caught up; from generation 2 it would quietly go back to the secret the
+    // rotation moved away from. So there is no default, and the error names the output to read.
+    const complete = {
+      "agenticai/portalEnvironment": "nonprod",
+      "agenticai/portalAccountId": PLATFORM,
+      "agenticai/portalWebAclArn": WEB_ACL,
+      "agenticai/portalApiCodePath": apiCode,
+      "agenticai/portalWebDistPath": webDist,
+      "agenticai/portalGroupTenantMap": JSON.stringify(TENANT_MAP),
+    };
+    const stage = (extra: Record<string, unknown>): Template => {
+      const app = new App({ context: { ...complete, ...extra } });
+      expect(addAgentFactoryPortalStage(app, "agent-factory-portal", REGION)).toBe(true);
+      return Template.fromStack(app.node.findChild("AgenticAI-AgentFactoryPortal-nonprod") as Stack);
+    };
+    expect(() => stage({})).toThrow(PORTAL_ORIGIN_SECRET_GENERATION_REQUIRED);
+    // What the error says: the key, the output that holds the deployed value, what to pass to
+    // keep, to rotate and to deploy for the first time, and that nothing is assumed.
+    for (const part of [
+      "context 'agenticai/portalOriginSecretGeneration'",
+      "PortalOriginSecretGeneration output",
+      "pass that value to keep the origin secret",
+      "that value plus one to rotate it",
+      "For a first deployment, or a stack that has no such output yet, pass 1",
+      "There is no default",
+    ]) {
+      expect(PORTAL_ORIGIN_SECRET_GENERATION_REQUIRED).toContain(part);
+    }
+    expect(PORTAL_ORIGIN_SECRET_GENERATION_REQUIRED).not.toMatch(/\u2014/);
+    // It is asked for with the other values a deployment must give, before a bundle is looked
+    // for: a deployer learns of it at once.
+    expect(() => stage({ "agenticai/portalApiCodePath": path.join(assets, "missing") })).toThrow(
+      PORTAL_ORIGIN_SECRET_GENERATION_REQUIRED,
+    );
+    // Twin: the same context with the value is built. A first deployment passes 1, and the
+    // output the error names then holds what was passed.
+    const generationOf = (template: Template): unknown =>
+      template.findOutputs("PortalOriginSecretGeneration").PortalOriginSecretGeneration.Value;
+    const name = (g: number): string => `agenticai-portal-nonprod/origin-verify/g${g}`;
+    const first = stage({ "agenticai/portalOriginSecretGeneration": 1 });
+    expect(generationOf(first)).toBe("1");
+    expect(Object.keys(originSecretIds(first)).sort()).toEqual([name(1), name(2), name(3)]);
+    // The case the default broke: a portal at generation 4 deployed again with its own value
+    // keeps 3, 4, 5 and 6. A default of 1 would hold neither the generation CloudFront sends
+    // (4), nor would the deployed authorizer hold the one CloudFront would be told to send (1).
+    const again = stage({ "agenticai/portalOriginSecretGeneration": String(generationOf(stage({ "agenticai/portalOriginSecretGeneration": 4 }))) });
+    expect(generationOf(again)).toBe("4");
+    expect(Object.keys(originSecretIds(again)).sort()).toEqual([name(3), name(4), name(5), name(6)]);
+    expect(Object.keys(originSecretIds(first))).not.toContain(name(4));
+    expect(Object.keys(originSecretIds(again))).not.toContain(name(1));
+
+    // The stack has no default either. Leaving the value out does not compile: were the
+    // property optional again, the directive below would be unused, which the repository's
+    // type check (`tsc --noEmit`) reports. And a caller that gets past the compiler is refused
+    // by the construct, not handed generation 1.
+    const props: Omit<AgentFactoryPortalStackProps, "originSecretGeneration"> = {
+      env: { account: PLATFORM, region: REGION },
+      environment: "nonprod",
+      identityProvider: "cognito",
+      webAclArn: WEB_ACL,
+      cells: [],
+      apiCodePath: apiCode,
+      webDistPath: webDist,
+      groupTenantMap: TENANT_MAP,
+    };
+    // @ts-expect-error originSecretGeneration is required
+    const incomplete: AgentFactoryPortalStackProps = props;
+    expect(() => new AgentFactoryPortalStack(new App(), "NoGeneration", incomplete)).toThrow(
+      /generation must be a whole number from 1 to 100000/,
+    );
+    expect(Object.keys(originSecretIds(Template.fromStack(new AgentFactoryPortalStack(new App(), "First", { ...props, originSecretGeneration: 1 })))).sort()).toEqual([
+      name(1),
+      name(2),
+      name(3),
+    ]);
   });
 });
 
@@ -826,6 +1071,90 @@ function originSecretIds(template: Template): Record<string, string> {
   return Object.fromEntries(Object.entries(found).map(([id, s]) => [s.Properties.Name, id]));
 }
 
+/** The generation in the name of an origin secret (`.../origin-verify/g<generation>`). */
+function generationOfSecretName(secretName: string): number {
+  const found = /\/origin-verify\/g(\d+)$/.exec(secretName);
+  expect(found).not.toBeNull();
+  return Number(found![1]);
+}
+
+/** Generation of each origin secret of a template, by its logical id. */
+function originSecretGenerationById(template: Template): Record<string, number> {
+  return Object.fromEntries(
+    Object.entries(originSecretIds(template)).map(([secretName, id]) => [id, generationOfSecretName(secretName)]),
+  );
+}
+
+/**
+ * The generations the authorizer function is handed, in the order it is handed them, read
+ * from `PORTAL_ORIGIN_SECRET_ARNS` in the template: the function makes caller keys with the
+ * first of them it has read.
+ */
+function handedGenerations(template: Template): number[] {
+  const generationOf = originSecretGenerationById(template);
+  const value = (authorizerFunction(template).Environment as { Variables: Record<string, { "Fn::Join": [string, unknown[]] }> }).Variables
+    .PORTAL_ORIGIN_SECRET_ARNS;
+  const refs = value["Fn::Join"][1].filter((part): part is { Ref: string } => typeof part === "object" && part !== null);
+  // Every part that is not a secret is JSON punctuation: the value is a JSON list of ARNs.
+  expect(value["Fn::Join"][0]).toBe("");
+  expect(value["Fn::Join"][1].filter((part) => typeof part === "string").join("")).toBe(`["${'","'.repeat(refs.length - 1)}"]`);
+  for (const ref of refs) expect(generationOf[ref.Ref]).toBeDefined();
+  return refs.map((ref) => generationOf[ref.Ref]);
+}
+
+/** The generation CloudFront sends to the API, read from the header of the distribution's API origin. */
+function sentGeneration(template: Template): number {
+  const origin = distributionConfig(template).Origins.find((o) => o.OriginCustomHeaders)!;
+  const [header] = origin.OriginCustomHeaders as { HeaderName: string; HeaderValue: { "Fn::Join": [string, unknown[]] } }[];
+  expect(header.HeaderName).toBe(PORTAL_ORIGIN_VERIFY_HEADER);
+  const refs = header.HeaderValue["Fn::Join"][1].filter((part): part is { Ref: string } => typeof part === "object" && part !== null);
+  expect(refs).toHaveLength(1);
+  const generation = originSecretGenerationById(template)[refs[0].Ref];
+  expect(generation).toBeDefined();
+  return generation;
+}
+
+type SecretResources = Record<string, Record<string, unknown>>;
+
+/** The origin secrets of a template by logical id, each as the template defines it in full. */
+function originSecretResources(template: Template): SecretResources {
+  const resources = template.toJSON().Resources as SecretResources;
+  return Object.fromEntries(Object.entries(resources).filter(([, resource]) => resource.Type === "AWS::SecretsManager::Secret"));
+}
+
+/** The same without the cdk-nag metadata, which is no part of the secret itself. */
+function withoutMetadata(resources: SecretResources): SecretResources {
+  return Object.fromEntries(
+    Object.entries(resources).map(([id, resource]) => {
+      const definition = { ...resource };
+      delete definition.Metadata;
+      return [id, definition];
+    }),
+  );
+}
+
+/**
+ * What an update does to the origin secrets, as a CloudFormation change set shows it, by
+ * generation. CloudFormation knows a resource by its logical id: an id only in the new
+ * template is created, one only in the deployed template is deleted, and one in both is kept
+ * when its definition is the same and changed when it is not.
+ */
+function originSecretChange(
+  deployed: SecretResources,
+  next: SecretResources,
+): { created: number[]; kept: number[]; changed: number[]; deleted: number[] } {
+  const generations = (ids: string[], from: SecretResources): number[] =>
+    ids.map((id) => generationOfSecretName(String((from[id].Properties as { Name: string }).Name))).sort((a, b) => a - b);
+  const shared = Object.keys(next).filter((id) => id in deployed);
+  const same = (id: string): boolean => isDeepStrictEqual(deployed[id], next[id]);
+  return {
+    created: generations(Object.keys(next).filter((id) => !(id in deployed)), next),
+    kept: generations(shared.filter(same), next),
+    changed: generations(shared.filter((id) => !same(id)), next),
+    deleted: generations(Object.keys(deployed).filter((id) => !(id in next)), deployed),
+  };
+}
+
 /** The managed policy documents attached to one named role. */
 function policyDocumentsOfRole(template: Template, roleName: string): unknown[] {
   const role = template.findResources("AWS::IAM::Role", { Properties: { RoleName: roleName } });
@@ -841,6 +1170,8 @@ const PORTAL_CONTEXT = {
   "agenticai/portalEnvironment": "nonprod",
   "agenticai/portalAccountId": PLATFORM,
   "agenticai/portalWebAclArn": WEB_ACL,
+  // Required: a deployment says which generation of the origin secret it means. A first one says 1.
+  "agenticai/portalOriginSecretGeneration": 1,
   "agenticai/portalApiCodePath": apiCode,
   "agenticai/portalWebDistPath": webDist,
   "agenticai/portalCells": JSON.stringify([
@@ -867,6 +1198,7 @@ describe("Phase 27 — reads scoped by tenant", () => {
     template.resourceCountIs("AWS::DynamoDB::Table", 0);
     expect(resourcesOf(template, "AWS::ApiGatewayV2::Route").map((r) => r.RouteKey).sort()).toEqual([
       "GET /api/v1/health",
+      "GET /api/v1/users/me",
       "GET /api/v1/{proxy+}",
     ]);
     expect(environment.PORTAL_AUDIT_TABLE).toBeUndefined();
@@ -1444,11 +1776,23 @@ describe("Phase 27 — the API behind the distribution", () => {
   const secrets = originSecretIds(template);
   const G1 = "agenticai-portal-nonprod/origin-verify/g1";
   const G2 = "agenticai-portal-nonprod/origin-verify/g2";
+  const G3 = "agenticai-portal-nonprod/origin-verify/g3";
+  /** The portal stack at a generation. Synthesized once each: the tests below read several of them. */
+  const synthesized = new Map<number, Template>([[1, template]]);
+  const portalAt = (generation: number): Template => {
+    let found = synthesized.get(generation);
+    if (found === undefined) {
+      found = Template.fromStack(portalStack("cognito", { originSecretGeneration: generation }));
+      synthesized.set(generation, found);
+    }
+    return found;
+  };
 
-  it("has exactly two authorizers on one function, with simple responses and the measured identity sources", () => {
+  it("has exactly three authorizers on one function, with simple responses and the measured identity sources", () => {
     const authorizers = resourcesOf(template, "AWS::ApiGatewayV2::Authorizer");
-    expect(authorizers).toHaveLength(2);
+    expect(authorizers).toHaveLength(3);
     const byName = Object.fromEntries(authorizers.map((a) => [a.Name as string, a]));
+    expect(Object.keys(byName).sort()).toEqual(["PortalCaller", "PortalOrigin", "PortalSession"]);
     for (const authorizer of authorizers) {
       expect(authorizer.AuthorizerType).toBe("REQUEST");
       expect(authorizer.EnableSimpleResponses).toBe(true);
@@ -1468,14 +1812,88 @@ describe("Phase 27 — the API behind the distribution", () => {
     ]);
     // The liveness route needs no token: the origin secret alone.
     expect(byName.PortalOrigin.IdentitySource).toEqual(["$request.header.x-origin-verify"]);
-    // API Gateway may invoke the function for these two authorizers and for nothing else.
+    // The profile route needs the token and no caller key: it is where a person is given the
+    // key. The caller header is not an identity source there, so a request without it is not
+    // answered 401 by the gateway, and an answer is kept under the origin secret and the token.
+    expect(byName.PortalSession.IdentitySource).toEqual(["$request.header.x-origin-verify", "$request.header.Authorization"]);
+    expect(JSON.stringify(byName.PortalSession.IdentitySource)).not.toContain(PORTAL_CALLER_HEADER);
+    // Three authorizers, not three modes of one: API Gateway reuses a kept answer on every
+    // route of the same authorizer. Each has its own set of identity sources, and the one that
+    // asks for the caller key asks for everything the other two ask for.
+    const sources = authorizers.map((a) => JSON.stringify(a.IdentitySource));
+    expect(new Set(sources).size).toBe(3);
+    for (const other of [byName.PortalOrigin, byName.PortalSession]) {
+      for (const source of other.IdentitySource as string[]) expect(byName.PortalCaller.IdentitySource).toContain(source);
+    }
+    // API Gateway may invoke the function for these three authorizers and for nothing else.
     const permissions = resourcesOf(template, "AWS::Lambda::Permission").filter((p) =>
       JSON.stringify(p.FunctionName).includes("ApiAuthorizerFunction"),
     );
-    expect(permissions).toHaveLength(2);
+    expect(permissions).toHaveLength(3);
     for (const permission of permissions) {
       expect(permission.Principal).toBe("apigateway.amazonaws.com");
       expect(JSON.stringify(permission.SourceArn)).toContain("/authorizers/");
+    }
+    // One per authorizer: each names a different one.
+    expect(new Set(permissions.map((p) => JSON.stringify(p.SourceArn))).size).toBe(3);
+  });
+
+  it("gives the profile route its own authorizer, route key and budget, and tells the function that key", () => {
+    // The authorizer function decides what to ask for by the route key of the request. The
+    // profile route is a route of its own (API Gateway picks a route that matches in full
+    // before the greedy one, documented), and the key the function is told is the key of the
+    // route the stack made. Were they to differ, the function would ask the profile route for
+    // the caller key it is there to hand out, and nobody could sign in.
+    expect(PORTAL_SESSION_ROUTE_KEY).toBe("GET /api/v1/users/me");
+    const resources = template.toJSON().Resources as Record<string, Resource>;
+    const routes = Object.values(resources).filter((r) => r.Type === "AWS::ApiGatewayV2::Route").map((r) => r.Properties);
+    const authorizers = authorizerIds(template);
+    const routeOf = (authorizer: string): string[] =>
+      routes.filter((r) => JSON.stringify(r.AuthorizerId) === JSON.stringify({ Ref: authorizers[authorizer] })).map((r) => String(r.RouteKey));
+    const variables = (authorizerFunction(template).Environment as { Variables: Record<string, unknown> }).Variables;
+    expect(routeOf("PortalSession")).toEqual([variables.PORTAL_SESSION_ROUTE_KEY]);
+    expect(variables.PORTAL_SESSION_ROUTE_KEY).toBe(PORTAL_SESSION_ROUTE_KEY);
+    // The same holds for the liveness route, and the two keys differ.
+    expect(routeOf("PortalOrigin")).toEqual([variables.PORTAL_HEALTH_ROUTE_KEY]);
+    expect(variables.PORTAL_HEALTH_ROUTE_KEY).toBe(PORTAL_HEALTH_ROUTE_KEY);
+    expect(PORTAL_SESSION_ROUTE_KEY).not.toBe(PORTAL_HEALTH_ROUTE_KEY);
+    // It is served by the read function, like every other read: the same integration as the
+    // greedy route.
+    const target = (key: string): unknown => routes.find((r) => r.RouteKey === key)!.Target;
+    expect(target(PORTAL_SESSION_ROUTE_KEY)).toEqual(target("GET /api/v1/{proxy+}"));
+    // A budget of its own: a flood of profile reads, which the web ACL counts per address
+    // only, does not take the budget the other reads share.
+    const [stage] = resourcesOf(template, "AWS::ApiGatewayV2::Stage");
+    const settings = stage.RouteSettings as Record<string, Record<string, unknown>>;
+    expect(settings[PORTAL_SESSION_ROUTE_KEY]).toEqual({
+      ThrottlingRateLimit: 30,
+      ThrottlingBurstLimit: 60,
+      DetailedMetricsEnabled: true,
+    });
+    expect(PORTAL_PROFILE_ROUTE_THROTTLE).toEqual({ rateLimit: 30, burstLimit: 60 });
+    // The stage can name the route only once the route exists.
+    const [stageId] = Object.keys(resources).filter((id) => resources[id].Type === "AWS::ApiGatewayV2::Stage");
+    const [routeId] = Object.keys(resources).filter(
+      (id) => resources[id].Type === "AWS::ApiGatewayV2::Route" && resources[id].Properties.RouteKey === PORTAL_SESSION_ROUTE_KEY,
+    );
+    expect((resources[stageId] as unknown as { DependsOn: string[] }).DependsOn).toContain(routeId);
+    // Twin: the reads that are not the profile read keep sharing the default budget, and no
+    // write route is given the session authorizer when governed actions are on.
+    expect(settings["GET /api/v1/{proxy+}"]).toBeUndefined();
+    const all = Template.fromStack(
+      portalStack("cognito", {
+        governedActions: {},
+        agentRegistry: { id: "mnopQRST5678uvwx", arn: `arn:aws:agent-registry:${REGION}:${PLATFORM}:registry/mnopQRST5678uvwx` },
+      }),
+    );
+    const allAuthorizers = authorizerIds(all);
+    const allRoutes = resourcesOf(all, "AWS::ApiGatewayV2::Route");
+    expect(allRoutes.length).toBeGreaterThan(3);
+    expect(
+      allRoutes.filter((r) => JSON.stringify(r.AuthorizerId) === JSON.stringify({ Ref: allAuthorizers.PortalSession })).map((r) => r.RouteKey),
+    ).toEqual([PORTAL_SESSION_ROUTE_KEY]);
+    for (const route of allRoutes.filter((r) => !String(r.RouteKey).startsWith("GET "))) {
+      expect(route.AuthorizerId).toEqual({ Ref: allAuthorizers.PortalCaller });
     }
   });
 
@@ -1505,16 +1923,20 @@ describe("Phase 27 — the API behind the distribution", () => {
       "PORTAL_JWT_AUDIENCE",
       "PORTAL_JWT_ISSUER",
       "PORTAL_ORIGIN_SECRET_ARNS",
+      "PORTAL_SESSION_ROUTE_KEY",
     ]);
     expect(variables.PORTAL_HEALTH_ROUTE_KEY).toBe("GET /api/v1/health");
+    expect(variables.PORTAL_SESSION_ROUTE_KEY).toBe("GET /api/v1/users/me");
     expect(variables.PORTAL_IDENTITY_PROVIDER).toBe("cognito");
     // The same issuer and audience the read function verifies against.
     const read = readFunctionEnvironment(template);
     expect(variables.PORTAL_JWT_ISSUER).toEqual(read.PORTAL_JWT_ISSUER);
     expect(variables.PORTAL_JWT_AUDIENCE).toEqual(read.PORTAL_JWT_AUDIENCE);
-    // A JSON list of ARNs (a Ref of a secret is its ARN), oldest generation first.
+    // A JSON list of ARNs (a Ref of a secret is its ARN), in the order the function makes
+    // caller keys by. At generation 1 that is the next one, the one after it, then the one
+    // CloudFront sends.
     expect(variables.PORTAL_ORIGIN_SECRET_ARNS).toEqual({
-      "Fn::Join": ["", ['["', { Ref: secrets[G1] }, '","', { Ref: secrets[G2] }, '"]']],
+      "Fn::Join": ["", ['["', { Ref: secrets[G2] }, '","', { Ref: secrets[G3] }, '","', { Ref: secrets[G1] }, '"]']],
     });
     expect(JSON.stringify(fn)).not.toContain("{{resolve:");
     // No other function is told where the secrets are.
@@ -1544,19 +1966,35 @@ describe("Phase 27 — the API behind the distribution", () => {
       "xray:PutTraceSegments",
     ]);
     const read = statements.find((s) => s.Sid === "AuthorizerReadOriginSecrets")!;
-    expect(read.Resource).toEqual([{ Ref: secrets[G1] }, { Ref: secrets[G2] }]);
+    // Each generation by name, in the order the function is handed them (the order means
+    // nothing to a policy). At generation 1 there are three: no generation comes before it.
+    expect(read.Resource).toEqual([{ Ref: secrets[G2] }, { Ref: secrets[G3] }, { Ref: secrets[G1] }]);
     expect(JSON.stringify(read.Resource)).not.toContain("*");
     // No inline policy anywhere near it, and no other role may read the secrets.
     const others = statementsOf(template).filter((s) => s !== read);
     expect(actionsOf(others).filter((a) => a.startsWith("secretsmanager:"))).toEqual([]);
-    // From generation 2 on there are three, each named: the one before, the one in use, the next.
-    const later = Template.fromStack(portalStack("cognito", { originSecretGeneration: 2 }));
-    const ids = originSecretIds(later);
-    const three = statementsOf(later).filter((s) => s.Sid === "AuthorizerReadOriginSecrets");
-    expect(three).toHaveLength(1);
-    expect(three[0].Resource).toEqual(
-      [1, 2, 3].map((g) => ({ Ref: ids[`agenticai-portal-nonprod/origin-verify/g${g}`] })),
-    );
+    // From generation 2 on there are four, each named: the next, the one after it, the one in
+    // use, the one before. The statement names every secret the stack holds, which is every
+    // secret the function is handed, and no other. A generation the function is told of and
+    // may not read stays unread there, and while one is unread the function cannot be
+    // certain of a refusal: it answers with an error where it should refuse.
+    for (const generation of [2, 3]) {
+      const later = portalAt(generation);
+      const ids = originSecretIds(later);
+      const four = statementsOf(later).filter((s) => s.Sid === "AuthorizerReadOriginSecrets");
+      expect(four).toHaveLength(1);
+      expect(four[0].Action).toBe("secretsmanager:GetSecretValue");
+      expect(four[0].Resource).toEqual(
+        [generation + 1, generation + 2, generation, generation - 1].map((g) => ({
+          Ref: ids[`agenticai-portal-nonprod/origin-verify/g${g}`],
+        })),
+      );
+      expect(four[0].Resource).toHaveLength(4);
+      expect((four[0].Resource as { Ref: string }[]).map((r) => r.Ref).sort()).toEqual(Object.values(ids).sort());
+      const generationOf = originSecretGenerationById(later);
+      expect((four[0].Resource as { Ref: string }[]).map((r) => generationOf[r.Ref])).toEqual(handedGenerations(later));
+      expect(JSON.stringify(four[0].Resource)).not.toContain("*");
+    }
     // The function starts only after its policy exists, so its first read of a secret is allowed.
     const resources = template.toJSON().Resources as Record<string, { Type: string; DependsOn?: string[]; Properties: Record<string, unknown> }>;
     const [functionId] = Object.keys(resources).filter(
@@ -1624,22 +2062,41 @@ describe("Phase 27 — the API behind the distribution", () => {
     }
   });
 
-  it("keeps the generation before, the one in use and the next one, and rotation never replaces a kept one", () => {
+  it("keeps the generation before, the one in use and the two after it, and a rotation never replaces a kept one", () => {
     // Generation 1 has no generation before it.
-    expect(Object.keys(secrets).sort()).toEqual([G1, G2]);
-    const at = (generation: number): Template => Template.fromStack(portalStack("cognito", { originSecretGeneration: generation }));
+    expect(Object.keys(secrets).sort()).toEqual([G1, G2, G3]);
+    const at = portalAt;
     const two = originSecretIds(at(2));
     const three = originSecretIds(at(3));
     const name = (g: number): string => `agenticai-portal-nonprod/origin-verify/g${g}`;
-    expect(Object.keys(two).sort()).toEqual([name(1), name(2), name(3)]);
-    expect(Object.keys(three).sort()).toEqual([name(2), name(3), name(4)]);
+    expect(Object.keys(two).sort()).toEqual([name(1), name(2), name(3), name(4)]);
+    expect(Object.keys(three).sort()).toEqual([name(2), name(3), name(4), name(5)]);
     // A generation keeps its logical id from one deployment to the next, so CloudFormation
     // keeps the secret and its value: what the old authorizer accepts, the new header is.
     expect(two[name(1)]).toBe(secrets[G1]);
     expect(two[name(2)]).toBe(secrets[G2]);
+    expect(two[name(3)]).toBe(secrets[G3]);
     expect(three[name(2)]).toBe(two[name(2)]);
     expect(three[name(3)]).toBe(two[name(3)]);
+    expect(three[name(4)]).toBe(two[name(4)]);
+    // What a rotation does to the secrets, as a change set shows it: it creates one (the
+    // generation after next of the new generation), deletes one (the generation before the
+    // old one, when there is one) and leaves the others exactly as they are defined.
+    const change = (from: number, to: number): ReturnType<typeof originSecretChange> =>
+      originSecretChange(originSecretResources(at(from)), originSecretResources(at(to)));
+    expect(change(1, 2)).toEqual({ created: [4], kept: [1, 2, 3], changed: [], deleted: [] });
+    expect(change(2, 3)).toEqual({ created: [5], kept: [2, 3, 4], changed: [], deleted: [1] });
+    expect(change(3, 4)).toEqual({ created: [6], kept: [3, 4, 5], changed: [], deleted: [2] });
+    // Twin: a deployment that passes the generation it already has touches no secret.
+    expect(
+      originSecretChange(
+        originSecretResources(at(2)),
+        originSecretResources(Template.fromStack(portalStack("cognito", { originSecretGeneration: 2 }))),
+      ),
+    ).toEqual({ created: [], kept: [1, 2, 3, 4], changed: [], deleted: [] });
     // CloudFront sends the generation in use, and the authorizer accepts all that are kept.
+    expect(sentGeneration(at(2))).toBe(2);
+    expect(sentGeneration(at(3))).toBe(3);
     const sent = (t: Template): unknown =>
       (distributionConfig(t).Origins.find((o) => o.OriginCustomHeaders)!.OriginCustomHeaders as { HeaderValue: unknown }[])[0]
         .HeaderValue;
@@ -1648,14 +2105,207 @@ describe("Phase 27 — the API behind the distribution", () => {
     const accepted = (t: Template): string =>
       JSON.stringify((authorizerFunction(t).Environment as { Variables: Record<string, unknown> }).Variables.PORTAL_ORIGIN_SECRET_ARNS);
     for (const id of Object.values(three)) expect(accepted(at(3))).toContain(id);
+    expect([...handedGenerations(at(3))].sort((a, b) => a - b)).toEqual([2, 3, 4, 5]);
     // Across a rotation from 2 to 3 the header on its way is accepted by both authorizers:
-    // the old one (1, 2, 3) accepts the new header (3), the new one (2, 3, 4) the old header (2).
+    // the old one (1, 2, 3, 4) accepts the new header (3), the new one (2, 3, 4, 5) the old
+    // header (2).
     expect(accepted(at(2))).toContain(three[name(3)]);
     expect(accepted(at(3))).toContain(two[name(2)]);
     // A deleted secret leaves no recovery window to block a redeployment (measured).
     const resources = at(2).toJSON().Resources as Record<string, { DeletionPolicy?: string }>;
     for (const id of Object.values(two)) expect(resources[id].DeletionPolicy).toBe("Delete");
     expect(at(3).findOutputs("PortalOriginSecretGeneration").PortalOriginSecretGeneration.Value).toBe("3");
+  });
+
+  it("adds the fourth generation to a stack deployed with three without touching a secret that is in use", () => {
+    // Before the generation after next was kept, a stack held N-1, N and N+1. These are the
+    // logical ids CloudFormation knows those secrets by in a stack deployed that way, read
+    // from templates of that layout. A logical id is made from the construct ids on the way
+    // from the stack to the secret (OriginSecrets, G<generation>) and from nothing else, so
+    // they are the same for every environment, account and Region.
+    const DEPLOYED_WITH_THREE: Record<number, string> = {
+      1: "OriginSecretsG165B7FF5F",
+      2: "OriginSecretsG22291532A",
+      3: "OriginSecretsG3DCC7777E",
+      4: "OriginSecretsG4B4A0D649",
+      5: "OriginSecretsG50EAEF620",
+    };
+    /** A generation as that layout defined it. Its metadata is left out: it is no part of the secret. */
+    const definedWithThree = (generation: number): Record<string, unknown> => ({
+      Type: "AWS::SecretsManager::Secret",
+      Properties: {
+        Description: `Agent Factory Portal (nonprod): value CloudFront sends to the portal API, generation ${generation}.`,
+        GenerateSecretString: { ExcludePunctuation: true, PasswordLength: 64 },
+        Name: `agenticai-portal-nonprod/origin-verify/g${generation}`,
+      },
+      UpdateReplacePolicy: "Delete",
+      DeletionPolicy: "Delete",
+    });
+    /** The secrets of a stack deployed with three generations at generation N. */
+    const deployedWithThree = (n: number): SecretResources =>
+      Object.fromEntries([n - 1, n, n + 1].filter((g) => g > 0).map((g) => [DEPLOYED_WITH_THREE[g], definedWithThree(g)]));
+    const now = (n: number): SecretResources => withoutMetadata(originSecretResources(portalAt(n)));
+    // Deployed again with the generation it has, such a stack is given one new secret: the
+    // generation after next. The secrets it has are neither replaced nor changed. A changed
+    // name would replace a secret, and a change to how the value is generated would give it
+    // a new value (both documented), so the definition is compared whole.
+    expect(originSecretChange(deployedWithThree(1), now(1))).toEqual({ created: [3], kept: [1, 2], changed: [], deleted: [] });
+    expect(originSecretChange(deployedWithThree(2), now(2))).toEqual({ created: [4], kept: [1, 2, 3], changed: [], deleted: [] });
+    expect(originSecretChange(deployedWithThree(3), now(3))).toEqual({ created: [5], kept: [2, 3, 4], changed: [], deleted: [] });
+    // The secret CloudFront sends is one of the kept ones, under the id it was deployed with.
+    for (const n of [1, 2, 3]) {
+      const header = JSON.stringify(distributionConfig(portalAt(n)).Origins.find((o) => o.OriginCustomHeaders)!.OriginCustomHeaders);
+      expect(header).toContain(`{"Ref":"${DEPLOYED_WITH_THREE[n]}"}`);
+    }
+    // Why the fourth is added in a deployment of its own, before the next rotation. With the
+    // generation unchanged the new authorizer makes keys with N+1, which a stack deployed
+    // with three already held, so the authorizer still at work accepts them. One generation
+    // higher it would make them with N+2, which such a stack never held.
+    for (const n of [1, 2, 3]) {
+      const heldWithThree = [n - 1, n, n + 1].filter((g) => g > 0);
+      expect(heldWithThree).toContain(handedGenerations(portalAt(n))[0]);
+      expect(heldWithThree).not.toContain(handedGenerations(portalAt(n + 1))[0]);
+    }
+    // Rotated in that same deployment it would be given two secrets, and lose the generation
+    // before, as every rotation does. No secret that stays is replaced then either.
+    expect(originSecretChange(deployedWithThree(2), now(3))).toEqual({ created: [4, 5], kept: [2, 3], changed: [], deleted: [1] });
+    // Twin: the comparison does tell a secret that would be made anew. Under another
+    // construct id the same four secrets are four new resources and the three that are in use
+    // are deleted, which is what must never happen to the ids above.
+    const moved = new Stack(new App(), "Moved", { env: { account: PLATFORM, region: REGION } });
+    new PortalOriginSecrets(moved, "Secrets", { environment: "nonprod", generation: 2 });
+    expect(originSecretChange(deployedWithThree(2), withoutMetadata(originSecretResources(Template.fromStack(moved))))).toEqual({
+      created: [1, 2, 3, 4],
+      kept: [],
+      changed: [],
+      deleted: [1, 2, 3],
+    });
+    // And one whose definition differs under the same id is reported as changed, not as kept.
+    const altered = now(2);
+    altered[DEPLOYED_WITH_THREE[2]] = {
+      ...altered[DEPLOYED_WITH_THREE[2]],
+      Properties: { ...(altered[DEPLOYED_WITH_THREE[2]].Properties as object), GenerateSecretString: { ExcludePunctuation: true, PasswordLength: 65 } },
+    };
+    expect(originSecretChange(deployedWithThree(2), altered)).toEqual({ created: [4], kept: [1, 3], changed: [2], deleted: [] });
+  });
+
+  it("hands the authorizer the generations as next, after next, in use, before", () => {
+    // The authorizer function makes a person's caller key with the first generation in this
+    // list that it has read, and accepts a key made with any generation it holds. Which
+    // generation keys are made with is decided by this order and by nothing else, so the
+    // order is part of the contract.
+    const handed = (generation: number): number[] => handedGenerations(portalAt(generation));
+    // Generation N: N+1, N+2, N and N-1 (when there is one). Read from the function's environment.
+    expect(handed(1)).toEqual([2, 3, 1]);
+    expect(handed(2)).toEqual([3, 4, 2, 1]);
+    expect(handed(3)).toEqual([4, 5, 3, 2]);
+    expect(handed(4)).toEqual([5, 6, 4, 3]);
+    // The construct says the same of itself and of the generation CloudFront sends. By number,
+    // not as text: 10 comes after 9, and 100 after 99.
+    const construct = (generation: number): { accepted: number[]; current: number } => {
+      const scope = new Stack(new App(), `Order${generation}`, { env: { account: PLATFORM, region: REGION } });
+      const generations = new PortalOriginSecrets(scope, "OriginSecrets", { environment: "nonprod", generation });
+      const generationOf = originSecretGenerationById(Template.fromStack(scope));
+      const of = (secret: unknown): number => generationOf[(scope.resolve((secret as { secretArn: string }).secretArn) as { Ref: string }).Ref];
+      expect(generations.generation).toBe(generation);
+      return { accepted: generations.accepted.map(of), current: of(generations.current) };
+    };
+    const orders: [number, number[]][] = [
+      [1, [2, 3, 1]],
+      [2, [3, 4, 2, 1]],
+      [8, [9, 10, 8, 7]],
+      [9, [10, 11, 9, 8]],
+      [10, [11, 12, 10, 9]],
+      [98, [99, 100, 98, 97]],
+      [99, [100, 101, 99, 98]],
+      [100000, [100001, 100002, 100000, 99999]],
+    ];
+    for (const [generation, order] of orders) {
+      expect(portalOriginSecretGenerations(generation)).toEqual(order);
+      expect(construct(generation)).toEqual({ accepted: order, current: generation });
+    }
+    for (const generation of [1, 2, 3, 4]) expect(handed(generation)).toEqual(portalOriginSecretGenerations(generation));
+    // No generation twice, and never more than four: that is also the most keys of one
+    // person the authorizer can accept at one time.
+    for (let generation = 1; generation <= 50; generation++) {
+      const order = portalOriginSecretGenerations(generation);
+      expect(new Set(order).size).toBe(order.length);
+      expect(order).toHaveLength(generation === 1 ? 3 : 4);
+    }
+    for (const bad of [0, -1, 1.5, Number.NaN, 100001]) {
+      expect(() => portalOriginSecretGenerations(bad)).toThrow(/generation must be a whole number from 1 to 100000/);
+    }
+  });
+
+  it("makes caller keys with a generation that both sides of a rotation hold and the distribution does not send", () => {
+    const handed = (generation: number): number[] => handedGenerations(portalAt(generation));
+    // A rotation raises the generation by one. `before` is what the authorizer at work is
+    // handed when it begins, `after` what the deployment hands the new one. AWS documents that
+    // after a function update both configurations can serve requests for a short time
+    // (typically under a minute), so each must accept what the other hands out.
+    for (const n of [1, 2, 3]) {
+      const before = handed(n);
+      const after = handed(n + 1);
+      // CloudFront sends N before the rotation and N+1 after it, read from the distribution.
+      expect(sentGeneration(portalAt(n))).toBe(n);
+      expect(sentGeneration(portalAt(n + 1))).toBe(n + 1);
+      // The generation the new authorizer makes keys with is one the old authorizer already
+      // holds, so a key handed out during the rotation is accepted by both. It holds it
+      // because the stack created it one rotation ahead: it is the old authorizer's second.
+      expect(before).toContain(after[0]);
+      expect(after[0]).toBe(before[1]);
+      // It is not the generation the distribution sends, before the rotation or after it:
+      // that one stands in the distribution's configuration, where a read-only call returns
+      // it, and whoever reads a generation can work out the keys made with it.
+      expect(after[0]).not.toBe(sentGeneration(portalAt(n)));
+      expect(after[0]).not.toBe(sentGeneration(portalAt(n + 1)));
+      // The same in secrets, not numbers: the header's secret is not the first one handed.
+      const header = JSON.stringify(distributionConfig(portalAt(n + 1)).Origins.find((o) => o.OriginCustomHeaders)!.OriginCustomHeaders);
+      const first = JSON.stringify(
+        ((authorizerFunction(portalAt(n + 1)).Environment as { Variables: Record<string, { "Fn::Join": [string, unknown[]] }> }).Variables
+          .PORTAL_ORIGIN_SECRET_ARNS)["Fn::Join"][1][1],
+      );
+      expect(first).toMatch(/^\{"Ref":"OriginSecretsG\d+[0-9A-F]{8}"\}$/);
+      expect(header).not.toContain(first);
+      // Nor is the second, which is what the function makes keys with while the first is unread.
+      expect(after[1]).not.toBe(sentGeneration(portalAt(n)));
+      expect(after[1]).not.toBe(sentGeneration(portalAt(n + 1)));
+      // A key a person already has keeps working: the new authorizer holds the generation
+      // the old one made keys with.
+      expect(after).toContain(before[0]);
+      // And the origin header on its way is accepted by both, whichever is updated first.
+      expect(before).toContain(sentGeneration(portalAt(n + 1)));
+      expect(after).toContain(sentGeneration(portalAt(n)));
+    }
+    // Before any rotation the same holds: at every generation the first one handed is the
+    // next generation, never the one in use.
+    for (const n of [1, 2, 3, 4]) {
+      expect(handed(n)[0]).toBe(n + 1);
+      expect(handed(n)[0]).not.toBe(sentGeneration(portalAt(n)));
+    }
+    // A key is accepted for as long as the authorizer holds the generation it was made with:
+    // through the two rotations after it was handed out, and no longer after the third.
+    const made = handed(1)[0];
+    expect(handed(2)).toContain(made);
+    expect(handed(3)).toContain(made);
+    expect(handed(4)).not.toContain(made);
+    // What does not hold, stated so that a change to it is seen. A step of two (here from 1
+    // to 3, and from 2 to 4): the new authorizer does not hold the generation CloudFront was
+    // sending, and it makes keys with a generation the old authorizer does not hold. That
+    // the old authorizer does hold the generation CloudFront is told to send makes half of
+    // such a step work, not the step.
+    for (const n of [1, 2]) {
+      expect(handed(n + 2)).not.toContain(sentGeneration(portalAt(n)));
+      expect(handed(n)).not.toContain(handed(n + 2)[0]);
+      expect(handed(n)).toContain(sentGeneration(portalAt(n + 2)));
+    }
+    // A step of three (from 1 to 4): neither authorizer holds the generation the other
+    // side of the update sends.
+    expect(handed(4)).not.toContain(sentGeneration(portalAt(1)));
+    expect(handed(1)).not.toContain(sentGeneration(portalAt(4)));
+    // Twin: a step of one, the rotation, has neither gap (the loop above), and a deployment
+    // with the generation unchanged hands over the same list in the same order.
+    expect(handedGenerations(Template.fromStack(portalStack("cognito", { originSecretGeneration: 2 })))).toEqual(handed(2));
   });
 
   it("refuses a generation that is not a whole number of 1 or more", () => {
@@ -1670,19 +2320,29 @@ describe("Phase 27 — the API behind the distribution", () => {
         /agenticai\/portalOriginSecretGeneration must be a whole number, 1 or more/,
       );
     }
-    // Twin: a number, as text or not, is taken; no value means generation 1.
+    // Twin: a number, as text or not, is taken. No value is not generation 1: it stops
+    // synthesis (see "stops synthesis when a deployment does not say which generation ...").
     const name = (g: number): string => `agenticai-portal-nonprod/origin-verify/g${g}`;
     expect(Object.keys(originSecretIds(portalFromContext({ ...map, "agenticai/portalOriginSecretGeneration": "2" }))).sort()).toEqual([
       name(1),
       name(2),
       name(3),
+      name(4),
     ]);
     expect(Object.keys(originSecretIds(portalFromContext({ ...map, "agenticai/portalOriginSecretGeneration": 5 }))).sort()).toEqual([
       name(4),
       name(5),
       name(6),
+      name(7),
     ]);
-    expect(Object.keys(originSecretIds(portalFromContext(map))).sort()).toEqual([name(1), name(2)]);
+    expect(Object.keys(originSecretIds(portalFromContext({ ...map, "agenticai/portalOriginSecretGeneration": "1" }))).sort()).toEqual([
+      name(1),
+      name(2),
+      name(3),
+    ]);
+    expect(() => portalFromContext({ ...map, "agenticai/portalOriginSecretGeneration": undefined })).toThrow(
+      PORTAL_ORIGIN_SECRET_GENERATION_REQUIRED,
+    );
   });
 
   it("tells every client to call the API through the distribution, and names the origin for the tests that prove it closed", () => {
@@ -1712,6 +2372,26 @@ describe("Phase 27 — the API behind the distribution", () => {
     expect(format.subject).toBe("$context.authorizer.subject");
     expect(format.authorizerError).toBe("$context.authorizer.error");
     expect(JSON.stringify(format)).not.toContain("claims");
+    // On the profile route the authorizer's context also holds the person's caller key
+    // (`callerKey`), for the read function to hand on. The access log takes the subject and
+    // the error from that context and nothing else, and no request header, so it holds no
+    // caller key, no token and no origin secret.
+    const fromAuthorizer = Object.values(format).filter((value) => value.includes("$context.authorizer"));
+    expect(fromAuthorizer.sort()).toEqual(["$context.authorizer.error", "$context.authorizer.subject"]);
+    expect(JSON.stringify(format).toLowerCase()).not.toContain("callerkey");
+    expect(JSON.stringify(format).toLowerCase()).not.toMatch(/header|authorization|x-portal-caller|x-origin-verify/);
+    // Twin: what an investigation needs is still there.
+    expect(Object.keys(format).sort()).toEqual([
+      "authorizerError",
+      "integrationError",
+      "requestId",
+      "requestTime",
+      "responseLength",
+      "routeKey",
+      "sourceIp",
+      "status",
+      "subject",
+    ]);
   });
 
   it("creates the secrets and the API before the distribution needs them, with no circle of dependencies", () => {
@@ -1805,6 +2485,10 @@ describe("Phase 27 — the API behind the distribution", () => {
     expect(sent![1].toLowerCase()).toBe(PORTAL_CALLER_HEADER);
     // The route that needs the origin secret and no token.
     expect(constant(config, "DEFAULT_HEALTH_ROUTE_KEY")).toBe(`"${PORTAL_HEALTH_ROUTE_KEY}"`);
+    // The route that needs the token and no caller key, because it hands the key out. The
+    // function's own default is the key of the route the stack makes, and the stack hands the
+    // key over as well, so neither side's default decides.
+    expect(constant(config, "DEFAULT_SESSION_ROUTE_KEY")).toBe(`"${PORTAL_SESSION_ROUTE_KEY}"`);
     // Every variable the stack sets is one the function's settings loader reads, with either provider.
     const names = new Set<string>();
     for (const each of [template, Template.fromStack(portalStack("entra"))]) {
@@ -1818,6 +2502,7 @@ describe("Phase 27 — the API behind the distribution", () => {
       "PORTAL_JWT_AUDIENCE",
       "PORTAL_JWT_ISSUER",
       "PORTAL_ORIGIN_SECRET_ARNS",
+      "PORTAL_SESSION_ROUTE_KEY",
     ]);
     // The body of one top-level Python function: from its `def` to the next line that is not indented.
     const body = (name: string): string => {
@@ -1832,9 +2517,20 @@ describe("Phase 27 — the API behind the distribution", () => {
     // Twin: a variable of the functions behind it is not one the authorizer's loader reads.
     expect(read).not.toContain('"PORTAL_GROUP_ROLE_MAP"');
     expect(read).not.toContain('"PORTAL_ENV"');
-    // The stack hands over at most three generations, each a generated value of 64 characters
-    // without punctuation, which is a value the function accepts.
-    expect(Number(constant(config, "MAX_ORIGIN_SECRETS"))).toBeGreaterThanOrEqual(3);
+    // The stack hands over four generations (three at generation 1), which is a list the
+    // function's loader takes: it refuses a longer one than its limit, and every request
+    // with it. Each is a generated value of 64 characters without punctuation, which is a
+    // value the function accepts.
+    const mostHanded = Math.max(...[1, 2, 3].map((generation) => handedGenerations(portalAt(generation)).length));
+    expect(mostHanded).toBe(4);
+    expect(handedGenerations(template)).toHaveLength(3);
+    const loaderLimit = Number(constant(config, "MAX_ORIGIN_SECRETS"));
+    expect(Number.isInteger(loaderLimit)).toBe(true);
+    expect(loaderLimit).toBeGreaterThanOrEqual(mostHanded);
+    // That limit is the one the loader holds the list against. (That the function keeps the
+    // list in the order it is handed, and makes keys with the first generation it has read,
+    // is held by the API's own tests.)
+    expect(body("load_authorizer_settings")).toMatch(/len\(arns\)\s*<=\s*MAX_ORIGIN_SECRETS\b/);
     expect(Number(constant(authorizer, "MIN_SECRET_CHARACTERS"))).toBeLessThanOrEqual(64);
     expect(Number(constant(authorizer, "MAX_SECRET_CHARACTERS"))).toBeGreaterThanOrEqual(64);
     // A timeout is a failure the gateway keeps for the result TTL. The function's longest request
@@ -1871,11 +2567,15 @@ describe("Phase 27 — the API behind the distribution", () => {
     // AWS Secrets Manager appends a hyphen and six characters to the name in the ARN.
     const arnOf = (name: string, region = REGION, account = PLATFORM): string =>
       `arn:aws:secretsmanager:${region}:${account}:secret:${name}-AbCdEf`;
-    const names = [1, 2, 41].flatMap((generation) =>
-      Object.keys(originSecretIds(Template.fromStack(portalStack("cognito", { originSecretGeneration: generation })))),
+    // Every secret the stack creates: three at generation 1, four from generation 2 on, the
+    // one a rotation creates among them (the generation after next).
+    const names = [1, 2, 41].flatMap((generation) => Object.keys(originSecretIds(portalAt(generation))));
+    expect([...names].sort()).toEqual(
+      [1, 2, 3, 1, 2, 3, 4, 40, 41, 42, 43].map((generation) => portalOriginSecretName("nonprod", generation)).sort(),
     );
-    expect(names.length).toBeGreaterThanOrEqual(8);
     for (const name of names) expect(covers(arnOf(name))).toBe(true);
+    // The highest generation the stack accepts, and the two it then creates ahead.
+    for (const generation of [100000, 100001, 100002]) expect(covers(arnOf(portalOriginSecretName("nonprod", generation)))).toBe(true);
     expect(covers(arnOf(portalOriginSecretName("prod", 7)))).toBe(true);
     // Twins: another project's secret, and the portal's own name in another Region or account.
     expect(covers(arnOf("agenticai-inference-nonprod/m2m"))).toBe(false);
@@ -1926,6 +2626,7 @@ describe("Phase 27 — the API behind the distribution", () => {
     const withSecret = stackOf("WithSecret");
     const built = api(withSecret, new PortalOriginSecrets(withSecret, "OriginSecrets", { environment: "nonprod", generation: 1 }));
     expect(built.originDomainName).toBeDefined();
-    expect(Object.keys(originSecretIds(Template.fromStack(withSecret)))).toHaveLength(2);
+    expect(Object.keys(originSecretIds(Template.fromStack(withSecret)))).toHaveLength(3);
+    expect(handedGenerations(Template.fromStack(withSecret))).toEqual([2, 3, 1]);
   });
 });

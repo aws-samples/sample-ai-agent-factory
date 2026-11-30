@@ -14,11 +14,13 @@ import {
   SCP_BODY_HARD_LIMIT,
   SCP_BODY_SOFT_LIMIT,
   SCP_MAX_ATTACHED_PER_TARGET,
+  TENANT_TAG_GUARD_CLAIMABLE_RESOURCES,
+  TENANT_TAG_GUARD_CREATE_ACTIONS,
   TENANT_TAG_GUARD_DEFAULT_TAG_KEY,
   TENANT_TAG_GUARD_POLICY_NAME,
   TENANT_TAG_GUARD_PRINCIPAL_SIDS,
-  TENANT_TAG_GUARD_RUNTIME_RESOURCE,
-  TENANT_TAG_GUARD_RUNTIME_SIDS,
+  TENANT_TAG_GUARD_RESOURCES,
+  TENANT_TAG_GUARD_RESOURCE_SIDS,
   tenantTagGuardStatements,
 } from "./index";
 import {
@@ -923,7 +925,7 @@ describe("SCP-14 tenant-tag guard (opt-in, attached to named accounts only)", ()
     Sid: string;
     Effect: string;
     Action: string | string[];
-    Resource: string;
+    Resource: string | string[];
     Condition: Record<string, Record<string, string | string[]>>;
   };
   const statements = (opts?: Parameters<typeof tenantTagGuardStatements>[0]) =>
@@ -931,6 +933,9 @@ describe("SCP-14 tenant-tag guard (opt-in, attached to named accounts only)", ()
   const bySid = (sid: string, opts?: Parameters<typeof tenantTagGuardStatements>[0]) =>
     statements(opts).find((statement) => statement.Sid === sid)!;
   const actionsOf = (statement: GuardStatement) => [statement.Action].flat();
+  const TAG_ACTIONS = ["bedrock-agentcore:TagResource", "bedrock-agentcore:UntagResource"];
+  const OWN = "${aws:PrincipalTag/tenant-id}";
+  const NAMES_THE_TAG = { "aws:TagKeys": ["tenant-id"] };
 
   it("is never part of the OU set, whatever else is enabled", () => {
     const everything = buildScpSet({
@@ -958,7 +963,7 @@ describe("SCP-14 tenant-tag guard (opt-in, attached to named accounts only)", ()
     expect(scp14TenantTagGuard().id).toBe("scp-14");
   });
 
-  it("is one policy of seven Deny statements, in a fixed order, far under the size limits", () => {
+  it("is one policy of nine Deny statements, in a fixed order, 3,155 characters of the 5,120 allowed", () => {
     const scp14 = scp14TenantTagGuard();
     expect(scp14.name).toBe("AgenticAI-SCP-14-TenantTagGuard");
     expect(scp14.name).toBe(TENANT_TAG_GUARD_POLICY_NAME);
@@ -971,51 +976,97 @@ describe("SCP-14 tenant-tag guard (opt-in, attached to named accounts only)", ()
       "TheTenantTagIsSetToItsOwnTenant",
       "OnlyATenantPrincipalChangesTheTenantTag",
       "TheTenantTagHasOneSpelling",
+      "NoTenantPrincipalClaimsWhatNamesNoTenant",
+      "ATenantPrincipalCreatesOnlyForItsOwnTenant",
       "ATenantPrincipalNamesOnlyItsOwnTenant",
       "ATenantPrincipalDoesNotRemoveATenant",
       "WhatATenantPrincipalCreatesIsItsTenants",
     ]);
     expect(body.Statement.map((statement) => statement.Sid)).toEqual([
-      ...TENANT_TAG_GUARD_RUNTIME_SIDS,
+      ...TENANT_TAG_GUARD_RESOURCE_SIDS,
       ...TENANT_TAG_GUARD_PRINCIPAL_SIDS,
     ]);
-    for (const statement of body.Statement) expect(statement.Effect).toBe("Deny");
+    expect(TENANT_TAG_GUARD_RESOURCE_SIDS).toHaveLength(6);
+    expect(TENANT_TAG_GUARD_PRINCIPAL_SIDS).toHaveLength(3);
+    // A Sid of an SCP is letters and digits only.
+    for (const statement of body.Statement) {
+      expect(statement.Effect).toBe("Deny");
+      expect(statement.Sid).toMatch(/^[A-Za-z0-9]+$/);
+      expect(Object.keys(statement)).toEqual(["Sid", "Effect", "Action", "Resource", "Condition"]);
+    }
     expect(body.Statement).toEqual(statements());
     expect(scp14.bodyJson).toBe(JSON.stringify(scp14.body));
+    // The size AWS Organizations counts is that of the document as it is sent: no white space.
+    // The number is the one the module's report states; it moves with the statements.
+    expect(scp14.bodyJson.length).toBe(3155);
     expect(scp14.bodyJson.length).toBeLessThanOrEqual(SCP_BODY_SOFT_LIMIT);
     expect(scp14.bodyJson.length).toBeLessThan(SCP_BODY_HARD_LIMIT);
-    // Room to spare: an operator's exemption statement still fits.
-    expect(scp14.bodyJson.length).toBeLessThan(SCP_BODY_SOFT_LIMIT / 2);
+    // Room to spare: an operator's exemption statement of the size of the largest statement here
+    // still fits four times over.
+    const largest = Math.max(...body.Statement.map((statement) => JSON.stringify(statement).length));
+    expect(scp14.bodyJson.length + 4 * (largest + 1)).toBeLessThan(SCP_BODY_HARD_LIMIT);
+    // Without the principal tag statements it is the six resource statements.
+    expect(scp14TenantTagGuard({ protectPrincipalTenantTag: false }).bodyJson.length).toBe(2333);
   });
 
-  it("binds the Runtime tag statements to AgentCore Runtimes and to nothing else", () => {
-    expect(TENANT_TAG_GUARD_RUNTIME_RESOURCE).toBe("arn:aws:bedrock-agentcore:*:*:runtime/*");
-    for (const sid of TENANT_TAG_GUARD_RUNTIME_SIDS) {
+  it("binds the tag statements to AgentCore Runtimes and Tool Gateways and to nothing else", () => {
+    expect([...TENANT_TAG_GUARD_RESOURCES]).toEqual([
+      "arn:aws:bedrock-agentcore:*:*:runtime/*",
+      "arn:aws:bedrock-agentcore:*:*:gateway/*",
+    ]);
+    // What can be claimed is what exists: an id of two characters or more. The family taken
+    // literally, which a tag request for a resource that is being created would name, is not.
+    expect([...TENANT_TAG_GUARD_CLAIMABLE_RESOURCES]).toEqual([
+      "arn:aws:bedrock-agentcore:*:*:runtime/??*",
+      "arn:aws:bedrock-agentcore:*:*:gateway/??*",
+    ]);
+    const onResources = TENANT_TAG_GUARD_RESOURCE_SIDS.filter((sid) => sid !== "ATenantPrincipalCreatesOnlyForItsOwnTenant");
+    expect(onResources).toHaveLength(5);
+    for (const sid of onResources) {
       const statement = bySid(sid);
-      expect(statement.Resource).toBe(TENANT_TAG_GUARD_RUNTIME_RESOURCE);
-      for (const action of actionsOf(statement)) {
-        expect(["bedrock-agentcore:TagResource", "bedrock-agentcore:UntagResource"]).toContain(action);
-      }
+      expect(statement.Resource).toEqual(
+        sid === "NoTenantPrincipalClaimsWhatNamesNoTenant" ? [...TENANT_TAG_GUARD_CLAIMABLE_RESOURCES] : [...TENANT_TAG_GUARD_RESOURCES],
+      );
+      for (const action of actionsOf(statement)) expect(TAG_ACTIONS).toContain(action);
     }
-    // Setting a value is TagResource only; a removal carries no value to compare.
+    // No statement shares its list of resources with another, or with the constant.
+    expect(bySid("TheTenantTagStaysWithItsTenant").Resource).not.toBe(bySid("TheTenantTagIsSetToItsOwnTenant").Resource);
+    expect(bySid("TheTenantTagStaysWithItsTenant").Resource).not.toBe(TENANT_TAG_GUARD_RESOURCES);
+    // Setting a value is TagResource only; a removal carries no value to compare, and there is
+    // nothing to remove from a resource that carries no tag.
     expect(bySid("TheTenantTagIsSetToItsOwnTenant").Action).toBe("bedrock-agentcore:TagResource");
-    expect(actionsOf(bySid("TheTenantTagStaysWithItsTenant")).sort()).toEqual([
-      "bedrock-agentcore:TagResource",
-      "bedrock-agentcore:UntagResource",
-    ]);
-    expect(actionsOf(bySid("OnlyATenantPrincipalChangesTheTenantTag")).sort()).toEqual([
-      "bedrock-agentcore:TagResource",
-      "bedrock-agentcore:UntagResource",
-    ]);
-    expect(actionsOf(bySid("TheTenantTagHasOneSpelling")).sort()).toEqual([
-      "bedrock-agentcore:TagResource",
-      "bedrock-agentcore:UntagResource",
-    ]);
+    expect(bySid("NoTenantPrincipalClaimsWhatNamesNoTenant").Action).toBe("bedrock-agentcore:TagResource");
+    for (const sid of ["TheTenantTagStaysWithItsTenant", "OnlyATenantPrincipalChangesTheTenantTag", "TheTenantTagHasOneSpelling"]) {
+      expect(actionsOf(bySid(sid)).sort()).toEqual(TAG_ACTIONS);
+    }
   });
 
-  it("denies no create, update, delete or invoke of a Runtime, and no wildcard action", () => {
+  it("holds a create on every resource, because a create is authorized against no ARN", () => {
+    expect([...TENANT_TAG_GUARD_CREATE_ACTIONS]).toEqual([
+      "bedrock-agentcore:CreateAgentRuntime",
+      "bedrock-agentcore:CreateHarness",
+      "bedrock-agentcore:CreateGateway",
+    ]);
+    const creation = bySid("ATenantPrincipalCreatesOnlyForItsOwnTenant");
+    expect(creation.Action).toEqual([...TENANT_TAG_GUARD_CREATE_ACTIONS]);
+    expect(creation.Resource).toBe("*");
+    // Only a request that names the tenant, by a principal that carries one. A create without
+    // the tag passes: an update of a harness or of a Gateway is checked under these action names
+    // with no tag at all.
+    expect(creation.Condition).toEqual({
+      Null: { "aws:PrincipalTag/tenant-id": "false", "aws:RequestTag/tenant-id": "false" },
+      StringNotEquals: { "aws:RequestTag/tenant-id": OWN },
+    });
+    // The switch for the principal tag statements leaves it in.
+    expect(statements({ protectPrincipalTenantTag: false }).map((statement) => statement.Sid)).toContain(creation.Sid);
+  });
+
+  it("denies no update, delete or invoke of a Runtime or Gateway, and no wildcard action", () => {
     const actions = statements().flatMap(actionsOf);
     expect([...new Set(actions)].sort()).toEqual([
+      "bedrock-agentcore:CreateAgentRuntime",
+      "bedrock-agentcore:CreateGateway",
+      "bedrock-agentcore:CreateHarness",
       "bedrock-agentcore:TagResource",
       "bedrock-agentcore:UntagResource",
       "iam:CreateRole",
@@ -1029,23 +1080,50 @@ describe("SCP-14 tenant-tag guard (opt-in, attached to named accounts only)", ()
     for (const action of actions) expect(action).not.toMatch(/[*?]/);
   });
 
-  it("names the principal's own tenant with a policy variable, and the untagged principal without one", () => {
-    const own = "${aws:PrincipalTag/tenant-id}";
+  it("names the principal's own tenant with a policy variable, and the principal without one without a variable", () => {
+    // A tag that is there: the first statement's condition on the resource tag keeps it from
+    // refusing a create, and from refusing whoever gives a tenant to what names none.
     expect(bySid("TheTenantTagStaysWithItsTenant").Condition).toEqual({
-      "ForAnyValue:StringEquals": { "aws:TagKeys": ["tenant-id"] },
-      StringNotEquals: { "aws:ResourceTag/tenant-id": own },
+      "ForAnyValue:StringEquals": NAMES_THE_TAG,
+      Null: { "aws:ResourceTag/tenant-id": "false" },
+      StringNotEquals: { "aws:ResourceTag/tenant-id": OWN },
     });
+    // A tenant principal's value. A principal without a tenant has no tenant of its own to name.
     expect(bySid("TheTenantTagIsSetToItsOwnTenant").Condition).toEqual({
-      Null: { "aws:RequestTag/tenant-id": "false" },
-      StringNotEquals: { "aws:RequestTag/tenant-id": own },
+      Null: { "aws:PrincipalTag/tenant-id": "false", "aws:RequestTag/tenant-id": "false" },
+      StringNotEquals: { "aws:RequestTag/tenant-id": OWN },
     });
     // No variable: the statement holds whatever IAM makes of a variable that has no value.
     const untagged = bySid("OnlyATenantPrincipalChangesTheTenantTag");
     expect(untagged.Condition).toEqual({
-      "ForAnyValue:StringEquals": { "aws:TagKeys": ["tenant-id"] },
-      Null: { "aws:PrincipalTag/tenant-id": "true" },
+      "ForAnyValue:StringEquals": NAMES_THE_TAG,
+      Null: { "aws:PrincipalTag/tenant-id": "true", "aws:ResourceTag/tenant-id": "false" },
     });
     expect(JSON.stringify(untagged)).not.toContain("${");
+    // The claim: a tag request, by a principal that carries a tenant, on a resource that carries none.
+    const claim = bySid("NoTenantPrincipalClaimsWhatNamesNoTenant");
+    expect(claim.Condition).toEqual({
+      "ForAnyValue:StringEquals": NAMES_THE_TAG,
+      Null: { "aws:PrincipalTag/tenant-id": "false", "aws:ResourceTag/tenant-id": "true" },
+    });
+    expect(JSON.stringify(claim)).not.toContain("${");
+  });
+
+  it("leaves a principal without a tenant tag free to create with the tag and to name what names no tenant", () => {
+    // Which statement can refuse a principal that carries no tenant tag: the first by its
+    // variable, the third in words, the spelling statement for everyone. None of them does on a
+    // resource that carries no tag, and none is on a create.
+    const refusesTheUntagged = (statement: GuardStatement): boolean => statement.Condition.Null?.["aws:PrincipalTag/tenant-id"] !== "false";
+    expect(statements().filter(refusesTheUntagged).map((statement) => statement.Sid)).toEqual([
+      "TheTenantTagStaysWithItsTenant",
+      "OnlyATenantPrincipalChangesTheTenantTag",
+      "TheTenantTagHasOneSpelling",
+    ]);
+    for (const sid of ["TheTenantTagStaysWithItsTenant", "OnlyATenantPrincipalChangesTheTenantTag"]) {
+      expect(bySid(sid).Condition.Null["aws:ResourceTag/tenant-id"]).toBe("false");
+    }
+    // The spelling statement names no principal and no value at all.
+    expect(JSON.stringify(bySid("TheTenantTagHasOneSpelling"))).not.toContain("PrincipalTag");
   });
 
   it("binds the principal tag statements only to a principal that carries the tag", () => {
@@ -1055,39 +1133,39 @@ describe("SCP-14 tenant-tag guard (opt-in, attached to named accounts only)", ()
       // Without this the account's own administrators could not assign a tenant to a role.
       expect(statement.Condition.Null["aws:PrincipalTag/tenant-id"]).toBe("false");
     }
-    // The Runtime tag statements carry no such exemption for tenant principals.
-    for (const sid of TENANT_TAG_GUARD_RUNTIME_SIDS) {
-      expect(bySid(sid).Condition.Null?.["aws:PrincipalTag/tenant-id"]).not.toBe("false");
-    }
     expect(bySid("ATenantPrincipalNamesOnlyItsOwnTenant").Condition).toEqual({
       Null: { "aws:PrincipalTag/tenant-id": "false", "aws:RequestTag/tenant-id": "false" },
-      StringNotEquals: { "aws:RequestTag/tenant-id": "${aws:PrincipalTag/tenant-id}" },
+      StringNotEquals: { "aws:RequestTag/tenant-id": OWN },
     });
     // The tag keys of a role or user are not case sensitive, so the request is read in any spelling.
     expect(bySid("ATenantPrincipalDoesNotRemoveATenant").Condition).toEqual({
-      "ForAnyValue:StringEqualsIgnoreCase": { "aws:TagKeys": ["tenant-id"] },
+      "ForAnyValue:StringEqualsIgnoreCase": NAMES_THE_TAG,
       Null: { "aws:PrincipalTag/tenant-id": "false" },
     });
     // No "the request names the tag" condition here: a create without the tag is refused too.
     expect(bySid("WhatATenantPrincipalCreatesIsItsTenants").Condition).toEqual({
       Null: { "aws:PrincipalTag/tenant-id": "false" },
-      StringNotEquals: { "aws:RequestTag/tenant-id": "${aws:PrincipalTag/tenant-id}" },
+      StringNotEquals: { "aws:RequestTag/tenant-id": OWN },
     });
+    // A Runtime or Gateway may be created without the tag (unlike a role): its condition asks for one.
+    expect(bySid("ATenantPrincipalCreatesOnlyForItsOwnTenant").Condition.Null["aws:RequestTag/tenant-id"]).toBe("false");
+    expect(bySid("WhatATenantPrincipalCreatesIsItsTenants").Condition.Null["aws:RequestTag/tenant-id"]).toBeUndefined();
   });
 
   it("refuses a request that names the tag only under another spelling, whoever sends it", () => {
     const spelling = bySid("TheTenantTagHasOneSpelling");
     // Some key of the request is the tag in any spelling, and none is the tag as it is spelled.
     expect(spelling.Condition).toEqual({
-      "ForAnyValue:StringEqualsIgnoreCase": { "aws:TagKeys": ["tenant-id"] },
-      "ForAllValues:StringNotEquals": { "aws:TagKeys": ["tenant-id"] },
+      "ForAnyValue:StringEqualsIgnoreCase": NAMES_THE_TAG,
+      "ForAllValues:StringNotEquals": NAMES_THE_TAG,
     });
     // It names no principal and no value: it holds for every tenant and for a principal without one.
     expect(JSON.stringify(spelling)).not.toContain("PrincipalTag");
     expect(JSON.stringify(spelling)).not.toContain("${");
-    // The statements of the guide compare the request's keys exactly, as they were measured.
-    expect(bySid("TheTenantTagStaysWithItsTenant").Condition["ForAnyValue:StringEquals"]).toEqual({ "aws:TagKeys": ["tenant-id"] });
-    expect(bySid("OnlyATenantPrincipalChangesTheTenantTag").Condition["ForAnyValue:StringEquals"]).toEqual({ "aws:TagKeys": ["tenant-id"] });
+    // The other tag statements compare the request's keys exactly.
+    for (const sid of ["TheTenantTagStaysWithItsTenant", "OnlyATenantPrincipalChangesTheTenantTag", "NoTenantPrincipalClaimsWhatNamesNoTenant"]) {
+      expect(bySid(sid).Condition["ForAnyValue:StringEquals"]).toEqual(NAMES_THE_TAG);
+    }
   });
 
   it("uses ForAllValues only beside ForAnyValue on the same key, and never IfExists", () => {
@@ -1105,15 +1183,27 @@ describe("SCP-14 tenant-tag guard (opt-in, attached to named accounts only)", ()
     expect(scp14TenantTagGuard().bodyJson).not.toContain("IfExists");
   });
 
+  it("says in its description what it holds and what it cannot refuse", () => {
+    const description = scp14TenantTagGuard().description;
+    expect(description).toContain("Runtime or Tool Gateway");
+    expect(description).toContain("creates and tags only for its own tenant");
+    // "Attached" must not be read as "no tenant can act as another".
+    expect(description).toContain("binds requests of the account's own principals");
+    expect(description).toContain("cannot refuse a session that was tagged from outside the account");
+    expect(description).not.toMatch(/[–—]/);
+    // The same text whatever the switch: the description names the policy, not its options.
+    expect(scp14TenantTagGuard({ protectPrincipalTenantTag: false }).description).toBe(description);
+  });
+
   it("drops the principal tag statements, and only those, when they are switched off", () => {
-    const runtimeOnly = statements({ protectPrincipalTenantTag: false });
-    expect(runtimeOnly.map((statement) => statement.Sid)).toEqual([...TENANT_TAG_GUARD_RUNTIME_SIDS]);
-    expect(runtimeOnly).toEqual(statements().slice(0, 4));
+    const resourceOnly = statements({ protectPrincipalTenantTag: false });
+    expect(resourceOnly.map((statement) => statement.Sid)).toEqual([...TENANT_TAG_GUARD_RESOURCE_SIDS]);
+    expect(resourceOnly).toEqual(statements().slice(0, 6));
     // On by default, and the same as asking for them.
     expect(statements({ protectPrincipalTenantTag: true })).toEqual(statements());
-    expect(statements({})).toHaveLength(7);
+    expect(statements({})).toHaveLength(9);
     const body = scp14TenantTagGuard({ protectPrincipalTenantTag: false }).body as { Statement: unknown[] };
-    expect(body.Statement).toHaveLength(4);
+    expect(body.Statement).toHaveLength(6);
   });
 
   it("writes the tag key it is given into every condition key and into the variable", () => {
@@ -1124,6 +1214,7 @@ describe("SCP-14 tenant-tag guard (opt-in, attached to named accounts only)", ()
     expect(custom).toContain('"aws:ResourceTag/agenticai:tenant":"${aws:PrincipalTag/agenticai:tenant}"');
     expect(custom).toContain('"aws:RequestTag/agenticai:tenant":"${aws:PrincipalTag/agenticai:tenant}"');
     expect(custom).toContain('"aws:PrincipalTag/agenticai:tenant":"true"');
+    expect(custom).toContain('"aws:ResourceTag/agenticai:tenant":"true"');
     // Nothing but the key differs from the default.
     expect(custom.split("agenticai:tenant").join("tenant-id")).toBe(JSON.stringify(statements()));
     expect(statements({ tagKey: "tenant-id" })).toEqual(statements());
@@ -1150,9 +1241,31 @@ describe("SCP-14 tenant-tag guard (opt-in, attached to named accounts only)", ()
   it.each([["tenant-id"], ["TenantId"], ["agenticai:tenant"], ["tenant_id.v2"], ["t".repeat(128)], ["0tenant"]])(
     "accepts the tag key %j",
     (tagKey) => {
-      expect(tenantTagGuardStatements({ tagKey })).toHaveLength(7);
+      expect(tenantTagGuardStatements({ tagKey })).toHaveLength(9);
     },
   );
+
+  it("refuses a tag key that would make the policy larger than AWS Organizations allows", () => {
+    // The key stands in every condition key and in the variable: 29 times in the nine statements.
+    expect(JSON.stringify(statements()).split("tenant-id").length - 1).toBe(29);
+    const sized = (length: number): number => 3155 + 29 * (length - "tenant-id".length);
+    expect(sized(76)).toBeLessThanOrEqual(SCP_BODY_HARD_LIMIT);
+    expect(sized(77)).toBeGreaterThan(SCP_BODY_HARD_LIMIT);
+    // The statements are rendered for any key the pattern accepts; the policy is not.
+    expect(tenantTagGuardStatements({ tagKey: "t".repeat(128) })).toHaveLength(9);
+    for (const length of [77, 100, 128]) {
+      expect(() => scp14TenantTagGuard({ tagKey: "t".repeat(length) })).toThrow(
+        `SCP-14: with this tag key the policy is ${sized(length)} characters, and AWS Organizations allows 5120. Use a shorter tag key.`,
+      );
+    }
+    // Twins: the longest key that fits, and the default.
+    expect(scp14TenantTagGuard({ tagKey: "t".repeat(76) }).bodyJson.length).toBe(sized(76));
+    expect(scp14TenantTagGuard().bodyJson.length).toBe(sized("tenant-id".length));
+    // Without the principal tag statements the key stands 20 times, and the longest key fits.
+    const resourceOnly = scp14TenantTagGuard({ tagKey: "t".repeat(128), protectPrincipalTenantTag: false });
+    expect(resourceOnly.bodyJson.length).toBe(2333 + 20 * (128 - "tenant-id".length));
+    expect(resourceOnly.bodyJson.length).toBeLessThanOrEqual(SCP_BODY_HARD_LIMIT);
+  });
 
   it("refuses a switch that is not true or false", () => {
     expect(() =>
@@ -1162,16 +1275,28 @@ describe("SCP-14 tenant-tag guard (opt-in, attached to named accounts only)", ()
   });
 
   it("hands out a fresh body each time, so a caller cannot change what the next one gets", () => {
-    type Loose = { Statement: { Effect: string; Condition: Record<string, Record<string, unknown>> }[] };
+    type Loose = { Statement: { Effect: string; Resource: string[]; Condition: Record<string, Record<string, unknown>> }[] };
     const first = scp14TenantTagGuard().body as Loose;
     first.Statement[0].Effect = "Allow";
-    // Statements of one body share nothing either: the same condition stands in several of them.
+    // Statements of one body share nothing either: the same condition and the same resources
+    // stand in several of them.
     first.Statement[0].Condition["ForAnyValue:StringEquals"]["aws:TagKeys"] = ["something-else"];
+    first.Statement[0].Resource.push("arn:aws:bedrock-agentcore:*:*:memory/*");
     expect(first.Statement[2].Condition["ForAnyValue:StringEquals"]["aws:TagKeys"]).toEqual(["tenant-id"]);
+    expect(first.Statement[2].Resource).toEqual([...TENANT_TAG_GUARD_RESOURCES]);
     first.Statement.pop();
     const second = scp14TenantTagGuard().body as Loose;
-    expect(second.Statement).toHaveLength(7);
+    expect(second.Statement).toHaveLength(9);
     expect(second.Statement[0].Effect).toBe("Deny");
     expect(second.Statement[0].Condition["ForAnyValue:StringEquals"]["aws:TagKeys"]).toEqual(["tenant-id"]);
+    expect(second.Statement[0].Resource).toEqual([...TENANT_TAG_GUARD_RESOURCES]);
+    // Nor through the statements themselves, which are not copies of a body: each call builds its own lists.
+    const loose = tenantTagGuardStatements() as unknown as { Resource: string[]; Action: string[] }[];
+    loose[0].Resource.push("arn:aws:bedrock-agentcore:*:*:memory/*");
+    loose[5].Action.push("bedrock-agentcore:CreateMemory");
+    expect([...TENANT_TAG_GUARD_RESOURCES]).toHaveLength(2);
+    expect([...TENANT_TAG_GUARD_CREATE_ACTIONS]).toHaveLength(3);
+    expect((tenantTagGuardStatements() as unknown as { Resource: string[] }[])[0].Resource).toHaveLength(2);
+    expect((tenantTagGuardStatements() as unknown as { Action: string[] }[])[5].Action).toHaveLength(3);
   });
 });

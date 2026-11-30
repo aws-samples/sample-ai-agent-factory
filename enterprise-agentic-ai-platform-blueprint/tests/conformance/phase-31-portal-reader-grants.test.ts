@@ -232,6 +232,8 @@ function portal(cells: PortalCell[], overrides: Partial<AgentFactoryPortalStackP
     apiCodePath: apiCode,
     webDistPath: webDist,
     groupTenantMap: TENANT_MAP,
+    // A deployment always says which generation of the origin secret it means; this is a first one.
+    originSecretGeneration: 1,
     ...overrides,
   });
 }
@@ -240,6 +242,7 @@ const PORTAL_CONTEXT = {
   "agenticai/portalEnvironment": "nonprod",
   "agenticai/portalAccountId": PLATFORM,
   "agenticai/portalWebAclArn": WEB_ACL,
+  "agenticai/portalOriginSecretGeneration": 1,
   "agenticai/portalApiCodePath": apiCode,
   "agenticai/portalWebDistPath": webDist,
   "agenticai/portalGroupTenantMap": JSON.stringify(TENANT_MAP),
@@ -282,6 +285,37 @@ function operationsCalled(source: string): string[] {
   for (const match of source.matchAll(/\bpaginate\(\s*\w*client,\s*"([a-z][a-z0-9_]*)"/g)) found.add(match[1]);
   for (const match of source.matchAll(/\bget_paginator\(\s*"([a-z][a-z0-9_]*)"\s*\)/g)) found.add(match[1]);
   found.delete("get_paginator");
+  return [...found].sort();
+}
+
+/**
+ * The reads of a module of the read API as `<SDK client>.<operation>`: which client each of its
+ * reader functions is handed, and the operations that function calls on it. An operation name can
+ * be two operations of two APIs (`list_tags_for_resource` is one of Amazon Bedrock's control plane,
+ * one of Agents for Amazon Bedrock and one of Amazon Bedrock AgentCore), and only the client tells
+ * them apart. A client is named by a string or by a constant of the module.
+ */
+function readsByClient(source: string): string[] {
+  const constants = new Map(
+    [...source.matchAll(/^([A-Z][A-Z_]*) = "([a-z0-9-]+)"/gm)].map((match) => [match[1], match[2]] as [string, string]),
+  );
+  const serviceOf = (argument: string): string => {
+    const literal = /^"([a-z0-9-]+)"$/.exec(argument);
+    const service = literal ? literal[1] : constants.get(argument);
+    if (!service) throw new Error(`'${argument}' names no SDK client this suite can resolve in the read API's module.`);
+    return service;
+  };
+  const found = new Set<string>();
+  const wired = [...source.matchAll(/\b([a-z_]+)\(client(?:_of)?\(("[a-z0-9-]+"|[A-Z][A-Z_]*)\)/g)];
+  if (wired.length === 0) throw new Error("The read API's module hands no client to a reader function in a form this suite knows.");
+  for (const [, reader, argument] of wired) {
+    const start = source.indexOf(`\ndef ${reader}(`);
+    if (start < 0) throw new Error(`The read API hands a client to '${reader}', which is not a function of the module.`);
+    const next = source.indexOf("\ndef ", start + 1);
+    for (const operation of operationsCalled(source.slice(start, next < 0 ? undefined : next))) {
+      found.add(`${serviceOf(argument)}.${operation}`);
+    }
+  }
   return [...found].sort();
 }
 
@@ -611,6 +645,69 @@ describe("Phase 31 — posture reads (opt-in per cell)", () => {
     expect(sorted(services)).toEqual(["accessanalyzer", "config", "guardduty", "inspector2", "securityhub"]);
   });
 
+  whereApiHas("posture.py")("is asked only about the cell account, where IAM cannot hold a read to it", () => {
+    // Amazon GuardDuty finding reads and Amazon Inspector reads have no resource type, and no
+    // condition key names the account a finding is about. An account that is the delegated
+    // administrator of one of them also lists what its member accounts hold, where a role or a
+    // repository can carry the same name. So what the statement cannot say, each request says.
+    const source = apiSource("portal_api", "aws", "posture.py");
+    const inGuardDuty = source.slice(source.indexOf("\ndef guardduty("), source.indexOf("\ndef _account_findings("));
+    expect(inGuardDuty).toMatch(/"accountId":\s*\{\s*"Equals":\s*\[account_id\]\s*\}/);
+    expect(inGuardDuty).toMatch(/item\.get\("AccountId"\)\s*!=\s*account_id/);
+    const inInspector = source.slice(source.indexOf("\ndef inspector_image("), source.indexOf("\ndef inspector("));
+    expect(inInspector.length).toBeGreaterThan(0);
+    // The findings of an image, and whether it is scanned at all: both in the account of its registry.
+    expect(inInspector).toMatch(/"awsAccountId":\s*\[_equals\(image\.account_id\)\]/);
+    expect(inInspector).toMatch(/"accountId":\s*\[_equals\(image\.account_id\)\]/);
+    // The attack sequences of GuardDuty are listed and fetched with the two operations above: the
+    // module names their finding types and calls nothing more for them.
+    expect(source).toContain("AttackSequence:IAM/CompromisedCredentials");
+    expect(operationsCalled(source).filter((operation) => operation.includes("finding"))).toEqual([
+      "get_findings",
+      "get_findings_statistics",
+      "list_findings",
+      "list_findings_v2",
+    ]);
+  });
+
+  it("says, for each of the five services, what the role can read beyond what the portal asks for", () => {
+    // IAM cannot hold any of these reads to one resource, so what a cell owner grants is more
+    // than what the portal asks. The table the statements are built from says so entry by entry,
+    // for the statements that read findings or results.
+    const source = fs.readFileSync(
+      path.join(__dirname, "..", "..", "packages", "agent-factory-portal", "src", "portal-fleet-reader-role-construct.ts"),
+      "utf8",
+    );
+    const start = source.indexOf(" * Security posture (opt-in per cell)");
+    const comment = source.slice(start, source.indexOf("export const PORTAL_FLEET_READER_POSTURE_GRANTS", start));
+    const entryOf = (sid: string): string => {
+      const from = comment.indexOf(` *   ${sid} `);
+      expect(from).toBeGreaterThan(-1);
+      const next = comment.slice(from + 1).search(/\n \* {3}PortalRead/);
+      return comment
+        .slice(from, next < 0 ? undefined : from + 1 + next)
+        .replace(/\n \*\s*/g, " ");
+    };
+    const exposes: Record<string, RegExp> = {
+      PortalReadGuardDuty: /role can read every GuardDuty finding of the account \(and of its member accounts/,
+      PortalReadSecurityHub: /role can read every finding it holds, of every integrated product \(and of member accounts/,
+      PortalReadInspector: /role can read every Amazon Inspector finding of the account \(and of its member accounts/,
+      PortalReadAccessAnalyzer: /role can read the findings of every analyzer of the account in the Region, of every type/,
+      PortalReadConfig: /role can read the results of any resource the account records/,
+    };
+    for (const [sid, sentence] of Object.entries(exposes)) {
+      expect(Object.keys(PORTAL_FLEET_READER_POSTURE_GRANTS)).toContain(sid);
+      expect(entryOf(sid)).toMatch(sentence);
+      // And what the portal asks for, beside it.
+      expect(entryOf(sid)).toMatch(/The portal asks|the portal asks/);
+    }
+    // Twin: the statements that read no finding (the detector's state, the list of analyzers) say none of it.
+    for (const sid of ["PortalReadGuardDutyDetector", "PortalReadAccessAnalyzers"]) {
+      expect(entryOf(sid)).not.toMatch(/role can read/);
+    }
+    expect(Object.keys(exposes).length + 2).toBe(Object.keys(PORTAL_FLEET_READER_POSTURE_GRANTS).length);
+  });
+
   it("is a second policy on the same role: no new role, principal or trust, and the first policy as it was", () => {
     const base = Template.fromStack(reader());
     const roles = template.findResources("AWS::IAM::Role");
@@ -737,6 +834,76 @@ describe("Phase 31 — data-access reads (opt-in per cell)", () => {
     expect(sorted(Object.values(operations).flat())).toEqual(sorted(PORTAL_FLEET_READER_DATA_ACCESS_ACTIONS));
     // The bucket read names the owner it expects, which is what the condition of the statement holds it to.
     expect(source).toContain("ExpectedBucketOwner=account_id");
+  });
+
+  whereApiHas("datastores.py")("is asked through the API that serves each resource, so that a granted action is one that can answer", () => {
+    // An operation name does not say which API is called, and the action is granted on one kind
+    // of resource. Service Authorization Reference, Amazon Bedrock: `bedrock:ListTagsForResource`
+    // authorizes the ListTagsForResource operation of five SDK clients. The tags of a knowledge
+    // base are served by the one of Agents for Amazon Bedrock (`bedrock-agent`); the operation of
+    // the control plane (`bedrock`) does not take a knowledge base's ARN. A read through the wrong
+    // client holds the right action and still reads nothing.
+    const reads: Record<string, string> = {
+      "iam.list_role_policies": "iam:ListRolePolicies",
+      "iam.list_attached_role_policies": "iam:ListAttachedRolePolicies",
+      "iam.get_role_policy": "iam:GetRolePolicy",
+      "iam.get_policy": "iam:GetPolicy",
+      "iam.get_policy_version": "iam:GetPolicyVersion",
+      "s3.get_bucket_tagging": "s3:GetBucketTagging",
+      "bedrock-agent.list_tags_for_resource": "bedrock:ListTagsForResource",
+      "bedrock.get_guardrail": "bedrock:GetGuardrail",
+      "bedrock-agentcore-control.get_memory": "bedrock-agentcore:GetMemory",
+      "bedrock-agentcore-control.list_tags_for_resource": "bedrock-agentcore:ListTagsForResource",
+    };
+    const source = apiSource("portal_api", "aws", "datastores.py");
+    expect(readsByClient(source)).toEqual(sorted(Object.keys(reads)));
+    expect(Object.keys(reads)).toHaveLength(PORTAL_FLEET_READER_DATA_ACCESS_ACTIONS.length);
+    expect(sorted(Object.values(reads))).toEqual(sorted(PORTAL_FLEET_READER_DATA_ACCESS_ACTIONS));
+    // The statement for knowledge bases grants the one action on knowledge bases, and the
+    // guardrail statement no tag read: a guardrail's tags are not read.
+    const grant = grantOf(policy);
+    expect(grant.PortalReadKnowledgeBaseTags).toEqual({
+      actions: ["bedrock:ListTagsForResource"],
+      resources: [inCell("bedrock", "knowledge-base/*")],
+      condition: null,
+    });
+    expect(grant.PortalReadCellGuardrails.actions).toEqual(["bedrock:GetGuardrail"]);
+    expect(readsByClient(source)).not.toContain("bedrock.list_tags_for_resource");
+    // The control plane's parameter is `resourceARN`; the two APIs the module asks for tags take `resourceArn`.
+    expect(source).not.toMatch(/list_tags_for_resource\(\s*resourceARN=/);
+    expect([...source.matchAll(/list_tags_for_resource\(\s*resourceArn=/g)]).toHaveLength(2);
+  });
+
+  it("tells which API a read goes through from the client a reader function is handed", () => {
+    // The comparison above reads another area's source. What it would say of a module that asks
+    // the control plane for a knowledge base's tags, as the read API once did:
+    const module = (client: string): string =>
+      [
+        'CONTROL = "bedrock"',
+        'AGENTS = "bedrock-agent"',
+        "",
+        "def knowledge_base_tag(client, arn):",
+        "    return client.list_tags_for_resource(resourceArn=arn)",
+        "",
+        "def guardrail(client, arn):",
+        "    return client.get_guardrail(guardrailIdentifier=arn)",
+        "",
+        "def role_policies(client, name):",
+        '    return paginate(client, "list_role_policies", "PolicyNames", RoleName=name)',
+        "",
+        "def observe(client_of):",
+        '    role_policies(client_of("iam"), "role")',
+        `    knowledge_base_tag(client(${client}), "arn")`,
+        '    guardrail(client(CONTROL), "arn")',
+        "",
+      ].join("\n");
+    expect(readsByClient(module("AGENTS"))).toEqual(["bedrock-agent.list_tags_for_resource", "bedrock.get_guardrail", "iam.list_role_policies"]);
+    expect(readsByClient(module("CONTROL"))).toEqual(["bedrock.get_guardrail", "bedrock.list_tags_for_resource", "iam.list_role_policies"]);
+    expect(readsByClient(module('"bedrock-agent"'))).toEqual(readsByClient(module("AGENTS")));
+    // What it cannot read it does not guess at.
+    expect(() => readsByClient(module("UNKNOWN"))).toThrow(/names no SDK client/);
+    expect(() => readsByClient("def observe():\n    return None\n")).toThrow(/hands no client to a reader function/);
+    expect(() => readsByClient('def observe(client_of):\n    missing(client_of("iam"))\n')).toThrow(/is not a function of the module/);
   });
 
   it("reads the policies of any role by default, and only of the roles a cell names", () => {

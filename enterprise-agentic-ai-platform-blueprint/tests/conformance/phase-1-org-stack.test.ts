@@ -25,7 +25,10 @@ import { Annotations, Template, Match } from 'aws-cdk-lib/assertions';
 import {
   DEFAULT_ORGANIZATIONAL_UNIT_NAMES,
   OrganizationConstruct,
+  TENANT_TAG_GUARD_EFFECT,
   TENANT_TAG_GUARD_POLICY_NAME,
+  TENANT_TAG_GUARD_PRINCIPAL_SIDS,
+  TENANT_TAG_GUARD_RESOURCE_SIDS,
   scp14TenantTagGuard,
   type OrganizationalUnitKey,
 } from '@agenticai/organizations';
@@ -591,16 +594,18 @@ describe('Phase 1 — management stage entrypoint (bin/agentic-ai-platform.ts)',
     // The three statements about a principal's own tenant tag are in unless the operator says otherwise.
     const sids = (policy: Resource): string[] =>
       (policy.Properties.Content as { Statement: { Sid: string }[] }).Statement.map((statement) => statement.Sid);
-    expect(sids(guard)).toHaveLength(7);
-    const runtimeOnly = synthEntrypoint({
+    expect(sids(guard)).toEqual([...TENANT_TAG_GUARD_RESOURCE_SIDS, ...TENANT_TAG_GUARD_PRINCIPAL_SIDS]);
+    expect(sids(guard)).toHaveLength(9);
+    const resourceOnly = synthEntrypoint({
       "agenticai/tenantTagGuardAccountIds": '["333333333333"]',
       "agenticai/tenantTagGuardProtectPrincipalTag": "false",
     });
-    if (runtimeOnly.status !== 0) {
-      throw new Error(`Management synthesis without the principal tag statements failed:\n${runtimeOnly.stderr}`);
+    if (resourceOnly.status !== 0) {
+      throw new Error(`Management synthesis without the principal tag statements failed:\n${resourceOnly.stderr}`);
     }
-    expect(sids(guardOf(runtimeOnly.template!)[0])).toEqual(sids(guard).slice(0, 4));
-    expect(guardOf(runtimeOnly.template!)[0].Properties.TargetIds).toEqual(["333333333333"]);
+    // The six statements about the tag of a Runtime or Gateway, the create among them, stay.
+    expect(sids(guardOf(resourceOnly.template!)[0])).toEqual([...TENANT_TAG_GUARD_RESOURCE_SIDS]);
+    expect(guardOf(resourceOnly.template!)[0].Properties.TargetIds).toEqual(["333333333333"]);
   }, 330_000);
 
   it("refuses a tenant-tag guard account that is malformed or is the management account, at the CLI", () => {
@@ -822,7 +827,20 @@ describe("Phase 1 — SCP-14 tenant-tag guard (opt-in, attached to named account
     const stack = orgStack([SHARED, OTHER_SHARED]);
     const notes = Annotations.fromStack(stack).findInfo("*", Match.stringLikeRegexp("AgenticAI-SCP-14-TenantTagGuard"));
     expect(notes).toHaveLength(1);
-    expect(String(notes[0].entry.data)).toContain("attached directly to 2 account(s) and to no OU");
+    const note = String(notes[0].entry.data);
+    expect(note).toContain("attached directly to 2 account(s) and to no OU");
+    // What each kind of principal can still do, so that nobody learns it from a refused deployment.
+    expect(note).toContain(TENANT_TAG_GUARD_EFFECT);
+    expect(TENANT_TAG_GUARD_EFFECT).toContain("creates and tags an AgentCore Runtime or Tool Gateway only for its own tenant");
+    expect(TENANT_TAG_GUARD_EFFECT).toContain("gives no tenant to one that names none");
+    expect(TENANT_TAG_GUARD_EFFECT).toContain(
+      "A principal without the tag (an administrator, a pipeline that deploys for several tenants) creates for any tenant and gives a tenant to one that names none",
+    );
+    expect(TENANT_TAG_GUARD_EFFECT).toContain("can no longer change or remove a tenant-id tag that is there");
+    // "Attached" is not "no tenant can act as another": the session tag passed from outside the account.
+    expect(TENANT_TAG_GUARD_EFFECT).toContain("binds requests of the account's own principals");
+    expect(TENANT_TAG_GUARD_EFFECT).toContain("as a session tag, and no service control policy refuses that");
+    expect(note).not.toMatch(/[–—]/);
     // A note, not a warning: `cdk synth --strict` still passes.
     expect(Annotations.fromStack(stack).findWarning("*", Match.stringLikeRegexp("SCP-14"))).toEqual([]);
     expect(Annotations.fromStack(orgStack()).findInfo("*", Match.stringLikeRegexp("SCP-14"))).toEqual([]);
@@ -894,7 +912,7 @@ describe("Phase 1 — SCP-14 tenant-tag guard (opt-in, attached to named account
     const sidsOf = (stack: Stack): string[] =>
       (guardsOf(stack)[0][1].Properties.Content as { Statement: { Sid: string }[] }).Statement.map((statement) => statement.Sid);
     const full = orgStack([SHARED]);
-    expect(sidsOf(full)).toHaveLength(7);
+    expect(sidsOf(full)).toEqual([...TENANT_TAG_GUARD_RESOURCE_SIDS, ...TENANT_TAG_GUARD_PRINCIPAL_SIDS]);
     const noteOf = (stack: Stack): string =>
       String(Annotations.fromStack(stack).findInfo("*", Match.stringLikeRegexp("AgenticAI-SCP-14-TenantTagGuard"))[0].entry.data);
     expect(noteOf(full)).not.toContain("switched off");
@@ -904,7 +922,7 @@ describe("Phase 1 — SCP-14 tenant-tag guard (opt-in, attached to named account
       platformGuardrailAdminRoleArn: ADMIN_ROLE,
     });
     viaMethod.organization.attachTenantTagGuard([SHARED], { protectPrincipalTenantTag: false });
-    expect(sidsOf(viaMethod)).toEqual(sidsOf(full).slice(0, 4));
+    expect(sidsOf(viaMethod)).toEqual([...TENANT_TAG_GUARD_RESOURCE_SIDS]);
     expect(guardsOf(viaMethod)[0][1].Properties.Content).toEqual(
       scp14TenantTagGuard({ protectPrincipalTenantTag: false }).body,
     );
@@ -921,7 +939,7 @@ describe("Phase 1 — SCP-14 tenant-tag guard (opt-in, attached to named account
       });
       return stack;
     };
-    expect(sidsOf(withProp(false))).toEqual(sidsOf(full).slice(0, 4));
+    expect(sidsOf(withProp(false))).toEqual([...TENANT_TAG_GUARD_RESOURCE_SIDS]);
     expect(sidsOf(withProp(true))).toEqual(sidsOf(full));
     expect(sidsOf(withProp())).toEqual(sidsOf(full));
     // A word is not a switch.

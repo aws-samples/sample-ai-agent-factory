@@ -431,6 +431,8 @@ function portalStack(cells: PortalCell[], overrides: Partial<AgentFactoryPortalS
     apiCodePath: apiCode,
     webDistPath: webDist,
     groupTenantMap: TENANT_MAP,
+    // A deployment always says which generation of the origin secret it means; this is a first one.
+    originSecretGeneration: 1,
     ...overrides,
   });
 }
@@ -520,6 +522,7 @@ describe("Phase 32 — the repository that receives onboarding descriptors", () 
     "agenticai/portalEnvironment": "nonprod",
     "agenticai/portalAccountId": PLATFORM,
     "agenticai/portalWebAclArn": WEB_ACL,
+    "agenticai/portalOriginSecretGeneration": 1,
     "agenticai/portalApiCodePath": apiCode,
     "agenticai/portalWebDistPath": webDist,
     "agenticai/portalGroupTenantMap": JSON.stringify(TENANT_MAP),

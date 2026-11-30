@@ -151,6 +151,8 @@ function portal(cells: PortalCell[]): AgentFactoryPortalStack {
     discoveryRegistry: DISCOVERY_REGISTRY,
     ownerGroups: ["travel-platform"],
     inactiveDays: 14,
+    // A deployment always says which generation of the origin secret it means; this is a first one.
+    originSecretGeneration: 1,
   });
 }
 
@@ -356,6 +358,7 @@ describe("Phase 29 — containment function (Platform account)", () => {
         "agenticai/portalEnvironment": "nonprod",
         "agenticai/portalAccountId": PLATFORM,
         "agenticai/portalWebAclArn": WEB_ACL,
+        "agenticai/portalOriginSecretGeneration": 1,
         "agenticai/portalApiCodePath": apiCode,
         "agenticai/portalWebDistPath": webDist,
         "agenticai/portalCells": JSON.stringify([
@@ -548,14 +551,23 @@ describe("Phase 29 — containment function (Platform account)", () => {
       ThrottlingBurstLimit: PORTAL_HEALTH_ROUTE_THROTTLE.burstLimit,
     });
     expect(stage.Properties.DefaultRouteSettings).toMatchObject({ ThrottlingRateLimit: 25, ThrottlingBurstLimit: 50 });
-    // No route of the stack is left without an authorizer, and only the liveness route does without a token.
+    // No route of the stack is left without an authorizer. Only the liveness route does without
+    // a token, and only the profile read, which hands a person their caller key, without the key.
     const routes = Object.values(json.Resources).filter((r) => r.Type === "AWS::ApiGatewayV2::Route");
+    const authorizerOf = (name: string): { Ref: string } => ({
+      Ref: Object.entries(json.Resources).find(([, r]) => r.Type === "AWS::ApiGatewayV2::Authorizer" && r.Properties.Name === name)![0],
+    });
+    const lesser: Record<string, { Ref: string }> = {
+      "GET /api/v1/health": authorizerOf("PortalOrigin"),
+      "GET /api/v1/users/me": authorizerOf("PortalSession"),
+    };
     for (const route of routes) {
       expect(route.Properties.AuthorizationType).toBe("CUSTOM");
-      if (route.Properties.RouteKey !== "GET /api/v1/health") {
-        expect(route.Properties.AuthorizerId).toEqual({ Ref: callerAuthorizerId });
-      }
+      expect(route.Properties.AuthorizerId).toEqual(lesser[String(route.Properties.RouteKey)] ?? { Ref: callerAuthorizerId });
     }
+    for (const key of Object.keys(lesser)) expect(routes.map((r) => r.Properties.RouteKey)).toContain(key);
+    // The profile read's own budget does not come out of the responders' one.
+    expect(budgets["GET /api/v1/users/me"]).toMatchObject({ ThrottlingRateLimit: 30, ThrottlingBurstLimit: 60 });
   });
 
   it("has no circle of dependencies with containment, the sweep queue and the alarm", () => {
@@ -591,6 +603,7 @@ describe("Phase 29 — containment function (Platform account)", () => {
           cells: [cell({ containment: true })],
           apiCodePath: apiCode,
           webDistPath: webDist,
+          originSecretGeneration: 1,
         }),
     ).toThrow(/containment, which needs governed actions/);
   });
@@ -629,6 +642,7 @@ describe("Phase 29 — Omni context graph read", () => {
         "agenticai/portalEnvironment": "nonprod",
         "agenticai/portalAccountId": PLATFORM,
         "agenticai/portalWebAclArn": WEB_ACL,
+        "agenticai/portalOriginSecretGeneration": 1,
         "agenticai/portalApiCodePath": apiCode,
         "agenticai/portalWebDistPath": webDist,
         "agenticai/portalCells": JSON.stringify([
@@ -1359,6 +1373,7 @@ function portalWithAlarmTopic(alarmTopicArn: string | undefined): AgentFactoryPo
     governedActions: { groupTenantMap: { "product-teams": ["ws1"] } },
     agentRegistry: AGENT_REGISTRY,
     alarmTopicArn,
+    originSecretGeneration: 1,
   });
 }
 
@@ -1479,6 +1494,7 @@ describe("Phase 29 — the sweep alarms and the operator's topic", () => {
       "agenticai/portalEnvironment": "nonprod",
       "agenticai/portalAccountId": PLATFORM,
       "agenticai/portalWebAclArn": WEB_ACL,
+      "agenticai/portalOriginSecretGeneration": 1,
       "agenticai/portalApiCodePath": apiCode,
       "agenticai/portalWebDistPath": webDist,
       "agenticai/portalGovernedActions": "true",

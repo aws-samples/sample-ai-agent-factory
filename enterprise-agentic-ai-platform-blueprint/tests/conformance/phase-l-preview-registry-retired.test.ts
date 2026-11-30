@@ -20,7 +20,7 @@
  * SPDX-License-Identifier: MIT-0
  */
 import { execFileSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { extname, join, relative, sep } from 'node:path';
 
@@ -112,6 +112,15 @@ function archiveSourceFiles(root: string): readonly string[] {
   return files.sort();
 }
 
+/**
+ * The listed files that are there to read. Git's index still lists a tracked
+ * file that was deleted in the working tree until the deletion is committed,
+ * and a file that is gone reintroduces nothing.
+ */
+function presentFiles(root: string, listed: readonly string[]): readonly string[] {
+  return listed.filter((f) => existsSync(join(root, f)));
+}
+
 /** Git includes uncommitted source; an archive scans every source file present. */
 function trackedSourceFiles(root: string = ROOT): readonly string[] {
   let out: string;
@@ -146,10 +155,13 @@ function trackedSourceFiles(root: string = ROOT): readonly string[] {
     }
     return archiveSourceFiles(root);
   }
-  return out
-    .split('\0')
-    .filter((f) => f.length > 0)
-    .filter((f) => !f.split(sep).includes('node_modules'));
+  return presentFiles(
+    root,
+    out
+      .split('\0')
+      .filter((f) => f.length > 0)
+      .filter((f) => !f.split(sep).includes('node_modules')),
+  );
 }
 
 const allowed = new Set(ALLOWLIST.map((e) => e.path));
@@ -178,6 +190,25 @@ describe('Phase L — preview AgentCore Registry stays retired', () => {
     } finally {
       rmSync(root, { recursive: true, force: true });
     }
+  });
+
+  it('passes over a file that is listed and was deleted, and scans the ones that are there', () => {
+    // A tracked file deleted in the working tree stays in the index until the deletion is
+    // committed. Reading it would fail every scan below for a file that holds nothing any more.
+    const root = mkdtempSync(join(tmpdir(), 'registry-deleted-'));
+    try {
+      const kept = 'packages/kept/src/here.ts';
+      mkdirSync(join(root, 'packages/kept/src'), { recursive: true });
+      writeFileSync(join(root, kept), 'bedrock-agentcore:GetRegistry');
+      expect(presentFiles(root, [kept, 'packages/gone/src/deleted.json'])).toEqual([kept]);
+      // Twin: a file that is there is still scanned, and still found out.
+      expect(FORBIDDEN[0].re.test(readFileSync(join(root, kept), 'utf8'))).toBe(true);
+      expect(presentFiles(root, [])).toEqual([]);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+    // In this tree: every file the scans below are given can be read.
+    for (const f of files) expect(existsSync(join(ROOT, f))).toBe(true);
   });
 
   for (const { label, re } of FORBIDDEN) {

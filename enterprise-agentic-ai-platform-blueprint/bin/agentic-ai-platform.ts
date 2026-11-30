@@ -674,8 +674,9 @@ switch (stage) {
     });
     // SCP-14, the tenant-tag guard (opt-in): a JSON array of the member
     // accounts that several tenants share. It is attached directly to those
-    // accounts and to no OU; in an account with one tenant it would refuse
-    // every change of a Runtime's tenant tag. When the stage is deployed
+    // accounts and to no OU; in an account with one tenant no principal
+    // carries a tenant tag, and nobody could change the tenant tag that a
+    // Runtime or Tool Gateway carries. When the stage is deployed
     // through the scoped execution role, render the management document with
     // one --scp-account-id for each account named here.
     // agenticai/tenantTagGuardProtectPrincipalTag=false leaves out the three

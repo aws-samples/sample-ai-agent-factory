@@ -193,7 +193,8 @@ export interface PortalActionsProps {
   readonly httpApi: HttpApi;
   /**
    * The authorizer of the read API's data routes (`PortalApi.authorizer`):
-   * origin secret, token and caller header. Every write route uses it.
+   * origin secret, token and caller key. Every write route uses it, and
+   * never the one of the profile route, which asks for no caller key.
    */
   readonly authorizer: IHttpRouteAuthorizer;
   readonly registryId: string;

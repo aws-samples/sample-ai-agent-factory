@@ -174,11 +174,13 @@ export interface AgentFactoryPortalStackProps extends StackProps {
    */
   readonly registry?: { readonly id: string; readonly arn: string };
   /**
-   * Generation of the origin secret CloudFront sends to the API (default 1).
-   * Raise it by exactly one and deploy to rotate the secret; never lower it.
-   * The `PortalOriginSecretGeneration` output names the deployed value.
+   * Generation of the origin secret CloudFront sends to the API. Required:
+   * it says what is deployed, and nothing here can know that, so there is no
+   * default. Pass 1 for a first deployment. For a deployed portal pass the
+   * value of the `PortalOriginSecretGeneration` output to keep the secret,
+   * or that value plus one to rotate it; never a lower one.
    */
-  readonly originSecretGeneration?: number;
+  readonly originSecretGeneration: number;
   /**
    * Key of the tag that carries the classification of a data store (a
    * bucket, a knowledge base, a Memory), which the data-access view compares
@@ -278,7 +280,7 @@ export class AgentFactoryPortalStack extends Stack {
       discoveryRegistry,
       ownerGroups,
       inactiveDays,
-      originSecretGeneration = 1,
+      originSecretGeneration,
       dataClassificationTag,
       onboardingRepository,
       ...stackProps
@@ -486,7 +488,7 @@ export class AgentFactoryPortalStack extends Stack {
     new CfnOutput(this, "PortalOriginSecretGeneration", {
       value: String(originSecrets.generation),
       description:
-        "Generation of the origin secret in use. To rotate, deploy with agenticai/portalOriginSecretGeneration exactly one higher.",
+        "Generation of the origin secret in use. Pass it as agenticai/portalOriginSecretGeneration at every later deployment of this stage; exactly one higher rotates the secret.",
     });
     new CfnOutput(this, "PortalApiRoleArn", {
       value: api.role.roleArn,

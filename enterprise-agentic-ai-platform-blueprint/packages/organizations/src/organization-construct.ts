@@ -26,8 +26,9 @@
  *
  * TENANT-TAG GUARD (SCP-14, opt-in): attached directly to the account ids the
  * operator names in `tenantTagGuardAccountIds`, and to no OU. It is for an
- * account that several tenants share; in an account with one tenant it would
- * refuse every change of a Runtime's tenant tag. It is not one of the OU
+ * account that several tenants share; in an account with one tenant no
+ * principal carries a tenant tag, and nobody could change the tenant tag a
+ * Runtime or Tool Gateway carries. It is not one of the OU
  * policies, so it does not count against the nine an OU can hold. What is
  * attached directly to one account (protected-authority policies and this
  * one) is counted per account instead, and synth fails above nine.
@@ -58,6 +59,17 @@ import {
 } from "./scps";
 import { validateProtectedAuthorityManifest } from "./protected-authority";
 import { buildProtectedAuthorityPolicies } from "./protected-authority-policies";
+
+/**
+ * What the tenant-tag guard changes in a guarded account, and what "attached"
+ * does not mean. Said once, at synthesis, to whoever attaches it.
+ */
+export const TENANT_TAG_GUARD_EFFECT =
+  "In those accounts a principal that carries a tenant-id tag creates and tags an AgentCore Runtime or Tool Gateway only for its own tenant, and gives no tenant to one that names none. " +
+  "A principal without the tag (an administrator, a pipeline that deploys for several tenants) creates for any tenant and gives a tenant to one that names none, and can no longer change or remove a tenant-id tag that is there. " +
+  "Whoever deploys for one tenant only must carry that tenant's tenant-id. " +
+  "The guard binds requests of the account's own principals: a role that a tenant lets a principal outside the account assume can be assumed with another tenant's tenant-id as a session tag, and no service control policy refuses that. " +
+  'See docs/AGENT_FACTORY_PORTAL.md, "Accounts shared by several tenants".';
 
 /**
  * The account ids the tenant-tag guard is attached to: each exactly 12
@@ -231,9 +243,10 @@ export interface OrganizationConstructProps {
   readonly tenantTagGuardAccountIds?: readonly string[];
   /**
    * Whether SCP-14 carries its three principal tag statements (a tenant
-   * principal cannot name itself, or what it creates, as another tenant).
-   * Default true. Switch them off only while a tenant's deployment creates
-   * roles that do not carry its tenant tag; see `TenantTagGuardOptions`.
+   * principal cannot name itself, or a role or user it creates, as another
+   * tenant). Default true. Switch them off only while a tenant's deployment
+   * creates roles that do not carry its tenant tag; see
+   * `TenantTagGuardOptions`.
    */
   readonly tenantTagGuardProtectPrincipalTag?: boolean;
 }
@@ -243,8 +256,9 @@ export interface TenantTagGuardOptions {
   /**
    * Emit the three principal tag statements. Default true. Without them a
    * tenant principal that may tag or create a role can name itself another
-   * tenant and then pass the Runtime statements, and the Agent Factory Portal
-   * reports the account's guard as not found, because it looks for all six.
+   * tenant and then pass the resource tag statements, and the Agent Factory
+   * Portal reports the account's guard as not found, because it looks for
+   * every statement.
    */
   readonly protectPrincipalTenantTag?: boolean;
 }
@@ -461,8 +475,8 @@ export class OrganizationConstruct extends Construct {
    * accounts, and to nothing else. Call it once, with every account.
    *
    * It is never attached to an OU: in an account with one tenant no principal
-   * carries a tenant tag, and the guard would refuse every change of a
-   * Runtime's tenant tag there.
+   * carries a tenant tag, and nobody there could change the tenant tag that a
+   * Runtime or Tool Gateway carries.
    *
    * Refused at synth: an id that is not 12 digits, an empty list, the
    * management account (an SCP does not bind its principals, so the account
@@ -512,7 +526,7 @@ export class OrganizationConstruct extends Construct {
       },
     );
     Annotations.of(this).addInfo(
-      `${guard.name} is attached directly to ${accounts.length} account(s) and to no OU. In those accounts a principal without the tenant-id tag can no longer set or remove a Runtime's tenant-id tag, and each tenant's deployment role must carry its own tenant-id (docs/AGENT_FACTORY_PORTAL.md, "Accounts shared by several tenants").` +
+      `${guard.name} is attached directly to ${accounts.length} account(s) and to no OU. ${TENANT_TAG_GUARD_EFFECT}` +
         ((options.protectPrincipalTenantTag ?? true)
           ? ""
           : " Its principal tag statements are switched off: a tenant principal that may tag or create a role can name itself another tenant, and the Agent Factory Portal reports the guard as not found."),

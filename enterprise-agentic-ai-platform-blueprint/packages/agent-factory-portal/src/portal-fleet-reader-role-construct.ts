@@ -74,7 +74,10 @@ export const PORTAL_FLEET_READER_LOGS_RESULT_ACTIONS: readonly string[] = [
  * (read on 2026-11-29): an action for which it lists a resource type names
  * that type in the cell's account and Region, and an action for which it
  * lists none takes `*`, held to the cell's Region by `aws:RequestedRegion`.
- * One action is the exception, and is explained below.
+ * One action is the exception, and is explained below. IAM cannot hold any
+ * of the five services to what it holds about one resource, so each entry
+ * also says what the role can read beyond what the portal asks for: it is
+ * what a cell owner grants with the opt-in.
  *
  *   PortalReadGuardDutyDetector  `detector` is required for GetDetector.
  *   PortalReadGuardDuty          no resource type for these four. IAM cannot
@@ -82,20 +85,45 @@ export const PORTAL_FLEET_READER_LOGS_RESULT_ACTIONS: readonly string[] = [
  *                                GuardDuty finding of the account (and of its
  *                                member accounts when the cell account is a
  *                                GuardDuty administrator). The portal asks
- *                                only for findings that name the role of a
- *                                Runtime.
+ *                                for the findings whose identity is the role
+ *                                of a Runtime, and for the attack sequences of
+ *                                the account, which name their identities
+ *                                inside the finding and so can only be listed
+ *                                by their type: one more list request, and no
+ *                                action of its own. It names the cell account
+ *                                in each request and keeps a finding only when
+ *                                it is that account's.
  *   PortalReadSecurityHub        `hub`. The same action also authorizes the
  *                                newer GetFindingsV2 operation, on `hubv2`,
- *                                which is not granted.
+ *                                which is not granted. On the hub the role
+ *                                can read every finding it holds, of every
+ *                                integrated product (and of member accounts
+ *                                when the cell account is the administrator,
+ *                                and of linked Regions in the aggregation
+ *                                Region). The portal asks for the findings
+ *                                whose resource is a Runtime's ARN.
  *   PortalReadInspector          no resource type. The role can read every
- *                                Amazon Inspector finding of the account; the
- *                                portal asks only for a Runtime's image.
+ *                                Amazon Inspector finding of the account (and
+ *                                of its member accounts when the cell account
+ *                                is the delegated administrator). The portal
+ *                                asks only for a Runtime's image, and names
+ *                                the cell account in both requests, because
+ *                                the statement cannot.
  *   PortalReadAccessAnalyzers    no resource type.
  *   PortalReadAccessAnalyzer     `Analyzer` is required. The action is
  *                                `ListFindings`: it is the IAM action of the
  *                                ListFindingsV2 operation the portal calls,
  *                                and IAM has no action named ListFindingsV2.
- *   PortalReadConfig             no resource type for the rule results. For
+ *                                The role can read the findings of every
+ *                                analyzer of the account in the Region, of
+ *                                every type; an analyzer whose zone of trust
+ *                                is the organization reports on every account
+ *                                of it. The portal asks an external access
+ *                                analyzer for its findings on IAM roles.
+ *   PortalReadConfig             no resource type for the rule results: the
+ *                                role can read the results of any resource
+ *                                the account records, and the portal asks for
+ *                                those of a Runtime. For
  *                                the recorder's status the reference names
  *                                `ConfigurationRecorder`, and the statement
  *                                still takes `*` in the Region: the portal
@@ -147,11 +175,32 @@ export const PORTAL_FLEET_READER_POSTURE_ACTIONS: readonly string[] = Object.val
  *                                  statement (`runtimeRoleNamePatterns`).
  *   PortalReadManagedPolicies      `policy`: the account's own and the AWS
  *                                  managed policies, which a role can attach.
- *   PortalReadMemory               `memory`.
- *   PortalReadCellGuardrails       `guardrail`.
+ *   PortalReadMemory               `memory`: the settings and the tags of
+ *                                  every Memory of the account and Region,
+ *                                  whichever tenant's it is. IAM has no
+ *                                  condition that holds the read to the
+ *                                  Memory a Runtime's role is granted, so the
+ *                                  portal decides which it reads: those the
+ *                                  policies of that role name, by ARN or by a
+ *                                  pattern that covers the one a registration
+ *                                  names.
+ *   PortalReadCellGuardrails       `guardrail`. No tag of a guardrail is read.
  *   PortalReadStoreTags            `bucket`, held to buckets the cell account
  *                                  owns by `s3:ResourceAccount`.
- *   PortalReadKnowledgeBaseTags    `knowledge-base`.
+ *   PortalReadKnowledgeBaseTags    `knowledge-base`. The action authorizes the
+ *                                  ListTagsForResource operation of five SDK
+ *                                  clients. A knowledge base's tags are served
+ *                                  by the one of Agents for Amazon Bedrock
+ *                                  (`bedrock-agent`), which the portal calls;
+ *                                  the operation of the control plane
+ *                                  (`bedrock`) does not take a knowledge
+ *                                  base's ARN, so a read through it would hold
+ *                                  this action and still read nothing. The
+ *                                  conformance suite pins the client.
+ *
+ * In an account that several tenants share the reader is one role for all of
+ * them: neither grant can be held to one tenant's findings or stores. What a
+ * tenant's reader is shown of them is decided in the read API.
  */
 export const PORTAL_FLEET_READER_DATA_ACCESS_GRANTS: Readonly<Record<string, readonly string[]>> = {
   PortalReadRuntimeRolePolicies: ["iam:ListRolePolicies", "iam:GetRolePolicy", "iam:ListAttachedRolePolicies"],

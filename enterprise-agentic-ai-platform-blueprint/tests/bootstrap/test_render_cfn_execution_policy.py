@@ -1382,15 +1382,25 @@ def test_portal_extension_names_the_secrets_the_portal_stack_creates() -> None:
     prefix = pattern.removesuffix("*")
     # The names the stack gives the generations (packages/agent-factory-portal,
     # portalOriginSecretName), with the six characters Secrets Manager appends to an ARN.
-    for environment in ("nonprod", "prod"):
-        for generation in (1, 2, 41):
-            secret = (
-                f"arn:aws:secretsmanager:{REGION}:{PLATFORM}:secret:"
-                f"agenticai-portal-{environment}/origin-verify/g{generation}-AbCdEf"
-            )
-            assert secret.startswith(prefix)
+    # While CloudFront sends generation N the stack holds N-1 (when there is one), N, N+1 and
+    # N+2, and a rotation creates N+3: every one of them is a secret this role must create.
     source = (ROOT / "packages" / "agent-factory-portal" / "src" / "portal-origin-secret-construct.ts").read_text()
     assert "`agenticai-portal-${environment}/origin-verify/g${generation}`" in source
+    assert "return [generation + 1, generation + 2, generation, generation - 1].filter((g) => g > 0);" in source
+    assert "export const PORTAL_ORIGIN_SECRET_MAX_GENERATION = 100000;" in source
+    covered = 0
+    for environment in ("nonprod", "prod"):
+        for sent in (1, 2, 41, 100000):
+            for generation in (sent - 1, sent, sent + 1, sent + 2, sent + 3):
+                if generation < 1:
+                    continue
+                secret = (
+                    f"arn:aws:secretsmanager:{REGION}:{PLATFORM}:secret:"
+                    f"agenticai-portal-{environment}/origin-verify/g{generation}-AbCdEf"
+                )
+                assert secret.startswith(prefix)
+                covered += 1
+    assert covered == 2 * (4 + 5 + 5 + 5)
     # Twins: another project's secret, the same name in another Region, and in another account.
     for other in (
         f"arn:aws:secretsmanager:{REGION}:{PLATFORM}:secret:agenticai-inference-prod/m2m-AbCdEf",

@@ -5,8 +5,11 @@ says what the guard's statements mean with a small model of IAM's
 condition operators. This module puts the same questions to IAM itself
 (``SimulateCustomPolicy``, a read-only call that needs no resource to exist):
 the requests of ``tests/conformance/fixtures/tenant-tag-guard-cases.json``
-against the statements of ``tests/conformance/fixtures/tenant-tag-guard.json``,
-which is what the management stage attaches.
+against the statements the management stage attaches, as the infrastructure
+package exports them
+(``packages/organizations/src/scps/scp-14-tenant-tag-guard.statements.json``;
+the conformance suite's vector, ``tests/conformance/fixtures/tenant-tag-guard.json``,
+holds the same bytes).
 
 Each statement is simulated as a policy of its own, beside a policy that
 allows everything, so the answer names the statements that denied a request
@@ -14,14 +17,19 @@ and not only that it was denied.
 
 What an agreement shows: how IAM reads the statements for a given request,
 including a principal without the tenant tag (a policy variable with no
-value) and a Runtime without it (an absent key). A key a case does not hold
-is not supplied, so those answers are the simulator's treatment of a missing
-key.
+value), a Runtime or Gateway without it (an absent key), a create (asked on
+every resource, ``*``, as it is authorized) and a resource pattern with ``?``.
+A key a case does not hold is not supplied, so those answers are the
+simulator's treatment of a missing key.
 
 What it cannot show, and what is measured live in a guarded account instead:
-the statements inside a service control policy, and which keys a service puts
-into a request (for example whether creating a Runtime with tags is evaluated
-as a tag request on a Runtime that has no tag yet).
+the statements inside a service control policy, and which keys and which
+resource a service puts into a request. In particular, against what Amazon
+Bedrock AgentCore authorizes the tags of a create: nothing more than the
+create action, a tag request on the family taken literally (the cases on
+``runtime-family`` and ``gateway-family``), or a tag request on the new
+resource's own ARN (the cases on a Runtime or Gateway that carries no tenant
+tag).
 
 Set ``AGENTICAI_SIMULATE_IAM=1`` with credentials that allow
 ``iam:SimulateCustomPolicy`` (any account; nothing is created) to run it:
@@ -45,8 +53,28 @@ import pytest
 
 ROOT = Path(__file__).resolve().parents[2]
 FIXTURES = ROOT / "tests" / "conformance" / "fixtures"
-STATEMENTS = FIXTURES / "tenant-tag-guard.json"
+# What the infrastructure package exports, and the conformance suite's vector of the same statements.
+STATEMENTS = ROOT / "packages" / "organizations" / "src" / "scps" / "scp-14-tenant-tag-guard.statements.json"
+VECTOR = FIXTURES / "tenant-tag-guard.json"
 CASES = FIXTURES / "tenant-tag-guard-cases.json"
+RESOURCE_SIDS = [
+    "TheTenantTagStaysWithItsTenant",
+    "TheTenantTagIsSetToItsOwnTenant",
+    "OnlyATenantPrincipalChangesTheTenantTag",
+    "TheTenantTagHasOneSpelling",
+    "NoTenantPrincipalClaimsWhatNamesNoTenant",
+    "ATenantPrincipalCreatesOnlyForItsOwnTenant",
+]
+PRINCIPAL_SIDS = [
+    "ATenantPrincipalNamesOnlyItsOwnTenant",
+    "ATenantPrincipalDoesNotRemoveATenant",
+    "WhatATenantPrincipalCreatesIsItsTenants",
+]
+CREATE_ACTIONS = [
+    "bedrock-agentcore:CreateAgentRuntime",
+    "bedrock-agentcore:CreateHarness",
+    "bedrock-agentcore:CreateGateway",
+]
 SIMULATE = os.environ.get("AGENTICAI_SIMULATE_IAM") == "1"
 ALLOW_EVERYTHING = {"Version": "2012-10-17", "Statement": [{"Effect": "Allow", "Action": "*", "Resource": "*"}]}
 
@@ -128,8 +156,10 @@ def test_the_cases_ask_about_the_statements_the_management_stage_attaches() -> N
     statements = guard_statements()
     document = guard_cases()
     sids = [statement["Sid"] for statement in statements]
-    assert len(sids) == 7 and len(set(sids)) == 7
+    assert sids == RESOURCE_SIDS + PRINCIPAL_SIDS
     assert document["tagKey"] == json.loads(STATEMENTS.read_text())["tagKey"] == "tenant-id"
+    # One guard in two places: the exported file and the conformance vector are the same bytes.
+    assert STATEMENTS.read_bytes() == VECTOR.read_bytes()
     refused = {sid for case in document["cases"] for sid in case["refusedBy"]}
     # Every statement is expected to refuse something, and nothing else is expected to.
     assert refused == set(sids)
@@ -142,13 +172,25 @@ def test_the_cases_ask_about_the_statements_the_management_stage_attaches() -> N
     for case in document["cases"]:
         if case["refusedBy"]:
             assert (case["action"], case["on"]) in passing, case["name"]
+    # A create is asked about on every resource, as it is authorized, and nothing else is.
+    assert document["resources"]["any"] == "*"
+    for case in document["cases"]:
+        assert (case["on"] == "any") == (case["action"] in CREATE_ACTIONS), case["name"]
+    # Each kind of principal creates each of the three, and the two families are asked about.
+    for action in CREATE_ACTIONS:
+        senders = {case["principal"] is None for case in document["cases"] if case["action"] == action}
+        assert senders == {True, False}, action
+    for family in ("runtime-family", "gateway-family"):
+        assert document["resources"][family].endswith("/*")
+        assert any(case["on"] == family and case["refusedBy"] for case in document["cases"])
+        assert any(case["on"] == family and not case["refusedBy"] for case in document["cases"])
 
 
 def test_a_request_supplies_the_keys_a_case_holds_and_no_others() -> None:
     statements = guard_statements()
     document = guard_cases()
     by_name = {case["name"]: case for case in document["cases"]}
-    assert len(policy_inputs(statements)) == 8
+    assert len(policy_inputs(statements)) == 10
     assert json.loads(policy_inputs(statements)[0]) == ALLOW_EVERYTHING
     assert json.loads(policy_inputs(statements)[1])["Statement"] == [statements[0]]
 
@@ -163,7 +205,7 @@ def test_a_request_supplies_the_keys_a_case_holds_and_no_others() -> None:
         "aws:RequestTag/tenant-id": ["tenant-b"],
     }
     # A principal without a tenant, and a Runtime without the tag: the key is absent, not empty.
-    untagged = keys_of("a principal without a tenant tags a Runtime that has no tenant tag")
+    untagged = keys_of("a principal without a tenant gives a tenant to a Runtime that names none")
     assert "aws:PrincipalTag/tenant-id" not in untagged and "aws:ResourceTag/tenant-id" not in untagged
     assert keys_of("another tenant removes the tenant tag among other keys")["aws:TagKeys"] == ["team", "tenant-id"]
     # A key in another spelling is supplied as the request spells it.
@@ -177,6 +219,23 @@ def test_a_request_supplies_the_keys_a_case_holds_and_no_others() -> None:
     assert keys_of("a tenant principal creates a role without the tenant tag") == {
         "aws:PrincipalTag/tenant-id": ["tenant-b"]
     }
+    # A create names the tags of the request, on every resource: it has no ARN and no resource tag.
+    created = simulation_request(by_name["a tenant principal creates a Runtime for another tenant"], document, statements)
+    assert created["ActionNames"] == ["bedrock-agentcore:CreateAgentRuntime"]
+    assert created["ResourceArns"] == ["*"]
+    assert keys_of("a tenant principal creates a Runtime for another tenant") == {
+        "aws:PrincipalTag/tenant-id": ["tenant-a"],
+        "aws:TagKeys": ["tenant-id"],
+        "aws:RequestTag/tenant-id": ["tenant-b"],
+    }
+    assert "ContextEntries" not in simulation_request(
+        by_name["a principal without a tenant creates a Runtime without tags"], document, statements
+    )
+    # The tags of a create, as a tag request on the family taken literally.
+    family = simulation_request(
+        by_name["a create's tags on the Runtime family: a tenant principal with its own tenant"], document, statements
+    )
+    assert family["ResourceArns"] == ["arn:aws:bedrock-agentcore:eu-west-1:444444444444:runtime/*"]
     request = simulation_request(by_name["another tenant removes the tag"], document, statements)
     assert request["ActionNames"] == ["bedrock-agentcore:UntagResource"]
     assert request["ResourceArns"] == [document["resources"]["runtime"]]
@@ -201,9 +260,13 @@ def test_the_answer_is_read_by_the_position_of_each_statement() -> None:
             "OnlyATenantPrincipalChangesTheTenantTag",
         ],
     )
-    assert refusing_sids(answer("explicitDeny", 8, 5), statements) == (
+    assert refusing_sids(answer("explicitDeny", 10, 5), statements) == (
         "explicitDeny",
         ["TheTenantTagHasOneSpelling", "WhatATenantPrincipalCreatesIsItsTenants"],
+    )
+    assert refusing_sids(answer("explicitDeny", 7, 6), statements) == (
+        "explicitDeny",
+        ["NoTenantPrincipalClaimsWhatNamesNoTenant", "ATenantPrincipalCreatesOnlyForItsOwnTenant"],
     )
     case = {"name": "example", "refusedBy": ["TheTenantTagStaysWithItsTenant"]}
     assert disagreement(case, "explicitDeny", ["TheTenantTagStaysWithItsTenant"]) is None

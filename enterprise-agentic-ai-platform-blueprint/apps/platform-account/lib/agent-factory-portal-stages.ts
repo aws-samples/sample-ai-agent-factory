@@ -17,6 +17,7 @@ import * as path from "path";
 import { App, Tags } from "aws-cdk-lib";
 
 import {
+  PORTAL_API_GUARD_STATEMENTS_FILE,
   PORTAL_ROLES,
   PortalCell,
   PortalEntraIdentityProps,
@@ -29,6 +30,7 @@ import {
   isPortalReadScope,
   portalEdgeStackName,
   portalFleetReaderStackName,
+  portalSharedAccounts,
   portalStackName,
   resolvePortalOnboardingRepository,
 } from "@agenticai/agent-factory-portal";
@@ -202,14 +204,38 @@ function rateLimitContext(app: App, key: string): number | undefined {
 }
 
 /**
- * The origin secret generation: a whole number, 1 or more. Checked here as
- * well as in the construct, so a value such as `2.0` or `two` is named with
- * the context key it came from.
+ * Why synthesis stops when the origin secret generation is not given. It
+ * names the output that holds the deployed value, because that is the value
+ * to pass.
  */
-function originSecretGenerationContext(app: App): number | undefined {
+export const PORTAL_ORIGIN_SECRET_GENERATION_REQUIRED =
+  "agent-factory-portal stage requires context 'agenticai/portalOriginSecretGeneration'. " +
+  "For a deployed portal, read the stack's PortalOriginSecretGeneration output and pass that value to keep the origin secret, " +
+  "or that value plus one to rotate it. For a first deployment, or a stack that has no such output yet, pass 1. " +
+  "There is no default, because a later deployment that fell back to 1 would undo every rotation and could leave the API refusing requests.";
+
+/**
+ * The origin secret generation: a whole number, 1 or more, and required.
+ *
+ * Synthesis cannot see the generation that is deployed, so it cannot fill
+ * one in. A default of 1 would be right once, at the first deployment, and
+ * wrong for every later deployment of a portal that has been rotated: the
+ * stack would go back to generations 1, 2 and 3. From a deployed generation
+ * of 4 or more, the authorizer and the header CloudFront sends would then
+ * share no generation while the update runs, and API requests would be
+ * refused (403, kept for a minute each). From 3, the authorizer that is
+ * still at work would refuse the header of generation 1 in the same way
+ * until its own update is complete. From 2, nothing would be refused, and
+ * the secret the rotation moved away from would be the one CloudFront
+ * sends again. So a deployment always says which generation it means.
+ *
+ * Checked here as well as in the construct, so a value such as `2.0` or
+ * `two` is named with the context key it came from.
+ */
+function originSecretGenerationContext(app: App): number {
   const key = "agenticai/portalOriginSecretGeneration";
   const raw = context(app, key);
-  if (raw === undefined) return undefined;
+  if (raw === undefined) throw new Error(PORTAL_ORIGIN_SECRET_GENERATION_REQUIRED);
   const value = typeof raw === "number" ? raw : /^\d{1,6}$/.test(String(raw)) ? Number(raw) : NaN;
   if (!Number.isInteger(value) || value < 1) {
     throw new Error(`Context ${key} must be a whole number, 1 or more. Raise it by one to rotate the origin secret.`);
@@ -454,6 +480,8 @@ export function addAgentFactoryPortalStage(
           "agent-factory-portal stage requires context 'agenticai/portalWebAclArn' (output of the agent-factory-portal-edge stage).",
         );
       }
+      // Asked for with the other values a deployment must give, before anything is built.
+      const originSecretGeneration = originSecretGenerationContext(app);
       const identityProvider = context(app, "agenticai/portalIdentityProvider") ?? "cognito";
       if (identityProvider !== "cognito" && identityProvider !== "entra") {
         throw new Error("Context agenticai/portalIdentityProvider must be 'cognito' or 'entra'.");
@@ -478,6 +506,7 @@ export function addAgentFactoryPortalStage(
       const samlMetadataUrl = context(app, "agenticai/portalSamlMetadataUrl");
       const samlGroupsAttribute = context(app, "agenticai/portalSamlGroupsAttribute");
       const retain = context(app, "agenticai/portalRetainData");
+      const cells = cellsContext(app, environment);
       const stack = new AgentFactoryPortalStack(app, portalStackName(environment), {
         env: { account, region: deploymentRegion },
         environment,
@@ -491,16 +520,24 @@ export function addAgentFactoryPortalStage(
             ? roleMapContext(app, "agenticai/portalGroupRoleMap")
             : undefined,
         webAclArn,
-        cells: cellsContext(app, environment),
+        cells,
         apiCodePath: builtAsset(
           app,
           "agenticai/portalApiCodePath",
           path.join(BLUEPRINT_ROOT, "apps", "agent-factory-portal", "api", "dist"),
           "the built portal API",
-          // The authorizer's entry point is asked for by name: every route waits on that
-          // function, so a bundle built before it existed would deploy cleanly and leave
-          // a portal that answers every request with an error.
-          ["handler.py", "authorizer_handler.py"],
+          [
+            "handler.py",
+            // The authorizer's entry point is asked for by name: every route waits on that
+            // function, so a bundle built before it existed would deploy cleanly and leave
+            // a portal that answers every request with an error.
+            "authorizer_handler.py",
+            // The statements of the tenant-tag guard, when the cells name an account that
+            // several tenants share. The read function reads them from its own bundle, and a
+            // bundle built before they were packaged would deploy cleanly and report every such
+            // account as unknown. Not asked for otherwise: nothing reads the file then.
+            ...(portalSharedAccounts(cells).length > 0 ? [PORTAL_API_GUARD_STATEMENTS_FILE] : []),
+          ],
         ),
         webDistPath: builtAsset(
           app,
@@ -532,7 +569,7 @@ export function addAgentFactoryPortalStage(
         ),
         ownerGroups: optionalList(app, "agenticai/portalOwnerGroups"),
         inactiveDays: positiveInteger(app, "agenticai/portalInactiveDays"),
-        originSecretGeneration: originSecretGenerationContext(app),
+        originSecretGeneration,
         dataClassificationTag: dataClassificationTagContext(app),
         onboardingRepository: onboardingRepositoryContext(app),
         description: `Agent Factory Portal (${environment}): sign-in, read-only API and web hosting.`,
