@@ -42,7 +42,24 @@ blocks the Runtime and stops its sessions. A second person releases in a
 `finally` block, and if that fails the containment statement is removed with
 the cell account's credentials. The module refuses a Runtime that does not
 carry the tag `portal-containment-test` = `allowed`, and refuses the Runtime
-named by PORTAL_CONTAINMENT_RUNTIME_ARN.
+named by PORTAL_CONTAINMENT_RUNTIME_ARN. It lifts a block only when its own
+contain placed it: a Runtime that somebody else contains meanwhile stays
+contained.
+
+HOW IT IS PUT BACK, WHATEVER ENDS THE RUN. The contain and the run's two
+users are written to a state file (portal-live-recover-scale-<scenario>-<run>.json
+in the report directory) before they are made. The release is repeated with
+growing pauses for up to 30 minutes and says how to do the same by hand.
+Ctrl-C, `kill` and a closed terminal end the run with its cleanup. After
+`kill -9`, or when the machine went to sleep, run
+
+    python3 tests/integration/portal_live_recover.py <state file> --execute
+
+which lifts the block with the cell account's credentials and deletes the
+two users. The next run refuses to start while such a file is left. The
+contain refuses AWS credentials that are temporary keys the SDK cannot renew
+(keys with a session token pasted into the environment): they can end
+during the 25 to 45 minutes, and with them every way to lift the block.
 
 Configuration: the variables of test_agent_factory_portal.py, plus
 
@@ -64,7 +81,8 @@ Configuration: the variables of test_agent_factory_portal.py, plus
                                  percent of the manifest)
   PORTAL_STACK_NAME              optional (default AgenticAI-AgentFactoryPortal-<environment>),
                                  to read the sweeper's log
-  PORTAL_LIVE_REPORT_DIR         optional: where the run's figures are written
+  PORTAL_LIVE_REPORT_DIR         optional: where the run's figures and its state file
+                                 are written (default: the temporary directory)
 
 Prepare (cell account credentials; each command prints its plan without --execute):
 
@@ -76,7 +94,9 @@ Run this module well within the idle timeout of the live load, or its sessions
 will have ended by themselves. The portal lists a Runtime that was just made
 a few minutes after `up` (its list of agents is cached); until then the
 agent is not found. Afterwards run `down`: the sessions the last probe
-started are billed until they end.
+started are billed until they end. A load that did not finish says so and
+names the command that stops its sessions (`release --manifest <file>`); a
+manifest whose sessions were stopped that way is refused here.
 """
 from __future__ import annotations
 
@@ -151,6 +171,11 @@ def scale(request, platform_session, workload_session):
     """The manifest, the cell's view of the Runtime, two responders and the load script's own probe."""
     from botocore.config import Config
 
+    if CONTAIN:
+        # The contain outlasts temporary keys. Refused before anything is created or changed.
+        support.require_lasting_credentials(platform_session, "Platform")
+        support.require_lasting_credentials(workload_session, "cell")
+    support.refuse_leftovers(API)
     control = workload_session.client("bedrock-agentcore-control", region_name=RUNTIME_REGION)
     assert workload_session.client("sts").get_caller_identity()["Account"] == CELL_ACCOUNT, (
         "the workload credentials are not for the Runtime's account"
@@ -163,7 +188,9 @@ def scale(request, platform_session, workload_session):
     if manifest["runtime_arn"] != RUNTIME_ARN:
         raise RuntimeError("PORTAL_SCALE_MANIFEST is the manifest of another Runtime")
     if not manifest["sessions"]:
-        raise RuntimeError("PORTAL_SCALE_MANIFEST holds no session")
+        raise RuntimeError("PORTAL_SCALE_MANIFEST holds no session: its load did not finish. Load again.")
+    if manifest.get("released"):
+        raise RuntimeError("the sessions of PORTAL_SCALE_MANIFEST were stopped by a release; load again")
     earlier = None
     if SCENARIO == "reach":
         earlier = helper.read_manifest(Path(support.required("PORTAL_SCALE_EARLIER_MANIFEST")))
@@ -206,21 +233,65 @@ def scale(request, platform_session, workload_session):
             "earlier_pilot": earlier.get("pilot") if earlier else None,
         },
     }
-    personas = support.LocalPersonas(platform_session.client("cognito-idp", region_name=REGION), POOL, CLIENT, MARKER)
+    # From here on the run changes things. Each change is on record in the state file before it
+    # is made, so that a run that is killed can still be put back (portal_live_recover.py).
+    journal = support.Journal(
+        f"scale-{SCENARIO}",
+        MARKER,
+        {
+            "api": API,
+            "region": REGION,
+            "stack": STACK,
+            "pool": POOL,
+            "runtime_arn": RUNTIME_ARN,
+            "agent_id": AGENT_ID,
+            "platform_account": platform_session.client("sts").get_caller_identity()["Account"],
+            "credentials": {"platform": support.credential_source("PLATFORM"), "cell": support.credential_source("WORKLOAD")},
+        },
+    )
+    state["journal"] = journal
+    state["say"](journal.notice())
+    personas = support.LocalPersonas(platform_session.client("cognito-idp", region_name=REGION), POOL, CLIENT, MARKER, journal)
     state["personas"] = personas
-    try:
-        for persona, group in GROUPS.items():
-            personas.add(persona, group)
-        yield state
-    finally:
+
+    def remove_statement() -> None:
+        # Only a block this run placed and did not lift. Nobody else's.
+        if not journal.is_pending("containment"):
+            return
+        removed = support.insist(
+            lambda: support.remove_containment_statement(control, RUNTIME_ARN),
+            "removing the containment statement this run placed",
+            state["say"],
+            _release_by_hand(),
+        )
+        if removed:
+            support.tell("cleanup: the containment statement was still on the Runtime and was removed")
+        journal.done("containment")
+
+    with support.cleanup_on_termination():
         try:
-            if support.remove_containment_statement(control, RUNTIME_ARN):
-                print("cleanup: the containment statement was still on the Runtime and was removed")
+            for persona, group in GROUPS.items():
+                personas.add(persona, group)
+            yield state
         finally:
-            try:
-                personas.remove()
-            finally:
-                support.write_report(f"scale-{SCENARIO}", state["report"])
+            support.in_turn(
+                remove_statement,
+                lambda: support.insist(
+                    personas.remove,
+                    "deleting this run's users",
+                    state["say"],
+                    f"Delete them by hand: the users of the pool {POOL} whose names begin with {MARKER}-.",
+                ),
+                lambda: support.write_report(f"scale-{SCENARIO}", state["report"]),
+                lambda: journal.close(state["say"]),
+            )
+
+
+def _release_by_hand() -> str:
+    return (
+        f"By hand: release the agent {AGENT_ID} in the portal as a second responder, or remove the statement "
+        f"{support.CONTAINMENT_SID} from the resource policy of the Runtime {RUNTIME_ID} with the cell account's credentials."
+    )
 
 
 def _probe(scale) -> dict:
@@ -304,19 +375,30 @@ def test_a_contain_of_thousands_of_sessions_is_finished_by_the_sweeps(scale):
     if not CONTAIN:
         pytest.skip("PORTAL_SCALE_CONTAIN=1 is not set")
     portal, report, say, limit = scale["portal"], scale["report"], scale["say"], scale["request_limit"]
+    journal = scale["journal"]
     security, second = scale["personas"].token("security"), scale["personas"].token("security_b")
     expect = support.Expectations()
     live = len(scale["manifest"]["sessions"])
     total = live + (len(scale["earlier"]["sessions"]) if scale["earlier"] else 0)
     allowance = int(os.environ.get("PORTAL_SCALE_ENDED_ALLOWANCE") or max(1, live // 100))
     assert live > limit, f"the manifest holds {live} live sessions: the scenario needs more than the request's limit of {limit}"
-    contained = False
     try:
+        # On record before the request is sent. An answer that says nothing was changed means
+        # that the block is somebody else's: it is taken off the record and not lifted here.
+        journal.intend("containment", "containment", runtime_arn=RUNTIME_ARN, agent_id=AGENT_ID)
+        say(
+            f"containing the scale Runtime. Ctrl-C or `kill {os.getpid()}` end the run with its cleanup, which releases it. "
+            f"`kill -9` does not; then run  {journal.command()}"
+        )
         started, started_at = time.monotonic(), time.time()
         status, result = portal.contain(security, f"Live validation: contain a Runtime with {total} sessions.")
         request_seconds = time.monotonic() - started
+        if status == 200 and isinstance(result, dict) and result.get("changed") is True:
+            journal.note("containment", request_id=result.get("request_id"), contained_at=round(started_at, 3))
+        elif status is not None and status < 500:
+            journal.done("containment")
         assert status == 200, result
-        contained = True
+        assert result["changed"] is True, f"the contain changed nothing ({result.get('outcome')}): the Runtime was contained by somebody else"
         request_id = result["request_id"]
         sessions = result["sessions"]
         scheduled = result["sweeps_scheduled_in_seconds"]
@@ -408,8 +490,15 @@ def test_a_contain_of_thousands_of_sessions_is_finished_by_the_sweeps(scale):
         report["sweeper_log"] = _sweeper_log(scale, request_id, started_at)
         expect.check(not report["sweeper_log"]["timeouts_or_tracebacks"], f"the sweeper's log holds {report['sweeper_log']['timeouts_or_tracebacks']}")
     finally:
-        if contained:
-            report["release"] = support.release_or_remove(portal, second, scale["control"], RUNTIME_ARN)
+        if journal.is_pending("containment"):
+            # Repeated until the block is lifted: by the second person, or with the cell's credentials.
+            report["release"] = support.insist(
+                lambda: support.release_or_remove(portal, second, scale["control"], RUNTIME_ARN),
+                "releasing the scale Runtime",
+                say,
+                _release_by_hand(),
+            )
+            journal.done("containment")
             report["failed_checks"] = list(expect.failures)
     expect.check(report["release"] == "released", f"the second person's release did not lift the block: {report['release']}")
 
@@ -428,5 +517,5 @@ def test_a_contain_of_thousands_of_sessions_is_finished_by_the_sweeps(scale):
     expect.check(probed["refused"] == {} and probed["different_boot"] == probed["sampled"], f"after the release the sample answered {probed}")
     report["failed_checks"] = list(expect.failures)
     loads = ("load_summary", "earlier_load_summary", "pilot", "earlier_pilot")
-    print(f"scale ({SCENARIO}): {json.dumps({k: v for k, v in report.items() if k not in loads}, default=str)}")
+    support.tell(f"scale ({SCENARIO}): {json.dumps({k: v for k, v in report.items() if k not in loads}, default=str)}")
     expect.assert_all()

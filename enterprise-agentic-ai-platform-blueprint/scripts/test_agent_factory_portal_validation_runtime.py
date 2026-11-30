@@ -4,7 +4,9 @@ Every refusal has its positive twin: a Runtime without the tag and one with
 it, a plan above each quota share and one inside both, a manifest of another
 shape and one this script wrote, a state file that names something the script
 did not make and one `up` wrote, a session that leaves no log stream and one
-that does.
+that does, a session that stays throttled and one that is throttled for a
+moment, a load that stops at the quota and one that completes, a bucket that
+exists already and one `up` makes.
 
 Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 SPDX-License-Identifier: MIT-0
@@ -12,11 +14,15 @@ SPDX-License-Identifier: MIT-0
 from __future__ import annotations
 
 import argparse
+import collections
 import importlib.util
 import io
 import json
+import os
+import signal
 import sys
 import threading
+import time
 import zipfile
 from pathlib import Path
 
@@ -45,6 +51,10 @@ STATE = {
 }
 
 
+# The state file as `up` leaves it: with the note that it asked the service for the Runtime.
+RECORDED = {**STATE, "runtime_requested": True}
+
+
 class ServiceError(Exception):
     def __init__(self, code: str):
         super().__init__(code)
@@ -62,11 +72,15 @@ class Body:
 class FakeData:
     """The Runtime's data plane: one process for each session id, until the session is stopped."""
 
-    def __init__(self, fail: dict[str, list[str]] | None = None, fail_all: str | None = None):
+    def __init__(self, fail: dict[str, list[str]] | None = None, fail_all: str | None = None, quota: int | None = None):
         self.boots: dict[str, str] = {}
         self.calls: list[str] = []
+        self.stops: list[str] = []
         self.fail = fail or {}
+        self.fail_stop: dict[str, list[str]] = {}
         self.fail_all = fail_all
+        # How many sessions the account can hold. One more is refused as the service refuses it.
+        self.quota = quota
         self.ended: set[str] = set()
         self.lock = threading.Lock()
         self.count = 0
@@ -80,12 +94,18 @@ class FakeData:
             if self.fail_all:
                 raise ServiceError(self.fail_all)
             if runtimeSessionId not in self.boots:
+                if self.quota is not None and len(self.boots) >= self.quota:
+                    raise ServiceError("ServiceQuotaExceededException")
                 self.count += 1
                 self.boots[runtimeSessionId] = f"boot-{self.count}"
             return {"statusCode": 200, "response": Body({"agent": "portal-validation", "boot": self.boots[runtimeSessionId]})}
 
     def stop_runtime_session(self, runtimeSessionId, agentRuntimeArn):  # noqa: N803
         with self.lock:
+            self.stops.append(runtimeSessionId)
+            queued = self.fail_stop.get(runtimeSessionId)
+            if queued:
+                raise ServiceError(queued.pop(0))
             if runtimeSessionId in self.ended or runtimeSessionId not in self.boots:
                 raise ServiceError("ResourceNotFoundException")
             del self.boots[runtimeSessionId]
@@ -167,10 +187,26 @@ def test_names_carry_the_suffix_and_stay_inside_the_services_limits():
         {"name": "agenticai_portal_validation_other"},
         {"region": "us-east-1"},
         {"bucket": None},
+        # The tag is read of the ARN, the Runtime is updated and deleted by its id: both must be one Runtime.
+        {"id": "customer_support_agent-ZyXwVu9876"},
+        {"arn": f"arn:aws:bedrock-agentcore:{REGION}:{ACCOUNT}:runtime/customer_support_agent-ZyXwVu9876"},
+        {"arn": None},
+        {"id": None},
+        # An id and an ARN that agree with each other and name another Runtime: not the one of this state file's name.
+        {
+            "id": "customer_support_agent-ZyXwVu9876",
+            "arn": f"arn:aws:bedrock-agentcore:{REGION}:{ACCOUNT}:runtime/customer_support_agent-ZyXwVu9876",
+        },
+        {"arn": f"arn:aws:bedrock-agentcore:us-east-1:{ACCOUNT}:runtime/{RUNTIME_ID}"},
+        {"arn": f"arn:aws:bedrock-agentcore:{REGION}:222222222222:runtime/{RUNTIME_ID}"},
+        {"arn": f"arn:aws:lambda:{REGION}:{ACCOUNT}:runtime/{RUNTIME_ID}"},
+        {"id": f"{RUNTIME_ID}", "arn": f"arn:aws:bedrock-agentcore:{REGION}:{ACCOUNT}:runtime/{RUNTIME_ID}/extra"},
+        {"kept": ["runtime"]},
+        {"kept": "bucket"},
     ],
 )
 def test_a_state_file_that_names_what_the_script_did_not_make_is_refused(change):
-    # `down` deletes a bucket and a role by the names in the state file.
+    # `down` deletes a bucket and a role by the names in the state file, and a Runtime by its id.
     with pytest.raises(runtime.Refusal):
         runtime.owned({**STATE, **change}, ACCOUNT, REGION)
     with pytest.raises(runtime.Refusal):
@@ -182,6 +218,8 @@ def test_the_state_file_up_writes_is_accepted():
     assert (made.runtime, made.bucket, made.role) == (STATE["name"], STATE["bucket"], STATE["role"])
     # Also before the Runtime exists: `up` writes the names first, so that `down` can remove a half-made set.
     assert runtime.owned({k: v for k, v in STATE.items() if k not in ("id", "arn")}, ACCOUNT, REGION) == made
+    # And with what `up` notes when a role of that name was made by somebody else meanwhile.
+    assert runtime.owned({**STATE, "kept": ["role"]}, ACCOUNT, REGION) == made
 
 
 def test_the_execution_role_is_trusted_by_the_service_for_this_account_and_reaches_only_its_own_runtime():
@@ -388,13 +426,133 @@ def test_a_throttled_call_is_retried_and_counted():
     assert data.calls.count(third) == 3
 
 
-def test_a_call_that_stays_throttled_is_given_up_and_other_failures_are_not_retried():
-    stuck, broken = runtime.session_id("ab12cd34", 1), runtime.session_id("ab12cd34", 2)
-    data = FakeData(fail={stuck: ["ThrottlingException"] * 20, broken: ["InternalServerException"]})
-    result = _load(data, count=4)
-    assert len(result.sessions) == 2
-    assert result.failures == {"ThrottlingException": 1, "InternalServerException": 1}
-    assert data.calls.count(stuck) == runtime.MAX_THROTTLE_RETRIES + 1 and data.calls.count(broken) == 1
+def test_a_session_that_stays_throttled_ends_the_load():
+    # Throttling that does not pass means that calls come too fast for the account. The load does
+    # not go on to its last session at seven calls for each.
+    stuck = runtime.session_id("ab12cd34", 1)
+    data = FakeData(fail={stuck: ["ThrottlingException"] * 20})
+    result = _load(data, count=500, workers=1)
+    assert result.stopped_by_throttling is True and not result.stopped_by_quota
+    assert result.failures == {"ThrottlingException": 1} and result.throttled_retries == runtime.MAX_THROTTLE_RETRIES
+    assert data.calls.count(stuck) == runtime.MAX_THROTTLE_RETRIES + 1
+    assert len(data.calls) == 1 + runtime.MAX_THROTTLE_RETRIES + 1, "the load went on after the service kept throttling"
+    assert runtime.manifest(ARN, "ab12cd34", 15, 900, result, None)["summary"]["stopped_by_throttling"] is True
+
+
+def test_a_failure_that_is_not_a_throttle_is_counted_once_and_the_load_goes_on():
+    # Twin: one session that fails for another reason is not tried again and ends nothing.
+    broken = runtime.session_id("ab12cd34", 2)
+    data = FakeData(fail={broken: ["InternalServerException"]})
+    result = _load(data, count=6)
+    assert len(result.sessions) == 5 and result.failures == {"InternalServerException": 1}
+    assert not result.stopped_by_throttling and not result.stopped_by_quota and data.calls.count(broken) == 1
+
+
+def test_a_session_that_is_still_being_set_up_is_tried_again_as_the_service_asks():
+    # With the SDK's own retries off, the conflict the service documents as transient is retried here.
+    busy = runtime.session_id("ab12cd34", 4)
+    data = FakeData(fail={busy: ["RetryableConflictException", "RetryableConflictException"]})
+    result = _load(data, count=6)
+    assert len(result.sessions) == 6 and result.conflict_retries == 2 and result.throttled_retries == 0 and not result.failures
+    # One that never passes is counted as failed and, unlike throttling, ends nothing.
+    data = FakeData(fail={busy: ["RetryableConflictException"] * 20})
+    result = _load(data, count=6)
+    assert len(result.sessions) == 5 and result.failures == {"RetryableConflictException": 1} and not result.stopped_by_throttling
+
+
+def test_a_call_that_did_not_get_through_is_tried_again_and_a_service_that_stays_out_of_reach_ends_the_load():
+    # With the SDK's own retries off, a connection that was refused is retried here, in its turn.
+    blip = runtime.session_id("ab12cd34", 3)
+    data = FakeData(fail={blip: ["EndpointConnectionError", "ReadTimeoutError"]})
+    result = _load(data, count=6)
+    assert len(result.sessions) == 6 and result.connection_retries == 2 and not result.failures and not result.stopped_by_connection
+    # The same session id each time: a call that timed out after it was served does not make a second session.
+    assert data.calls.count(blip) == 3 and len(set(data.calls)) == 6
+    # Out of reach for good: the load ends at the first session whose tries are used up, not at its last.
+    data = FakeData(fail_all="EndpointConnectionError")
+    result = _load(data, count=500, workers=1)
+    assert result.stopped_by_connection is True and result.failures == {"EndpointConnectionError": 1} and not result.sessions
+    assert len(data.calls) == runtime.MAX_THROTTLE_RETRIES + 1
+
+
+def test_a_worker_that_breaks_is_not_passed_over_in_silence(monkeypatch):
+    def broken(*_arguments):
+        raise ZeroDivisionError("a defect of the script")
+
+    monkeypatch.setattr(runtime, "invoke", lambda *_arguments: broken())
+    monkeypatch.setattr(runtime, "error_code", lambda error: (_ for _ in ()).throw(error))
+    with pytest.raises(ZeroDivisionError):
+        _load(FakeData(), count=5)
+
+
+def _counting_pacer(monkeypatch) -> list[int]:
+    """Count the turns the load takes of its pacer."""
+    turns: list[int] = []
+
+    class Counting(runtime.Pacer):
+        def wait(self) -> None:
+            turns.append(1)
+            super().wait()
+
+    monkeypatch.setattr(runtime, "Pacer", Counting)
+    return turns
+
+
+def test_every_call_takes_a_turn_of_the_pacer_also_one_that_is_tried_again(monkeypatch):
+    turns = _counting_pacer(monkeypatch)
+    throttled = {runtime.session_id("ab12cd34", n): ["ThrottlingException"] * 3 for n in (2, 5, 9)}
+    data = FakeData(fail={**throttled, runtime.session_id("ab12cd34", 7): ["RetryableConflictException"]})
+    result = _load(data, count=12)
+    assert len(result.sessions) == 12 and result.throttled_retries == 9 and result.conflict_retries == 1
+    # Twelve first attempts and ten more: no call was made without a turn.
+    assert len(data.calls) == 22 and len(turns) == len(data.calls)
+
+
+def test_nothing_waits_in_a_queue_while_the_service_does_not_answer(monkeypatch):
+    # A service that answers nothing for a while must not be met by every queued call at once when it
+    # answers again. So a turn is taken only for a session a worker can start at once.
+    turns = _counting_pacer(monkeypatch)
+    answering = threading.Event()
+
+    class Stalled(FakeData):
+        def invoke_agent_runtime(self, **arguments):
+            answering.wait(20)
+            return super().invoke_agent_runtime(**arguments)
+
+    data, results = Stalled(), []
+    load = threading.Thread(target=lambda: results.append(runtime.create_sessions(data, ARN, "ab12cd34", 0, 60, 1000, workers=4)))
+    load.start()
+    try:
+        deadline = time.monotonic() + 10
+        while len(turns) < 4 and time.monotonic() < deadline:
+            time.sleep(0.01)
+        time.sleep(0.3)  # at 1,000 a second the other 56 would long have been handed out
+        assert len(turns) == 4, f"{len(turns)} sessions were handed out while 4 workers were waiting for an answer"
+    finally:
+        answering.set()
+        load.join(30)
+    assert len(results[0].sessions) == 60 and len(turns) == 60
+
+
+def test_while_the_service_throttles_no_second_holds_more_calls_than_the_rate():
+    rate, times = 50.0, []
+    began = time.monotonic()
+
+    class ThrottlingForASecond(FakeData):
+        def invoke_agent_runtime(self, **arguments):
+            now = time.monotonic()
+            with self.lock:
+                times.append(now)
+            if now - began < 1.0:
+                raise ServiceError("ThrottlingException")
+            return super().invoke_agent_runtime(**arguments)
+
+    result = runtime.create_sessions(ThrottlingForASecond(), ARN, "ab12cd34", 0, 110, rate, workers=64)
+    assert len(result.sessions) == 110 and result.throttled_retries >= 50 and not result.stopped_by_throttling
+    by_second = collections.Counter(int(at - times[0]) for at in times)
+    # One call for each turn. The allowance is for threads that wake a little late, not for retries
+    # made beside the pacer: those gave 75 calls and more in the first second.
+    assert max(by_second.values()) <= rate * 1.2 + 2, dict(sorted(by_second.items()))
 
 
 def test_the_first_quota_error_ends_the_load():
@@ -722,14 +880,17 @@ def account(monkeypatch, tmp_path):
         def get_caller_identity(self):
             return {"Account": self.held, "Arn": f"arn:aws:iam::{self.held}:user/validation"}
 
-    world = types.SimpleNamespace(control=FakeControl(), data=FakeData(), logs=FakeLogs(), held=ACCOUNT, state=tmp_path / "state.json")
+    world = types.SimpleNamespace(
+        control=FakeControl(), data=FakeData(), logs=FakeLogs(), held=ACCOUNT, state=tmp_path / "state.json", configs={}
+    )
     world.state.write_text(json.dumps(STATE))
 
     class Session:
         def __init__(self, region_name):
             assert region_name == REGION
 
-        def client(self, name, **_arguments):
+        def client(self, name, **arguments):
+            world.configs[name] = arguments.get("config")
             clients = {
                 "sts": Sts(world.held),
                 "bedrock-agentcore-control": world.control,
@@ -877,8 +1038,9 @@ class Infrastructure:
             return {}
 
         self.clients = {
-            "s3": Recorder(self.calls, "s3"),
-            "iam": Recorder(self.calls, "iam"),
+            # Nothing of these names exists yet: the look `up` takes first finds neither.
+            "s3": Recorder(self.calls, "s3", {"head_bucket": ServiceError("404")}),
+            "iam": Recorder(self.calls, "iam", {"get_role": ServiceError("NoSuchEntity")}),
             "bedrock-agentcore-control": Recorder(
                 self.calls,
                 "control",
@@ -929,9 +1091,12 @@ def test_up_creates_a_tagged_runtime_with_a_role_and_a_bucket_of_its_own(tmp_pat
     infrastructure = Infrastructure()
     state, lines = _up(infrastructure, tmp_path, idle=3600)
     calls = dict(infrastructure.calls)
-    assert [name for name, _ in infrastructure.calls][:6] == [
+    # It looks first, and creates only what is not there.
+    assert [name for name, _ in infrastructure.calls][:8] == [
+        "s3.head_bucket", "iam.get_role",
         "s3.create_bucket", "s3.put_public_access_block", "s3.put_object", "iam.create_role", "iam.put_role_policy", "control.create_agent_runtime",
     ]
+    assert calls["s3.head_bucket"] == {"Bucket": STATE["bucket"]} and calls["iam.get_role"] == {"RoleName": STATE["role"]}
     assert calls["s3.create_bucket"] == {"Bucket": STATE["bucket"], "CreateBucketConfiguration": {"LocationConstraint": REGION}}
     assert set(calls["s3.put_public_access_block"]["PublicAccessBlockConfiguration"].values()) == {True}
     assert json.loads(calls["iam.create_role"]["AssumeRolePolicyDocument"]) == runtime.trust_policy("aws", ACCOUNT, REGION)
@@ -943,7 +1108,7 @@ def test_up_creates_a_tagged_runtime_with_a_role_and_a_bucket_of_its_own(tmp_pat
     assert created["lifecycleConfiguration"] == {"idleRuntimeSessionTimeout": 3600}
     assert created["agentRuntimeArtifact"]["codeConfiguration"]["code"]["s3"] == {"bucket": STATE["bucket"], "prefix": "code.zip"}
     # The state file is what `down` goes by, and what `owned` accepts.
-    assert json.loads(state.read_text()) == STATE and runtime.owned(json.loads(state.read_text()), ACCOUNT, REGION)
+    assert json.loads(state.read_text()) == RECORDED and runtime.owned(json.loads(state.read_text()), ACCOUNT, REGION)
     # One session was started and its log stream was looked for.
     assert len(infrastructure.clients["bedrock-agentcore"].calls) == 1 and "log stream was listed" in lines[-1]
 
@@ -953,7 +1118,7 @@ def test_up_that_does_not_reach_ready_is_refused_and_leaves_the_state_for_down(t
     with pytest.raises(runtime.Refusal, match="did not become READY"):
         _up(infrastructure, tmp_path)
     # What was made is on record, so that `down` can remove it. No session was started.
-    assert json.loads((tmp_path / "state.json").read_text()) == STATE
+    assert json.loads((tmp_path / "state.json").read_text()) == RECORDED
     assert infrastructure.clients["bedrock-agentcore"].calls == []
 
 
@@ -992,3 +1157,438 @@ def test_down_goes_on_past_what_is_already_gone_and_stops_at_what_it_may_not_do(
     with pytest.raises(ServiceError):
         runtime.down(denied, dict(STATE), state, lines.append)
     assert state.exists() and not denied.bucket_deleted
+
+
+# --- what `up` finds in place, and what `down` leaves ----------------------------------------
+
+
+@pytest.mark.parametrize("there", ["bucket", "role", "both"])
+def test_up_refuses_a_bucket_or_a_role_that_exists_already_before_it_writes_its_state_file(tmp_path, there):
+    # The first Runtime of this suffix runs on them. On record in a second state file, `down` would delete them.
+    infrastructure = Infrastructure()
+    if there in ("bucket", "both"):
+        infrastructure.clients["s3"]._answers["head_bucket"] = {}
+    if there in ("role", "both"):
+        infrastructure.clients["iam"]._answers["get_role"] = {"Role": {"RoleName": STATE["role"]}}
+    with pytest.raises(runtime.Refusal, match="exist already"):
+        _up(infrastructure, tmp_path)
+    assert not (tmp_path / "state.json").exists(), "a state file would make `down` delete what another Runtime runs on"
+    assert {name for name, _ in infrastructure.calls} <= {"s3.head_bucket", "iam.get_role"}, "nothing was created"
+
+
+def test_up_refuses_when_it_cannot_tell_whether_the_bucket_exists(tmp_path):
+    infrastructure = Infrastructure()
+    infrastructure.clients["s3"]._answers["head_bucket"] = ServiceError("403")
+    with pytest.raises(runtime.Refusal, match="could not be looked up"):
+        _up(infrastructure, tmp_path)
+    assert not (tmp_path / "state.json").exists() and [name for name, _ in infrastructure.calls] == ["s3.head_bucket"]
+    # Any other failure of the look is raised as it is.
+    infrastructure.clients["s3"]._answers["head_bucket"] = ServiceError("InternalError")
+    with pytest.raises(ServiceError):
+        _up(infrastructure, tmp_path)
+
+
+def test_a_role_that_somebody_made_meanwhile_is_not_this_runs_and_down_leaves_it(tmp_path):
+    # The look found nothing, and the create says that the role is there: made in between, by somebody else.
+    infrastructure = Infrastructure()
+    infrastructure.clients["iam"]._answers["create_role"] = ServiceError("EntityAlreadyExists")
+    with pytest.raises(runtime.Refusal, match="made by somebody else meanwhile"):
+        _up(infrastructure, tmp_path)
+    state = json.loads((tmp_path / "state.json").read_text())
+    assert state["kept"] == ["role"] and "id" not in state and runtime.owned(state, ACCOUNT, REGION)
+    lines: list[str] = []
+    runtime.down(infrastructure, state, tmp_path / "state.json", lines.append)
+    names = [name for name, _ in infrastructure.calls]
+    assert "iam.delete_role" not in names and "iam.delete_role_policy" not in names
+    assert infrastructure.bucket_deleted and "role: left in place (it was not made by this state file's `up`)" in lines
+    assert not (tmp_path / "state.json").exists()
+    # The same for the bucket: nothing of this run exists then, and no state file is left to delete by.
+    other = Infrastructure()
+    other.clients["s3"]._answers["create_bucket"] = ServiceError("BucketAlreadyOwnedByYou")
+    with pytest.raises(runtime.Refusal, match="made by somebody else meanwhile"):
+        _up(other, tmp_path)
+    assert not (tmp_path / "state.json").exists() and [name for name, _ in other.calls][-1] == "s3.create_bucket"
+
+
+class ListedRuntimes:
+    """The control plane as `down` asks it for a Runtime that `up` could not put on record."""
+
+    def __init__(self, runtimes: dict[str, tuple[str, str]], tags: dict | None = None):
+        self.runtimes = runtimes  # id -> (name, role ARN)
+        self.tags = {"portal-containment-test": "allowed"} if tags is None else tags
+        self.deleted: list[str] = []
+
+    def get_paginator(self, name):
+        assert name == "list_agent_runtimes"
+        summaries = [
+            {"agentRuntimeId": runtime_id, "agentRuntimeName": named, "agentRuntimeArn": f"arn:aws:bedrock-agentcore:{REGION}:{ACCOUNT}:runtime/{runtime_id}"}
+            for runtime_id, (named, _role) in self.runtimes.items()
+        ]
+        # In two pages: the one that is looked for is not on the first.
+        return type("Pages", (), {"paginate": lambda _self: [{"agentRuntimes": summaries[:1]}, {"agentRuntimes": summaries[1:]}]})()
+
+    def get_agent_runtime(self, agentRuntimeId):  # noqa: N803
+        if agentRuntimeId not in self.runtimes:
+            raise ServiceError("ResourceNotFoundException")
+        return {"roleArn": self.runtimes[agentRuntimeId][1], "status": "READY"}
+
+    def list_tags_for_resource(self, resourceArn):  # noqa: N803
+        return {"tags": self.tags}
+
+    def delete_agent_runtime(self, agentRuntimeId):  # noqa: N803
+        self.deleted.append(agentRuntimeId)
+        del self.runtimes[agentRuntimeId]
+
+
+def test_a_runtime_that_up_asked_for_and_could_not_put_on_record_is_found_by_down(tmp_path):
+    # `up` is ended between the service's answer and its own note of the Runtime's id.
+    infrastructure = Infrastructure()
+
+    def killed_after_the_answer(**_arguments):
+        raise KeyboardInterrupt
+
+    infrastructure.clients["bedrock-agentcore-control"]._answers["create_agent_runtime"] = killed_after_the_answer
+    with pytest.raises(KeyboardInterrupt):
+        _up(infrastructure, tmp_path)
+    state = json.loads((tmp_path / "state.json").read_text())
+    assert state["runtime_requested"] is True and "id" not in state and "arn" not in state
+    # The account holds that Runtime, one of another name, and one of the same name that somebody else made on another role.
+    ours = f"arn:aws:iam::{ACCOUNT}:role/{STATE['role']}"
+    control = ListedRuntimes(
+        {
+            "customer_support_agent-ZyXwVu9876": ("customer_support_agent", f"arn:aws:iam::{ACCOUNT}:role/customer-support"),
+            "agenticai_portal_validation_scale-Other00001": (STATE["name"], f"arn:aws:iam::{ACCOUNT}:role/somebody-elses"),
+            RUNTIME_ID: (STATE["name"], ours),
+        }
+    )
+    assert runtime.unrecorded_runtime(control, state) == {"id": RUNTIME_ID, "arn": ARN}
+    # Twin: without it, none is taken for it. The Runtime of the same name on another role is somebody else's.
+    del control.runtimes[RUNTIME_ID]
+    assert runtime.unrecorded_runtime(control, state) is None
+
+
+def test_down_puts_the_runtime_a_killed_up_left_on_record_and_asks_for_its_tag_like_any_other(account, capsys):
+    control = ListedRuntimes(
+        {
+            "agenticai_portal_validation_scale-Other00001": (STATE["name"], f"arn:aws:iam::{ACCOUNT}:role/somebody-elses"),
+            RUNTIME_ID: (STATE["name"], f"arn:aws:iam::{ACCOUNT}:role/{STATE['role']}"),
+        }
+    )
+    account.control = control
+    account.state.write_text(json.dumps({k: v for k, v in RECORDED.items() if k not in ("id", "arn")}))
+    # Without --execute it is found and shown in the plan. Nothing is deleted, and the state file is as it was.
+    before = account.state.read_text()
+    assert runtime.main(["down", *account.common]) == 0
+    out = capsys.readouterr().out
+    assert "found           the Runtime `up` had asked for and not put on record" in out and f"runtime/{RUNTIME_ID}" in out
+    assert f"delete Runtime  arn:aws:bedrock-agentcore:{REGION}:<account>:runtime/{RUNTIME_ID}" in out
+    assert account.state.read_text() == before and control.deleted == []
+    # Twin: a state file that never asked for a Runtime looks for none.
+    account.state.write_text(json.dumps({k: v for k, v in STATE.items() if k not in ("id", "arn")}))
+    assert runtime.main(["down", *account.common]) == 0
+    assert "found   " not in capsys.readouterr().out and "id" not in json.loads(account.state.read_text())
+    # And a Runtime of that name without the validation tag is refused, as any other.
+    control.tags = {"tenant-id": "ws1"}
+    account.state.write_text(json.dumps({k: v for k, v in RECORDED.items() if k not in ("id", "arn")}))
+    assert runtime.main(["down", "--execute", *account.common]) == 2
+    assert "is not tagged portal-containment-test=allowed" in capsys.readouterr().err and control.deleted == []
+
+
+def test_down_tries_again_when_a_call_fails_for_a_reason_that_can_pass(tmp_path):
+    state = tmp_path / "state.json"
+    state.write_text(json.dumps(STATE))
+    infrastructure = Infrastructure()
+    answers = [ServiceError("EndpointConnectionError"), ServiceError("ThrottlingException"), {}]
+
+    def delete_role(**_arguments):
+        answer = answers.pop(0)
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
+
+    infrastructure.clients["iam"]._answers["delete_role"] = delete_role
+    lines, pauses = [], []
+    runtime.down(infrastructure, dict(STATE), state, lines.append, sleep=pauses.append)
+    assert answers == [] and pauses == [2.0, 4.0] and "role: deleted" in lines and not state.exists()
+    assert "role: EndpointConnectionError; trying again for up to 5 minutes" in lines
+    # Twin: test_down_goes_on_past_what_is_already_gone_and_stops_at_what_it_may_not_do. A refusal is not tried again.
+
+
+# --- a load that stops at the quota, and the release ------------------------------------------
+
+
+def _fast(monkeypatch) -> None:
+    monkeypatch.setattr(runtime, "PILOT_RATE", 1000.0)
+    monkeypatch.setattr(runtime, "MAX_SHARE_OF_CREATION_RATE", 100.0)  # the pacing itself is tested above
+    monkeypatch.setattr(runtime, "RELEASE_RATE", 2000.0)
+    monkeypatch.setattr(runtime, "FIRST_RETRY_PAUSE", 0.001)
+    monkeypatch.setattr(runtime, "LONGEST_RETRY_PAUSE", 0.001)
+
+
+def _load_command(manifest: Path, sessions: int, *more: str) -> list[str]:
+    return ["load", "--sessions", str(sessions), "--rate", "1000", "--manifest", str(manifest), "--execute", *more]
+
+
+def test_a_load_that_stops_at_the_quota_stops_the_sessions_it_made(account, tmp_path, monkeypatch, capsys):
+    _fast(monkeypatch)
+    # The account's other Runtimes hold sessions the plan did not count: the quota is reached at session 70.
+    account.data = FakeData(quota=70)
+    manifest = tmp_path / "live.json"
+    assert runtime.main([*_load_command(manifest, 120), *account.common]) == 1
+    out = capsys.readouterr().out
+    document = runtime.read_manifest(manifest)
+    made = [entry["id"] for entry in document["sessions"]]
+    assert len(made) == 70 and document["summary"]["stopped_by_quota"] is True
+    # Each session the load made got one stop call, and the account holds none of them any more.
+    assert sorted(account.data.stops) == made and account.data.boots == {}
+    assert "quota           the account is at its active session quota. Stopping the 70 sessions this load made" in out
+    assert 'released        {"stopped": 70}' in out
+    assert {k: v for k, v in document["released"].items() if k != "at"} == {"stopped": 70}
+    # The manifest was written before the release started: the ids were on record first.
+    assert out.index("manifest        ") < out.index("quota           ")
+
+
+def test_a_load_that_completes_stops_nothing(account, tmp_path, monkeypatch, capsys):
+    # Twin: the sessions are what the measurement is for.
+    _fast(monkeypatch)
+    manifest = tmp_path / "live.json"
+    assert runtime.main([*_load_command(manifest, 120), *account.common]) == 0
+    out = capsys.readouterr().out
+    assert account.data.stops == [] and len(account.data.boots) == 120
+    assert "released" not in runtime.read_manifest(manifest) and "released" not in out and "quota   " not in out
+
+
+def test_a_pilot_that_is_refused_at_the_quota_is_on_record_and_released_also_when_the_reclaim_time_was_to_be_measured(
+    account, tmp_path, monkeypatch, capsys
+):
+    _fast(monkeypatch)
+    account.control.idle = 60
+    account.data = FakeData(quota=30)
+    manifest = tmp_path / "earlier.json"
+    assert runtime.main([*_load_command(manifest, 400, "--measure-reap"), *account.common]) == 2
+    captured = capsys.readouterr()
+    assert "the pilot did not create all its sessions" in captured.err
+    document = runtime.read_manifest(manifest)
+    assert len(document["sessions"]) == 30 and sorted(account.data.stops) == [entry["id"] for entry in document["sessions"]]
+    assert account.data.boots == {} and 'released        {"stopped": 30}' in captured.out
+
+
+def test_release_stops_the_sessions_a_manifest_lists_and_only_with_execute(account, tmp_path, monkeypatch, capsys):
+    _fast(monkeypatch)
+    manifest = tmp_path / "live.json"
+    assert runtime.main([*_load_command(manifest, 80), *account.common]) == 0
+    made = [entry["id"] for entry in runtime.read_manifest(manifest)["sessions"]]
+    capsys.readouterr()
+    release = ["release", "--manifest", str(manifest)]
+    assert runtime.main([*release, *account.common]) == 0
+    assert "stop sessions   80 of" in (out := capsys.readouterr().out) and "dry run: no session was stopped" in out
+    assert account.data.stops == [] and len(account.data.boots) == 80
+    # With --execute: every one of them, once. A stop the service asks to repeat is repeated.
+    account.data.fail_stop = {made[3]: ["RetryableConflictException"], made[9]: ["ThrottlingException", "ThrottlingException"]}
+    assert runtime.main([*release, "--execute", *account.common]) == 0
+    assert 'released        {"stopped": 80}' in capsys.readouterr().out
+    assert sorted(set(account.data.stops)) == made and len(account.data.stops) == 83 and account.data.boots == {}
+    assert runtime.read_manifest(manifest)["released"]["stopped"] == 80
+    # Run again, it finds them ended and fails on nothing.
+    assert runtime.main([*release, "--execute", *account.common]) == 0
+    assert 'released        {"already_ended": 80}' in capsys.readouterr().out
+    # A manifest of another Runtime is refused.
+    other = tmp_path / "other.json"
+    other.write_text(json.dumps({**runtime.read_manifest(manifest), "runtime_arn": ARN + "x"}))
+    assert runtime.main(["release", "--manifest", str(other), "--execute", *account.common]) == 2
+    assert "another Runtime" in capsys.readouterr().err
+
+
+def test_a_release_ends_when_a_stop_stays_throttled_and_says_what_is_left(account, tmp_path, monkeypatch, capsys):
+    _fast(monkeypatch)
+    monkeypatch.setattr(runtime, "RELEASE_WORKERS", 1)
+    manifest = tmp_path / "live.json"
+    assert runtime.main([*_load_command(manifest, 60), *account.common]) == 0
+    made = [entry["id"] for entry in runtime.read_manifest(manifest)["sessions"]]
+    account.data.fail_stop = {made[5]: ["ThrottlingException"] * 20}
+    capsys.readouterr()
+    assert runtime.main(["release", "--manifest", str(manifest), "--execute", *account.common]) == 1
+    out = capsys.readouterr().out
+    assert 'released        {"ThrottlingException": 1, "not_attempted": 54, "stopped": 5}' in out
+    assert "not all of them were stopped. Run it again:" in out and "release --manifest" in out
+    assert account.data.stops.count(made[5]) == runtime.MAX_THROTTLE_RETRIES + 1 and len(account.data.boots) == 55
+
+
+def test_every_stop_of_a_release_takes_a_turn_of_the_pacer_and_a_failure_is_counted_by_its_code(monkeypatch):
+    turns = _counting_pacer(monkeypatch)
+    data = FakeData()
+    made = [created.id for created in _load(data, count=20).sessions]
+    turns.clear()
+    data.fail_stop = {made[2]: ["ThrottlingException"] * 2, made[4]: ["RetryableConflictException"], made[6]: ["AccessDeniedException"]}
+    del data.boots[made[8]]  # ended by itself
+    outcome = runtime.release(data, ARN, made, rate=1000, sleep=lambda _seconds: None)
+    assert outcome == {"AccessDeniedException": 1, "already_ended": 1, "stopped": 18}
+    assert len(data.stops) == 23 and len(turns) == len(data.stops)
+
+
+def test_the_manifest_is_written_before_the_first_session_and_a_killed_load_is_released_by_it(account, tmp_path, monkeypatch, capsys):
+    _fast(monkeypatch)
+    manifest, before = tmp_path / "live.json", {}
+    load = runtime.load
+
+    def remembering(data, *arguments, **timing):
+        # What `kill -9` at this moment would leave on disk, with no session made yet.
+        before["document"] = manifest.read_text()
+        before["sessions"] = len(data.calls)
+        return load(data, *arguments, **timing)
+
+    monkeypatch.setattr(runtime, "load", remembering)
+    assert runtime.main([*_load_command(manifest, 80), *account.common]) == 0
+    started, ended = json.loads(before["document"]), runtime.read_manifest(manifest)
+    assert before["sessions"] == 0 and started["state"] == "started" and started["sessions"] == []
+    assert started["planned"] == 80 and started["run"] == ended["run"] and started["runtime_arn"] == ARN
+    assert ended["state"] == "ended" and len(ended["sessions"]) == 80
+    assert "(written before the first session). If this load is killed:" in capsys.readouterr().out
+
+    # The load was killed outright: its manifest is still the one from before the first session,
+    # and 60 of the 80 sessions it planned exist.
+    killed = tmp_path / "killed.json"
+    killed.write_text(before["document"])
+    for entry in ended["sessions"][60:]:
+        del account.data.boots[entry["id"]]
+    assert runtime.read_manifest(killed)["sessions"] == [], "a manifest without sessions is one, so that a release can read it"
+    assert runtime.main(["release", "--manifest", str(killed), *account.common]) == 0
+    assert "by their numbers: the load did not finish and listed none" in capsys.readouterr().out
+    assert runtime.main(["release", "--manifest", str(killed), "--execute", *account.common]) == 0
+    assert 'released        {"already_ended": 20, "stopped": 60}' in capsys.readouterr().out
+    assert sorted(account.data.stops) == [entry["id"] for entry in ended["sessions"]] and account.data.boots == {}
+    # With the reclaim time measured the pilot's 50 sessions are numbers of their own.
+    assert len(runtime.sessions_to_release({"state": "started", "run": "ab12cd34", "planned": 130, "sessions": []})) == 130
+    with pytest.raises(runtime.Refusal):
+        runtime.sessions_to_release({"state": "started", "run": "ab12cd34", "sessions": []})
+
+
+def test_the_sdk_retries_nothing_behind_the_pacer_during_a_load_or_a_release(account, tmp_path):
+    manifest = tmp_path / "live.json"
+    assert runtime.main(["load", "--sessions", "100", "--rate", "15", "--manifest", str(manifest), *account.common]) == 0
+    assert account.configs["bedrock-agentcore"]["retries"] == {"total_max_attempts": 1, "mode": "standard"}
+    manifest.write_text(json.dumps(runtime.manifest(ARN, "ab12cd34", 15, 3600, runtime.LoadResult(requested=0), None)))
+    assert runtime.main(["release", "--manifest", str(manifest), *account.common]) == 0
+    assert account.configs["bedrock-agentcore"]["retries"] == {"total_max_attempts": 1, "mode": "standard"}
+    # Twin: a probe is not paced and keeps one retry.
+    assert runtime.main(["probe", "--manifest", str(manifest), *account.common]) == 0
+    assert account.configs["bedrock-agentcore"]["retries"] == {"total_max_attempts": 2, "mode": "standard"}
+
+
+# --- a state file whose id is not the Runtime of its ARN --------------------------------------
+
+
+@pytest.mark.parametrize("command", [["down"], ["lifecycle", "--idle", "60"]])
+def test_no_command_acts_on_an_id_that_is_not_the_runtime_whose_tag_was_read(account, command, capsys):
+    # The ARN of the tagged validation Runtime, and the id of another Runtime of the account.
+    account.state.write_text(json.dumps({**STATE, "id": "customer_support_agent-ZyXwVu9876"}))
+    assert runtime.main([*command, "--execute", *account.common]) == 2
+    assert "do not name one Runtime" in capsys.readouterr().err
+    assert account.control.changes == [], "the other Runtime was updated or deleted"
+    # And with no ARN at all the tag would not even have been read.
+    account.state.write_text(json.dumps({k: v for k, v in {**STATE, "id": "customer_support_agent-ZyXwVu9876"}.items() if k != "arn"}))
+    assert runtime.main([*command, "--execute", *account.common]) == 2
+    assert account.control.changes == []
+
+
+# --- ended by a signal ------------------------------------------------------------------------
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX signals")
+def test_a_load_that_is_ended_by_kill_writes_its_manifest_and_says_how_to_stop_its_sessions(account, tmp_path, monkeypatch, capsys):
+    _fast(monkeypatch)
+    inherited = signal.signal(signal.SIGTERM, signal.SIG_DFL)
+
+    class Killed(FakeData):
+        def invoke_agent_runtime(self, **arguments):
+            answer = super().invoke_agent_runtime(**arguments)
+            if self.count == 60:
+                assert signal.getsignal(signal.SIGTERM) not in (signal.SIG_DFL, signal.SIG_IGN), "no handler: the signal would end this process"
+                os.kill(os.getpid(), signal.SIGTERM)
+            return answer
+
+    account.data = Killed()
+    manifest = tmp_path / "live.json"
+    try:
+        assert runtime.main([*_load_command(manifest, 2000), *account.common]) == 130
+        assert signal.getsignal(signal.SIGTERM) == signal.SIG_DFL, "afterwards the signal means what it meant before"
+    finally:
+        signal.signal(signal.SIGTERM, inherited)
+    captured = capsys.readouterr()
+    document = runtime.read_manifest(manifest)
+    # What was made is on record, all of it, and what was not handed out was not made.
+    assert document["state"] == "ended" and document["summary"]["interrupted"] is True
+    assert 60 <= len(document["sessions"]) < 2000 and [entry["id"] for entry in document["sessions"]] == sorted(account.data.boots)
+    assert "The load did not finish".lower() in captured.out.lower() and "To stop them now:" in captured.out and "release --manifest" in captured.out
+    assert "interrupted" in captured.err and "`release` stops the sessions of the manifest" in captured.err
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX signals")
+@pytest.mark.parametrize("name", ["SIGTERM", "SIGHUP"])
+def test_a_second_signal_does_not_cut_short_what_a_command_does_when_it_is_ended(name):
+    # The manifest is written after the first signal. Whoever sends a second one must not lose it.
+    number = getattr(signal, name)
+    inherited = signal.signal(number, signal.SIG_DFL)
+    written = []
+    try:
+        with pytest.raises(KeyboardInterrupt, match=name):
+            with runtime.interruptible():
+                assert signal.getsignal(number) not in (signal.SIG_DFL, signal.SIG_IGN), "no handler: the next line would end this process"
+                try:
+                    os.kill(os.getpid(), number)
+                    time.sleep(2)
+                    pytest.fail("the signal did not interrupt the command")
+                finally:
+                    os.kill(os.getpid(), number)
+                    time.sleep(0.05)
+                    written.append("the manifest")
+        assert written == ["the manifest"]
+        assert signal.getsignal(number) == signal.SIG_DFL, "afterwards the signal means what it meant before"
+    finally:
+        signal.signal(number, inherited)
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX signals")
+def test_a_signal_that_was_inherited_as_ignored_is_left_alone_by_a_command():
+    inherited = signal.signal(signal.SIGHUP, signal.SIG_IGN)
+    try:
+        with runtime.interruptible():
+            assert signal.getsignal(signal.SIGHUP) == signal.SIG_IGN
+            os.kill(os.getpid(), signal.SIGHUP)
+            time.sleep(0.05)
+        assert signal.getsignal(signal.SIGHUP) == signal.SIG_IGN
+    finally:
+        signal.signal(signal.SIGHUP, inherited)
+
+
+# --- nothing that is printed holds an account id ----------------------------------------------
+
+
+def test_nothing_that_is_printed_holds_the_account_id(account, tmp_path, monkeypatch, capsys):
+    _fast(monkeypatch)
+    manifest = tmp_path / "live.json"
+    assert runtime.main(["load", "--sessions", "2200", "--rate", "15", "--manifest", str(manifest), *account.common]) == 0
+    assert runtime.main([*_load_command(manifest, 80), *account.common]) == 0
+    assert runtime.main(["probe", "--manifest", str(manifest), "--execute", *account.common]) == 0
+    assert runtime.main(["release", "--manifest", str(manifest), "--execute", *account.common]) == 0
+    assert runtime.main(["lifecycle", "--idle", "60", *account.common]) == 0
+    assert runtime.main(["down", *account.common]) == 0
+    assert runtime.main(["up", "--suffix", "scale", "--expected-account", ACCOUNT, "--region", REGION, "--state", str(tmp_path / "new.json")]) == 0
+    account.control.tags = {"tenant-id": "ws1"}
+    assert runtime.main(["down", "--execute", *account.common]) == 2
+    captured = capsys.readouterr()
+    shown = captured.out + captured.err
+    assert ACCOUNT not in shown, [line for line in shown.splitlines() if ACCOUNT in line]
+    # The Runtime and the bucket are still told apart: by id and by name, without the account.
+    assert f"<account>:runtime/{RUNTIME_ID}" in shown and f"agenticai-portal-validation-scale-<account>-{REGION}" in shown
+    # Twin: the files a later command goes by hold the ARN as it is.
+    assert ACCOUNT in manifest.read_text() and ACCOUNT in account.state.read_text()
+
+
+def test_an_account_id_is_replaced_wherever_it_stands_and_a_session_id_is_not():
+    # A name such as `...-face-<account id>` ends in four hexadecimal characters and a hyphen: still replaced.
+    assert runtime.scrub(f"agenticai-portal-validation-face-{ACCOUNT}-{REGION}", ACCOUNT) == f"agenticai-portal-validation-face-<account>-{REGION}"
+    assert runtime.scrub("arn:aws:iam::222222222222:role/x") == "arn:aws:iam::<account>:role/x"
+    session = runtime.session_id("ab12cd34", 2199)
+    assert runtime.scrub(f"{session} at 3333333333333 ms", ACCOUNT) == f"{session} at 3333333333333 ms"
+

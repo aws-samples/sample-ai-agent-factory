@@ -38,15 +38,16 @@ removes exactly those.
 from __future__ import annotations
 
 import datetime as dt
+import importlib.util
 import json
 import os
 import re
 import secrets
 import string
+import sys
 import time
-import urllib.error
-import urllib.request
 import uuid
+from pathlib import Path
 
 import pytest
 
@@ -55,6 +56,12 @@ pytestmark = pytest.mark.integration
 API = os.environ.get("PORTAL_API_BASE_URL", "").rstrip("/")
 if not API or os.environ.get("PORTAL_LIFECYCLE") != "1":
     pytest.skip("PORTAL_API_BASE_URL and PORTAL_LIFECYCLE=1 are not set", allow_module_level=True)
+
+
+_SPEC = importlib.util.spec_from_file_location("portal_live_support", Path(__file__).with_name("portal_live_support.py"))
+support = importlib.util.module_from_spec(_SPEC)
+sys.modules["portal_live_support"] = support
+_SPEC.loader.exec_module(support)
 
 
 def _required(name: str) -> str:
@@ -88,17 +95,8 @@ def _password() -> str:
 
 
 def _raw(method: str, path: str, token: str | None = None, body: dict | None = None):
-    data = json.dumps(body).encode() if body is not None else None
-    request = urllib.request.Request(f"{API}{path}", method=method, data=data)
-    if token:
-        request.add_header("Authorization", f"Bearer {token}")
-    if data is not None:
-        request.add_header("Content-Type", "application/json")
-    try:
-        with urllib.request.urlopen(request, timeout=40) as response:
-            return response.status, {k.lower(): v for k, v in response.headers.items()}, response.read()
-    except urllib.error.HTTPError as error:
-        return error.code, {k.lower(): v for k, v in error.headers.items()}, error.read()
+    """One request as a signed-in person's client sends it, with the caller key where the API hands one out: (status, headers, body)."""
+    return support.api_request(API, method, path, token, body)
 
 
 def _call(method: str, path: str, token: str | None = None, body: dict | None = None):

@@ -5,7 +5,7 @@
 Every denial has a positive twin in the same run:
 
   no token            -> 401      a signed-in mapped user        -> 200
-  user in no group    -> 403      user in a persona group        -> 200
+  user in no group    -> refused  user in a persona group        -> 200
   any non-GET method  -> no route GET on the same path           -> 200
   another principal assuming the fleet reader role -> AccessDenied
                                   the portal reading every cell  -> reachable
@@ -22,19 +22,33 @@ Configuration (environment):
 Without PORTAL_API_BASE_URL the module is skipped. With it, a missing
 dependency or setting is an error, not a skip: live mode fails closed.
 
+PORTAL_API_BASE_URL is the stack's PortalApiBaseUrl output. Where the API is
+served through the portal's distribution that is the portal's own address
+followed by /api/v1, and every route but the profile read asks for the
+caller key the profile read hands out: the shared helper
+(portal_live_support.py) reads it once for each person and sends it. A
+signed-in user in no persona group is refused the profile read by the API
+(403) and is therefore never handed a key, so on every other route such a
+user is refused by the gateway (401) there, and by the API (403) where the
+API is reached directly.
+
 The run creates two users whose names carry a per-run marker, and deletes
 exactly those users afterwards.
 """
 from __future__ import annotations
 
+import importlib.util
 import json
 import os
 import secrets
 import string
+import sys
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 import uuid
+from pathlib import Path
 
 import pytest
 
@@ -43,6 +57,12 @@ pytestmark = pytest.mark.integration
 API = os.environ.get("PORTAL_API_BASE_URL", "").rstrip("/")
 if not API:
     pytest.skip("PORTAL_API_BASE_URL is not set", allow_module_level=True)
+
+
+_SPEC = importlib.util.spec_from_file_location("portal_live_support", Path(__file__).with_name("portal_live_support.py"))
+support = importlib.util.module_from_spec(_SPEC)
+sys.modules["portal_live_support"] = support
+_SPEC.loader.exec_module(support)
 
 
 def _required(name: str) -> str:
@@ -74,19 +94,8 @@ def _password() -> str:
 
 
 def _request(method: str, path: str, token: str | None = None, base: str = API):
-    request = urllib.request.Request(f"{base}{path}", method=method)
-    if token:
-        request.add_header("Authorization", f"Bearer {token}")
-    try:
-        with urllib.request.urlopen(request, timeout=40) as response:
-            body = response.read()
-            return response.status, json.loads(body) if body else None
-    except urllib.error.HTTPError as error:
-        body = error.read()
-        try:
-            return error.code, json.loads(body)
-        except ValueError:
-            return error.code, body.decode("utf-8", "replace")
+    """One request as a signed-in person's client sends it, with the caller key where the API hands one out: (status, body)."""
+    return support.api_call(base, method, path, token)
 
 
 def _sign_in(idp, username: str, password: str) -> str:
@@ -166,7 +175,9 @@ def test_data_routes_refuse_a_missing_or_forged_token_and_accept_a_real_one(toke
 
 def test_a_signed_in_user_in_no_persona_group_is_refused(tokens):
     assert _request("GET", "/users/me", token=tokens["nogroup"])[0] == 403
-    assert _request("GET", "/agents", token=tokens["nogroup"])[0] == 403
+    # Refused by the API (403) where it is reached directly, and by the gateway (401) behind the
+    # distribution: a person the profile read refuses is never handed a caller key.
+    assert _request("GET", "/agents", token=tokens["nogroup"])[0] == support.refusal_without_a_role(API, tokens["platform"])
     status, me = _request("GET", "/users/me", token=tokens["platform"])
     assert status == 200, me
     assert MARKER in json.dumps(me)
@@ -248,7 +259,9 @@ def test_web_application_serves_its_shell_config_and_security_headers():
     with urllib.request.urlopen(request, timeout=30) as response:
         config = json.loads(response.read())
         headers = {k.lower(): v for k, v in response.headers.items()}
-    assert config["apiBaseUrl"].rstrip("/") == API
+    # The API the web application calls is the API under test. Behind the distribution it is
+    # configured as a path on the portal's own origin, which is resolved as a browser resolves it.
+    assert urllib.parse.urljoin(f"{PORTAL_URL}/", config["apiBaseUrl"]).rstrip("/") == API
     features = config["features"]
     assert isinstance(features["readOnly"], bool) and isinstance(features["governedActions"], bool)
     assert features["readOnly"] is not features["governedActions"], "read-only exactly when governed actions are off"

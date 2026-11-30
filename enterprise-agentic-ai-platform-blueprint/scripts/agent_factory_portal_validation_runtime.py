@@ -16,6 +16,8 @@ Commands (each prints its plan and changes nothing unless --execute is given):
     load       create N sessions at a paced rate and write a manifest
     probe      invoke a sample of a manifest's sessions again and report how
                many still reach the process they reached when they were made
+    release    stop the sessions of a manifest, so that they no longer count
+               against the account's active sessions
     down       delete the Runtime, the role, the bucket and the log groups
 
 The agent answers every invocation with `boot` (an id made when its process
@@ -30,10 +32,35 @@ anything is measured on sessions the portal could not find.
 `load` protects the account it runs in. It reads the service quotas of the
 account and refuses a rate above 60 percent of the session creation rate and
 a plan above 90 percent of the active session quota. It runs a pilot of 50
-sessions first, retries a throttled call with a growing pause, and stops at
-the first ServiceQuotaExceededException. The sessions of other Runtimes of
-the account count against the same quota and are not known to it: name them
-with --already-live.
+sessions first. The rate is the rate of every call it makes, a call that is
+tried again included: a call that is throttled or did not get through waits
+for a growing pause and then takes its turn like any other, and the SDK
+retries nothing behind the script's back. A session that is still throttled,
+or still cannot be reached, after six more tries ends the load, and so does
+the first ServiceQuotaExceededException. In that last case the account is at
+its limit, so the load then stops the sessions it made, which would
+otherwise hold the account there until their idle timeout. The sessions of
+other Runtimes of the account count against the same quota and are not known
+to it: name them with --already-live.
+
+WHAT PUTS IT BACK. `up` writes its state file before it creates anything,
+and `down` deletes what that file names, at any later time and as often as
+needed. `up` refuses, before it writes the file, a bucket or a role that
+exists already: they are another Runtime's, and a later `down` would delete
+them. The service names a Runtime, so `up` can only note that it asked for
+one: should it be ended before it has the answer on record, `down` finds the
+Runtime by its name and the role this `up` made. `down` and `lifecycle`
+refuse a state file whose Runtime id is not the Runtime of its ARN, whose tag
+they have read.
+
+`load` writes its manifest before the first session: the run id and how many
+sessions it plans, from which the session ids follow. `release` stops the
+sessions a manifest lists, or, for a load that was killed before it could
+list them, every session id that load could have made. Ctrl-C, `kill` and a
+closed terminal end a load after the calls in flight, with its manifest
+written. `kill -9` leaves the manifest as it was written before the first
+session, which is enough for `release`. Nothing that is printed holds an
+account id.
 
     python3 scripts/agent_factory_portal_validation_runtime.py up --suffix scale \\
         --expected-account <12-digit id> --region eu-west-1 --state scale-runtime.json
@@ -42,7 +69,7 @@ with --already-live.
         --state scale-runtime.json --execute
 
 Sessions are billed for the compute and memory they use while they live.
-Run `down` when the measurement is done.
+Run `release` and then `down` when the measurement is done.
 
 Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 SPDX-License-Identifier: MIT-0
@@ -50,16 +77,19 @@ SPDX-License-Identifier: MIT-0
 from __future__ import annotations
 
 import argparse
+import contextlib
 import io
 import json
+import os
 import random
 import re
+import signal
 import sys
 import threading
 import time
 import uuid
 import zipfile
-from collections.abc import Callable
+from collections.abc import Callable, Iterable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -84,6 +114,44 @@ WORKERS = 96
 PROBE_WORKERS = 8
 SESSION_ID_LENGTH = 40
 MAX_THROTTLE_RETRIES = 6
+# A call that did not get through: the SDK's names for a connection that was refused, closed or
+# timed out. Trying it again with the same session id reaches the same session, never a second one.
+UNREACHABLE = ("EndpointConnectionError", "ConnectionClosedError", "ConnectTimeoutError", "ReadTimeoutError", "ProxyConnectionError")
+# What is tried again: the service says that calls come too fast, or that the session is still
+# being set up or taken down, or the call did not get through. The SDK's own retries are off
+# during a load and a release, so that no call is made that the pacer did not let through;
+# these are tried again here, each attempt in its turn.
+RETRIED = ("ThrottlingException", "RetryableConflictException", *UNREACHABLE)
+# The pause before a call is tried again: this long the first time, doubled each time, never longer than the second figure.
+FIRST_RETRY_PAUSE = 0.5
+LONGEST_RETRY_PAUSE = 8.0
+# Stops per second in a release: the rate of the portal's own sweeps, a fiftieth of the account's
+# data plane rate.
+RELEASE_RATE = 20.0
+RELEASE_WORKERS = 8
+# How long `down` tries again when a call fails for a reason that can pass, and which reasons those are.
+PERSIST_SECONDS = 300
+PASSING = frozenset(
+    {
+        "ConnectionClosedError",
+        "ConnectionError",
+        "ConnectTimeoutError",
+        "EndpointConnectionError",
+        "InternalFailure",
+        "InternalServerException",
+        "ReadTimeoutError",
+        "RequestLimitExceeded",
+        "RequestTimeout",
+        "ServiceUnavailable",
+        "ServiceUnavailableException",
+        "SlowDown",
+        "Throttling",
+        "ThrottlingException",
+        "TooManyRequestsException",
+    }
+)
+# What a create answers when the thing is there already.
+ALREADY_THERE = ("BucketAlreadyOwnedByYou", "BucketAlreadyExists", "EntityAlreadyExists")
 # How long after its idle timeout a session is assumed to still count as active, when it was
 # not measured. The service documents no figure; `load --measure-reap` measures one.
 DEFAULT_REAP_SECONDS = 120
@@ -145,8 +213,56 @@ HTTPServer(("0.0.0.0", 8080), Handler).serve_forever()
 '''
 
 
+_TWELVE_DIGITS = re.compile(r"(?<![0-9A-Za-z])\d{12}(?![0-9A-Za-z])")
+
+
 class Refusal(RuntimeError):
     """The command would touch something it must not, or use more of a quota than it may."""
+
+
+def scrub(text: str, *accounts: str) -> str:
+    """The same line without an account id: the ones given, wherever they stand, and any other run of twelve digits."""
+    for account in accounts:
+        if account:
+            text = text.replace(account, "<account>")
+    return _TWELVE_DIGITS.sub("<account>", text)
+
+
+def write_json(path: Path, document: dict[str, Any], indent: int | None = None) -> None:
+    """Whole or not at all: a state file or manifest that was cut off half-way would be worth nothing."""
+    temporary = path.with_name(path.name + ".tmp")
+    temporary.write_text(json.dumps(document, indent=indent))
+    os.replace(temporary, path)
+
+
+@contextlib.contextmanager
+def interruptible() -> Iterator[None]:
+    """SIGTERM and SIGHUP end a command as Ctrl-C does.
+
+    Python ends at once on either signal. A load would then leave sessions
+    behind that no manifest lists. Inside this block the first signal raises
+    KeyboardInterrupt, so the load stops handing out sessions, lets the calls
+    in flight finish and writes its manifest. From then on both are ignored:
+    a second `kill` must not cut that short. A signal that was inherited as
+    ignored (SIGHUP under `nohup`) is left alone. `kill -9` cannot be caught.
+    """
+    installed: dict[int, Any] = {}
+
+    def interrupt(number: int, _frame: Any) -> None:
+        for other in installed:
+            signal.signal(other, signal.SIG_IGN)
+        raise KeyboardInterrupt(f"ended by {signal.Signals(number).name}")
+
+    if threading.current_thread() is threading.main_thread():
+        for name in ("SIGTERM", "SIGHUP"):
+            number = getattr(signal, name, None)  # no SIGHUP on Windows
+            if number is not None and signal.getsignal(number) == signal.SIG_DFL:
+                installed[number] = signal.signal(number, interrupt)
+    try:
+        yield
+    finally:
+        for number, previous in installed.items():
+            signal.signal(number, previous)
 
 
 # --- names, tags, plans (no AWS call) ---------------------------------------------------
@@ -178,8 +294,9 @@ def names(suffix: str, account: str, region: str) -> Names:
 def owned(state: dict[str, Any], account: str, region: str) -> Names:
     """The names a state file may hold: exactly those `up` makes for its Runtime's name, in this account and Region.
 
-    `down` deletes a bucket and a role by name. A state file that names any
-    other bucket or role, by mistake or by hand, is refused.
+    `down` deletes a bucket and a role by name, and a Runtime by its id. A
+    state file that names any other bucket or role, or an id that is not the
+    Runtime of its ARN, by mistake or by hand, is refused.
     """
     name = str(state.get("name", ""))
     if not name.startswith(RUNTIME_NAME_PREFIX):
@@ -189,6 +306,22 @@ def owned(state: dict[str, Any], account: str, region: str) -> Names:
     made = names(name[len(RUNTIME_NAME_PREFIX) :], account, region)
     if state.get("bucket") != made.bucket or state.get("role") != made.role:
         raise Refusal("the state file names a bucket or a role that this script did not make for that Runtime")
+    runtime_id, arn = state.get("id"), state.get("arn")
+    if runtime_id or arn:
+        # The tag is read of the ARN; the Runtime is changed and deleted by its id. Both must be
+        # one Runtime, of this name. A Runtime's id is its name, a hyphen and what the service adds.
+        parts = arn.split(":") if isinstance(arn, str) else []
+        if not (
+            isinstance(runtime_id, str)
+            and runtime_id.startswith(f"{name}-")
+            and len(parts) == 6
+            and parts[2:5] == [SERVICE_CODE, region, account]
+            and parts[5] == f"runtime/{runtime_id}"
+        ):
+            raise Refusal("the state file's Runtime id and ARN do not name one Runtime of that name in this account and Region")
+    kept = state.get("kept", [])
+    if not isinstance(kept, list) or not set(kept) <= {"bucket", "role"}:
+        raise Refusal("the state file's list of what `down` leaves in place is not one this script wrote")
     return made
 
 
@@ -398,7 +531,11 @@ class LoadResult:
     sessions: list[Created] = field(default_factory=list)
     failures: dict[str, int] = field(default_factory=dict)
     throttled_retries: int = 0
+    conflict_retries: int = 0
+    connection_retries: int = 0
     stopped_by_quota: bool = False
+    stopped_by_throttling: bool = False
+    stopped_by_connection: bool = False
     interrupted: bool = False
     seconds: float = 0.0
 
@@ -409,7 +546,11 @@ class LoadResult:
             "created": len(self.sessions),
             "failed": dict(sorted(self.failures.items())),
             "throttled_retries": self.throttled_retries,
+            "conflict_retries": self.conflict_retries,
+            "connection_retries": self.connection_retries,
             "stopped_by_quota": self.stopped_by_quota,
+            "stopped_by_throttling": self.stopped_by_throttling,
+            "stopped_by_connection": self.stopped_by_connection,
             "interrupted": self.interrupted,
             "seconds": round(self.seconds, 1),
             "achieved_rate": round(len(self.sessions) / self.seconds, 2) if self.seconds else None,
@@ -419,8 +560,24 @@ class LoadResult:
         }
 
 
-def manifest(runtime_arn: str, run: str, rate: float, idle_seconds: int | None, result: LoadResult, pilot: dict[str, Any] | None) -> dict[str, Any]:
-    """What a load leaves on disk: every session it made, when, and the process that answered."""
+def manifest(
+    runtime_arn: str,
+    run: str,
+    rate: float,
+    idle_seconds: int | None,
+    result: LoadResult,
+    pilot: dict[str, Any] | None,
+    planned: int | None = None,
+    state: str = "ended",
+) -> dict[str, Any]:
+    """What a load leaves on disk: every session it made, when, and the process that answered.
+
+    `state` is `started` in the manifest a load writes before its first
+    session, and `ended` in the one it writes when it is over, whatever ended
+    it. `planned` is how many session numbers the load set out to use, from 0.
+    A release goes by them when the load was killed before it could list its
+    sessions.
+    """
     return {
         "version": MANIFEST_VERSION,
         "runtime_arn": runtime_arn,
@@ -430,7 +587,24 @@ def manifest(runtime_arn: str, run: str, rate: float, idle_seconds: int | None, 
         "pilot": pilot,
         "summary": result.summary(),
         "sessions": [{"id": s.id, "at": round(s.at, 3), "boot": s.boot, "latency_ms": s.latency_ms} for s in result.sessions],
+        "planned": result.requested if planned is None else planned,
+        "state": state,
     }
+
+
+def sessions_to_release(document: dict[str, Any]) -> list[str]:
+    """The session ids a release stops: the ones a manifest lists, or every id its load could have made.
+
+    A load that was killed outright listed nothing. Its session ids follow
+    from its run id and their numbers, so every number it planned is stopped.
+    One that was never made answers that there is no such session.
+    """
+    if document.get("state") == "started":
+        planned = document.get("planned")
+        if not isinstance(planned, int) or planned < 0:
+            raise Refusal("the manifest is of a load that did not finish and does not say how many sessions it planned")
+        return [session_id(str(document.get("run")), number) for number in range(planned)]
+    return [entry["id"] for entry in document["sessions"]]
 
 
 def read_manifest(path: Path) -> dict[str, Any]:
@@ -466,6 +640,78 @@ def invoke(data: Any, runtime_arn: str, session: str) -> dict[str, Any]:
     return answer if isinstance(answer, dict) else {}
 
 
+def _attempts(
+    call: Callable[[], Any],
+    pacer: Pacer,
+    stop: threading.Event,
+    sleep: Callable[[float], None],
+    retried: Callable[[str], None] = lambda _code: None,
+) -> tuple[str, Any]:
+    """One call, tried again while the service asks for that: (`ok`, its answer), (`failed`, the code) or (`halted`, None).
+
+    `halted`: the run was ended meanwhile (a limit was reached, or it was
+    interrupted), and this call was not made, or not made again.
+
+    Every attempt after the first waits for a growing pause and then takes a
+    turn of the pacer, as the first attempt did before it was handed to a
+    worker. So the pacer's rate is the rate of all calls, and not of first
+    attempts only.
+    """
+    pause = FIRST_RETRY_PAUSE
+    for attempt in range(MAX_THROTTLE_RETRIES + 1):
+        if attempt:
+            if stop.is_set():
+                return "halted", None
+            sleep(pause)
+            pause = min(pause * 2, LONGEST_RETRY_PAUSE)
+            pacer.wait()
+        if stop.is_set():
+            return "halted", None
+        try:
+            return "ok", call()
+        except Exception as error:  # noqa: BLE001 - told apart by code
+            code = error_code(error)
+            if code not in RETRIED or attempt == MAX_THROTTLE_RETRIES:
+                return "failed", code
+            retried(code)
+    raise AssertionError("unreachable")
+
+
+def _each_paced(items: Iterable[Any], one: Callable[[Any], None], pacer: Pacer, workers: int, stop: threading.Event) -> None:
+    """Hand each item to a worker at the pacer's rate, and never more of them than the workers can start at once.
+
+    A turn of the pacer is taken only when a worker is free. Nothing waits in
+    a queue, so nothing starts in a rush when the service answers again after
+    a stall.
+    """
+    idle = threading.Semaphore(workers)
+    broken: list[BaseException] = []
+
+    def run(item: Any) -> None:
+        try:
+            one(item)
+        except BaseException as error:  # noqa: BLE001 - raised below, where it is seen
+            broken.append(error)
+            stop.set()
+        finally:
+            idle.release()
+
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        try:
+            for item in items:
+                idle.acquire()
+                if stop.is_set():
+                    break
+                pacer.wait()
+                pool.submit(run, item)
+        except BaseException:
+            # Interrupted: nothing more is handed out, and what is in flight makes no further attempt.
+            stop.set()
+            raise
+    if broken:
+        raise broken[0]
+
+
 def create_sessions(
     data: Any,
     runtime_arn: str,
@@ -480,11 +726,16 @@ def create_sessions(
     wall: Callable[[], float] = time.time,
     result: LoadResult | None = None,
 ) -> LoadResult:
-    """Create `count` sessions, one invocation each, no faster than `rate` per second.
+    """Create `count` sessions, one invocation each. No call is made faster than `rate` per second.
 
-    A throttled call is tried again with a growing pause. The first
-    ServiceQuotaExceededException ends the load: the account is at a limit,
-    and pressing on would take sessions from the account's real agents.
+    That holds for every call: a call that is throttled, or that did not get
+    through, is tried again after a growing pause and then takes its turn
+    like a first attempt. Three things end the load. The first
+    ServiceQuotaExceededException: the account is at a limit. A session that
+    is still throttled when its tries are used up: the service keeps saying
+    that calls come too fast. Pressing on would in both cases take from the
+    account's real agents. And a session that still cannot be reached when
+    its tries are used up: the rest of the load would fail the same way.
 
     `result` is filled as the sessions are made, so that a caller who passes
     one still holds every session that exists when the load is interrupted.
@@ -494,56 +745,97 @@ def create_sessions(
     stop = threading.Event()
     pacer = Pacer(rate, clock, sleep)
 
+    def retried(code: str) -> None:
+        with lock:
+            if code == "ThrottlingException":
+                result.throttled_retries += 1
+            elif code in UNREACHABLE:
+                result.connection_retries += 1
+            else:
+                result.conflict_retries += 1
+
     def one(number: int) -> None:
         session = session_id(run, number)
-        pause = 0.5
-        for attempt in range(MAX_THROTTLE_RETRIES + 1):
-            if stop.is_set():
-                return
-            started, at = clock(), wall()
-            try:
-                answer = invoke(data, runtime_arn, session)
-            except Exception as error:  # noqa: BLE001 - counted by code below
-                code = error_code(error)
-                if code == "ServiceQuotaExceededException":
-                    stop.set()
-                    with lock:
-                        result.stopped_by_quota = True
-                        result.failures[code] = result.failures.get(code, 0) + 1
-                    return
-                if code == "ThrottlingException" and attempt < MAX_THROTTLE_RETRIES:
-                    with lock:
-                        result.throttled_retries += 1
-                    sleep(pause)
-                    pause = min(pause * 2, 8.0)
-                    continue
-                with lock:
-                    result.failures[code] = result.failures.get(code, 0) + 1
-                return
-            with lock:
+        timing: dict[str, float] = {}
+
+        def call() -> dict[str, Any]:
+            started, timing["at"] = clock(), wall()
+            answer = invoke(data, runtime_arn, session)
+            timing["seconds"] = clock() - started
+            return answer
+
+        outcome, value = _attempts(call, pacer, stop, sleep, retried)
+        with lock:
+            if outcome == "ok":
                 result.sessions.append(
-                    Created(id=session, at=at, boot=str(answer.get("boot") or ""), latency_ms=int((clock() - started) * 1000))
+                    Created(id=session, at=timing["at"], boot=str(value.get("boot") or ""), latency_ms=int(timing["seconds"] * 1000))
                 )
-            return
+            elif outcome == "failed":
+                if value == "ServiceQuotaExceededException":
+                    stop.set()
+                    result.stopped_by_quota = True
+                elif value == "ThrottlingException":
+                    stop.set()
+                    result.stopped_by_throttling = True
+                elif value in UNREACHABLE:
+                    stop.set()
+                    result.stopped_by_connection = True
+                result.failures[value] = result.failures.get(value, 0) + 1
 
     began = clock()
     try:
-        with ThreadPoolExecutor(max_workers=workers) as pool:
-            try:
-                for number in range(first, first + count):
-                    if stop.is_set():
-                        break
-                    pacer.wait()
-                    pool.submit(one, number)
-            except BaseException:
-                # Interrupted: what is waiting for a worker is dropped, what is in flight finishes.
-                stop.set()
-                result.interrupted = True
-                raise
+        try:
+            _each_paced(range(first, first + count), one, pacer, workers, stop)
+        except BaseException:
+            # Interrupted: what was not handed out is dropped, what is in flight finishes.
+            result.interrupted = True
+            raise
     finally:
         result.seconds += clock() - began
         result.sessions.sort(key=lambda s: s.id)
     return result
+
+
+def release(
+    data: Any,
+    runtime_arn: str,
+    sessions: list[str],
+    *,
+    rate: float | None = None,
+    workers: int | None = None,
+    clock: Callable[[], float] = time.monotonic,
+    sleep: Callable[[float], None] = time.sleep,
+) -> dict[str, int]:
+    """Stop sessions, so that they no longer count against the account's active sessions. What became of them.
+
+    Counted by outcome: `stopped`; `already_ended` (the service knows no such
+    session: it ended by itself, or was never made); `not_attempted` (the
+    release ended first); or the error's code. Paced as a load is: every
+    attempt takes a turn, a call the service asks to repeat is repeated, and
+    a stop that stays throttled or cannot be reached ends the release.
+    """
+    outcome: dict[str, int] = {}
+    lock = threading.Lock()
+    stop = threading.Event()
+    pacer = Pacer(RELEASE_RATE if rate is None else rate, clock, sleep)
+
+    def one(session: str) -> None:
+        ended, value = _attempts(
+            lambda: data.stop_runtime_session(runtimeSessionId=session, agentRuntimeArn=runtime_arn), pacer, stop, sleep
+        )
+        if ended == "halted":
+            return
+        code = "stopped" if ended == "ok" else "already_ended" if value == "ResourceNotFoundException" else value
+        if code == "ThrottlingException" or code in UNREACHABLE:
+            stop.set()
+        with lock:
+            outcome[code] = outcome.get(code, 0) + 1
+
+    _each_paced(sessions, one, pacer, RELEASE_WORKERS if workers is None else workers, stop)
+    left = len(sessions) - sum(outcome.values())
+    if left:
+        outcome["not_attempted"] = left
+    return dict(sorted(outcome.items()))
 
 
 def probe(data: Any, document: dict[str, Any], sample: int, seed: int = 0, workers: int = PROBE_WORKERS) -> dict[str, Any]:
@@ -708,14 +1000,57 @@ def wait_for_status(control: Any, runtime_id: str, done: tuple[str, ...], timeou
         sleep(5)
 
 
+def _exists(what: str, look: Callable[[], Any], absent: tuple[str, ...]) -> bool:
+    """Whether something of that name is there. Refuses when that cannot be told."""
+    try:
+        look()
+    except Exception as error:  # noqa: BLE001
+        code = error_code(error)
+        if code in absent:
+            return False
+        if code in ("403", "AccessDenied", "Forbidden"):
+            raise Refusal(
+                f"whether the {what} of that name exists could not be looked up ({code}): it belongs to another account, "
+                "or these credentials may not look. Nothing was created"
+            ) from error
+        raise
+    return True
+
+
 def up(session: Any, state_path: Path, made: Names, account: str, region: str, partition: str, args: Any, report: Callable[[str], None]) -> None:
     s3, iam, control = session.client("s3"), session.client("iam"), session.client("bedrock-agentcore-control")
+    # A bucket or a role of these names is another Runtime's: the one that was made with this
+    # suffix before. On record in a state file as this run's, a later `down` would delete them from
+    # under that Runtime. So they are refused before the file is written.
+    there = [
+        what
+        for what, look, absent in (
+            ("bucket", lambda: s3.head_bucket(Bucket=made.bucket), ("404", "NoSuchBucket", "NotFound")),
+            ("role", lambda: iam.get_role(RoleName=made.role), ("NoSuchEntity",)),
+        )
+        if _exists(what, look, absent)
+    ]
+    if there:
+        raise Refusal(
+            f"the {' and the '.join(there)} of that name exist already: they belong to the Runtime that was made with this "
+            "suffix before. Nothing was created and no state file was written. Use another --suffix, or run `down` "
+            "with that Runtime's state file first"
+        )
+    # On record before anything is created, so that `down` can remove a set that was left half made.
     state: dict[str, Any] = {"name": made.runtime, "bucket": made.bucket, "role": made.role, "region": region}
-    state_path.write_text(json.dumps(state, indent=2))
+    write_json(state_path, state, indent=2)
     arguments: dict[str, Any] = {"Bucket": made.bucket}
     if region != "us-east-1":
         arguments["CreateBucketConfiguration"] = {"LocationConstraint": region}
-    s3.create_bucket(**arguments)
+    try:
+        s3.create_bucket(**arguments)
+    except Exception as error:
+        if error_code(error) in ALREADY_THERE:
+            # Made by somebody else since the look above. Nothing of this run exists yet, so there
+            # is nothing for `down` to remove, and no state file to remove it by.
+            state_path.unlink(missing_ok=True)
+            raise Refusal(f"the bucket of that name was made by somebody else meanwhile ({error_code(error)}). Nothing was created") from error
+        raise
     s3.put_public_access_block(
         Bucket=made.bucket,
         PublicAccessBlockConfiguration={
@@ -727,12 +1062,23 @@ def up(session: Any, state_path: Path, made: Names, account: str, region: str, p
     )
     s3.put_object(Bucket=made.bucket, Key="code.zip", Body=code_archive())
     report(f"bucket created: {made.bucket}")
-    iam.create_role(
-        RoleName=made.role,
-        Description="Execution role of a validation Runtime for the Agent Factory Portal. Safe to delete.",
-        AssumeRolePolicyDocument=json.dumps(trust_policy(partition, account, region)),
-        Tags=[{"Key": "application-id", "Value": "agent-factory-portal"}],
-    )
+    try:
+        iam.create_role(
+            RoleName=made.role,
+            Description="Execution role of a validation Runtime for the Agent Factory Portal. Safe to delete.",
+            AssumeRolePolicyDocument=json.dumps(trust_policy(partition, account, region)),
+            Tags=[{"Key": "application-id", "Value": "agent-factory-portal"}],
+        )
+    except Exception as error:
+        if error_code(error) in ALREADY_THERE:
+            # Made by somebody else since the look above: not this run's, and `down` leaves it.
+            state["kept"] = ["role"]
+            write_json(state_path, state, indent=2)
+            raise Refusal(
+                "the role of that name was made by somebody else meanwhile. It is not this run's: `down` removes the bucket "
+                "this run made and leaves that role in place"
+            ) from error
+        raise
     iam.put_role_policy(
         RoleName=made.role,
         PolicyName="runtime",
@@ -756,6 +1102,10 @@ def up(session: Any, state_path: Path, made: Names, account: str, region: str, p
     }
     if args.idle or args.max:
         creation["lifecycleConfiguration"] = lifecycle_configuration(args.idle, args.max)
+    # On record before the request. The service names the Runtime, so its id cannot be: should this
+    # run be killed between the service's answer and the note of it, `down` looks for it by its name.
+    state["runtime_requested"] = True
+    write_json(state_path, state, indent=2)
     created = None
     for attempt in range(8):  # a new role takes a few seconds to be usable by the service
         try:
@@ -767,13 +1117,32 @@ def up(session: Any, state_path: Path, made: Names, account: str, region: str, p
             report(f"the role is not usable yet ({error_code(error)}), trying again")
             time.sleep(8)
     state.update({"id": created["agentRuntimeId"], "arn": created["agentRuntimeArn"]})
-    state_path.write_text(json.dumps(state, indent=2))
+    write_json(state_path, state, indent=2)
     runtime = wait_for_status(control, state["id"], ("READY", "CREATE_FAILED"))
     report(f"runtime {runtime['status']}: {state['arn']} {str(runtime.get('failureReason', ''))[:200]}")
     if runtime["status"] != "READY":
         raise Refusal("the Runtime did not become READY; run `down` to remove what was created")
     seconds = first_session(session.client("bedrock-agentcore"), session.client("logs"), state)
     report(f"first session answered and its log stream was listed after {seconds:.0f} s")
+
+
+def unrecorded_runtime(control: Any, state: dict[str, Any]) -> dict[str, str] | None:
+    """The Runtime that `up` asked for and could not put on record, or None.
+
+    For a state file that says a Runtime was requested and names none: `up`
+    was ended between the service's answer and its own note of it. The
+    Runtime is the one of the state's name that runs on the state's role.
+    That role was made by the same `up`, so a Runtime of the same name that
+    somebody else made runs on another role and is not taken for this one.
+    """
+    for page in control.get_paginator("list_agent_runtimes").paginate():
+        for summary in page.get("agentRuntimes", []):
+            if summary.get("agentRuntimeName") != state["name"]:
+                continue
+            described = control.get_agent_runtime(agentRuntimeId=summary["agentRuntimeId"])
+            if str(described.get("roleArn", "")).endswith(f":role/{state['role']}"):
+                return {"id": summary["agentRuntimeId"], "arn": summary["agentRuntimeArn"]}
+    return None
 
 
 def lifecycle_configuration(idle: int | None, longest: int | None) -> dict[str, int]:
@@ -818,47 +1187,74 @@ def set_lifecycle(control: Any, state: dict[str, Any], configuration: dict[str, 
         raise Refusal("the Runtime did not return to READY")
 
 
-def down(session: Any, state: dict[str, Any], state_path: Path, report: Callable[[str], None]) -> None:
-    """Delete exactly what the state file names: the Runtime, its role, its bucket, its log groups."""
-    control, iam, logs = session.client("bedrock-agentcore-control"), session.client("iam"), session.client("logs")
+def down(
+    session: Any, state: dict[str, Any], state_path: Path, report: Callable[[str], None], sleep: Callable[[float], None] = time.sleep
+) -> None:
+    """Delete exactly what the state file names: the Runtime, its role, its bucket, its log groups.
 
-    def attempt(what: str, action: Callable[[], Any], absent: tuple[str, ...]) -> None:
-        try:
-            action()
-            report(f"{what}: deleted")
-        except Exception as error:  # noqa: BLE001
-            if error_code(error) not in absent:
-                raise
-            report(f"{what}: already absent")
+    Can be run again: what is gone already counts as deleted. A call that
+    fails for a reason that can pass (the connection, a throttle) is tried
+    again with growing pauses for five minutes. Any other failure is raised,
+    and the state file stays for the next run of `down`.
+    """
+    control, iam, logs = session.client("bedrock-agentcore-control"), session.client("iam"), session.client("logs")
+    kept = set(state.get("kept") or [])
+
+    def attempt(what: str, action: Callable[[], Any], absent: tuple[str, ...], say: bool = True) -> bool:
+        """True when the action was done, False when what it is about is absent already."""
+        pause, deadline, told = 2.0, time.monotonic() + PERSIST_SECONDS, False
+        while True:
+            try:
+                action()
+            except Exception as error:  # noqa: BLE001
+                code = error_code(error)
+                if code in absent:
+                    if say:
+                        report(f"{what}: already absent")
+                    return False
+                if code not in PASSING or time.monotonic() >= deadline:
+                    raise
+                if not told:
+                    told = True
+                    report(f"{what}: {code}; trying again for up to {PERSIST_SECONDS // 60} minutes")
+                sleep(pause)
+                pause = min(pause * 2, 30.0)
+                continue
+            if say:
+                report(f"{what}: deleted")
+            return True
 
     if state.get("id"):
         attempt("runtime", lambda: control.delete_agent_runtime(agentRuntimeId=state["id"]), ("ResourceNotFoundException",))
         deadline = time.monotonic() + 600
-        while time.monotonic() < deadline:
-            try:
-                control.get_agent_runtime(agentRuntimeId=state["id"])
-            except Exception as error:  # noqa: BLE001
-                if error_code(error) == "ResourceNotFoundException":
-                    break
-                raise
-            time.sleep(5)
-    attempt("role policy", lambda: iam.delete_role_policy(RoleName=state["role"], PolicyName="runtime"), ("NoSuchEntity",))
-    attempt("role", lambda: iam.delete_role(RoleName=state["role"]), ("NoSuchEntity",))
+        # Until the service no longer knows the Runtime: its role cannot be deleted before that.
+        while time.monotonic() < deadline and attempt(
+            "runtime", lambda: control.get_agent_runtime(agentRuntimeId=state["id"]), ("ResourceNotFoundException",), say=False
+        ):
+            sleep(5)
+    if "role" in kept:
+        report("role: left in place (it was not made by this state file's `up`)")
+    else:
+        attempt("role policy", lambda: iam.delete_role_policy(RoleName=state["role"], PolicyName="runtime"), ("NoSuchEntity",))
+        attempt("role", lambda: iam.delete_role(RoleName=state["role"]), ("NoSuchEntity",))
 
     def empty_and_delete() -> None:
         bucket = session.resource("s3").Bucket(state["bucket"])
         bucket.object_versions.delete()
         bucket.delete()
 
-    attempt("bucket", empty_and_delete, ("NoSuchBucket",))
+    if "bucket" in kept:
+        report("bucket: left in place (it was not made by this state file's `up`)")
+    else:
+        attempt("bucket", empty_and_delete, ("NoSuchBucket",))
     if state.get("id"):
         # The Runtime's own log groups: its id, a hyphen and an endpoint name. Not a Runtime whose id only begins the same.
         prefix = f"{LOG_GROUP_PREFIX}{state['id']}-"
         for page in logs.get_paginator("describe_log_groups").paginate(logGroupNamePrefix=prefix):
             for group in page.get("logGroups", []):
                 if group["logGroupName"].startswith(prefix):
-                    logs.delete_log_group(logGroupName=group["logGroupName"])
-                    report(f"log group deleted: {group['logGroupName']}")
+                    name = group["logGroupName"]
+                    attempt(f"log group {name}", lambda name=name: logs.delete_log_group(logGroupName=name), ("ResourceNotFoundException",))
     state_path.unlink(missing_ok=True)
     report("state file removed")
 
@@ -893,6 +1289,13 @@ def load(
         result.seconds += pilot.seconds
     report(f"pilot           {json.dumps(pilot_summary, sort_keys=True)}")
     if pilot.stopped_by_quota or len(pilot.sessions) < pilot_count:
+        if args.measure_reap:
+            # No measurement will use them up. They exist, so they are on record like any other.
+            result.sessions.extend(pilot.sessions)
+            result.seconds += pilot.seconds
+        result.stopped_by_quota = result.stopped_by_quota or pilot.stopped_by_quota
+        result.stopped_by_throttling = result.stopped_by_throttling or pilot.stopped_by_throttling
+        result.stopped_by_connection = result.stopped_by_connection or pilot.stopped_by_connection
         raise Refusal("the pilot did not create all its sessions; nothing more was created")
     seconds = stream_seconds(logs, state["id"], pilot.sessions[0].id, clock=clock, sleep=sleep)
     pilot_summary["log_stream_listed_after_seconds"] = None if seconds is None else round(seconds, 1)
@@ -921,7 +1324,7 @@ def load(
 
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
-    parser.add_argument("command", choices=("up", "lifecycle", "load", "probe", "down"))
+    parser.add_argument("command", choices=("up", "lifecycle", "load", "probe", "release", "down"))
     parser.add_argument("--expected-account", required=True)
     parser.add_argument("--region", required=True)
     parser.add_argument("--state", default="portal-validation-runtime.json", help="where `up` records what it created")
@@ -933,7 +1336,7 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--max", type=int, help="up, lifecycle: maximum session lifetime in seconds")
     parser.add_argument("--sessions", type=int, help="load: how many sessions to create")
     parser.add_argument("--rate", type=float, help="load: sessions per second")
-    parser.add_argument("--manifest", help="load: file to write; probe: file to read")
+    parser.add_argument("--manifest", help="load: file to write; probe, release: file to read")
     parser.add_argument("--already-live", type=int, default=0, help="load: sessions of the account that are active already")
     parser.add_argument("--reap-seconds", type=int, default=DEFAULT_REAP_SECONDS, help="load: assumed time to reclaim an idle session")
     parser.add_argument("--measure-reap", action="store_true", help="load: measure that time on the pilot sessions (uses them up)")
@@ -948,12 +1351,17 @@ def main(argv: list[str] | None = None) -> int:
     if not ACCOUNT.fullmatch(args.expected_account):
         parser.error("--expected-account must be a 12-digit AWS account id")
     try:
-        return _run(args)
+        with interruptible():
+            return _run(args)
     except Refusal as refusal:
-        print(f"REFUSING: {refusal}", file=sys.stderr)
+        print(scrub(f"REFUSING: {refusal}", args.expected_account), file=sys.stderr)
         return 2
     except KeyboardInterrupt:
-        print("interrupted. What `up` or `load` had made by then exists: see the state file and the manifest", file=sys.stderr)
+        print(
+            "interrupted. What `up` or `load` had made by then exists and is on record: `down` removes what the state "
+            "file names, `release` stops the sessions of the manifest",
+            file=sys.stderr,
+        )
         return 130
 
 
@@ -961,7 +1369,17 @@ def _run(args: Any) -> int:
     import boto3
     from botocore.config import Config
 
-    report = print
+    def report(line: str) -> None:
+        # Nothing that is printed holds an account id: an ARN and a bucket name are shown without it.
+        print(scrub(line, args.expected_account), flush=True)
+
+    def command(name: str, more: str = "") -> str:
+        """The command line of another command of this script on the same state file, for a person to run."""
+        return (
+            f"python3 {sys.argv[0]} {name} {more}--expected-account <12-digit id> --region {args.region} "
+            f"--state {args.state} --execute"
+        )
+
     session = boto3.Session(region_name=args.region)
     identity = session.client("sts").get_caller_identity()
     if identity["Account"] != args.expected_account:
@@ -984,7 +1402,12 @@ def _run(args: Any) -> int:
         if not args.execute:
             report("dry run: nothing was changed (pass --execute)")
             return 0
-        up(session, state_path, made, args.expected_account, args.region, partition, args, report)
+        try:
+            up(session, state_path, made, args.expected_account, args.region, partition, args, report)
+        except BaseException:
+            if state_path.exists():
+                report(f"`up` did not finish. What it made is named in {state_path}. Remove it with:  {command('down')}")
+            raise
         return 0
 
     if not state_path.exists():
@@ -992,6 +1415,15 @@ def _run(args: Any) -> int:
     state = json.loads(state_path.read_text())
     owned(state, args.expected_account, args.region)
     control = session.client("bedrock-agentcore-control")
+    if args.command == "down" and not state.get("id") and state.get("runtime_requested"):
+        # `up` asked for the Runtime and did not get to note its id. If the service made it, it is found by name.
+        found = unrecorded_runtime(control, state)
+        if found:
+            state.update(found)
+            owned(state, args.expected_account, args.region)
+            if args.execute:  # a dry run changes nothing, the state file included
+                write_json(state_path, state, indent=2)
+            report(f"found           the Runtime `up` had asked for and not put on record: {found['arn']}")
     if state.get("arn"):
         if state["arn"].split(":")[4] != args.expected_account:
             raise Refusal("the state file's Runtime is in another account")
@@ -1024,13 +1456,45 @@ def _run(args: Any) -> int:
         set_lifecycle(control, state, configuration, report)
         return 0
 
+    # A load and a release make no call that their pacer did not let through: the SDK makes one
+    # attempt and retries nothing by itself. A probe keeps one retry.
+    paced = args.command in ("load", "release")
     data = session.client(
         "bedrock-agentcore",
-        config=Config(max_pool_connections=WORKERS + 16, retries={"max_attempts": 1, "mode": "standard"}, read_timeout=120),
+        config=Config(
+            max_pool_connections=WORKERS + 16, retries={"total_max_attempts": 1 if paced else 2, "mode": "standard"}, read_timeout=120
+        ),
     )
     if not args.manifest:
         raise Refusal(f"{args.command} needs --manifest")
     manifest_path = Path(args.manifest)
+
+    def stop_sessions(document: dict[str, Any], sessions: list[str]) -> dict[str, int]:
+        """Stop the sessions and put on record in the manifest that they were stopped. What became of them."""
+        outcome = release(data, state["arn"], sessions)
+        write_json(manifest_path, {**document, "released": {"at": round(time.time(), 3), **outcome}})
+        report(f"released        {json.dumps(outcome, sort_keys=True)}")
+        if set(outcome) - {"stopped", "already_ended"}:
+            report(f"not all of them were stopped. Run it again:  {command('release', f'--manifest {manifest_path} ')}")
+        return outcome
+
+    if args.command == "release":
+        document = read_manifest(manifest_path)
+        if document["runtime_arn"] != state["arn"]:
+            raise Refusal("the manifest is of another Runtime than the state file's")
+        sessions = sessions_to_release(document)
+        listed = "listed in the manifest" if document.get("state") != "started" else (
+            "by their numbers: the load did not finish and listed none, so every session it planned is stopped"
+        )
+        report(
+            f"stop sessions   {len(sessions)} of {state['arn']}, {listed}; at {RELEASE_RATE:g}/s, "
+            f"about {len(sessions) / RELEASE_RATE / 60:.1f} minutes"
+        )
+        if not args.execute:
+            report("dry run: no session was stopped (pass --execute)")
+            return 0
+        outcome = stop_sessions(document, sessions)
+        return 0 if not set(outcome) - {"stopped", "already_ended"} else 1
 
     if args.command == "probe":
         document = read_manifest(manifest_path)
@@ -1082,15 +1546,35 @@ def _run(args: Any) -> int:
     result = LoadResult(requested=args.sessions)
     pilot_summary: dict[str, Any] = {}
     rate = args.rate
+    # With --measure-reap the pilot's sessions are used up by the measurement and the load makes its own.
+    planned = args.sessions + (min(PILOT_SESSIONS, args.sessions) if args.measure_reap else 0)
+    to_release = command("release", f"--manifest {manifest_path} ")
+    # On record before the first session: the run id and how many sessions are planned, from which
+    # their ids follow. A load that is killed outright leaves this file, and `release` goes by it.
+    write_json(manifest_path, manifest(state["arn"], run, rate, idle, result, None, planned, "started"))
+    report(f"manifest        {manifest_path} (written before the first session). If this load is killed:  {to_release}")
     try:
         rate = load(data, session.client("logs"), state, args, quotas, idle, run, result, pilot_summary, report)
     finally:
         # Whatever ended the load, the sessions that exist are on record.
-        if result.sessions or pilot_summary:
-            result.sessions.sort(key=lambda s: s.id)
-            manifest_path.write_text(json.dumps(manifest(state["arn"], run, rate, idle, result, pilot_summary)))
-            report(f"summary         {json.dumps(result.summary(), sort_keys=True)}")
-            report(f"manifest        {manifest_path}")
+        result.sessions.sort(key=lambda s: s.id)
+        document = manifest(state["arn"], run, rate, idle, result, pilot_summary, planned)
+        write_json(manifest_path, document)
+        report(f"summary         {json.dumps(result.summary(), sort_keys=True)}")
+        report(f"manifest        {manifest_path}")
+        if result.stopped_by_quota:
+            # The stop is there to protect the account's real agents, and the load's own sessions
+            # are what holds the account at its limit: they count until their idle timeout.
+            report(
+                f"quota           the account is at its active session quota. Stopping the {len(result.sessions)} sessions "
+                f"this load made, which would count against it for up to {idle} s more"
+            )
+            stop_sessions(document, [created.id for created in result.sessions])
+        elif result.sessions and (result.interrupted or len(result.sessions) < args.sessions):
+            report(
+                f"the load did not finish. Its {len(result.sessions)} sessions live until their idle timeout ({idle} s). "
+                f"To stop them now:  {to_release}"
+            )
     return 1 if result.stopped_by_quota or len(result.sessions) < args.sessions else 0
 
 

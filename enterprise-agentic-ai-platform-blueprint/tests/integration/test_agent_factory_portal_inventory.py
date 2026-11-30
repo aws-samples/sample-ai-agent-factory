@@ -18,7 +18,10 @@ What is proven on the deployed portal:
 Every refusal has a positive twin in the same run:
 
   no token                  -> 401     a signed-in persona -> 200
-  a user in no group        -> 403
+  a user in no group        -> refused: 403 by the API where it is reached
+                               directly, 401 by the gateway behind the
+                               portal's distribution (such a user is never
+                               handed a caller key)
   an unknown export format  -> 422     csv and json        -> 200
 
 Configuration: the variables of test_agent_factory_portal.py. Each of the
@@ -39,14 +42,15 @@ exactly those users afterwards.
 from __future__ import annotations
 
 import csv
+import importlib.util
 import io
 import json
 import os
 import secrets
 import string
-import urllib.error
-import urllib.request
+import sys
 import uuid
+from pathlib import Path
 
 import pytest
 
@@ -55,6 +59,12 @@ pytestmark = pytest.mark.integration
 API = os.environ.get("PORTAL_API_BASE_URL", "").rstrip("/")
 if not API:
     pytest.skip("PORTAL_API_BASE_URL is not set", allow_module_level=True)
+
+
+_SPEC = importlib.util.spec_from_file_location("portal_live_support", Path(__file__).with_name("portal_live_support.py"))
+support = importlib.util.module_from_spec(_SPEC)
+sys.modules["portal_live_support"] = support
+_SPEC.loader.exec_module(support)
 
 
 def _required(name: str) -> str:
@@ -92,14 +102,8 @@ def _password() -> str:
 
 
 def _raw(path: str, token: str | None = None):
-    request = urllib.request.Request(f"{API}{path}", method="GET")
-    if token:
-        request.add_header("Authorization", f"Bearer {token}")
-    try:
-        with urllib.request.urlopen(request, timeout=40) as response:
-            return response.status, {k.lower(): v for k, v in response.headers.items()}, response.read()
-    except urllib.error.HTTPError as error:
-        return error.code, {k.lower(): v for k, v in error.headers.items()}, error.read()
+    """One read as a signed-in person's client sends it, with the caller key where the API hands one out: (status, headers, body)."""
+    return support.api_request(API, "GET", path, token)
 
 
 def _get(path: str, token: str | None = None):
@@ -170,7 +174,9 @@ def inventory(tokens) -> list[dict]:
 def test_the_new_reads_need_a_signed_in_persona(tokens, path):
     assert _raw(path)[0] == 401
     assert _raw(path, "a.b.c")[0] == 401
-    assert _raw(path, tokens["nogroup"])[0] == 403
+    # Refused by the API (403) where it is reached directly, and by the gateway (401) behind the
+    # distribution: a person the profile read refuses is never handed a caller key.
+    assert _raw(path, tokens["nogroup"])[0] == support.refusal_without_a_role(API, tokens["security"])
     assert _raw(path, tokens["security"])[0] == 200
 
 

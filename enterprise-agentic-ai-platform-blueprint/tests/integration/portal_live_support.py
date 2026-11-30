@@ -7,27 +7,96 @@ path (the suite runs with `--import-mode=importlib`, which puts no test
 directory on `sys.path`). Nothing here imports an AWS SDK at import time, so
 the modules still collect on a machine without one.
 
-What is here is what the operations, scale and federated modules all need:
-calling the portal's API, local personas of the portal's own user pool whose
-tokens are renewed during a long run, the guard on the validation Runtime's
-tag, finding the portal stack's resources by logical id, telling the person
-at the terminal what a long step is doing, and writing a run's figures to a
-report file.
+What is here is what the live modules all need: calling the portal's API,
+local personas of the portal's own user pool whose tokens are renewed during
+a long run, the guard on the validation Runtime's tag, finding the portal
+stack's resources by logical id, telling the person at the terminal what a
+long step is doing, and writing a run's figures to a report file.
+
+CALLING THE API. Every request of every live module is sent by `api_request`
+(`api_call` is the same with the body read as JSON). It sends what the
+portal's own web application sends, and nothing a person's browser could not:
+
+  the caller key   Where the API is served through the portal's distribution,
+                   every route but the profile read asks for the header
+                   `X-Portal-Caller`. Its value is the caller key: 43
+                   characters the API hands to the signed-in person in the
+                   answer of `GET /users/me` (`caller_key`), and to nobody
+                   else. The helper reads the profile once for each person,
+                   keeps the key in memory and sends it. It never works a key
+                   out and never sends the token's subject. An API that hands
+                   out no key (one reached directly, or an older one) is sent
+                   no such header, so the modules run against either.
+  no key           A person the profile read refuses (no persona role) is
+                   never handed a key. Behind the distribution such a person
+                   is refused by the gateway (401) on every other route,
+                   before a function is asked: `refusal_without_a_role`.
+  a retired key    A 403 whose body is the gateway's own `{"message":
+                   "Forbidden"}` means that the key was refused before any
+                   function ran. The profile is read again, once, and the
+                   request repeated once when the key has changed (a rotation
+                   of the origin secret retires a key).
+  the pace         The firewall in front of the API limits a person and a
+                   source address (300 and 900 requests a minute by default).
+                   A live module is not a flood, so the helper paces itself
+                   below both (PORTAL_LIVE_PERSON_REQUESTS_PER_MINUTE, default
+                   180, and PORTAL_LIVE_ADDRESS_REQUESTS_PER_MINUTE, default
+                   540; 0 switches a pace off). A flood is measured with
+                   `raw_request`, which is neither paced nor given a key.
+
+A caller key lets whoever holds it use up its owner's request allowance, so it
+is treated as a credential: a module is handed the profile with the key
+replaced by a placeholder, `caller_key_of` is the one way to get the value,
+and `redact` replaces every key that was handed out in this process.
+
+PUTTING BACK WHAT A STEP CHANGED. A step of these modules can switch the
+sweeper's event source mapping off, contain a Runtime or leave a message on
+its way to a dead-letter queue, and run for more than an hour. What it
+changed must be put back whatever ends the step. Four things here see to it:
+
+  Journal                  every change is written to a state file BEFORE it
+                           is made, and taken out when it was put back. A run
+                           that was killed outright leaves that file, and
+                           `portal_live_recover.py <file> --execute` puts back
+                           what it lists, at any later time.
+  insist                   a restoring action is repeated with growing pauses
+                           (5 s to 60 s, for 30 minutes) until it succeeds,
+                           and says how to do it by hand when it first fails
+                           and when it is given up.
+  cleanup_on_termination   `kill` (SIGTERM) and a closed terminal (SIGHUP) end
+                           a run as Ctrl-C does, so that `finally` blocks and
+                           fixture teardown run. `kill -9` cannot be caught:
+                           that is what the state file is for.
+  require_lasting_credentials
+                           a step that outlasts temporary AWS keys is refused
+                           before it changes anything.
+
+Nothing these modules print holds an account id, a token, a password or a
+caller key: `tell`, `announce` and `write_report` pass what they are given
+through `redact`, and `conftest.py` does the same with what pytest shows of
+them.
 """
 from __future__ import annotations
 
 import base64
+import contextlib
+import hashlib
 import json
 import os
 import re
 import secrets
+import shlex
+import signal
+import socket
 import string
 import sys
 import tempfile
+import threading
 import time
+import types
 import urllib.error
 import urllib.request
-from collections.abc import Callable
+from collections.abc import Callable, Iterable, Iterator
 from pathlib import Path
 from typing import Any
 
@@ -35,17 +104,91 @@ SAFETY_TAG = ("portal-containment-test", "allowed")
 CONTAINMENT_SID = "AgenticAIPortalContainment"
 BLUEPRINT = Path(__file__).resolve().parents[2]
 API_SOURCE = BLUEPRINT / "apps" / "agent-factory-portal" / "api"
-# The portal's gateway refuses a request whose caller header is not the subject of its token.
+# The header every route but the profile read asks for where the API is served through the
+# portal's distribution. Its value is the caller key the API handed to the signed-in person. It
+# is not the token's subject, and nothing here works it out: only the API's gateway can.
 CALLER_HEADER = "X-Portal-Caller"
+# The read that hands a person the caller key. It is sent no caller header.
+PROFILE_PATH = "/users/me"
+# The form of a caller key: the 32 bytes of a keyed hash as base64url without padding
+# (apps/agent-factory-portal/api/portal_api/identity/caller_key.py).
+_CALLER_KEY = re.compile(r"[A-Za-z0-9_-]{43}", re.ASCII)
+# What a module is handed in a profile's `caller_key` in place of the key itself.
+CALLER_KEY_PLACEHOLDER = "<caller key>"
 USER_AGENT = "agent-factory-portal-live-tests"
+# The header the distribution adds to a request it sends on to the API, with the origin secret.
+# The API's own endpoint refuses a request without it (packages/agent-factory-portal: PORTAL_ORIGIN_VERIFY_HEADER).
+ORIGIN_HEADER = "x-origin-verify"
+# What the firewall answers a person or an address over its limit, with status 429
+# (packages/agent-factory-portal: PORTAL_RATE_LIMITED_BODY).
+FIREWALL_LIMITED_DETAIL = "Too many requests. Wait a minute and try again."
+# The firewall in front of the API allows a signed-in person 300 requests a minute and a source
+# address 900 (packages/agent-factory-portal: PORTAL_API_CALLER_RATE_LIMIT and
+# PORTAL_API_SOURCE_RATE_LIMIT). It estimates a rate and gives recent requests more weight, so a
+# client that wants never to be limited stays well below both and sends no burst.
+PERSON_REQUESTS_PER_MINUTE = 180
+ADDRESS_REQUESTS_PER_MINUTE = 540
+PERSON_BURST = 10
+ADDRESS_BURST = 30
 # A 12-digit account id, as it stands in an ARN, a queue address or a generated name. Twelve
 # digits that end an identifier of the form 8-4-4-4-12 are part of that identifier and are kept:
-# a report must hold a group id exactly as the token carried it.
-_ACCOUNT_ID = re.compile(r"(?<![0-9A-Za-z])(?<![0-9A-Fa-f]{4}-)\d{12}(?![0-9A-Za-z])")
+# a report must hold a group id exactly as the token carried it. Only that whole form is kept: a
+# name such as `portal-cafe-<account id>` ends in four hexadecimal characters and a hyphen too.
+_ACCOUNT_ID = re.compile(
+    r"(?<![0-9A-Za-z])(?<![0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-)\d{12}(?![0-9A-Za-z])"
+)
+# A token as a user pool issues one: base64url parts joined by dots, the first of them a JSON
+# object. A password as `password()` makes one.
+_TOKEN = re.compile(r"eyJ[A-Za-z0-9_-]{8,}(?:\.[A-Za-z0-9_-]*)*")
+_PASSWORD = re.compile(r"Aa1![A-Za-z0-9]{28}")
 # A token is renewed when it has less than this left. An ID token of the portal lasts an hour and
 # a step of these modules can run for longer.
 RENEW_WITHIN_SECONDS = 300
 Token = str | Callable[[], str] | None
+# How long a restoring action is repeated before it is given up, and the pauses between two tries.
+RESTORE_FOR_SECONDS = 1800
+RESTORE_FIRST_PAUSE_SECONDS = 5
+RESTORE_LONGEST_PAUSE_SECONDS = 60
+# Refusals that waiting does not change: the caller may not do it, its credentials have ended, or
+# its configuration names a profile or a Region that is not there. Repeating such a call for half
+# an hour would only keep the next restoring action waiting.
+NO_USE_WAITING = frozenset(
+    {
+        "AccessDenied",
+        "AccessDeniedException",
+        "AuthFailure",
+        "ConfigNotFound",
+        "CredentialRetrievalError",
+        "ExpiredToken",
+        "ExpiredTokenException",
+        "InvalidClientTokenId",
+        "InvalidConfigError",
+        "InvalidSignatureException",
+        "NoCredentialsError",
+        "NoRegionError",
+        "ParamValidationError",
+        "PartialCredentialsError",
+        "ProfileNotFound",
+        "RequestExpired",
+        "SSOTokenLoadError",
+        "SignatureDoesNotMatch",
+        "TokenRetrievalError",
+        "UnauthorizedOperation",
+        "UnauthorizedSSOTokenError",
+        "UnrecognizedClientException",
+    }
+)
+JOURNAL_VERSION = 1
+JOURNAL_PREFIX = "portal-live-recover-"
+RECOVER_SCRIPT = Path(__file__).with_name("portal_live_recover.py")
+# The marker every run puts into the names of what it creates, and the provider name the portal
+# gives its SAML identity provider: a federated user's profile is named `<provider>_<subject>`.
+RUN_MARKER = re.compile(r"portal-live-[0-9a-f]{10}")
+FEDERATED_PROVIDER = "workforce"
+
+
+class Refused(RuntimeError):
+    """What was asked for will not be done, now or later: not a failure that another try could mend."""
 
 
 def required(name: str) -> str:
@@ -60,10 +203,59 @@ def opted_in(name: str) -> bool:
     return os.environ.get(name) == "1"
 
 
+def _process_wide(name: str, make: Callable[[], Any]) -> Any:
+    """One object for the whole process, however often this file is loaded.
+
+    Every live module loads this file by path, so each has a copy of it.
+    What the copies must agree on is kept here: the caller keys that were
+    handed out (none is printed, whichever copy prints) and how fast this
+    machine sends (the firewall counts an address, not a module). Only plain
+    values are kept, so that no copy depends on a class of another.
+    """
+    holder = sys.modules.setdefault("portal_live_process", types.ModuleType("portal_live_process"))
+    if not hasattr(holder, name):
+        setattr(holder, name, make())
+    return getattr(holder, name)
+
+
+# What is known of the people this process has called the API as. `keys`: (API, subject) -> the
+# caller key, or None where the API hands out none. `refused`: (API, digest of a token) -> the
+# status the profile read answered that token. `seen`: every key that was handed out. `paces`:
+# what each pace has left. `limited`: how many answers were a 429.
+_CALLERS: dict[str, Any] = _process_wide(
+    "callers",
+    lambda: {
+        "lock": threading.RLock(),
+        "seen_lock": threading.Lock(),
+        "pace_lock": threading.Lock(),
+        "keys": {},
+        "refused": {},
+        "seen": set(),
+        "paces": {},
+        "limited": 0,
+    },
+)
+
+
+def redact(text: str) -> str:
+    """The same text with every token, generated password, 12-digit account id and caller key replaced: what may be printed.
+
+    A caller key has no form that tells it from other text, so the ones that
+    are replaced are the ones this process was handed.
+    """
+    text = _ACCOUNT_ID.sub("<account>", _PASSWORD.sub("<password>", _TOKEN.sub("<token>", text)))
+    with _CALLERS["seen_lock"]:
+        handed_out = tuple(_CALLERS["seen"])
+    for key in handed_out:
+        if key in text:
+            text = text.replace(key, CALLER_KEY_PLACEHOLDER)
+    return text
+
+
 def scrub(value: Any) -> Any:
-    """The same value with every 12-digit account id replaced, so that a report can be quoted."""
+    """The same value with every account id, token and generated password replaced, so that a report can be quoted."""
     if isinstance(value, str):
-        return _ACCOUNT_ID.sub("<account>", value)
+        return redact(value)
     if isinstance(value, dict):
         return {scrub(key): scrub(item) for key, item in value.items()}
     if isinstance(value, (list, tuple, set)):
@@ -71,13 +263,30 @@ def scrub(value: Any) -> Any:
     return value
 
 
-def write_report(name: str, document: dict[str, Any]) -> Path:
-    """Write a run's figures as JSON under PORTAL_LIVE_REPORT_DIR (default: the temporary directory)."""
+def report_directory() -> Path:
+    """Where a run's figures, screenshots and state file go: PORTAL_LIVE_REPORT_DIR, or the temporary directory.
+
+    Never the current directory: a run started from the repository would
+    leave its files one `git add` away from a commit.
+    """
     directory = Path(os.environ.get("PORTAL_LIVE_REPORT_DIR") or tempfile.gettempdir())
     directory.mkdir(parents=True, exist_ok=True)
-    path = directory / f"portal-live-{name}-{time.strftime('%Y%m%dT%H%M%SZ', time.gmtime())}.json"
+    return directory
+
+
+def tell(text: str) -> None:
+    """Print a line without account id, token or password. A terminal or pipe that is gone does not stop a cleanup."""
+    try:
+        print(redact(text), flush=True)
+    except (OSError, ValueError):
+        pass
+
+
+def write_report(name: str, document: dict[str, Any]) -> Path:
+    """Write a run's figures as JSON under PORTAL_LIVE_REPORT_DIR (default: the temporary directory)."""
+    path = report_directory() / f"portal-live-{name}-{time.strftime('%Y%m%dT%H%M%SZ', time.gmtime())}.json"
     path.write_text(json.dumps(scrub(document), indent=2, sort_keys=True, default=str))
-    print(f"report written: {path}")
+    tell(f"report written: {path}")
     return path
 
 
@@ -86,15 +295,21 @@ def announce(config: Any, text: str) -> None:
 
     A step of these modules can wait for more than an hour. What it is about
     to change, how to undo it by hand and how far it has come must be read
-    while it runs, not when it ends.
+    while it runs, not when it ends. The line is redacted like every other
+    one. After a hangup the terminal is gone, and a pipe to `tee` ends with
+    the same Ctrl-C as the run: a cleanup that says what it is doing must
+    still do it, so a line that cannot be written is dropped.
     """
     capture = config.pluginmanager.getplugin("capturemanager") if config is not None else None
-    line = f"[portal live {time.strftime('%H:%M:%S')}] {text}"
-    if capture is None:
-        print(line, flush=True)
-        return
-    with capture.global_and_fixture_disabled():
-        print(line, flush=True)
+    line = redact(f"[portal live {time.strftime('%H:%M:%S')}] {text}")
+    try:
+        if capture is None:
+            print(line, flush=True)
+        else:
+            with capture.global_and_fixture_disabled():
+                print(line, flush=True)
+    except (OSError, ValueError):
+        pass
 
 
 class Expectations:
@@ -114,6 +329,318 @@ class Expectations:
 
     def assert_all(self) -> None:
         assert not self.failures, "; ".join(self.failures)
+
+
+# --- putting back what a step changed ------------------------------------------------------
+
+
+def insist(
+    action: Callable[[], Any],
+    what: str,
+    say: Callable[[str], None] = tell,
+    by_hand: str = "",
+    limit: float | None = None,
+) -> Any:
+    """Repeat a restoring action until it succeeds, and return what it returned.
+
+    Whatever failed a step usually fails its cleanup too: a connection that
+    is away for a minute refuses the call that switches a mapping on again
+    just as it refused the poll before it. So a restoring action is not
+    tried once. It is repeated with pauses that grow from 5 to 60 seconds,
+    for 30 minutes (`limit` seconds).
+
+    `by_hand` is how a person does the same. It is said at the first failure
+    and again when the action is given up, and then the error is raised. A
+    refusal that waiting does not change (no permission, credentials that
+    have ended, `Refused`) is given up at once. Ctrl-C ends the wait: only
+    `Exception` is caught.
+    """
+    limit = RESTORE_FOR_SECONDS if limit is None else limit
+    deadline = time.monotonic() + limit
+    pause, tries = RESTORE_FIRST_PAUSE_SECONDS, 0
+    while True:
+        tries += 1
+        try:
+            value = action()
+        except Exception as error:  # noqa: BLE001 - whatever it is, the action is tried again
+            hopeless = isinstance(error, Refused) or error_code(error) in NO_USE_WAITING
+            if hopeless or time.monotonic() >= deadline:
+                why = "waiting does not change that" if hopeless else f"{tries} tries in {limit / 60:.0f} minutes"
+                say(f"GIVEN UP: {what} ({error_words(error)}; {why}). {by_hand}".strip())
+                raise
+            if tries == 1:
+                say(f"{what} failed ({error_words(error)}); trying again for up to {limit / 60:.0f} minutes. {by_hand}".strip())
+            time.sleep(pause)
+            pause = min(pause * 2, RESTORE_LONGEST_PAUSE_SECONDS)
+            continue
+        if tries > 1:
+            say(f"{what}: done at try {tries}")
+        return value
+
+
+def in_turn(*actions: Callable[[], Any]) -> None:
+    """Run every action, also after one of them failed or was interrupted; then raise the first failure.
+
+    For cleanup: what one action could not put back must not keep the next
+    from being put back.
+    """
+    first: BaseException | None = None
+    for action in actions:
+        try:
+            action()
+        except BaseException as error:  # noqa: BLE001 - the next action still runs
+            first = first or error
+    if first is not None:
+        raise first
+
+
+@contextlib.contextmanager
+def cleanup_on_termination() -> Iterator[None]:
+    """SIGTERM and SIGHUP end the run as Ctrl-C does, so that `finally` blocks and fixture teardown run.
+
+    Python ends at once on either signal and runs no cleanup. Inside this
+    block the first of them raises KeyboardInterrupt, and from then on both
+    are ignored: a second `kill` must not cut the cleanup short. A signal
+    that was inherited as ignored is left alone (SIGHUP under `nohup`), and
+    so is SIGINT. `kill -9` cannot be caught: a run that is killed that way
+    is put back from its state file (`Journal`).
+    """
+    installed: dict[int, Any] = {}
+
+    def interrupt(number: int, _frame: Any) -> None:
+        for other in installed:
+            signal.signal(other, signal.SIG_IGN)
+        raise KeyboardInterrupt(f"ended by {signal.Signals(number).name}")
+
+    if threading.current_thread() is threading.main_thread():  # a handler can only be set there
+        for name in ("SIGTERM", "SIGHUP"):
+            number = getattr(signal, name, None)  # no SIGHUP on Windows
+            if number is not None and signal.getsignal(number) == signal.SIG_DFL:
+                installed[number] = signal.signal(number, interrupt)
+    try:
+        yield
+    finally:
+        for number, previous in installed.items():
+            signal.signal(number, previous)
+
+
+def require_lasting_credentials(session: Any, account: str) -> None:
+    """Refuse temporary keys that the SDK cannot renew, before a step that outlasts them.
+
+    Keys with a session token that were pasted into the environment or into
+    a profile end after their hour, and the SDK has no way to get new ones.
+    Every call after that is refused, the ones that put a change back
+    included. A profile whose credentials the SDK renews by itself (a role,
+    IAM Identity Center, a credential process) and long-term keys pass.
+    The SDK does not know when pasted keys end, so keys that would have
+    lasted are refused as well.
+    """
+    from botocore.credentials import RefreshableCredentials
+
+    credentials = session.get_credentials()
+    if credentials is None:
+        raise RuntimeError(f"live mode: no {account} credentials were found")
+    # The type is asked first: reading the token of renewable credentials would renew them.
+    if not isinstance(credentials, RefreshableCredentials) and credentials.token:
+        raise RuntimeError(
+            f"live mode: the {account} credentials are temporary keys that the SDK cannot renew, and this step runs "
+            "for longer than such keys usually last. When they end, nothing the step changed can be put back. Run it "
+            "with a profile whose credentials are renewed, or with long-term keys."
+        )
+
+
+# The profiles `conftest.py` falls back to when the environment names none.
+DEFAULT_PROFILES = {"PLATFORM": "agenticai-platform", "WORKLOAD": "agenticai-workload"}
+
+
+def credential_source(prefix: str) -> dict[str, str]:
+    """Where `conftest.py` takes a session's credentials from, without any of their values."""
+    if os.environ.get(f"AWS_ACCESS_KEY_ID_{prefix}") and os.environ.get(f"AWS_SECRET_ACCESS_KEY_{prefix}"):
+        return {"keys": "environment"}
+    return {"profile": os.environ.get(f"AWS_PROFILE_{prefix}", DEFAULT_PROFILES[prefix])}
+
+
+def session_for(prefix: str, region: str, recorded: dict[str, str] | None = None) -> Any:
+    """A session as `conftest.py` builds one, for a recovery: the environment's keys, or the profile named there or on record."""
+    import boto3
+
+    key, secret = os.environ.get(f"AWS_ACCESS_KEY_ID_{prefix}"), os.environ.get(f"AWS_SECRET_ACCESS_KEY_{prefix}")
+    if key and secret:
+        return boto3.session.Session(
+            aws_access_key_id=key,
+            aws_secret_access_key=secret,
+            aws_session_token=os.environ.get(f"AWS_SESSION_TOKEN_{prefix}"),
+            region_name=region,
+        )
+    profile = os.environ.get(f"AWS_PROFILE_{prefix}") or (recorded or {}).get("profile") or DEFAULT_PROFILES[prefix]
+    return boto3.session.Session(profile_name=profile, region_name=region)
+
+
+class Journal:
+    """What a run has changed and not yet put back, on disk BEFORE each change is made.
+
+    One file for each run: `portal-live-recover-<module>-<run>.json` in the
+    report directory, readable by its owner only. A step calls `intend`
+    before it changes something, `note` when it has learned more about the
+    change (the id of a contain), and `done` when the change was put back.
+    `close` removes the file when nothing is pending. A run that was killed
+    leaves the file as it was at that moment, and `portal_live_recover.py`
+    puts back what it lists.
+
+    `intend` raises when the file cannot be written: a change that could not
+    be put on record is not made. `note` and `done` do not raise. The record
+    then names a little too much, and putting back what was already put back
+    does nothing.
+    """
+
+    def __init__(self, module: str, run: str, base: dict[str, Any] | None = None, directory: Path | None = None) -> None:
+        self.path = (directory or report_directory()) / f"{JOURNAL_PREFIX}{module}-{run}.json"
+        self.document: dict[str, Any] = {
+            **(base or {}),
+            "version": JOURNAL_VERSION,
+            "module": module,
+            "run": run,
+            "pid": os.getpid(),
+            "host": socket.gethostname(),
+            "started_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            "pending": {},
+        }
+        self._write()
+
+    @classmethod
+    def read(cls, path: Path | str) -> Journal:
+        """The state file of an earlier run. Refuses a file that is not one."""
+        try:
+            document = json.loads(Path(path).read_text())
+        except (OSError, ValueError) as error:
+            raise Refused(f"{path} cannot be read as the state file of a live run ({type(error).__name__})") from error
+        if (
+            not isinstance(document, dict)
+            or document.get("version") != JOURNAL_VERSION
+            or not isinstance(document.get("pending"), dict)
+            or not RUN_MARKER.fullmatch(str(document.get("run", "")))
+        ):
+            raise Refused(f"{path} is not the state file of a live run of these modules")
+        journal = cls.__new__(cls)
+        journal.path, journal.document = Path(path), document
+        return journal
+
+    def _write(self) -> None:
+        # Whole or not at all: a state file that was cut off half-way would be worth nothing.
+        temporary = self.path.with_name(self.path.name + ".tmp")
+        descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(descriptor, "w") as handle:
+            json.dump(self.document, handle, indent=2, sort_keys=True)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.chmod(temporary, 0o600)
+        os.replace(temporary, self.path)
+
+    def _save(self) -> None:
+        with contextlib.suppress(OSError):
+            self._write()
+
+    def intend(self, key: str, kind: str, **details: Any) -> None:
+        """Put a change on record. Call it BEFORE the change is made; when it raises, do not make the change."""
+        before = self.document["pending"].get(key)
+        self.document["pending"][key] = {"kind": kind, "since": round(time.time(), 3), **details}
+        try:
+            self._write()
+        except BaseException:
+            if before is None:
+                del self.document["pending"][key]
+            else:
+                self.document["pending"][key] = before
+            raise
+
+    def note(self, key: str, **details: Any) -> None:
+        """Add what was learned about a change that is on record."""
+        if key in self.document["pending"]:
+            self.document["pending"][key].update(details)
+            self._save()
+
+    def done(self, key: str) -> None:
+        """The change was put back, or was never made."""
+        if self.document["pending"].pop(key, None) is not None:
+            self._save()
+
+    def entry(self, key: str) -> dict[str, Any] | None:
+        return self.document["pending"].get(key)
+
+    def is_pending(self, key: str) -> bool:
+        return key in self.document["pending"]
+
+    def pending(self) -> dict[str, dict[str, Any]]:
+        return dict(self.document["pending"])
+
+    def command(self) -> str:
+        """The command that puts back what this file lists."""
+        return " ".join(shlex.quote(str(part)) for part in (sys.executable, RECOVER_SCRIPT, self.path)) + " --execute"
+
+    def notice(self) -> str:
+        return (
+            f"what this run changes is written to {self.path} before each change. Ctrl-C or `kill {os.getpid()}` end the "
+            f"run with its cleanup. `kill -9` does not: put back what the file lists with  {self.command()}"
+        )
+
+    def close(self, say: Callable[[str], None] = tell) -> list[str]:
+        """Remove the file when nothing is pending. Otherwise keep it, say what is left and how to put it back."""
+        left = sorted(self.document["pending"])
+        if left:
+            self._save()
+            say(f"NOT PUT BACK by this run: {', '.join(left)}. Put it back with  {self.command()}")
+            return left
+        with contextlib.suppress(OSError):
+            self.path.unlink(missing_ok=True)
+        return []
+
+
+def still_running(document: dict[str, Any]) -> bool:
+    """Whether the run that wrote a state file is still going on this machine."""
+    pid = document.get("pid")
+    if document.get("host") != socket.gethostname() or not isinstance(pid, int) or pid == os.getpid():
+        return False
+    if os.name != "posix":
+        return False  # elsewhere `os.kill` with signal 0 is not a question: it ends the process
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except OSError:
+        return True  # it exists and belongs to somebody else
+    return True
+
+
+def leftovers(api: str, directory: Path | None = None) -> list[Path]:
+    """State files of ended runs against this portal that list something not put back.
+
+    A file of an ended run that lists nothing is removed on the way: that
+    run was killed between two changes and left nothing but the file.
+    """
+    found = []
+    for path in sorted((directory or report_directory()).glob(f"{JOURNAL_PREFIX}*.json")):
+        try:
+            document = Journal.read(path).document
+        except Refused:
+            continue
+        if document.get("api") != api or still_running(document):
+            continue
+        if document["pending"]:
+            found.append(path)
+        else:
+            with contextlib.suppress(OSError):
+                path.unlink()
+    return found
+
+
+def refuse_leftovers(api: str) -> None:
+    """Refuse to start while an earlier run against this portal has not put back what it changed."""
+    left = leftovers(api)
+    if left:
+        raise RuntimeError(
+            f"an earlier run against this portal ended without putting back what it changed ({left[0]}). "
+            f"Put it back first:  {Journal.read(left[0]).command()}"
+        )
 
 
 def product(module: str) -> Any:
@@ -150,12 +677,17 @@ def claims_of(token: str) -> dict[str, Any]:
 
 
 def subject_of(token: str) -> str | None:
-    """The subject the portal knows a caller by: `sub` of an Amazon Cognito token, `oid` of a Microsoft Entra ID one."""
+    """Whose token this is: `sub` of an Amazon Cognito token, `oid` of a Microsoft Entra ID one.
+
+    Used only to tell one person's tokens from another's, so that the profile
+    is read once for a person and not once for each renewed token. It is
+    never sent: the caller header carries the key the API hands out.
+    """
     try:
         claims = claims_of(token)
-    except (ValueError, IndexError):
+    except (ValueError, IndexError, AttributeError):
         return None
-    subject = claims.get("sub") or claims.get("oid")
+    subject = claims.get("sub") or claims.get("oid") if isinstance(claims, dict) else None
     return subject if isinstance(subject, str) and subject else None
 
 
@@ -170,46 +702,396 @@ def resolve(token: Token) -> str | None:
 
 # --- the portal's API --------------------------------------------------------------------
 
-_TRY_AGAIN = (500, 502, 503, 504)
+# Answers that say the request was not served and can be asked again: the gateway's or the
+# firewall's "too many requests" (no function ran), and a server error.
+_TRY_AGAIN = (429, 500, 502, 503, 504)
+_NOT_SENT = (urllib.error.URLError, TimeoutError, ConnectionError)
+# How long an answer's Retry-After is honoured for, at most.
+RETRY_AFTER_LIMIT_SECONDS = 90
+Answer = tuple[int, dict[str, str], bytes]
 
 
-def api_call(api: str, method: str, path: str, token: Token = None, body: dict | None = None, timeout: int = 40, tries: int = 1):
-    """One request to the portal's API: (status, body). `tries` above 1 is for reads only.
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """An answer that points elsewhere is returned as it is: a token and a caller key are never sent on to another address."""
 
-    A read that could not be sent, or that the gateway answered with a
-    server error, is tried again after a pause. A write is sent once: whether
-    it was applied is then for the caller to find out.
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # noqa: D102 - the handler's own interface
+        return None
+
+
+_OPENER = urllib.request.build_opener(_NoRedirect)
+
+
+def raw_request(
+    url: str, method: str = "GET", headers: dict[str, str] | None = None, data: bytes | None = None, timeout: float = 40
+) -> Answer:
+    """One request, with exactly the headers given: (status, headers by lower-case name, body).
+
+    Nothing is added but a User-Agent, nothing is paced and nothing is tried
+    again. For a check that sends what a well-behaved client would not: a
+    request with no caller key, with somebody else's, to the API's own
+    endpoint, or a flood. Everything else goes through `api_request`.
     """
-    bearer = resolve(token)
-    data = json.dumps(body).encode() if body is not None else None
-    for attempt in range(1, max(1, tries) + 1):
-        request = urllib.request.Request(f"{api}{path}", method=method, data=data)
-        request.add_header("User-Agent", USER_AGENT)
-        if bearer:
-            request.add_header("Authorization", f"Bearer {bearer}")
-            subject = subject_of(bearer)
-            if subject:
-                request.add_header(CALLER_HEADER, subject)
-        if data is not None:
-            request.add_header("Content-Type", "application/json")
+    request = urllib.request.Request(url, method=method, data=data)
+    request.add_header("User-Agent", USER_AGENT)
+    for name, value in (headers or {}).items():
+        request.add_header(name, value)
+    try:
+        with _OPENER.open(request, timeout=timeout) as response:
+            return response.status, {name.lower(): value for name, value in response.headers.items()}, response.read()
+    except urllib.error.HTTPError as error:
+        return error.code, {name.lower(): value for name, value in error.headers.items()}, error.read()
+
+
+def decoded(raw: bytes) -> Any:
+    """A body as the modules read it: JSON when it is JSON, None when it is empty, its text otherwise."""
+    if not raw:
+        return None
+    try:
+        return json.loads(raw)
+    except ValueError:
+        return raw.decode("utf-8", "replace")
+
+
+def is_caller_key(value: Any) -> bool:
+    """Whether a value has the form of a caller key. Says nothing about whose it is, or whether it is one."""
+    return isinstance(value, str) and _CALLER_KEY.fullmatch(value) is not None
+
+
+def is_gateway_forbidden(status: int, raw: bytes) -> bool:
+    """The refusal of the API's gateway itself: 403 `{"message":"Forbidden"}`, with no `detail`.
+
+    The gateway answers so when its authorizer refuses a request, which is
+    before any function of the API runs: nothing was read and nothing was
+    done. A refusal by the API carries a `detail`.
+    """
+    if status != 403:
+        return False
+    body = decoded(raw)
+    return isinstance(body, dict) and body.get("message") == "Forbidden" and not body.get("detail")
+
+
+def who_answered(status: int, raw: bytes) -> str:
+    """Which layer an answer comes from, as far as its body tells: `firewall`, `gateway`, `api` or `edge`.
+
+      firewall   its rate limit: 429 with the firewall's own sentence as `detail`
+      api        a function of the API: JSON, and for a refusal an object with a `detail`
+      gateway    the API's gateway: an object with a `message` and no `detail`
+                 (Unauthorized, Forbidden, Not Found, Too Many Requests)
+      edge       not JSON: a page of the distribution or of the firewall (a block)
+    """
+    if not raw:
+        return "api" if status < 400 else "edge"
+    try:
+        body = json.loads(raw)
+    except ValueError:
+        return "edge"
+    if isinstance(body, dict) and "detail" in body:
+        return "firewall" if status == 429 and body["detail"] == FIREWALL_LIMITED_DETAIL else "api"
+    if isinstance(body, dict) and set(body) == {"message"} and status >= 400:
+        return "gateway"
+    return "api"
+
+
+def at_a_rate(send: Callable[[int], Any], rate: float, seconds: float, workers: int = 64) -> list[tuple[float, Any]]:
+    """Call `send(n)` `rate` times a second for `seconds`, each at its own moment whether or not earlier ones have returned.
+
+    For a flood and for the steady reads beside it. Returns, in the order
+    they were due, (the second after the start at which a call was due, what
+    it returned). A call that raised is recorded by the name of what it
+    raised: a request that could not be sent is a figure too.
+    """
+    from concurrent.futures import ThreadPoolExecutor
+
+    outcomes: list[tuple[float, Any]] = []
+    lock = threading.Lock()
+
+    def one(number: int, due: float) -> None:
         try:
-            with urllib.request.urlopen(request, timeout=timeout) as response:
-                raw = response.read()
-                return response.status, json.loads(raw) if raw else None
-        except urllib.error.HTTPError as error:
-            raw = error.read()
-            if error.code in _TRY_AGAIN and attempt < tries:
-                time.sleep(5 * attempt)
-                continue
+            outcome = send(number)
+        except Exception as error:  # noqa: BLE001 - recorded, not raised
+            outcome = type(error).__name__
+        with lock:
+            outcomes.append((due, outcome))
+
+    started = time.monotonic()
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        for number in range(int(rate * seconds)):
+            due = number / rate
+            pause = started + due - time.monotonic()
+            if pause > 0:
+                time.sleep(pause)
+            pool.submit(one, number, due)
+    return sorted(outcomes, key=lambda outcome: outcome[0])
+
+
+def _is_profile(method: str, path: str) -> bool:
+    return method.upper() == "GET" and path.split("?", 1)[0] == PROFILE_PATH
+
+
+def _per_minute(name: str, default: int) -> float:
+    try:
+        return max(0.0, float(os.environ.get(name, default)))
+    except ValueError:
+        raise RuntimeError(f"live mode: {name} must be a number of requests a minute") from None
+
+
+def _turn(pace: tuple, per_minute: float, burst: int) -> float:
+    """Take a turn of one pace, waiting for it when none is free. The seconds waited.
+
+    A pace gives `per_minute` turns a minute and at most `burst` at once, so
+    that no minute holds more than their sum.
+    """
+    if per_minute <= 0:
+        return 0.0
+    rate = per_minute / 60.0
+    with _CALLERS["pace_lock"]:
+        now = time.monotonic()
+        left = _CALLERS["paces"].setdefault(pace, {"turns": float(burst), "at": now})
+        if now < left["at"]:  # the clock is not the one this pace was started with
+            left.update(turns=float(burst), at=now)
+        left["turns"] = min(float(burst), left["turns"] + (now - left["at"]) * rate)
+        left["at"] = now
+        waited = 0.0
+        if left["turns"] < 1.0:
+            waited = (1.0 - left["turns"]) / rate
+            time.sleep(waited)
+            left["turns"], left["at"] = 1.0, time.monotonic()
+        left["turns"] -= 1.0
+        return waited
+
+
+def take_turn(api: str, key: str | None = None) -> None:
+    """Wait for this machine's turn to send to an API, and for the person's when the request carries a caller key.
+
+    `api_request` does so itself. This is for a check that sends with
+    `raw_request` and is not a flood: it must not be what the firewall limits.
+    The firewall counts a person on the caller header, whatever its value,
+    so the person's pace is kept for each value that is sent.
+    """
+    host = api.split("://", 1)[-1].split("/", 1)[0]
+    _turn(("address", host), _per_minute("PORTAL_LIVE_ADDRESS_REQUESTS_PER_MINUTE", ADDRESS_REQUESTS_PER_MINUTE), ADDRESS_BURST)
+    if key:
+        _turn(("person", host, key), _per_minute("PORTAL_LIVE_PERSON_REQUESTS_PER_MINUTE", PERSON_REQUESTS_PER_MINUTE), PERSON_BURST)
+
+
+def _send(api: str, method: str, path: str, bearer: str | None, data: bytes | None, timeout: float, extra: dict | None, key: str | None) -> Answer:
+    """One request on the wire, in its turn: paced for this address, and for the person when it carries a key."""
+    take_turn(api, key if bearer else None)
+    headers = dict(extra or {})
+    if bearer:
+        headers["Authorization"] = f"Bearer {bearer}"
+        if key:
+            headers[CALLER_HEADER] = key
+    if data is not None:
+        headers["Content-Type"] = "application/json"
+    answer = raw_request(f"{api}{path}", method, headers, data, timeout)
+    if answer[0] == 429:
+        _CALLERS["limited"] += 1
+        if _CALLERS["limited"] == 1:
+            tell(
+                "the portal answered 429 (too many requests): the firewall or a route budget limited this run. Nothing was "
+                "done for that request. If the firewall's limits are below their defaults, lower "
+                "PORTAL_LIVE_PERSON_REQUESTS_PER_MINUTE and PORTAL_LIVE_ADDRESS_REQUESTS_PER_MINUTE."
+            )
+    return answer
+
+
+def _key_in(status: int, raw: bytes) -> str | None:
+    """The caller key a profile answer holds, or None when it holds none."""
+    if status != 200:
+        return None
+    body = decoded(raw)
+    key = body.get("caller_key") if isinstance(body, dict) else None
+    return key if is_caller_key(key) else None
+
+
+def _keep(api: str, subject: str, key: str | None) -> None:
+    with _CALLERS["lock"]:
+        _CALLERS["keys"][(api, subject)] = key
+    if key:
+        with _CALLERS["seen_lock"]:
+            _CALLERS["seen"].add(key)
+
+
+def _caller_key(api: str, bearer: str, timeout: float, again: bool = False) -> tuple[str | None, Answer | None]:
+    """The caller key to send with a person's token, read from the profile once for each person.
+
+    Returns (key, None), with the key None where there is none to send: the
+    API hands out none, the profile read refused this token, or the token
+    names nobody. Returns (None, answer) when the profile read was not
+    served (a server error or a 429, after three tries): whether a key is
+    needed is then not known, and `answer` is what the read answered. That
+    is not kept: the next request reads the profile again.
+
+    `again` drops the key that is held and reads the profile once more.
+    """
+    subject = subject_of(bearer)
+    if subject is None:
+        return None, None
+    person, this_token = (api, subject), (api, hashlib.sha256(bearer.encode()).hexdigest())
+    with _CALLERS["lock"]:  # held over the read, so that two threads do not both read one person's profile
+        if again:
+            _CALLERS["keys"].pop(person, None)
+            _CALLERS["refused"].pop(this_token, None)
+        elif person in _CALLERS["keys"]:
+            return _CALLERS["keys"][person], None
+        elif this_token in _CALLERS["refused"]:
+            return None, None
+        for attempt in (1, 2, 3):
             try:
-                return error.code, json.loads(raw)
-            except ValueError:
-                return error.code, raw.decode("utf-8", "replace")
-        except (urllib.error.URLError, TimeoutError, ConnectionError):
+                answer = _send(api, "GET", PROFILE_PATH, bearer, None, timeout, None, None)
+            except _NOT_SENT:
+                if attempt == 3:
+                    raise
+                time.sleep(2 * attempt)
+                continue
+            if answer[0] not in _TRY_AGAIN or attempt == 3:
+                break
+            time.sleep(2 * attempt)
+        status, _, raw = answer
+        if status == 200:
+            key = _key_in(status, raw)
+            _keep(api, subject, key)
+            return key, None
+        if status in _TRY_AGAIN:
+            return None, answer
+        # Refused: this token gets no profile, and so no key. Kept for the token, not for the person,
+        # whose next token may say something else.
+        _CALLERS["refused"][this_token] = status
+        return None, None
+
+
+def _exchange(api: str, method: str, path: str, bearer: str | None, data: bytes | None, timeout: float, extra: dict | None) -> Answer:
+    """One request as a person's client sends it: with the person's caller key, read first when it is not held yet."""
+    profile = _is_profile(method, path)
+    key = None
+    if bearer and not profile:
+        key, not_served = _caller_key(api, bearer, timeout)
+        if not_served is not None:
+            return not_served  # the request itself was not sent
+    answer = _send(api, method, path, bearer, data, timeout, extra, key)
+    if key and is_gateway_forbidden(answer[0], answer[2]):
+        # The gateway refused the key before any function ran. A rotation of the origin secret
+        # retires a key, so the profile is read again, once, and the request repeated once when
+        # the key has changed. As the web application does.
+        fresh, not_served = _caller_key(api, bearer, timeout, again=True)
+        if not_served is None and fresh and fresh != key:
+            answer = _send(api, method, path, bearer, data, timeout, extra, fresh)
+    if profile and bearer:
+        # A module's own profile read. The key it holds is kept, and the module is handed the
+        # answer with the key replaced: a failure message or a report then cannot hold it.
+        subject, key = subject_of(bearer), _key_in(answer[0], answer[2])
+        if subject is not None and answer[0] == 200:
+            _keep(api, subject, key)
+        if key:
+            answer = (answer[0], answer[1], answer[2].replace(key.encode("ascii"), CALLER_KEY_PLACEHOLDER.encode("ascii")))
+    return answer
+
+
+def _pause_before(attempt: int, answer: Answer | None) -> float:
+    """How long to wait before a request is tried again: what the answer asks for, within a limit, or a growing pause."""
+    if answer is not None and answer[0] == 429:
+        try:
+            return float(min(max(int(answer[1].get("retry-after", "")), 1), RETRY_AFTER_LIMIT_SECONDS))
+        except ValueError:
+            pass
+    return 5.0 * attempt
+
+
+def api_request(
+    api: str,
+    method: str,
+    path: str,
+    token: Token = None,
+    body: dict | None = None,
+    timeout: float = 40,
+    tries: int = 1,
+    headers: dict[str, str] | None = None,
+) -> Answer:
+    """One request to the portal's API, as a signed-in person's client sends it: (status, headers by lower-case name, body).
+
+    With a token the request carries the person's caller key wherever the
+    API hands one out (see the top of this file), and it takes its turn in
+    this machine's pace. `headers` are sent besides (an `Origin`, say).
+
+    `tries` above 1 is for reads only. A read that could not be sent, or
+    that was answered with a server error or "too many requests", is tried
+    again after a pause. A write is sent once: whether it was applied is
+    then for the caller to find out. A 429 always means that it was not.
+    """
+    data = json.dumps(body).encode() if body is not None else None
+    tries = max(1, tries)
+    for attempt in range(1, tries + 1):
+        try:
+            answer = _exchange(api, method, path, resolve(token), data, timeout, headers)
+        except _NOT_SENT:
             if attempt >= tries:
                 raise
-            time.sleep(5 * attempt)
+            time.sleep(_pause_before(attempt, None))
+            continue
+        if answer[0] not in _TRY_AGAIN or attempt >= tries:
+            return answer
+        time.sleep(_pause_before(attempt, answer))
     raise AssertionError("unreachable")
+
+
+def api_call(api: str, method: str, path: str, token: Token = None, body: dict | None = None, timeout: float = 40, tries: int = 1):
+    """The same request with its body read: (status, body). The body is JSON, None when empty, or text."""
+    status, _, raw = api_request(api, method, path, token, body, timeout, tries)
+    return status, decoded(raw)
+
+
+def caller_key_of(api: str, token: Token, timeout: float = 40) -> str | None:
+    """The caller key the API handed the token's person, or None when it handed out none.
+
+    None means one of two things: this API hands out no key (it is reached
+    directly, or is an older one), or the profile read refused the person
+    (no persona role), who then has no key and can have none.
+
+    The value is a credential of that person: whoever sends it uses up the
+    person's request allowance. Send it, compare it, count its length. Never
+    print it, and never put it into an assertion message or a report.
+    """
+    bearer = resolve(token)
+    if not bearer:
+        return None
+    key, not_served = _caller_key(api, bearer, timeout)
+    if not_served is not None:
+        raise RuntimeError(f"live mode: the profile read answered {not_served[0]}, so it is not known whether this API hands out a caller key")
+    return key
+
+
+def refusal_without_a_role(api: str, token: Token) -> int:
+    """The status a route other than the profile read answers a signed-in person who holds no portal role.
+
+    403 from the API's function where the API hands out no caller key. 401
+    from the gateway where it does: such a person is refused the profile
+    read, so is never handed a key, and a request without the caller header
+    is refused before a function is asked. Which of the two this deployment
+    is, is read from the profile of `token`, a person who does hold a role.
+    """
+    return 401 if caller_key_of(api, token) else 403
+
+
+def never_print(key: Any) -> None:
+    """Treat a value as a caller key that was handed out: `redact` replaces it from now on.
+
+    For a key that came by another way than the helper: a check that reads
+    the profile with `raw_request`, to see the answer as it is.
+    """
+    if is_caller_key(key):
+        with _CALLERS["seen_lock"]:
+            _CALLERS["seen"].add(key)
+
+
+def forget_callers() -> None:
+    """Forget every key, refusal and pace. For a test of this file: a run has no use for it."""
+    with _CALLERS["lock"]:
+        _CALLERS["keys"].clear()
+        _CALLERS["refused"].clear()
+    with _CALLERS["pace_lock"]:
+        _CALLERS["paces"].clear()
+    _CALLERS["limited"] = 0
 
 
 class Portal:
@@ -260,9 +1142,17 @@ class Portal:
         return None
 
     def wait_for_sweep(self, token: Token, request_id: str, number: int, deadline: float, every: int = 15) -> dict | None:
-        """Poll the view until the sweep has left its event or `deadline` (time.monotonic) has passed."""
+        """Poll the view until the sweep has left its event or `deadline` (time.monotonic) has passed.
+
+        A poll that could not be sent is no reading, and the wait goes on: a
+        step that took an hour to set up must not fail because the connection
+        was away for a moment.
+        """
         while True:
-            event = self.sweep_event(token, request_id, number)
+            try:
+                event = self.sweep_event(token, request_id, number)
+            except OSError:  # the request did not get through (urllib's errors are of this kind)
+                event = None
             if event is not None or time.monotonic() > deadline:
                 return event
             time.sleep(every)
@@ -308,24 +1198,69 @@ def refresh(idp: Any, client: str, refresh_token: str) -> dict[str, str]:
     )["AuthenticationResult"]
 
 
-class LocalPersonas:
-    """Users of the portal's user pool whose names carry the run's marker. Removes exactly those."""
+def delete_users(idp: Any, pool: str, usernames: Iterable[str], gone: Callable[[str], None] | None = None) -> None:
+    """Delete users of a user pool. `gone` is called with each name that no longer exists.
 
-    def __init__(self, idp: Any, pool: str, client: str, marker: str) -> None:
-        self.idp, self.pool, self.client, self.marker = idp, pool, client, marker
+    A user that is not there counts as deleted, so that a second try does not
+    fail on the ones the first try removed. A user that cannot be deleted
+    does not keep the others: all are tried, then the first failure is raised.
+    """
+    failure: Exception | None = None
+    for name in list(usernames):
+        try:
+            idp.admin_delete_user(UserPoolId=pool, Username=name)
+        except Exception as error:  # noqa: BLE001 - the others are still tried
+            if error_code(error) != "UserNotFoundException":
+                failure = failure or error
+                continue
+        if gone is not None:
+            gone(name)
+    if failure is not None:
+        raise failure
+
+
+def federated_profiles(idp: Any, pool: str, provider: str, addresses: Iterable[str]) -> list[str]:
+    """The user pool profiles of a SAML provider's people, found by their addresses.
+
+    A person's first sign-in creates a profile named `<provider>_<subject>`.
+    When the sign-in ends before its tokens, that name is never learned. The
+    address is: the identity provider sends it, and the user pool can be
+    searched by it. Only profiles of the provider are returned, never a
+    local user who happens to have the same address.
+    """
+    found: list[str] = []
+    for address in addresses:
+        quoted = address.replace("\\", "\\\\").replace('"', '\\"')
+        users = idp.list_users(UserPoolId=pool, Filter=f'email = "{quoted}"', Limit=60).get("Users", [])
+        found += [user["Username"] for user in users if user["Username"].lower().startswith(f"{provider.lower()}_")]
+    return sorted(set(found))
+
+
+class LocalPersonas:
+    """Users of the portal's user pool whose names carry the run's marker. Removes exactly those.
+
+    With a `journal`, a user's name is on record before the user is created.
+    """
+
+    def __init__(self, idp: Any, pool: str, client: str, marker: str, journal: Journal | None = None) -> None:
+        self.idp, self.pool, self.client, self.marker, self.journal = idp, pool, client, marker, journal
         self.created: list[str] = []
         self.results: dict[str, dict[str, str]] = {}
 
     def add(self, persona: str, group: str | None) -> dict[str, str]:
         email = f"{self.marker}-{persona}@example.com"
         secret = password()
+        # On record before it exists: a user whose creation was cut off, or answered by nothing,
+        # is removed all the same.
+        self.created.append(email)
+        if self.journal is not None:
+            self.journal.intend("users", "users", pool=self.pool, usernames=list(self.created))
         self.idp.admin_create_user(
             UserPoolId=self.pool,
             Username=email,
             MessageAction="SUPPRESS",
             UserAttributes=[{"Name": "email", "Value": email}, {"Name": "email_verified", "Value": "true"}],
         )
-        self.created.append(email)
         self.idp.admin_set_user_password(UserPoolId=self.pool, Username=email, Password=secret, Permanent=True)
         if group:
             self.idp.admin_add_user_to_group(UserPoolId=self.pool, Username=email, GroupName=group)
@@ -347,10 +1282,78 @@ class LocalPersonas:
         """The same as a function, for a call that is repeated over a long wait."""
         return lambda: self.id_token(persona)
 
+    def _on_record(self) -> None:
+        if self.journal is None:
+            return
+        if self.created:
+            self.journal.note("users", usernames=list(self.created))
+        else:
+            self.journal.done("users")
+
     def remove(self, keep: tuple[str, ...] = ()) -> None:
-        for email in self.created:
-            if email not in keep:
-                self.idp.admin_delete_user(UserPoolId=self.pool, Username=email)
+        """Delete this run's users, all but those in `keep`. Can be called again after it raised."""
+
+        def gone(email: str) -> None:
+            self.created.remove(email)
+            self._on_record()
+
+        delete_users(self.idp, self.pool, [email for email in self.created if email not in keep], gone)
+        # A user that is kept on purpose is on record where its keeper wrote it down, not here.
+        self.created = [email for email in self.created if email not in keep]
+        self._on_record()
+
+
+@contextlib.contextmanager
+def signed_in(
+    module: str,
+    marker: str,
+    api: str,
+    region: str,
+    pool: str,
+    client: str,
+    platform_session: Any,
+    groups: dict[str, str | None],
+    say: Callable[[str], None] = tell,
+) -> Iterator[LocalPersonas]:
+    """This run's people, signed in, for a module that changes nothing but its own users.
+
+    `groups` names each persona's group of the user pool, or None for a
+    person in no group. The users are on record in a state file before they
+    are created and are deleted whatever ends the run: Ctrl-C, `kill` and a
+    closed terminal run the cleanup, the deletion is repeated with growing
+    pauses, and a run that was killed outright leaves the state file, from
+    which `portal_live_recover.py` deletes them. A module refuses to start
+    while such a file of an earlier run against the same portal is left.
+    """
+    refuse_leftovers(api)
+    journal = Journal(
+        module,
+        marker,
+        {
+            "api": api,
+            "region": region,
+            "pool": pool,
+            "platform_account": platform_session.client("sts").get_caller_identity()["Account"],
+            "credentials": {"platform": credential_source("PLATFORM")},
+        },
+    )
+    say(journal.notice())
+    personas = LocalPersonas(platform_session.client("cognito-idp", region_name=region), pool, client, marker, journal)
+    with cleanup_on_termination():
+        try:
+            for persona, group in groups.items():
+                personas.add(persona, group)
+            yield personas
+        finally:
+            in_turn(
+                lambda: insist(
+                    personas.remove,
+                    "deleting this run's users",
+                    say,
+                    f"Delete them by hand: the users of the pool {pool} whose names begin with {marker}-.",
+                ),
+                lambda: journal.close(say),
+            )
 
 
 # --- the validation Runtime, seen from its own account -----------------------------------
@@ -360,7 +1363,7 @@ def runtime_parts(arn: str) -> tuple[str, str, str]:
     """(Region, account, Runtime id) of a Runtime ARN."""
     parts = arn.split(":")
     if len(parts) != 6 or parts[2] != "bedrock-agentcore" or not parts[5].startswith("runtime/"):
-        raise RuntimeError(f"live mode: {arn!r} is not an AgentCore Runtime ARN")
+        raise RuntimeError(f"live mode: {redact(repr(arn))} is not an AgentCore Runtime ARN")
     return parts[3], parts[4], parts[5].split("/", 1)[1]
 
 
@@ -368,7 +1371,7 @@ def require_validation_runtime(control: Any, arn: str) -> None:
     """Refuse a Runtime that does not carry the tag. Every step that blocks or loads a Runtime asks first."""
     tags = control.list_tags_for_resource(resourceArn=arn).get("tags", {})
     if tags.get(SAFETY_TAG[0]) != SAFETY_TAG[1]:
-        raise RuntimeError(
+        raise Refused(
             f"refusing to touch {arn.rsplit('/', 1)[-1]}: it is not tagged {SAFETY_TAG[0]}={SAFETY_TAG[1]}. "
             "Point this module at a validation Runtime, never at a production agent."
         )
@@ -423,9 +1426,20 @@ def release_or_remove(portal: Portal, token: Token, control: Any, arn: str) -> s
         status, body = None, repr(error)
     if status == 200 and not is_contained(control, arn):
         return "released"
-    print(f"cleanup: the release through the portal did not lift the block ({status} {body}); removing the statement")
+    tell(f"cleanup: the release through the portal did not lift the block ({status} {body}); removing the statement")
     remove_containment_statement(control, arn)
     return "statement removed"
+
+
+def remove_own_statement(control: Any, arn: str) -> str:
+    """Lift a block with the cell account's credentials alone, for a cleanup that has no second person to ask.
+
+    Only on a Runtime that carries the validation tag. Returns `statement
+    removed` or `not contained`. The Runtime's history in the portal goes on
+    saying that it is contained until the next contain puts that right.
+    """
+    require_validation_runtime(control, arn)
+    return "statement removed" if remove_containment_statement(control, arn) else "not contained"
 
 
 def error_code(error: BaseException) -> str:
@@ -436,6 +1450,13 @@ def error_text(error: BaseException) -> str:
     """The error's code and what the service said, for a report."""
     said = (getattr(error, "response", None) or {}).get("Error", {}).get("Message")
     return f"{error_code(error)}: {said}" if said else error_code(error)
+
+
+def error_words(error: BaseException) -> str:
+    """The same for a person at the terminal: an error that is not a service's answer says what it is in its own words."""
+    if getattr(error, "response", None):
+        return error_text(error)
+    return f"{type(error).__name__}: {error}"[:300] if str(error) else type(error).__name__
 
 
 # --- the portal stack's resources --------------------------------------------------------
@@ -488,3 +1509,151 @@ def wait_until(check: Callable[[], Any], timeout: float, every: float = 10) -> A
         if value or time.monotonic() > deadline:
             return value
         time.sleep(every)
+
+
+# --- restoring actions the modules and the recovery share ----------------------------------
+
+SET_ASIDE_POLL_SECONDS = 30
+SAY_EVERY_SECONDS = 300
+
+
+def enable_mapping(functions: Any, uuid: str) -> str:
+    """Switch an event source mapping on unless it is on, wait until the service says Enabled, and return its state."""
+
+    def state() -> str:
+        return functions.get_event_source_mapping(UUID=uuid)["State"]
+
+    if state() not in ("Enabled", "Enabling"):
+        # A mapping that is still on its way to Disabled refuses an update for a moment.
+        for _ in range(18):
+            try:
+                functions.update_event_source_mapping(UUID=uuid, Enabled=True)
+                break
+            except Exception as error:  # noqa: BLE001
+                if error_code(error) != "ResourceInUseException":
+                    raise
+                time.sleep(10)
+    return wait_until(lambda: state() == "Enabled" and "Enabled", timeout=300) or state()
+
+
+def restore_alarm(cloudwatch: Any, name: str, marker: str) -> str:
+    """Set an alarm back to OK if it is still in the state this run put it in. Returns what was done.
+
+    An alarm that is not OK for a reason of its own is left as it is: set to
+    OK by hand, it would hide a real cause until its next evaluation.
+    """
+    alarms = cloudwatch.describe_alarms(AlarmNames=[name])["MetricAlarms"]
+    if len(alarms) != 1:
+        raise Refused(f"the alarm {name} was not found")
+    state = alarms[0]["StateValue"]
+    if state == "OK":
+        return "OK"
+    if marker not in (alarms[0].get("StateReason") or ""):
+        return f"left in {state}: not this run's doing"
+    cloudwatch.set_alarm_state(AlarmName=name, StateValue="OK", StateReason=f"live validation {marker}: restored after the wiring check")
+    return "set back to OK"
+
+
+def sweep_of(body: str) -> Any:
+    """A sweep request read without the product's decoder, for a recovery on a Python that cannot import the product."""
+    document = json.loads(body)
+    if not isinstance(document, dict) or document.get("kind") != "containment_sweep":
+        raise ValueError("not a sweep request")
+    return types.SimpleNamespace(
+        sweep=document.get("sweep"), runtime_arn=document.get("runtime_arn"), request_id=document.get("request_id")
+    )
+
+
+def take_out(sqs: Any, dead: str, request_id: str, decode: Callable[[str], Any]) -> tuple[list[dict], int]:
+    """Remove one contain's messages from the dead-letter queue. What was removed, and how many others were left in place.
+
+    Receives, reads each body with `decode` (the product's own decoder), and
+    deletes only a message that names the contain. Every other message is
+    made visible again at once. The queue is never purged.
+    """
+    mine: list[dict] = []
+    others: set[str] = set()
+    for _ in range(6):
+        try:
+            messages = sqs.receive_message(QueueUrl=dead, MaxNumberOfMessages=10, WaitTimeSeconds=2, VisibilityTimeout=30).get("Messages", [])
+            for message in messages:
+                try:
+                    decoded = decode(message["Body"])
+                except Exception:  # noqa: BLE001 - not a sweep request: not this contain's
+                    decoded = None
+                if decoded is not None and decoded.request_id == request_id:
+                    sqs.delete_message(QueueUrl=dead, ReceiptHandle=message["ReceiptHandle"])
+                    mine.append({"sweep": decoded.sweep, "runtime_arn": decoded.runtime_arn, "request_id": decoded.request_id})
+                else:
+                    others.add(message["MessageId"])
+                    sqs.change_message_visibility(QueueUrl=dead, ReceiptHandle=message["ReceiptHandle"], VisibilityTimeout=0)
+        except Exception:  # noqa: BLE001
+            if mine:
+                break  # what was removed before the failure is still reported as removed
+            raise
+        if not messages:
+            break
+    return mine, len(others)
+
+
+def take_out_when_set_aside(
+    sqs: Any,
+    dead: str,
+    queue: str,
+    request_id: str,
+    deadline: float,
+    decode: Callable[[str], Any],
+    say: Callable[[str], None] = tell,
+    by_hand: str = "",
+    wait: bool = True,
+) -> tuple[list[dict], int, str]:
+    """Remove a contain's message from the dead-letter queue, waiting for it until `deadline` (time.time).
+
+    Nobody but the sweeper can take a message off the sweep queue, so a sweep
+    that was claimed and never finished cannot be called back: about half an
+    hour after its contain it is in the dead-letter queue, whatever became of
+    the step that claimed it. Returns what was removed, how many messages of
+    other contains were left in place, and how it ended:
+
+      removed   this contain's message is out of the dead-letter queue
+      none      the deadline has passed and the sweep queue is empty: nothing
+                of this contain can be set aside any more
+      pending   its message may still come: the wait was not asked for, the
+                sweep queue still holds something, or the queues could not
+                be read
+
+    A read that fails is no reading, and the wait goes on to the deadline.
+    """
+    removed: list[dict] = []
+    others, first, said = 0, True, 0.0
+    until = time.strftime("%H:%M:%S", time.localtime(deadline))
+    while True:
+        # The first look does not go by the count, which lags; later ones do, so that messages of
+        # other contains are not received over and over. A look that fails is no reading: the
+        # queue is looked at again in a moment.
+        with contextlib.suppress(Exception):
+            if first or queue_depth(sqs, dead)[0]:
+                removed, others = take_out(sqs, dead, request_id, decode)
+        first = False
+        if removed:
+            return removed, others, "removed"
+        now = time.time()
+        if now >= deadline:
+            break
+        if not wait:
+            return removed, others, "pending"
+        if now - said >= SAY_EVERY_SECONDS:
+            said = now
+            say(
+                f"waiting for sweep 2 of contain {request_id} to be set aside, so that it can be removed (until {until}). "
+                f"Do not interrupt. If you must: {by_hand}"
+            )
+        time.sleep(SET_ASIDE_POLL_SECONDS)
+    try:
+        removed, others = take_out(sqs, dead, request_id, decode)
+        if removed:
+            return removed, others, "removed"
+        nothing_to_come = queue_depth(sqs, queue) == (0, 0, 0)
+    except Exception:  # noqa: BLE001 - not known, so not said
+        return removed, others, "pending"
+    return removed, others, "none" if nothing_to_come else "pending"

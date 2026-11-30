@@ -55,8 +55,22 @@ end. It creates one local user whose name carries the run's marker, to show
 that no password flow gives it a token, and deletes it. The contain and
 release check is opt-in by its own variable (PORTAL_FEDERATED_CONTAIN=1),
 touches only a Runtime tagged `portal-containment-test` = `allowed`, and lifts
-its block in a `finally` block. In `local` mode it creates three users whose
-names carry the marker and removes exactly those.
+its block in a `finally` block, and only a block that its own contain
+placed. In `local` mode it creates three users whose names carry the marker
+and removes exactly those.
+
+HOW IT IS PUT BACK, WHATEVER ENDS THE RUN. The users, the profiles and the
+contain are written to a state file (portal-live-recover-federated-<mode>-<run>.json
+in the report directory) before they are made. A profile is on record from
+before its sign-in, by the person's address, and by its name as soon as the
+tokens are there: a sign-in that fails half-way leaves no profile of the
+people who signed in before it. Each removal is repeated with growing pauses
+for up to 30 minutes and says how to do the same by hand. Ctrl-C, `kill` and
+a closed terminal end the run with its cleanup. After `kill -9` run
+
+    python3 tests/integration/portal_live_recover.py <state file> --execute
+
+The next run refuses to start while such a file is left.
 
 Configuration: PORTAL_API_BASE_URL, PORTAL_REGION, PORTAL_ENVIRONMENT, and
 
@@ -76,13 +90,20 @@ Configuration: PORTAL_API_BASE_URL, PORTAL_REGION, PORTAL_ENVIRONMENT, and
   PORTAL_FEDERATED_KEEP_LOCAL=<file>    local: keep one local user and write its tokens
                                         to this file, for the check after the switch
   PORTAL_FEDERATED_LOCAL_TOKENS=<file>  saml: that file; the user is removed afterwards
-  PORTAL_LIVE_REPORT_DIR                optional: where figures and screenshots are written
+  PORTAL_LIVE_REPORT_DIR                optional: where figures, screenshots and the state
+                                        file are written (default: the temporary directory,
+                                        never the current one: a screenshot shows the test
+                                        people's names)
 
 The personas file:
 
   {"groups": {"security": {"id": "...", "name": "..."}, "developer": {"id": "...", "name": "..."}},
    "users": {"security_a": {"username": "...", "password": "...", "totp_secret": null},
              "security_b": {...}, "developer": {...}, "both": {...}, "nogroup": {...}, "unassigned": {...}}}
+
+  A person's `email` is optional: the address the identity provider sends for
+  them (default: the username, with `@example.com` added when it holds no `@`).
+  The module looks for a profile by it when a sign-in ended before its tokens.
 
   security_a, security_b   members of the group mapped to the role `security`
   developer                member of the group mapped to the role `developer`
@@ -97,7 +118,9 @@ and the tenant map must give the `security` group the Runtime's tenant.
 
 Sign-in needs the Python package `playwright` and its Chromium browser. The
 person's password, and the code of an authenticator when the personas file
-holds its secret, are typed by the module; nothing else is.
+holds its secret, are typed by the module; nothing else is. Neither is ever
+printed. The Platform credentials need cognito-idp:ListUsers on the user
+pool in `saml` mode, to find the profile of a sign-in that was cut off.
 """
 from __future__ import annotations
 
@@ -139,7 +162,8 @@ LOCAL_TOKENS = os.environ.get("PORTAL_FEDERATED_LOCAL_TOKENS", "")
 
 RUN = uuid.uuid4().hex[:10]
 MARKER = f"portal-live-{RUN}"
-PROVIDER = "workforce"
+# The name the portal gives its SAML identity provider. The recovery command knows a federated profile by it.
+PROVIDER = support.FEDERATED_PROVIDER
 GROUPS_ATTRIBUTE = "custom:groups"
 SCOPES = "openid email profile"
 ADMIN_SCOPE = "aws.cognito.signin.user.admin"
@@ -177,6 +201,7 @@ def _attributes(idp, pool: str, username: str) -> dict[str, str]:
 @pytest.fixture(scope="module")
 def deployment(platform_session):
     """The user pool, the app client and the hosted sign-in address, read from the stack as it is now."""
+    support.refuse_leftovers(API)
     outputs = support.stack_outputs(platform_session.client("cloudformation", region_name=REGION), STACK)
     idp = platform_session.client("cognito-idp", region_name=REGION)
     pool, client_id = outputs["PortalUserPoolId"], outputs["PortalUserPoolClientId"]
@@ -187,20 +212,37 @@ def deployment(platform_session):
     if MODE == "local" and workforce:
         raise RuntimeError(f"{STACK} is deployed with the SAML option; run PORTAL_FEDERATED=saml")
     report: dict = {"run": MARKER, "mode": MODE, "stack": STACK}
-    try:
-        yield {
-            "idp": idp,
+    # What the module changes is on record in the state file before it is changed, so that a run
+    # that is killed can still be put back (portal_live_recover.py).
+    journal = support.Journal(
+        f"federated-{MODE}",
+        MARKER,
+        {
+            "api": API,
+            "region": REGION,
+            "stack": STACK,
             "pool": pool,
-            "client_id": client_id,
-            "client": client,
-            "hosted": outputs["PortalSamlAcsUrl"].removesuffix("/saml2/idpresponse"),
-            "acs": outputs["PortalSamlAcsUrl"],
-            "redirect": outputs["PortalUrl"].rstrip("/") + "/auth/callback",
-            "audience": outputs["PortalSamlAudience"],
-            "report": report,
-        }
-    finally:
-        support.write_report(f"federated-{MODE}", report)
+            "runtime_arn": os.environ.get("PORTAL_CONTAINMENT_RUNTIME_ARN") if CONTAIN else None,
+            "platform_account": platform_session.client("sts").get_caller_identity()["Account"],
+            "credentials": {"platform": support.credential_source("PLATFORM"), "cell": support.credential_source("WORKLOAD")},
+        },
+    )
+    with support.cleanup_on_termination():
+        try:
+            yield {
+                "idp": idp,
+                "pool": pool,
+                "client_id": client_id,
+                "client": client,
+                "hosted": outputs["PortalSamlAcsUrl"].removesuffix("/saml2/idpresponse"),
+                "acs": outputs["PortalSamlAcsUrl"],
+                "redirect": outputs["PortalUrl"].rstrip("/") + "/auth/callback",
+                "audience": outputs["PortalSamlAudience"],
+                "report": report,
+                "journal": journal,
+            }
+        finally:
+            support.in_turn(lambda: support.write_report(f"federated-{MODE}", report), journal.close)
 
 
 def test_the_app_client_is_the_one_for_this_mode(deployment):
@@ -232,7 +274,7 @@ def test_the_app_client_is_the_one_for_this_mode(deployment):
 def local(deployment):
     if MODE != "local":
         pytest.skip("PORTAL_FEDERATED=local is not set")
-    personas = support.LocalPersonas(deployment["idp"], deployment["pool"], deployment["client_id"], MARKER)
+    personas = support.LocalPersonas(deployment["idp"], deployment["pool"], deployment["client_id"], MARKER, deployment["journal"])
     kept: list[str] = []
     try:
         personas.add("developer", "product-teams")
@@ -240,7 +282,12 @@ def local(deployment):
         personas.add("security", "security-and-risk")
         yield {"personas": personas, "kept": kept}
     finally:
-        personas.remove(keep=tuple(kept))
+        # A user that is kept is on record in the file its tokens were written to; the saml run removes it.
+        support.insist(
+            lambda: personas.remove(keep=tuple(kept)),
+            "deleting this run's users",
+            by_hand=f"Delete them by hand: the users of the pool {deployment['pool']} whose names begin with {MARKER}-.",
+        )
 
 
 def _refresh(deployment, refresh_token: str, client_id: str | None = None) -> dict:
@@ -271,22 +318,23 @@ def test_a_local_user_cannot_write_the_groups_attribute(deployment, local):
 
     if KEEP_LOCAL:
         # For the check after the SAML option is switched on: this user's tokens, from before.
-        Path(KEEP_LOCAL).write_text(
-            json.dumps(
-                {
-                    "client_id": deployment["client_id"],
-                    "pool": deployment["pool"],
-                    "username": developer["Username"],
-                    "access_token": fresh["AccessToken"],
-                    "refresh_token": developer["RefreshToken"],
-                    "wrote_locale_before_the_switch": True,
-                    "write_of_groups_refused_before_the_switch_with": said,
-                }
-            )
+        document = json.dumps(
+            {
+                "client_id": deployment["client_id"],
+                "pool": deployment["pool"],
+                "username": developer["Username"],
+                "access_token": fresh["AccessToken"],
+                "refresh_token": developer["RefreshToken"],
+                "wrote_locale_before_the_switch": True,
+                "write_of_groups_refused_before_the_switch_with": said,
+            }
         )
+        # For its owner only from the first byte: the file holds tokens.
+        with os.fdopen(os.open(KEEP_LOCAL, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as handle:
+            handle.write(document)
         os.chmod(KEEP_LOCAL, 0o600)
         local["kept"].append(developer["Username"])
-        print(f"kept {developer['Username']} and wrote its tokens to {KEEP_LOCAL}; the saml run removes the user")
+        support.tell(f"kept {developer['Username']} and wrote its tokens to {KEEP_LOCAL}; the saml run removes the user")
 
 
 def test_the_api_ignores_the_groups_attribute_on_a_local_user(deployment, local):
@@ -500,35 +548,77 @@ def federated(deployment):
                 pyotp.TOTP(people[name]["totp_secret"]).now()
             except Exception as error:  # noqa: BLE001 - said before a browser is opened
                 raise RuntimeError(f"the authenticator secret of {name} in the personas file cannot be used: {error}") from error
-    shots = Path(os.environ.get("PORTAL_LIVE_REPORT_DIR") or ".")
-    shots.mkdir(parents=True, exist_ok=True)
+    # Screenshots show the identity provider's pages with the test people's names. They go where
+    # the reports go, never into the directory the run was started from.
+    shots = support.report_directory()
+    idp, pool, journal = deployment["idp"], deployment["pool"], deployment["journal"]
+    addresses = [_address(people[name]) for name in PEOPLE]
     results: dict[str, dict] = {}
-    with sync_playwright() as playwright:
-        browser = playwright.chromium.launch(headless=not HEADED)
-        try:
-            for name in PEOPLE:
-                seconds = PERSON_SECONDS if HEADED and name != "unassigned" else SIGN_IN_SECONDS
-                results[name] = _hosted_sign_in(browser, deployment, name, people[name], shots, seconds)
-        finally:
-            browser.close()
-    profiles = []
-    try:
-        for result in results.values():
-            if result["tokens"]:
-                result["id"] = support.claims_of(result["tokens"]["id_token"])
-                profiles.append(result["id"]["cognito:username"])
-        yield {"people": people, "groups": groups, "results": results}
-    finally:
+    profiles: list[str] = []
+
+    def remove_profiles() -> None:
         # The profiles the sign-ins created in the user pool, and nothing else: each is a federated
         # profile of this module's provider. Identity Center itself is left to its setup helper.
-        for username in profiles:
-            if username.lower().startswith(f"{PROVIDER}_"):
-                deployment["idp"].admin_delete_user(UserPoolId=deployment["pool"], Username=username)
+        def gone(username: str) -> None:
+            profiles.remove(username)
+            journal.note("federated_users", usernames=list(profiles))
+
+        support.delete_users(idp, pool, [u for u in profiles if u.lower().startswith(f"{PROVIDER}_")], gone)
+        # A profile whose name was never learned, because its sign-in ended after the user pool had
+        # taken the assertion and before the tokens: it is looked for by the person's address.
+        cut_off = len(results) < len(PEOPLE) or any(
+            not result["tokens"] and result.get("ended_at_host") in ("callback", "token endpoint") for result in results.values()
+        )
+        try:
+            strays = support.federated_profiles(idp, pool, PROVIDER, addresses)
+        except Exception as error:  # noqa: BLE001
+            if cut_off or support.error_code(error) not in support.NO_USE_WAITING:
+                raise
+            # These credentials may not search the user pool. No sign-in was cut off, so none is expected.
+            support.tell(
+                "the user pool could not be searched for profiles of the test people (cognito-idp:ListUsers is not allowed). "
+                "None is expected: every sign-in ended with its tokens, or before the user pool was reached"
+            )
+            strays = []
+        support.delete_users(idp, pool, strays)
+        journal.done("federated_users")
+
+    # On record before the first sign-in: a sign-in creates the person's profile in the user pool.
+    journal.intend("federated_users", "federated_users", pool=pool, provider=PROVIDER, usernames=[], addresses=addresses)
+    try:
+        with sync_playwright() as playwright:
+            browser = playwright.chromium.launch(headless=not HEADED)
+            try:
+                for name in PEOPLE:
+                    seconds = PERSON_SECONDS if HEADED and name != "unassigned" else SIGN_IN_SECONDS
+                    results[name] = _hosted_sign_in(browser, deployment, name, people[name], shots, seconds)
+                    if results[name]["tokens"]:
+                        # Noted as soon as it is known: a later sign-in that raises must not leave
+                        # this person's profile behind.
+                        results[name]["id"] = support.claims_of(results[name]["tokens"]["id_token"])
+                        profiles.append(results[name]["id"]["cognito:username"])
+                        journal.note("federated_users", usernames=list(profiles))
+            finally:
+                browser.close()
+        yield {"people": people, "groups": groups, "results": results}
+    finally:
+        support.insist(
+            remove_profiles,
+            "deleting the user pool profiles of the test people",
+            by_hand=f"Delete them by hand: the users of the pool {pool} whose names begin with {PROVIDER}_ and whose address is a test person's.",
+        )
+
+
+def _address(person: dict) -> str:
+    """The address the identity provider sends for a test person, which the user pool stores on the person's profile."""
+    return person.get("email") or (person["username"] if "@" in person["username"] else f"{person['username']}@example.com")
 
 
 def _tokens(federated, name: str) -> dict:
     result = federated["results"][name]
-    assert result["tokens"], f"{name} did not get through the sign-in: ended at {result.get('ended_at_host')}: {result.get('page_text')}"
+    # The host of the hosted sign-in page holds the account id, and a page can quote anything.
+    ended = support.redact(f"{result.get('ended_at_host')}: {result.get('page_text')}")
+    assert result["tokens"], f"{name} did not get through the sign-in: ended at {ended}"
     return result["tokens"]
 
 
@@ -577,7 +667,7 @@ def test_a_federated_token_carries_the_groups_as_the_api_reads_them(deployment, 
     assert len(sent_as) == 1, sent_as
     assert len(recorded["both"]["parsed"]) == 2, "two groups were not read as two"
     deployment["report"]["custom_groups"]["identity_center_sends"] = sent_as.pop()
-    print(f"custom:groups as stored: {json.dumps(support.scrub(recorded))}")
+    support.tell(f"custom:groups as stored: {json.dumps(support.scrub(recorded))}")
 
 
 def test_roles_follow_the_groups_and_no_group_means_no_access(deployment, federated):
@@ -610,6 +700,8 @@ def test_a_local_user_gets_no_token_on_the_workforce_client_and_a_federated_refr
     idp, pool, client_id = deployment["idp"], deployment["pool"], deployment["client_id"]
     email, secret = f"{MARKER}-local@example.com", support.password()
     refused: dict[str, str] = {}
+    # On record before it exists.
+    deployment["journal"].intend("local_user", "users", pool=pool, usernames=[email])
     idp.admin_create_user(
         UserPoolId=pool,
         Username=email,
@@ -629,7 +721,12 @@ def test_a_local_user_gets_no_token_on_the_workforce_client_and_a_federated_refr
             lambda: idp.admin_initiate_auth(UserPoolId=pool, ClientId=client_id, AuthFlow="ADMIN_USER_PASSWORD_AUTH", AuthParameters=password_parameters)
         )
     finally:
-        idp.admin_delete_user(UserPoolId=pool, Username=email)
+        support.insist(
+            lambda: support.delete_users(idp, pool, [email]),
+            "deleting this run's local user",
+            by_hand=f"Delete it by hand: the user of the pool {pool} whose name begins with {MARKER}-.",
+        )
+        deployment["journal"].done("local_user")
     # Twin: the one flow the client allows works, with a federated person's refresh token.
     fresh = _refresh(deployment, _tokens(federated, "security_a")["refresh_token"])
     assert support.claims_of(fresh["IdToken"]).get(GROUPS_ATTRIBUTE) == federated["results"]["security_a"]["id"][GROUPS_ATTRIBUTE]
@@ -701,14 +798,37 @@ def test_federated_responders_contain_and_release(deployment, federated, workloa
     reason = "Live validation: federated responders contain and release."
     measured: dict = {}
     deployment["report"]["containment"] = measured
+    journal = deployment["journal"]
+    placed: list[str] = []
+    unanswered = [False]
+
+    def contain(person_token: str):
+        """One contain request. Whether it placed a block is noted: only a block of this run is lifted afterwards."""
+        unanswered[0] = True
+        status, body = portal.contain(person_token, reason)
+        if status == 200 and isinstance(body, dict) and body.get("changed") is True:
+            placed.append(str(body.get("request_id")))
+            journal.note("containment", request_id=body.get("request_id"), contained_at=round(time.time(), 3))
+        if status is not None and status < 500:
+            unanswered[0] = False
+        return status, body
+
+    by_hand = (
+        f"By hand: release the agent in the portal as a second responder, or remove the statement {support.CONTAINMENT_SID} "
+        f"from the resource policy of the Runtime {runtime_id} with the cell account's credentials."
+    )
+    # On record before the first request, also before those that must be refused.
+    journal.intend("containment", "containment", runtime_arn=runtime_arn, agent_id=portal.agent_id)
     try:
-        status, body = portal.contain(token["developer"], reason)
+        status, body = contain(token["developer"])
         assert status == 403, ("developer", status, body)
         if nobody:
-            status, body = portal.contain(nobody["id_token"], reason)
-            assert status == 403, ("nogroup", status, body)
+            status, body = contain(nobody["id_token"])
+            # Refused by the API (403) where it is reached directly, and by the gateway (401) behind
+            # the distribution: a person the profile read refuses is never handed a caller key.
+            assert status == support.refusal_without_a_role(API, token["security_a"]), ("nogroup", status, body)
         assert not support.is_contained(control, runtime_arn), "a refused contain changed the Runtime's policy"
-        status, result = portal.contain(token["security_a"], reason)
+        status, result = contain(token["security_a"])
         assert status == 200 and result["changed"] is True, result
         assert support.is_contained(control, runtime_arn)
         view = portal.view(token["security_b"])
@@ -726,7 +846,17 @@ def test_federated_responders_contain_and_release(deployment, federated, workloa
         assert not support.is_contained(control, runtime_arn)
         measured["released_by_the_second_person"] = True
     finally:
-        measured["cleanup"] = support.release_or_remove(portal, token["security_b"], control, runtime_arn)
+        if placed or unanswered[0]:
+            # A block of this run, or a request that was never answered. Repeated until it is lifted.
+            measured["cleanup"] = support.insist(
+                lambda: support.release_or_remove(portal, token["security_b"], control, runtime_arn),
+                "releasing the validation Runtime",
+                by_hand=by_hand,
+            )
+        else:
+            # No request of this run placed a block. A Runtime that somebody else contained meanwhile stays contained.
+            measured["cleanup"] = "not contained by this run"
+        journal.done("containment")
 
 
 def test_a_local_users_tokens_from_before_the_switch_are_worth_nothing(deployment):
@@ -758,7 +888,11 @@ def test_a_local_users_tokens_from_before_the_switch_are_worth_nothing(deploymen
         assert before["wrote_locale_before_the_switch"] is True and stored.get("locale") == "en", stored
     finally:
         if before["username"].startswith("portal-live-"):
-            idp.admin_delete_user(UserPoolId=deployment["pool"], Username=before["username"])
+            support.insist(
+                lambda: support.delete_users(idp, deployment["pool"], [before["username"]]),
+                "deleting the local user that was kept for this check",
+                by_hand=f"Delete it by hand: the user of the pool {deployment['pool']} that {LOCAL_TOKENS} names.",
+            )
             # The user is gone, and with it what its tokens were for: the file that held them goes too.
             Path(LOCAL_TOKENS).unlink(missing_ok=True)
     assert "not measured" not in measured["update_refused_with"], (

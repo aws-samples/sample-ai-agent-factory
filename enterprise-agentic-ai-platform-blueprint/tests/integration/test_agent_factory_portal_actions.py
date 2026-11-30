@@ -29,13 +29,14 @@ removes exactly those.
 """
 from __future__ import annotations
 
+import importlib.util
 import json
 import os
 import secrets
 import string
-import urllib.error
-import urllib.request
+import sys
 import uuid
+from pathlib import Path
 
 import pytest
 
@@ -44,6 +45,12 @@ pytestmark = pytest.mark.integration
 API = os.environ.get("PORTAL_API_BASE_URL", "").rstrip("/")
 if not API or os.environ.get("PORTAL_ACTIONS") != "1":
     pytest.skip("PORTAL_API_BASE_URL and PORTAL_ACTIONS=1 are not set", allow_module_level=True)
+
+
+_SPEC = importlib.util.spec_from_file_location("portal_live_support", Path(__file__).with_name("portal_live_support.py"))
+support = importlib.util.module_from_spec(_SPEC)
+sys.modules["portal_live_support"] = support
+_SPEC.loader.exec_module(support)
 
 
 def _required(name: str) -> str:
@@ -78,22 +85,8 @@ def _password() -> str:
 
 
 def _call(method: str, path: str, token: str | None = None, body: dict | None = None):
-    data = json.dumps(body).encode() if body is not None else None
-    request = urllib.request.Request(f"{API}{path}", method=method, data=data)
-    if token:
-        request.add_header("Authorization", f"Bearer {token}")
-    if data is not None:
-        request.add_header("Content-Type", "application/json")
-    try:
-        with urllib.request.urlopen(request, timeout=40) as response:
-            raw = response.read()
-            return response.status, json.loads(raw) if raw else None
-    except urllib.error.HTTPError as error:
-        raw = error.read()
-        try:
-            return error.code, json.loads(raw)
-        except ValueError:
-            return error.code, raw.decode("utf-8", "replace")
+    """One request as a signed-in person's client sends it, with the caller key where the API hands one out: (status, body)."""
+    return support.api_call(API, method, path, token, body)
 
 
 def _sign_in(idp, username: str, password: str) -> str:

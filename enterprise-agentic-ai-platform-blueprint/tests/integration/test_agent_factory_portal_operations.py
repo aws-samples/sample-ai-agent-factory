@@ -39,16 +39,40 @@ variable of its own, and restores what it changed in a `finally` block.
                                        The claim item stays: the audit trail is never
                                        shortened. Its `validation_note` says what it is.
                                        A step that fails or is interrupted after the claim
-                                       was written still waits for its message to be set
-                                       aside (up to 45 minutes after the contain) and
-                                       removes it: do not interrupt that wait.
+                                       was written releases the Runtime, then still waits
+                                       for its message to be set aside (up to 45 minutes
+                                       after the contain) and removes it: do not interrupt
+                                       that wait.
   PORTAL_OPERATIONS_BACKLOG=1          switches the sweeper's event source mapping OFF for
                                        about 70 minutes, so NO background sweep runs for
                                        any contain of this environment meanwhile. The
                                        command that switches it on again is shown before
                                        it is switched off, and the step switches it on
-                                       again whatever happens. About 100 minutes, and up
+                                       again when it ends. About 100 minutes, and up
                                        to 45 more for the alarm to return to OK.
+
+HOW IT IS PUT BACK, WHATEVER ENDS THE RUN. Before a step changes anything it
+writes the change to a state file (portal-live-recover-operations-<run>.json
+in the report directory) and says where that file is. Every restoring action
+is repeated with growing pauses for up to 30 minutes, and says how to do the
+same by hand when it first fails and when it is given up. Ctrl-C, `kill` and
+a closed terminal end the run with its cleanup. `kill -9`, a machine that
+goes to sleep and AWS credentials that end do not, and then nothing is put
+back until someone runs
+
+    python3 tests/integration/portal_live_recover.py <state file> --execute
+
+It switches the mapping on, takes this run's message out of the dead-letter
+queue (waiting for it if it has not been set aside yet), lifts the block and
+deletes the run's two users, and it can be run as often as needed. Without
+--execute it lists what is pending and how to do each by hand. The next run
+of this module refuses to start while such a file is left.
+
+The dead-letter and backlog steps refuse AWS credentials that are temporary
+keys the SDK cannot renew (keys with a session token pasted into the
+environment or a profile). Such keys end during the step, and with them
+every way to put it back. Run those steps with a profile whose credentials
+are renewed, or with long-term keys.
 
 The alarms notify the real topic. Whoever is subscribed to it receives one
 notification for each alarm from the first step and one from each of the
@@ -60,6 +84,8 @@ The module refuses to start unless the Runtime carries the tag
 both queues are empty and the mapping is enabled. A mapping left disabled by
 an interrupted run therefore fails the next run loudly. Nobody else may
 contain an agent of this environment while the second or third step runs.
+The module lifts a block only when a step of this run placed it: a Runtime
+that somebody else contains meanwhile stays contained.
 
 Configuration: the variables of test_agent_factory_portal.py, plus
 
@@ -73,7 +99,8 @@ Configuration: the variables of test_agent_factory_portal.py, plus
                                        ValidationInbox=true); the portal stage must be
                                        deployed with agenticai/portalAlarmTopicArn
   PORTAL_STACK_NAME                    optional (default AgenticAI-AgentFactoryPortal-<environment>)
-  PORTAL_LIVE_REPORT_DIR               optional: where the run's figures are written
+  PORTAL_LIVE_REPORT_DIR               optional: where the run's figures and its state
+                                       file are written (default: the temporary directory)
 
 The Platform credentials need, beyond those of the containment module:
 cloudwatch:DescribeAlarms, DescribeAlarmHistory, GetMetricStatistics and
@@ -184,6 +211,13 @@ class Inbox:
             self.sqs.delete_message(QueueUrl=self.url, ReceiptHandle=message["ReceiptHandle"])
         return notifications
 
+    def _look(self, wait: int) -> None:
+        """Receive once. A receive that fails is nothing received: the wait it is part of goes on."""
+        try:
+            self._receive(wait)
+        except Exception:  # noqa: BLE001 - looked at again in a moment
+            time.sleep(min(wait, 5))
+
     def drain(self) -> int:
         """Empty the inbox before a step, so that what arrives afterwards is the step's."""
         count = 0
@@ -205,21 +239,26 @@ class Inbox:
 
         deadline = time.monotonic() + timeout
         while not matching() and time.monotonic() < deadline:
-            self._receive(10)
+            self._look(10)
         found = matching()
         return found[0] if found else None
 
     def anything_for(self, seconds: int) -> list[dict]:
         """Everything that arrives in the next `seconds`."""
-        deadline, got = time.monotonic() + seconds, []
+        deadline, before = time.monotonic() + seconds, len(self.seen)
         while time.monotonic() < deadline:
-            got += self._receive(10)
-        return got
+            self._look(10)
+        return self.seen[before:]
 
 
 @pytest.fixture(scope="module")
 def ops(request, platform_session, workload_session):
     """The deployed queues, alarms, mapping and table; two responders; and the preconditions."""
+    if DEAD_LETTER or BACKLOG:
+        # These steps outlast temporary keys. Refused before anything is created or changed.
+        support.require_lasting_credentials(platform_session, "Platform")
+        support.require_lasting_credentials(workload_session, "cell")
+    support.refuse_leftovers(API)
     control = workload_session.client("bedrock-agentcore-control", region_name=RUNTIME_REGION)
     assert workload_session.client("sts").get_caller_identity()["Account"] == CELL_ACCOUNT, (
         "the workload credentials are not for the Runtime's account"
@@ -262,7 +301,6 @@ def ops(request, platform_session, workload_session):
         # The product's own modules. A message is decoded and a key is built as the product does.
         "sweeps": support.product("portal_api.sweeps"),
         "audit": support.product("portal_api.aws.audit") if DEAD_LETTER else None,
-        "switched_off": False,
         "report": {"run": MARKER, "stack": STACK, "steps": {}},
     }
 
@@ -311,27 +349,48 @@ def ops(request, platform_session, workload_session):
             )
     state["report"]["inbox_drained_before"] = state["inbox"].drain()
 
-    personas = support.LocalPersonas(platform_session.client("cognito-idp", region_name=REGION), POOL, CLIENT, MARKER)
+    # From here on the run changes things. Each change is on record in the state file before it
+    # is made, so that a run that is killed can still be put back (portal_live_recover.py).
+    journal = support.Journal(
+        "operations",
+        MARKER,
+        {
+            "api": API,
+            "region": REGION,
+            "stack": STACK,
+            "pool": POOL,
+            "runtime_arn": RUNTIME_ARN,
+            "agent_id": AGENT_ID,
+            "platform_account": platform_session.client("sts").get_caller_identity()["Account"],
+            "credentials": {"platform": support.credential_source("PLATFORM"), "cell": support.credential_source("WORKLOAD")},
+        },
+    )
+    state["journal"] = journal
+    state["say"](journal.notice())
+    personas = support.LocalPersonas(platform_session.client("cognito-idp", region_name=REGION), POOL, CLIENT, MARKER, journal)
     state["personas"] = personas
-    try:
-        for persona, group in GROUPS.items():
-            personas.add(persona, group)
-        yield state
-    finally:
-        # Owned cleanup only: the mapping if this module switched it off, the statement its
-        # contains wrote, and its users. Each step has already put back what it changed.
+    with support.cleanup_on_termination():
         try:
-            if state["switched_off"]:
-                _enable_mapping(state)
+            for persona, group in GROUPS.items():
+                personas.add(persona, group)
+            yield state
         finally:
-            try:
-                if support.remove_containment_statement(control, RUNTIME_ARN):
-                    print("cleanup: the containment statement was still on the Runtime and was removed")
-            finally:
-                try:
-                    personas.remove()
-                finally:
-                    support.write_report("operations", {**state["report"], "notifications": state["inbox"].seen})
+            # Owned cleanup only, and only what is still on record as changed: each step has
+            # already put back what it changed, unless it was cut short.
+            support.in_turn(
+                lambda: _enable_mapping(state),
+                lambda: [_restore_alarm(state, key) for key in list(journal.pending()) if key.startswith("alarm_")],
+                lambda: _remove_statement(state),
+                lambda: _take_out_when_it_arrives(state),
+                lambda: support.insist(
+                    personas.remove,
+                    "deleting this run's users",
+                    state["say"],
+                    f"Delete them by hand: the users of the pool {POOL} whose names begin with {MARKER}-.",
+                ),
+                lambda: support.write_report("operations", {**state["report"], "notifications": state["inbox"].seen}),
+                lambda: journal.close(state["say"]),
+            )
 
 
 def _alarm(ops, name: str) -> dict:
@@ -352,23 +411,67 @@ def _mapping_state(ops) -> str:
     return ops["functions"].get_event_source_mapping(UUID=ops["mapping"])["State"]
 
 
-def _enable_mapping(ops) -> str:
-    """Switch the sweeper's mapping on unless it is on, and wait until the service says Enabled."""
-    current = _mapping_state(ops)
-    if current not in ("Enabled", "Enabling"):
-        # A mapping that is still on its way to Disabled refuses an update for a moment.
-        for _ in range(18):
-            try:
-                ops["functions"].update_event_source_mapping(UUID=ops["mapping"], Enabled=True)
-                break
-            except Exception as error:  # noqa: BLE001
-                if support.error_code(error) != "ResourceInUseException":
-                    raise
-                time.sleep(10)
-    final = support.wait_until(lambda: _mapping_state(ops) == "Enabled" and "Enabled", timeout=300) or _mapping_state(ops)
-    if final == "Enabled":
-        ops["switched_off"] = False
+def _enable_mapping(ops) -> str | None:
+    """Switch the sweeper's mapping on again if this run switched it off. Its state, or None when there was nothing to do.
+
+    Insists: the call is repeated until the service says Enabled, and says
+    the command for doing it by hand when it fails.
+    """
+    if not ops["journal"].is_pending("mapping"):
+        return None
+
+    def enable() -> str:
+        final = support.enable_mapping(ops["functions"], ops["mapping"])
+        if final != "Enabled":
+            raise RuntimeError(f"the sweeper's event source mapping is {final}")
+        return final
+
+    final = support.insist(
+        enable,
+        "switching the sweeper's event source mapping on",
+        ops["say"],
+        f"Switch it on by hand:  {_enable_command(ops['mapping'])}",
+    )
+    ops["journal"].done("mapping")
     return final
+
+
+def _restore_alarm(ops, key: str) -> str | None:
+    """Set an alarm this run set by hand back to OK, unless it has returned by itself."""
+    entry = ops["journal"].entry(key)
+    if entry is None:
+        return None
+    name = entry["name"]
+    done = support.insist(
+        lambda: support.restore_alarm(ops["cloudwatch"], name, MARKER),
+        f"setting the alarm {name} back to OK",
+        ops["say"],
+        f'By hand:  aws cloudwatch set-alarm-state --alarm-name {name} --state-value OK --state-reason "restored by hand" --region {REGION}',
+    )
+    ops["journal"].done(key)
+    return done
+
+
+def _release_by_hand() -> str:
+    return (
+        f"By hand: release the agent {AGENT_ID} in the portal as a second responder, or remove the statement "
+        f"{support.CONTAINMENT_SID} from the resource policy of the Runtime {RUNTIME_ID} with the cell account's credentials."
+    )
+
+
+def _remove_statement(ops) -> None:
+    """Teardown: lift a block that a step of this run placed and did not lift. Nobody else's."""
+    if not ops["journal"].is_pending("containment"):
+        return
+    removed = support.insist(
+        lambda: support.remove_containment_statement(ops["control"], RUNTIME_ARN),
+        "removing the containment statement this run placed",
+        ops["say"],
+        _release_by_hand(),
+    )
+    if removed:
+        support.tell("cleanup: the containment statement was still on the Runtime and was removed")
+    ops["journal"].done("containment")
 
 
 def _actions(ops, which: str, since: float) -> list[str]:
@@ -401,9 +504,57 @@ def _token(ops, persona: str):
     return ops["personas"].token(persona)
 
 
+def _contain(ops, reason: str):
+    """Contain the validation Runtime as the first responder: (status, answer, the time of the answer).
+
+    The intent is on record before the request is sent. An answer that says
+    nothing was changed means that the block is somebody else's: it is taken
+    off the record, and this run will not lift it.
+    """
+    ops["journal"].intend("containment", "containment", runtime_arn=RUNTIME_ARN, agent_id=AGENT_ID)
+    status, result = ops["portal"].contain(_token(ops, "security"), reason)
+    at = time.time()
+    if status == 200 and isinstance(result, dict) and result.get("changed") is True:
+        ops["journal"].note("containment", request_id=result.get("request_id"), contained_at=round(at, 3))
+    elif status is not None and status < 500:
+        ops["journal"].done("containment")
+    return status, result, at
+
+
 def _release(ops) -> str:
-    """The second person lifts the block, or the cell's own credentials do. A Runtime that is not contained is left alone."""
-    return support.release_or_remove(ops["portal"], _token(ops, "security_b"), ops["control"], RUNTIME_ARN)
+    """Lift the block a step of this run placed: the second person does, or the cell's own credentials do.
+
+    A Runtime this run did not contain is left alone, also when somebody
+    else has contained it meanwhile. Insists.
+    """
+    if not ops["journal"].is_pending("containment"):
+        return "not contained by this run"
+    done = support.insist(
+        lambda: support.release_or_remove(ops["portal"], _token(ops, "security_b"), ops["control"], RUNTIME_ARN),
+        "releasing the validation Runtime",
+        ops["say"],
+        _release_by_hand(),
+    )
+    ops["journal"].done("containment")
+    return done
+
+
+def _reading(ops, read):
+    """What `read` returns, or None when it could not be read.
+
+    A step polls for an hour or more. One poll that fails (a connection that
+    is away for a moment) is no reading, and must not end the step and with
+    it the measurement. The first failure of a row is said, with its cause.
+    """
+    try:
+        value = read()
+    except Exception as error:  # noqa: BLE001 - said, then read again at the next poll
+        if not ops.get("unread"):
+            ops["say"](f"a poll could not be read ({support.error_text(error)}); reading again at the next one")
+        ops["unread"] = True
+        return None
+    ops["unread"] = False
+    return value
 
 
 def _ready(ops) -> None:
@@ -458,6 +609,7 @@ def test_an_alarm_set_by_hand_reaches_the_topic_and_its_return_to_ok_does_not(op
         reason = f"live validation {MARKER} {which}"
         started = time.time()
         ops["say"](f"setting the {which} alarm to ALARM by hand; it returns to OK by itself")
+        ops["journal"].intend(f"alarm_{which}", "alarm", name=name, reason=reason)
         try:
             ops["cloudwatch"].set_alarm_state(AlarmName=name, StateValue="ALARM", StateReason=reason)
             notification = inbox.wait_for(name, timeout=120, since=started, holds=reason)
@@ -479,11 +631,9 @@ def test_an_alarm_set_by_hand_reaches_the_topic_and_its_return_to_ok_does_not(op
                 "action_history": executed[:3],
             }
         finally:
-            if _alarm_state(ops, which) != "OK":
-                ops["cloudwatch"].set_alarm_state(
-                    AlarmName=name, StateValue="OK", StateReason=f"live validation {MARKER}: restored after the wiring check"
-                )
-    print(f"alarm wiring: {measured}")
+            # The alarm has returned to OK by itself, or is set back if it still holds this step's reason.
+            _restore_alarm(ops, f"alarm_{which}")
+    support.tell(f"alarm wiring: {measured}")
 
 
 def _sweeper_lines(ops, request_id: str, since: float, phrase: str) -> list[str]:
@@ -496,58 +646,45 @@ def _sweeper_lines(ops, request_id: str, since: float, phrase: str) -> list[str]
     return lines
 
 
-def _take_out(ops, request_id: str) -> tuple[list[dict], int]:
-    """Remove this run's messages from the dead-letter queue. What was removed, and how many others were left in place.
-
-    Receives, looks at each body with the product's own decoder, and deletes
-    only a message that names this run's contain. Every other message is made
-    visible again at once. The queue is never purged.
-    """
-    mine, others = [], set()
-    for _ in range(6):
-        messages = ops["sqs"].receive_message(QueueUrl=ops["dead"], MaxNumberOfMessages=10, WaitTimeSeconds=2, VisibilityTimeout=30).get(
-            "Messages", []
-        )
-        if not messages:
-            break
-        for message in messages:
-            try:
-                decoded = ops["sweeps"].decode(message["Body"])
-            except Exception:  # noqa: BLE001 - not a sweep request: not this run's
-                decoded = None
-            if decoded is not None and decoded.request_id == request_id:
-                ops["sqs"].delete_message(QueueUrl=ops["dead"], ReceiptHandle=message["ReceiptHandle"])
-                mine.append({"sweep": decoded.sweep, "runtime_arn": decoded.runtime_arn, "request_id": decoded.request_id})
-            else:
-                others.add(message["MessageId"])
-                ops["sqs"].change_message_visibility(QueueUrl=ops["dead"], ReceiptHandle=message["ReceiptHandle"], VisibilityTimeout=0)
-    return mine, len(others)
+def _dead_letter_by_hand(ops, request_id: str) -> str:
+    return (
+        f"by hand, once the message is there: receive from the queue {ops['dead'].rsplit('/', 1)[-1]} and delete the message "
+        f"that names contain {request_id} (never purge the queue). Or later:  {ops['journal'].command()}"
+    )
 
 
-def _take_out_when_it_arrives(ops, request_id: str, contained_at: float) -> tuple[list[dict], int]:
-    """The same, waiting for the message if it has not been set aside yet.
+def _take_out_when_it_arrives(ops) -> tuple[list[dict], int]:
+    """Remove this run's message from the dead-letter queue, waiting for it if it has not been set aside yet.
 
     Nobody but the sweeper can take a message off the sweep queue, so a claimed
     sweep cannot be called back: about half an hour after its contain it is in
     the dead-letter queue, whatever became of the step that claimed it. A step
     that failed early therefore waits here, so that it does not leave an
-    alarm ringing for a message nobody will remove.
+    alarm ringing for a message nobody will remove. Reads the contain from
+    the state file's record, so the fixture's teardown can call it as well.
+    What was removed, and how many messages of other contains were left in place.
     """
-    removed, others = _take_out(ops, request_id)
-    if removed:
-        return removed, others
-    deadline = contained_at + SET_ASIDE_DEADLINE_SECONDS
-    ops["say"](
-        f"waiting for sweep 2 of contain {request_id} to be set aside, so that it can be removed "
-        f"(until {time.strftime('%H:%M:%S', time.localtime(deadline))}). Do not interrupt. If you must, remove it by hand "
-        f"later: receive from the queue {ops['dead'].rsplit('/', 1)[-1]} and delete the message that names that contain."
+    entry = ops["journal"].entry("dead_letter")
+    if entry is None:
+        return [], 0
+    request_id = entry["request_id"]
+    removed, others, ended = support.take_out_when_set_aside(
+        ops["sqs"],
+        ops["dead"],
+        ops["queue"],
+        request_id,
+        entry["deadline"],
+        ops["sweeps"].decode,
+        ops["say"],
+        _dead_letter_by_hand(ops, request_id),
     )
-    while time.time() < deadline:
-        time.sleep(30)
-        if support.queue_depth(ops["sqs"], ops["dead"])[0]:
-            removed, others = _take_out(ops, request_id)
-            if removed:
-                break
+    if ended == "pending":
+        ops["say"](
+            f"sweep 2 of contain {request_id} was not in the dead-letter queue and may still be set aside. NOT REMOVED: "
+            f"{_dead_letter_by_hand(ops, request_id)}"
+        )
+    else:
+        ops["journal"].done("dead_letter")
     return removed, others
 
 
@@ -566,10 +703,10 @@ def test_a_sweep_that_fails_twice_is_set_aside_and_the_alarm_notifies(ops):
     inbox.drain()
     measured: dict = {"timeline": []}
     ops["report"]["steps"]["dead_letter"] = measured
+    journal = ops["journal"]
     request_id, contained_at, claimed = None, 0.0, False
     try:
-        status, result = portal.contain(security, "Live validation: contain, then let one sweep fail twice.")
-        contained_at = time.time()
+        status, result, contained_at = _contain(ops, "Live validation: contain, then let one sweep fail twice.")
         assert status == 200 and result["changed"] is True, result
         request_id = result["request_id"]
         scheduled = result["sweeps_scheduled_in_seconds"]
@@ -590,7 +727,28 @@ def test_a_sweep_that_fails_twice_is_set_aside_and_the_alarm_notifies(ops):
             "runtime_arn": {"S": RUNTIME_ARN},
             "validation_note": {"S": CLAIM_NOTE},
         }
-        ops["dynamodb"].put_item(TableName=ops["table"], Item=claim, ConditionExpression="attribute_not_exists(pk)")
+        # On record before the claim is written: from then on a message is on its way to the
+        # dead-letter queue, whatever becomes of this run.
+        deadline = contained_at + SET_ASIDE_DEADLINE_SECONDS
+        journal.intend(
+            "dead_letter",
+            "dead_letter",
+            dead_letter_queue=ops["dead"],
+            sweep_queue=ops["queue"],
+            request_id=request_id,
+            contained_at=round(contained_at, 3),
+            deadline=round(deadline, 3),
+        )
+        try:
+            ops["dynamodb"].put_item(TableName=ops["table"], Item=claim, ConditionExpression="attribute_not_exists(pk)")
+        except Exception as error:
+            # An answer from the service says that nothing was written. Without an answer the
+            # claim may be there, and the cleanup waits for its message.
+            if getattr(error, "response", None):
+                journal.done("dead_letter")
+            else:
+                claimed = True
+            raise
         claimed = True
         claimed_after = time.time() - contained_at
         measured["claim"] = {"pk": claim["pk"]["S"], "sk": claim["sk"]["S"], "seconds_after_contain": round(claimed_after, 1)}
@@ -599,7 +757,11 @@ def test_a_sweep_that_fails_twice_is_set_aside_and_the_alarm_notifies(ops):
         )
         ops["say"](
             f"contained and claimed sweep 2 of contain {request_id}. Expected: two failed deliveries, the message set aside "
-            f"about {SET_ASIDE_EXPECTED_SECONDS // 60} minutes after the contain, then the alarm."
+            f"about {SET_ASIDE_EXPECTED_SECONDS // 60} minutes after the contain, then the alarm. That message reaches the "
+            f"dead-letter queue by about {time.strftime('%H:%M:%S', time.localtime(contained_at + SET_ASIDE_EXPECTED_SECONDS))} "
+            f"whatever becomes of this run. Ctrl-C or `kill {os.getpid()}` end the run with its cleanup, which releases the "
+            f"Runtime, waits for the message and removes it. `kill -9` does not; then {_dead_letter_by_hand(ops, request_id)} "
+            f"{_release_by_hand()}"
         )
 
         # Watch both queues and both alarms from the start. Reading a queue's attributes also keeps
@@ -609,23 +771,28 @@ def test_a_sweep_that_fails_twice_is_set_aside_and_the_alarm_notifies(ops):
         backlog_states = set()
         said = 0.0
         while True:
-            depths, dead_state, backlog_state = _depths(ops), _alarm_state(ops, "dead"), _alarm_state(ops, "backlog")
+            # A poll that fails is no reading: the wait goes on, and its deadlines still end it.
+            reading = _reading(ops, lambda: (_depths(ops), _alarm_state(ops, "dead"), _alarm_state(ops, "backlog")))
             elapsed = round(time.time() - contained_at)
-            measured["timeline"].append({"t": elapsed, **depths, "dead_alarm": dead_state, "backlog_alarm": backlog_state})
-            backlog_states.add(backlog_state)
-            if set_aside_at is None and depths["dead"][0] >= 1:
-                set_aside_at = elapsed
-                ops["say"](f"T+{elapsed} s: the message is in the dead-letter queue; waiting for the alarm")
-            if dead_state == "ALARM":
-                alarm_at = elapsed
-                break
+            if reading is None:
+                measured["timeline"].append({"t": elapsed, "unread": True})
+            else:
+                depths, dead_state, backlog_state = reading
+                measured["timeline"].append({"t": elapsed, **depths, "dead_alarm": dead_state, "backlog_alarm": backlog_state})
+                backlog_states.add(backlog_state)
+                if set_aside_at is None and depths["dead"][0] >= 1:
+                    set_aside_at = elapsed
+                    ops["say"](f"T+{elapsed} s: the message is in the dead-letter queue; waiting for the alarm")
+                if dead_state == "ALARM":
+                    alarm_at = elapsed
+                    break
+                if elapsed - said >= PROGRESS_EVERY_SECONDS:
+                    said = elapsed
+                    ops["say"](f"T+{elapsed} s: sweep queue {depths['queue']}, dead-letter queue {depths['dead']}, alarm {dead_state}")
             if set_aside_at is None and elapsed > SET_ASIDE_DEADLINE_SECONDS:
                 break
             if set_aside_at is not None and elapsed - set_aside_at > ALARM_DEADLINE_SECONDS:
                 break
-            if elapsed - said >= PROGRESS_EVERY_SECONDS:
-                said = elapsed
-                ops["say"](f"T+{elapsed} s: sweep queue {depths['queue']}, dead-letter queue {depths['dead']}, alarm {dead_state}")
             time.sleep(30)
         measured["seconds_contain_to_set_aside"], measured["seconds_contain_to_alarm"] = set_aside_at, alarm_at
         assert set_aside_at is not None, (
@@ -671,29 +838,36 @@ def test_a_sweep_that_fails_twice_is_set_aside_and_the_alarm_notifies(ops):
         # Twin: a failing message is not a backlog. It left the sweep queue after about half an hour.
         assert backlog_states == {"OK"}, f"the backlog alarm changed state while a sweep was failing: {backlog_states}"
     finally:
-        # Put back, in this order: this run's message out of the dead-letter queue (never a purge),
-        # the block lifted by the second person, then the alarm back to OK by itself.
-        try:
+        # Put back, in this order: the block lifted by the second person, this run's message out of
+        # the dead-letter queue (never a purge), then the alarm back to OK by itself. The release
+        # comes first: a step that failed early waits up to 45 minutes for its message, and a run
+        # that is killed during that wait then leaves only the message behind.
+        def release() -> None:
+            measured["release"] = _release(ops)
+
+        def take_out() -> None:
             if claimed:
-                removed, others = _take_out_when_it_arrives(ops, request_id, contained_at)
+                removed, others = _take_out_when_it_arrives(ops)
                 measured["removed_from_dead_letter_queue"] = removed
                 measured["messages_of_other_contains_left_in_place"] = others
-        finally:
-            try:
-                measured["release"] = _release(ops)
-            finally:
-                if claimed:
-                    cleared = time.monotonic()
-                    back = support.wait_until(lambda: _alarm_state(ops, "dead") == "OK", timeout=BACK_TO_OK_SECONDS["dead"], every=30)
-                    measured["dead_alarm_back_to_ok"] = bool(back)
-                    measured["seconds_removed_to_ok"] = round(time.monotonic() - cleared)
+
+        def back_to_ok() -> None:
+            if claimed:
+                cleared = time.monotonic()
+                back = support.wait_until(
+                    lambda: _reading(ops, lambda: _alarm_state(ops, "dead")) == "OK", timeout=BACK_TO_OK_SECONDS["dead"], every=30
+                )
+                measured["dead_alarm_back_to_ok"] = bool(back)
+                measured["seconds_removed_to_ok"] = round(time.monotonic() - cleared)
+
+        support.in_turn(release, take_out, back_to_ok)
     # The message that was set aside was this contain's second sweep, and nothing else of this run.
     assert measured["removed_from_dead_letter_queue"] == [{"sweep": 2, "runtime_arn": RUNTIME_ARN, "request_id": request_id}], measured
     assert measured["release"] == "released", f"the second person's release did not lift the block: {measured['release']}"
     assert measured["dead_alarm_back_to_ok"], "the dead-letter alarm did not return to OK after the message was removed"
     assert support.wait_until(lambda: _queues_empty(ops), timeout=180), f"a queue is not empty after the step: {_depths(ops)}"
     # The claim item stays where it was written: nothing is ever removed from the audit trail.
-    print(f"dead-letter path: {json.dumps({k: v for k, v in measured.items() if k != 'timeline'}, default=str)}")
+    support.tell(f"dead-letter path: {json.dumps({k: v for k, v in measured.items() if k != 'timeline'}, default=str)}")
 
 
 def _oldest_message_age(ops) -> float | None:
@@ -726,15 +900,17 @@ def test_sweeps_that_wait_an_hour_raise_the_backlog_alarm(ops):
         try:
             ops["say"](
                 "the sweeper's event source mapping is about to be switched off for about 70 minutes: no background sweep "
-                f"of this environment runs meanwhile. To switch it on by hand:  {_enable_command(ops['mapping'])}"
+                f"of this environment runs meanwhile. To switch it on by hand:  {_enable_command(ops['mapping'])}  "
+                f"Ctrl-C or `kill {os.getpid()}` end the run with its cleanup, which switches it on again. `kill -9` does "
+                f"not; then run  {ops['journal'].command()}"
             )
-            ops["switched_off"] = True
+            # On record before it is switched off.
+            ops["journal"].intend("mapping", "mapping", uuid=ops["mapping"], function=ops["sweeper"])
             functions.update_event_source_mapping(UUID=ops["mapping"], Enabled=False)
             assert support.wait_until(lambda: _mapping_state(ops) == "Disabled", timeout=300), (
                 f"the mapping did not reach Disabled: {_mapping_state(ops)}"
             )
-            status, result = portal.contain(security, "Live validation: contain while nobody takes the sweeps.")
-            contained_at = time.time()
+            status, result, contained_at = _contain(ops, "Live validation: contain while nobody takes the sweeps.")
             assert status == 200 and result["changed"] is True, result
             request_id = result["request_id"]
             scheduled = result["sweeps_scheduled_in_seconds"]
@@ -747,9 +923,16 @@ def test_sweeps_that_wait_an_hour_raise_the_backlog_alarm(ops):
             dead_states, dead_depths = set(), set()
             said = 0.0
             while time.time() - contained_at < BACKLOG_DEADLINE_SECONDS:
-                age, backlog_state, dead_state = _oldest_message_age(ops), _alarm_state(ops, "backlog"), _alarm_state(ops, "dead")
-                depths = _depths(ops)
+                # A poll that fails is no reading: the wait goes on, and its deadline still ends it.
+                reading = _reading(
+                    ops, lambda: (_oldest_message_age(ops), _alarm_state(ops, "backlog"), _alarm_state(ops, "dead"), _depths(ops))
+                )
                 elapsed = round(time.time() - contained_at)
+                if reading is None:
+                    measured["timeline"].append({"t": elapsed, "unread": True})
+                    time.sleep(60)
+                    continue
+                age, backlog_state, dead_state, depths = reading
                 measured["timeline"].append({"t": elapsed, "age": age, "backlog_alarm": backlog_state, "dead_alarm": dead_state, **depths})
                 dead_states.add(dead_state)
                 dead_depths.add(depths["dead"])
@@ -793,7 +976,8 @@ def test_sweeps_that_wait_an_hour_raise_the_backlog_alarm(ops):
             assert dead_states == {"OK"} and dead_depths == {(0, 0, 0)}, (dead_states, dead_depths)
             assert _mapping_state(ops) == "Disabled", "something switched the mapping on during the wait"
         finally:
-            # Whatever happened above, the sweeper takes messages again.
+            # Whatever happened above, the sweeper takes messages again. The call is repeated until
+            # the service says so; when it is given up, the command for doing it by hand is said.
             measured["mapping_state_after"] = _enable_mapping(ops)
             ops["say"](f"the sweeper's event source mapping is {measured['mapping_state_after']}")
         assert measured["mapping_state_after"] == "Enabled", (
@@ -819,14 +1003,21 @@ def test_sweeps_that_wait_an_hour_raise_the_backlog_alarm(ops):
         measured["release"] = _release(ops)
         assert measured["release"] == "released", f"the second person's release did not lift the block: {measured['release']}"
         ops["say"](f"the queue is empty; waiting up to {BACK_TO_OK_SECONDS['backlog'] // 60} minutes for the backlog alarm to return to OK")
-        back = support.wait_until(lambda: _alarm_state(ops, "backlog") == "OK", timeout=BACK_TO_OK_SECONDS["backlog"], every=30)
+        back = support.wait_until(
+            lambda: _reading(ops, lambda: _alarm_state(ops, "backlog")) == "OK", timeout=BACK_TO_OK_SECONDS["backlog"], every=30
+        )
         measured["seconds_empty_to_ok"] = round(time.monotonic() - emptied) if back else None
         assert back, f"the backlog alarm did not return to OK within {BACK_TO_OK_SECONDS['backlog']} s of the queue being empty"
     finally:
-        try:
-            if _mapping_state(ops) != "Enabled":
-                measured["mapping_state_after"] = _enable_mapping(ops)
-        finally:
-            released = _release(ops)
-            measured.setdefault("release", released)
-    print(f"backlog: {json.dumps({k: v for k, v in measured.items() if k != 'timeline'}, default=str)}")
+        # Again, for a step that was cut short above: the mapping if it is still on record as
+        # switched off, then the block if this step placed it and has not lifted it.
+        def mapping() -> None:
+            again = _enable_mapping(ops)
+            if again is not None:
+                measured["mapping_state_after"] = again
+
+        def release() -> None:
+            measured.setdefault("release", _release(ops))
+
+        support.in_turn(mapping, release)
+    support.tell(f"backlog: {json.dumps({k: v for k, v in measured.items() if k != 'timeline'}, default=str)}")
