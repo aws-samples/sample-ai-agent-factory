@@ -28,12 +28,46 @@ Two scenarios (PORTAL_SCALE_SCENARIO):
 
 Every claim has its twin in the same run:
 
-  before the contain   a sample of sessions answers from the process it was made
-                       on (they are alive)
-  after the release    the same sample answers from new processes (the old ones
-                       were stopped), and none from the old
+  before the contain   the memory the Runtime's sessions use, as the service
+                       itself reports it, is far above what it was before the
+                       load (they are alive)
+  after the contain    the same figure is back at about what it was before the
+                       load, within five minutes of the end of the first sweep,
+                       and stays there until the Runtime is invoked again
   live                 the sweep completes and says that no session was left running
   reach                the sweep says how many it did not attempt
+
+WHAT SAYS THAT THE SESSIONS WERE STOPPED. Amazon Bedrock AgentCore
+publishes, in the Runtime's own account, the memory a Runtime's sessions
+used (namespace `AWS/Bedrock-AgentCore`, metric `MemoryUsed-GBHours`,
+dimensions `Resource` = the Runtime's ARN and `Service` =
+`AgentCore.Runtime`, one-minute sums). That figure is what the run judges a
+contain by: it must go back to about its level before the load (at most
+that level plus one percent of what the load added). Measured on
+2026-11-30 with 2,200 sessions: 0.027 before the load, about 55 while they
+were live, 41 and 17 in the two minutes of the contain, 0.055 in the third.
+The service says that the figure can be up to an hour late. So the run
+waits for it, for up to 15 minutes after it has invoked the Runtime again:
+the sessions that invocation starts use memory, and once their minutes are
+published, every minute before them has been. A minute without a datapoint
+is taken for no usage only then. When the figure has not arrived by the end
+of that wait, the check is skipped and says that the contain was not shown
+by it; what the sweeps themselves reported is judged all the same.
+
+WHY NOT BY THE PROCESS A SESSION REACHES. The validation agent answers with
+`boot`, an id it makes when its process starts, and the run still invokes a
+sample of 100 sessions before the contain and after the release and records
+what they answer. On a Runtime where every session answers with an id of
+its own, a session that was stopped answers with a new one, and the run
+judges that as well. On Amazon Bedrock AgentCore the id is not one for each
+session: measured on 2026-11-30, the 2,200 sessions of one load answered
+with two ids between them, and 61 of 100 sessions that had been stopped
+answered with the id they had before when they were invoked again. There
+the id cannot tell a session that was stopped from one that was kept, and
+the sample's figures are in the report as information only. A count of
+invocations kept in the agent's memory for each session id would not settle
+it either: where sessions share what holds the id, they share what would
+hold the count, and it would outlive a stopped session as the id does.
 
 WHAT IT CHANGES. With PORTAL_SCALE=1 alone it reads the manifest, counts the
 Runtime's session log streams and invokes a sample of 100 sessions, nothing
@@ -65,7 +99,8 @@ Configuration: the variables of test_agent_factory_portal.py, plus
 
   PORTAL_SCALE=1                 opt in to this module
   PORTAL_SCALE_CONTAIN=1         opt in to the contain (about 25 minutes for
-                                 `live`, about 45 for `reach`)
+                                 `live`, about 45 for `reach`, and up to 15
+                                 more while the usage figure arrives)
   PORTAL_SCALE_SCENARIO          live (default) or reach
   PORTAL_SCALE_RUNTIME_ARN       the Runtime made with `up --suffix scale`, in a
                                  cell that deployed the containment stage; its
@@ -83,6 +118,10 @@ Configuration: the variables of test_agent_factory_portal.py, plus
                                  to read the sweeper's log
   PORTAL_LIVE_REPORT_DIR         optional: where the run's figures and its state file
                                  are written (default: the temporary directory)
+
+The cell credentials need cloudwatch:GetMetricStatistics in the Runtime's
+account, to read its usage. Without it the usage is not read, and the
+contain check says that it was not shown by it.
 
 Prepare (cell account credentials; each command prints its plan without --execute):
 
@@ -160,6 +199,9 @@ REQUEST_SECONDS = 29
 LOOKBACK_HOURS = 8
 # How close to its idle timeout the oldest session of the manifest may be when the run starts.
 IDLE_MARGIN_SECONDS = 600
+# How long the service's usage figure is waited for after the Runtime was invoked again, and how often it is read.
+USAGE_ARRIVES_WITHIN_SECONDS = 900
+USAGE_POLL_SECONDS = 30
 NOT_ATTEMPTED_PHRASE = "were not attempted before the function's time ran out"
 DISCOVERY_PHRASE = "Session discovery was incomplete"
 QUIET_PHRASE = "No session was left running."
@@ -206,9 +248,17 @@ def scale(request, platform_session, workload_session):
             f"the oldest session of the manifest was made {age:.0f} s ago and the idle timeout is {idle} s: "
             "the sessions have ended by themselves, or will before they are contained. Load again."
         )
+    made = [entry["at"] for entry in manifest["sessions"]]
     state = {
         "say": lambda text: support.announce(request.config, text),
         "control": control,
+        # The Runtime's usage is published in its own account.
+        "cloudwatch": workload_session.client("cloudwatch", region_name=RUNTIME_REGION),
+        # When the first session of the load was made (of the earlier load, where there is one), and the last.
+        "load_began": min([*made, *(entry["at"] for entry in (earlier or {}).get("sessions", []))]),
+        "load_ended": max(made),
+        # Whether the id a session answers with is one for each session: only then does it tell sessions apart.
+        "boots": helper.boot_ids(manifest),
         "data": workload_session.client(
             "bedrock-agentcore", region_name=RUNTIME_REGION, config=Config(retries={"max_attempts": 2, "mode": "standard"}, read_timeout=120)
         ),
@@ -298,6 +348,71 @@ def _probe(scale) -> dict:
     return scale["helper"].probe(scale["data"], scale["manifest"], SAMPLE, seed=1)
 
 
+NOT_READ = "these credentials may not read the Runtime's usage in its account (cloudwatch:GetMetricStatistics)"
+
+
+def _usage(scale) -> tuple[dict[int, float] | None, str | None]:
+    """The Runtime's one-minute usage sums from before the load until now, read in its own account: (the sums, None).
+
+    Or (None, why they could not be read): `NOT_READ` where these
+    credentials may not read them, which waiting does not change, and what
+    failed otherwise. A read that fails is no reading: it must not fail a
+    run whose contain has been made and released.
+    """
+    since = scale["load_began"] - support.USAGE_BEFORE_SECONDS - support.USAGE_MINUTE
+    try:
+        return support.runtime_usage(scale["cloudwatch"], RUNTIME_ARN, since, time.time()), None
+    except Exception as error:  # noqa: BLE001 - said, and never raised
+        if support.error_code(error) in support.NOT_ALLOWED_TO_ASK:
+            return None, NOT_READ
+        return None, f"the Runtime's usage could not be read ({support.error_words(error)})"
+
+
+def _usage_after_the_contain(scale, contained_at: float, swept_at: float | None, invoked_again_at: float) -> dict:
+    """Whether the service's own figure says that the sessions' memory was given back. Waits for the figure.
+
+    The minutes that are judged lie between the end of the first sweep and
+    the moment the run invoked the Runtime again. The service publishes a
+    minute some time after it, so the figure is read again until every one
+    of those minutes is known, or one of them is above the level, or
+    `USAGE_ARRIVES_WITHIN_SECONDS` have passed.
+    """
+    if swept_at is None:
+        return {"verdict": "not_shown", "detail": "no sweep of this contain was seen to end"}
+    deadline, told = time.monotonic() + USAGE_ARRIVES_WITHIN_SECONDS, False
+    while True:
+        series, why = _usage(scale)
+        if series is None:
+            # Not allowed: said at once. Anything else is no reading, and the figure is asked for again.
+            if why == NOT_READ or time.monotonic() > deadline:
+                return {"verdict": "not_shown", "detail": why}
+            time.sleep(USAGE_POLL_SECONDS)
+            continue
+        # Judged up to a minute before the Runtime was invoked again: this machine's clock and the service's need not
+        # agree to the second, and the minute in which the last probe's sessions start holds what they use.
+        found = support.usage_verdict(
+            series,
+            load_began=scale["load_began"],
+            load_ended=scale["load_ended"],
+            contained_at=contained_at,
+            swept_at=swept_at,
+            until=invoked_again_at - support.USAGE_MINUTE,
+        )
+        # What the sessions of the last probe use, once it is published: it shows that every minute before it has been.
+        later = [value for minute, value in series.items() if minute + support.USAGE_MINUTE > invoked_again_at]
+        found["highest_since_the_runtime_was_invoked_again"] = max(later) if later else None
+        settled = found["verdict"] == "not_returned" or (found["verdict"] == "returned" and found["known_minutes"] == found["judged_minutes"])
+        if settled or not found["judged_minutes"] or time.monotonic() > deadline:
+            return found
+        if not told:
+            told = True
+            scale["say"](
+                f"waiting up to {USAGE_ARRIVES_WITHIN_SECONDS // 60} minutes for the service to publish the Runtime's usage of the "
+                f"{found['judged_minutes']} minutes that are judged ({found['known_minutes']} known so far)"
+            )
+        time.sleep(USAGE_POLL_SECONDS)
+
+
 def _session_streams(scale) -> dict:
     """The Runtime's session log streams of the lookback window, counted as a sweep lists them. Read-only.
 
@@ -327,10 +442,22 @@ def _session_streams(scale) -> dict:
 
 
 def test_the_loaded_sessions_are_alive_before_the_contain(scale):
-    """Twin of the probe after the release: every sampled session still reaches the process it was made on."""
+    """Every sampled session still answers with the id it answered with when it was made, and the usage is on record.
+
+    A session that had ended and is started again by this invocation
+    answers with another id where every session has one of its own. Where
+    sessions share ids it can answer with the same one, so there this
+    shows less; the usage the service reports for the Runtime before the
+    load and now is recorded beside it, for the contain check to judge by.
+    """
     view = scale["portal"].view(scale["personas"].token("security"))
     assert view["state"] == "not_contained" and view["enabled"] is True, view
     scale["report"]["streams_before"] = _session_streams(scale)
+    scale["report"]["boot_ids"] = scale["boots"]
+    series, why = _usage(scale)
+    scale["report"]["usage_before_the_contain"] = (
+        {"not_read": why} if series is None else support.usage_levels(series, scale["load_began"], scale["load_ended"], time.time())
+    )
     probed = _probe(scale)
     scale["report"]["probe_before"] = probed
     assert probed["sampled"] == min(SAMPLE, len(scale["manifest"]["sessions"]))
@@ -382,6 +509,7 @@ def test_a_contain_of_thousands_of_sessions_is_finished_by_the_sweeps(scale):
     total = live + (len(scale["earlier"]["sessions"]) if scale["earlier"] else 0)
     allowance = int(os.environ.get("PORTAL_SCALE_ENDED_ALLOWANCE") or max(1, live // 100))
     assert live > limit, f"the manifest holds {live} live sessions: the scenario needs more than the request's limit of {limit}"
+    started_at, swept_at = time.time(), None
     try:
         # On record before the request is sent. An answer that says nothing was changed means
         # that the block is somebody else's: it is taken off the record and not lifted here.
@@ -432,6 +560,9 @@ def test_a_contain_of_thousands_of_sessions_is_finished_by_the_sweeps(scale):
                 continue
             say(f"waiting for sweep {number} (due {SWEEP_DELAYS[number - 1]} s after the contain, runs for up to {SWEEP_SECONDS} s)")
             events[number] = portal.wait_for_sweep(security, request_id, number, deadline=started + SWEEP_DELAYS[number - 1] + SWEEP_SECONDS + 240)
+            if swept_at is None:
+                # When the first sweep of this contain was seen to have ended: from then on nothing of the load is to run.
+                swept_at = time.time()
             report[f"sweep_{number}"] = _counts(events[number])
             expect.check(events[number] is not None, f"sweep {number} left no event within its function's time")
         first = events.get(1)
@@ -502,10 +633,11 @@ def test_a_contain_of_thousands_of_sessions_is_finished_by_the_sweeps(scale):
             report["failed_checks"] = list(expect.failures)
     expect.check(report["release"] == "released", f"the second person's release did not lift the block: {report['release']}")
 
-    # Twin of the probe before the contain: the same sessions now reach new processes. A release
-    # spreads host by host, so a refusal in the first minutes is tried again.
+    # The same sessions are invoked again. A release spreads host by host, so a refusal in the first
+    # minutes is tried again. Every one of them must answer: the Runtime is open again.
     say(f"released; waiting {RELEASE_SETTLE_SECONDS} s for the release to apply everywhere, then probing the same sessions")
     time.sleep(RELEASE_SETTLE_SECONDS)
+    invoked_again_at = time.time()
     probed = _probe(scale)
     for _ in range(3):
         if not probed["refused"]:
@@ -513,9 +645,26 @@ def test_a_contain_of_thousands_of_sessions_is_finished_by_the_sweeps(scale):
         time.sleep(60)
         probed = _probe(scale)
     report["probe_after"] = probed
-    expect.check(probed["same_boot"] == 0, f"{probed['same_boot']} sampled sessions still reach the process they were made on")
-    expect.check(probed["refused"] == {} and probed["different_boot"] == probed["sampled"], f"after the release the sample answered {probed}")
+    answered = probed["same_boot"] + probed["different_boot"]
+    expect.check(probed["refused"] == {} and answered == probed["sampled"], f"after the release the sample answered {probed}")
+    if scale["boots"]["one_for_each_session"]:
+        # Every session of the load answered with an id of its own, so a session that was stopped answers with a new one.
+        expect.check(probed["same_boot"] == 0, f"{probed['same_boot']} sampled sessions still reach the process they were made on")
+        report["probe_after_judged"] = True
+    else:
+        # The sessions of the load shared ids (see the module's text): a session that was stopped and is started
+        # anew can answer with the id it had. What the sample answered is on record, and is not judged.
+        report["probe_after_judged"] = False
+    # What is judged in every case: the memory the Runtime's sessions used, as the service itself reports it.
+    usage = _usage_after_the_contain(scale, started_at, swept_at, invoked_again_at)
+    report["usage"] = usage
+    expect.check(
+        usage["verdict"] != "not_returned",
+        f"the memory the Runtime's sessions use did not go back to about its level before the load: {usage['detail']}",
+    )
     report["failed_checks"] = list(expect.failures)
     loads = ("load_summary", "earlier_load_summary", "pilot", "earlier_pilot")
     support.tell(f"scale ({SCENARIO}): {json.dumps({k: v for k, v in report.items() if k not in loads}, default=str)}")
     expect.assert_all()
+    if usage["verdict"] == "not_shown":
+        pytest.skip(f"the service's usage figure does not say whether the sessions' memory was given back ({usage['detail']}): that was not shown")

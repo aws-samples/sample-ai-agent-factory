@@ -87,7 +87,16 @@ Configuration: the variables of test_agent_factory_portal.py, plus
                                        `shared_account` in that configuration:
                                        it sets and removes the Runtime's
                                        `tenant-id` tag, and the other checks
-                                       assume an account with one tenant
+                                       assume an account with one tenant.
+                                       Not in an account the tenant-tag guard
+                                       (SCP-14) is attached to: the guard
+                                       refuses the cell credentials those tag
+                                       changes. The portal reads the tag by
+                                       listing it, which shows a change at
+                                       once, so the check need not wait after
+                                       a change (a tag request that the guard
+                                       decides would have to: about two
+                                       minutes, measured on 2026-11-30)
   PORTAL_CONTAINMENT_SHARED_OTHER_TENANT  optional, with the one above: a
                                        second tenant with a cell there that
                                        the `security-and-risk` group also
@@ -913,14 +922,8 @@ def test_containment_finishes_in_the_background(live, platform_session):
     for _ in range(3):
         status, body = _release(tokens["security"])
         assert status == 403 and "CON-03-N" in json.dumps(body), body
-    table = next(
-        resource["PhysicalResourceId"]
-        for page in platform_session.client("cloudformation", region_name=REGION)
-        .get_paginator("list_stack_resources")
-        .paginate(StackName=os.environ.get("PORTAL_STACK_NAME") or f"AgenticAI-AgentFactoryPortal-{ENVIRONMENT}")
-        for resource in page["StackResourceSummaries"]
-        if resource["ResourceType"] == "AWS::DynamoDB::Table"
-    )
+    stack = os.environ.get("PORTAL_STACK_NAME") or f"AgenticAI-AgentFactoryPortal-{ENVIRONMENT}"
+    table = support.audit_table(platform_session.client("cloudformation", region_name=REGION), stack)
     dynamodb = platform_session.client("dynamodb", region_name=REGION)
 
     def stored(prefix: str, partition: str = "CONTAINMENT") -> list[dict]:
@@ -1374,14 +1377,7 @@ def deployed(platform_session):
     functions, by_handler = _functions_by_handler(platform_session)
     sweeper_function = by_handler["sweep_handler.handler"]
     stack = os.environ.get("PORTAL_STACK_NAME") or f"AgenticAI-AgentFactoryPortal-{ENVIRONMENT}"
-    table = next(
-        resource["PhysicalResourceId"]
-        for page in platform_session.client("cloudformation", region_name=REGION)
-        .get_paginator("list_stack_resources")
-        .paginate(StackName=stack)
-        for resource in page["StackResourceSummaries"]
-        if resource["ResourceType"] == "AWS::DynamoDB::Table"
-    )
+    table = support.audit_table(platform_session.client("cloudformation", region_name=REGION), stack)
     mappings = functions.list_event_source_mappings(FunctionName=sweeper_function)["EventSourceMappings"]
     return {
         "iam": iam,

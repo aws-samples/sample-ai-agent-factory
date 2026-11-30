@@ -20,7 +20,12 @@ and puts back what it lists:
     alarm             sets an alarm back to OK if it still holds the run's reason
     pipeline_execution
                       stops the executions of the release fixture pipeline that
-                      the run started and that still wait at their approval
+                      the run started and that still wait at their approval:
+                      the ones the pipeline service answered the run with, by
+                      their ids. Only when a start of the run was never
+                      answered is an execution taken by when it started, and
+                      then only one that began within five minutes of that
+                      start: what a person started by hand later is left
     proposals         rejects the change proposals of the run that still wait
                       for a decision, through the portal, as a user it makes
                       for that in a group that may decide, and deletes again.
@@ -131,6 +136,11 @@ def checked(journal: Any) -> list[tuple[str, dict[str, Any]]]:
                 raise _refuse(key, "does not name a pipeline and the moment from which the run started its executions")
             if not isinstance(ids, list) or not all(isinstance(i, str) and support.EXECUTION_ID.fullmatch(i) for i in ids):
                 raise _refuse(key, "names something that is not the id of a pipeline execution")
+            # How many starts the run asked for, and when it asked for the last one. A state file
+            # of an earlier version of the modules holds neither.
+            asked, asked_at = entry.get("asked"), entry.get("asked_at")
+            if "asked" in entry and (not isinstance(asked, int) or isinstance(asked, bool) or asked < len(ids) or not isinstance(asked_at, (int, float))):
+                raise _refuse(key, "does not say how many executions the run asked for, and when")
         elif kind == "proposals":
             parts = (entry.get("tenant_id"), entry.get("agent_id"))
             if not all(isinstance(part, str) and support.WORKSTREAM_PART.fullmatch(part) for part in parts):
@@ -176,7 +186,10 @@ def describe(entry: dict[str, Any], document: dict[str, Any]) -> tuple[str, str]
             f"--region {region}",
         )
     if kind == "pipeline_execution":
-        known = ", ".join(entry["execution_ids"]) or "not known by id: the start was not answered"
+        known = ", ".join(entry["execution_ids"]) or "not known by id"
+        unanswered = _unanswered(entry)
+        if unanswered:
+            known += f"; and {unanswered} whose start was not answered, looked for by when it started"
         return (
             f"executions of the release fixture pipeline {entry['pipeline']} that this run started and that may still wait "
             f"at their approval ({known})",
@@ -201,6 +214,25 @@ def describe(entry: dict[str, Any], document: dict[str, Any]) -> tuple[str, str]
         f"{entry['provider']} with one of the {len(entry['addresses'])} test addresses",
         by_hand,
     )
+
+
+def _unanswered(entry: dict[str, Any]) -> int:
+    """How many starts of a run were never answered with an execution id. One, for a state file that does not count them."""
+    if "asked" not in entry:
+        return 0 if entry["execution_ids"] else 1
+    return entry["asked"] - len(entry["execution_ids"])
+
+
+def _window(entry: dict[str, Any]) -> tuple[float | None, float | None]:
+    """From when to when an execution is taken for the run's by its start alone, or (None, None): by its id only.
+
+    A state file of an earlier version of the modules does not say how many
+    starts were asked for. For such a file every execution that started
+    after the run's first start is taken, as that version did.
+    """
+    if "asked" not in entry:
+        return entry["since"], None
+    return support.unanswered_window(entry["since"], entry["asked"], len(entry["execution_ids"]), entry.get("asked_at"))
 
 
 def reject_what_waits(entry: dict[str, Any], document: dict[str, Any], idp: Any, journal: Any) -> str:
@@ -280,12 +312,16 @@ def undo(
         return support.restore_alarm(client("platform", "cloudwatch", region), entry["name"], document["run"])
     if kind == "pipeline_execution":
         # Only a pipeline that carries the fixture tag is touched: `stop_executions` asks first, and raises `Refused` otherwise.
+        run = document["run"]
+        since, until = _window(entry)
         stopped = support.stop_executions(
             client("platform", "codepipeline", region),
             entry["pipeline"],
             entry["execution_ids"],
-            entry["since"],
-            f"Left by the live validation run {document['run']}, which ended without stopping it.",
+            since,
+            f"Left by the live validation run {run}, which started it and ended without stopping it.",
+            until=until,
+            reason_by_start=f"Left by the live validation run {run}: a start of that run was not answered, and this execution began at that time.",
         )
         return f"{len(stopped)} stopped; none of this run's executions is on its way any more"
     idp = client("platform", "cognito-idp", region)

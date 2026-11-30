@@ -99,7 +99,23 @@ nothing, and the helpers here hold it to that:
                             that still wait. A start is on record in the
                             state file before it is made (kind
                             `pipeline_execution`), and the recovery stops
-                            what a killed run left waiting.
+                            what a killed run left waiting. An execution is
+                            the run's when the pipeline service answered the
+                            run's start with its id. Only for a start whose
+                            answer never came is an execution taken by when
+                            it started, and then only within five minutes of
+                            that start (`UNANSWERED_START_SECONDS`): one that
+                            a person starts by hand during a run is left on
+                            its way.
+  source_of                 what the pipeline service says of a pipeline's
+                            source action: an execution that ended there
+                            reached no approval, and the action says why.
+  approval_began            when an approval began to wait, as the pipeline
+                            service lists it: the start of its own action
+                            execution. The state of a pipeline holds no time
+                            for an approval that still waits, so the portal
+                            reads it there too, and the release module holds
+                            what the portal shows against it.
 
 CHANGE PROPOSALS. The proposals module, and the release approval module
 where it shows the two-person rule, record proposals in a Workstream's
@@ -115,6 +131,38 @@ leaves is settled, not removed:
                            before its first proposal (kind `proposals`), and
                            the recovery rejects what a killed run left
                            waiting, as a user it makes for that and deletes.
+
+WHAT A ROLE MAY DO, ASKED OF IAM. `simulated` asks IAM's policy simulator
+what a role's policies decide for one action on one resource. Nothing is
+called with the role. For a write to a table of Amazon DynamoDB it is handed
+the partition key of the request (`dynamodb:LeadingKeys`): the portal's
+functions are held to their partitions by a condition on that key, and a
+condition of that kind holds for a request that carries no key at all, so a
+decision that was made without the key would say nothing.
+
+A RUNTIME'S USAGE. `runtime_usage` reads the memory a Runtime's sessions
+used, as the one-minute sums Amazon Bedrock AgentCore publishes in the
+Runtime's own account, and `usage_verdict` says whether it went back to
+about its level before a load. The scale module judges a contain by it: the
+id the validation agent makes when its process starts is not one for each
+session on that service, so it cannot tell a session that was stopped from
+one that was kept.
+
+A SIGN-IN THAT IS REFUSED. `sign_in_refusal` knows the page AWS IAM Identity
+Center shows a person it does not let into an application. The federated
+module ends such a sign-in at once with what the page says: no callback
+comes for it, and it would otherwise be waited for to the end of its time.
+
+THE WEB APPLICATION'S ADDRESSES. The application is one document, and the
+portal's distribution serves it for every address that is not a file of
+its bundle. `web_addresses` names addresses that are pages although their
+last segment holds dots (a proposal's address ends in
+`<tenant>.<agent id>.<serial>`), and addresses of files that are not there;
+`web_answers` asks the distribution for each, with the path as it is
+written and without a token. A page must be answered with the application
+and a file that is not there with 403 or 404, never with a page.
+`published_configuration` reads the `config.json` the application starts
+from.
 
 Nothing these modules print holds an account id, a token, a password, a
 caller key or a value a module asked to be withheld: `tell`, `announce` and
@@ -230,6 +278,16 @@ RECOVER_SCRIPT = Path(__file__).with_name("portal_live_recover.py")
 # gives its SAML identity provider: a federated user's profile is named `<provider>_<subject>`.
 RUN_MARKER = re.compile(r"portal-live-[0-9a-f]{10}")
 FEDERATED_PROVIDER = "workforce"
+# The page AWS IAM Identity Center shows a person it does not let into an application: this
+# heading, a sentence that is the same for every refusal, and then why. Measured on 2026-11-30:
+# "No access" for a person who is not assigned to the application, "Bad input" for a person who
+# is in no group while the application maps groups.
+IDENTITY_CENTER_REFUSAL = "Application sign in error"
+IDENTITY_CENTER_REFUSAL_INTRODUCTION = "An error occurred while signing in to the application"
+# What IAM, and Amazon CloudWatch, answer a caller who may not ask.
+NOT_ALLOWED_TO_ASK = ("AccessDenied", "AccessDeniedException", "UnauthorizedOperation")
+# The condition key by which a role is held to partitions of an Amazon DynamoDB table.
+LEADING_KEYS = "dynamodb:LeadingKeys"
 
 
 class Refused(RuntimeError):
@@ -1305,6 +1363,24 @@ def federated_profiles(idp: Any, pool: str, provider: str, addresses: Iterable[s
     return sorted(set(found))
 
 
+def sign_in_refusal(page_text: Any) -> str | None:
+    """Why AWS IAM Identity Center refuses a sign-in, as its page says it, or None for a page that is no refusal.
+
+    A person the identity provider does not let into the application is
+    shown a page, and nothing is sent on to the user pool: no callback ever
+    comes. A sign-in that waits for the callback would wait out its whole
+    time. The page is known by its heading, which must stand on a line of
+    its own; what is returned is the line that says why ("No access", "Bad
+    input"), or the heading where the page says no more.
+    """
+    lines = [line.strip() for line in str(page_text or "").splitlines() if line.strip()]
+    for index, line in enumerate(lines):
+        if line.rstrip(".:").casefold() == IDENTITY_CENTER_REFUSAL.casefold():
+            said = [after for after in lines[index + 1 : index + 3] if after.rstrip(".").casefold() != IDENTITY_CENTER_REFUSAL_INTRODUCTION.casefold()]
+            return said[0][:120] if said else IDENTITY_CENTER_REFUSAL
+    return None
+
+
 class LocalPersonas:
     """Users of the portal's user pool whose names carry the run's marker. Removes exactly those.
 
@@ -1511,6 +1587,184 @@ def remove_own_statement(control: Any, arn: str) -> str:
     return "statement removed" if remove_containment_statement(control, arn) else "not contained"
 
 
+# --- a Runtime's usage, as the service's own metric shows it -----------------------------------
+
+# The usage metric Amazon Bedrock AgentCore publishes for a Runtime, in the Runtime's own account:
+# the memory its sessions used, in GB-hours, at one-minute resolution, under the dimensions
+# `Resource` (the Runtime's ARN) and `Service` (Amazon Bedrock AgentCore developer guide, "Resource
+# usage metrics and logs"). The guide says the data may be delayed by up to 60 minutes. Measured
+# on 2026-11-30 the minutes of a contain could be read a few minutes later.
+USAGE_NAMESPACE = "AWS/Bedrock-AgentCore"
+USAGE_METRIC = "MemoryUsed-GBHours"
+USAGE_SERVICE = "AgentCore.Runtime"
+USAGE_MINUTE = 60
+# The level before a load is that of this long before the load's first session.
+USAGE_BEFORE_SECONDS = 900
+# Usage is back at about its level before a load when a minute's sum is at most that level plus
+# this share of what the load added. Measured with 2,200 sessions: 0.027 before the load, about
+# 55 while they were live, 41 and 17 in the two minutes of the contain and 0.055 in the third,
+# which is 0.05 percent of what the load added. One percent is what 22 such sessions still use.
+USAGE_SETTLED_SHARE = 0.01
+# How long after the end of the first sweep the usage may take to be back there.
+USAGE_SETTLES_WITHIN_SECONDS = 300
+# A request for one-minute sums is answered with at most this many of them.
+USAGE_MINUTES_A_REQUEST = 1440
+
+
+def runtime_usage(cloudwatch: Any, runtime_arn: str, since: float, until: float) -> dict[int, float]:
+    """The memory a Runtime's sessions used between two moments (time.time), as one-minute sums: {start of the minute: GB-hours}.
+
+    Read from Amazon CloudWatch in the Runtime's own account, where the
+    service publishes it. A minute for which nothing was published is not in
+    the answer: the service has not published it yet, or nothing ran.
+    """
+    import datetime as dt
+
+    def moment(seconds: float) -> Any:
+        return dt.datetime.fromtimestamp(seconds, dt.timezone.utc)  # noqa: UP017 - also on a Python older than 3.11
+
+    series: dict[int, float] = {}
+    start = int(since // USAGE_MINUTE) * USAGE_MINUTE
+    last = (int(until // USAGE_MINUTE) + 1) * USAGE_MINUTE
+    while start < last:
+        end = min(last, start + USAGE_MINUTES_A_REQUEST * USAGE_MINUTE)
+        answer = cloudwatch.get_metric_statistics(
+            Namespace=USAGE_NAMESPACE,
+            MetricName=USAGE_METRIC,
+            Dimensions=[{"Name": "Resource", "Value": runtime_arn}, {"Name": "Service", "Value": USAGE_SERVICE}],
+            StartTime=moment(start),
+            EndTime=moment(end),
+            Period=USAGE_MINUTE,
+            Statistics=["Sum"],
+        )
+        for point in answer.get("Datapoints", []):
+            series[int(point["Timestamp"].timestamp())] = float(point["Sum"])
+        start = end
+    return series
+
+
+def _middle(values: list[float]) -> float:
+    ordered = sorted(values)
+    half = len(ordered) // 2
+    return ordered[half] if len(ordered) % 2 else (ordered[half - 1] + ordered[half]) / 2
+
+
+def usage_levels(series: dict[int, float], load_began: float, load_ended: float, until: float) -> dict[str, Any]:
+    """A Runtime's usage before a load and while the load's sessions were live, from its one-minute sums.
+
+    `before`: the middle value of the minutes that ended in the quarter of
+    an hour before the load's first session, 0 when the service published
+    none for them (nothing ran). `live`: the middle value of the whole
+    minutes between the load's last session and `until`. When there is no
+    such minute it is the highest minute since the load began, and None
+    when the series holds none of those either: what the sessions used is
+    then not known.
+    """
+    before = [value for minute, value in series.items() if load_began - USAGE_BEFORE_SECONDS <= minute and minute + USAGE_MINUTE <= load_began]
+    whole = [value for minute, value in series.items() if load_ended <= minute and minute + USAGE_MINUTE <= until]
+    partly = [value for minute, value in series.items() if load_began < minute + USAGE_MINUTE and minute < until]
+    return {
+        "before": _middle(before) if before else 0.0,
+        "before_minutes": len(before),
+        "live": _middle(whole) if whole else (max(partly) if partly else None),
+        "live_minutes": len(whole),
+    }
+
+
+def usage_verdict(
+    series: dict[int, float],
+    *,
+    load_began: float,
+    load_ended: float,
+    contained_at: float,
+    swept_at: float,
+    until: float,
+    share: float = USAGE_SETTLED_SHARE,
+    within: float = USAGE_SETTLES_WITHIN_SECONDS,
+) -> dict[str, Any]:
+    """Whether a Runtime's usage went back to about its level before a load once its sessions were stopped.
+
+    Every moment is as time.time counts. `swept_at`: when the first sweep
+    of the contain had ended. `until`: up to when nothing new can have
+    started in the Runtime (the moment the run invokes it again, or the
+    moment the series was read). The minutes that are judged are the whole
+    minutes from `within` seconds after `swept_at` up to `until`. Each must
+    be at most the level before the load plus `share` of what the load
+    added.
+
+    A minute without a datapoint is taken for no usage only when the series
+    holds a datapoint of a later minute: the service had then published
+    past it. A minute after the newest datapoint is not known, since the
+    service may not have published it yet.
+
+    `verdict` is one of
+
+      returned       the first minute that is judged is known, and every
+                     known one is at or below the level
+      not_returned   a minute that is judged is above it
+      not_shown      the series does not say: nothing was published for the
+                     time the sessions were live, the load does not show in
+                     it, or nothing is known yet of the minutes to judge
+
+    and `detail` says it in a sentence. The figures beside them are for a
+    report.
+    """
+    levels = usage_levels(series, load_began, load_ended, contained_at)
+    before, live = levels["before"], levels["live"]
+    first = (int((swept_at + within) // USAGE_MINUTE) + 1) * USAGE_MINUTE
+    judged = [minute for minute in range(first, int(until), USAGE_MINUTE) if minute + USAGE_MINUTE <= until]
+    newest = max(series) if series else None
+    contained = int(contained_at // USAGE_MINUTE) * USAGE_MINUTE
+    found: dict[str, Any] = {
+        **levels,
+        "at_most": None,
+        "judged_minutes": len(judged),
+        "known_minutes": 0,
+        "highest_judged": None,
+        # The whole minutes from the one of the contain on, by how many minutes after it they began.
+        "minutes_after_the_contain": {
+            f"+{(minute - contained) // USAGE_MINUTE}": series[minute] for minute in sorted(series) if contained <= minute and minute + USAGE_MINUTE <= until
+        },
+    }
+
+    def said(verdict: str, detail: str) -> dict[str, Any]:
+        return {**found, "verdict": verdict, "detail": detail}
+
+    if live is None:
+        return said("not_shown", "the metric holds no datapoint for the time the sessions were live: nothing was published for it, or not yet")
+    if live <= before:
+        return said(
+            "not_shown",
+            f"the usage while the sessions were live ({live:.3g}) was not above the usage before the load ({before:.3g}): the metric does not show this load",
+        )
+    found["at_most"] = at_most = before + share * (live - before)
+    known = {minute: series.get(minute, 0.0) for minute in judged if newest is not None and minute <= newest}
+    found["known_minutes"] = len(known)
+    found["highest_judged"] = max(known.values()) if known else None
+    levels_said = f"before the load {before:.3g}, while the sessions were live {live:.3g}"
+    above = {minute: value for minute, value in known.items() if value > at_most}
+    if above:
+        worst = max(above, key=lambda minute: above[minute])
+        return said(
+            "not_returned",
+            f"{len(above)} of the {len(known)} minutes that are known from {within:.0f} s after the first sweep's end were above {at_most:.3g}: "
+            f"the highest was {above[worst]:.3g}, {worst - swept_at:.0f} s after that end ({levels_said})",
+        )
+    if not judged:
+        return said("not_shown", f"no whole minute lies between {within:.0f} s after the first sweep's end and the moment the Runtime was invoked again")
+    if not known:
+        return said(
+            "not_shown",
+            f"the service had published nothing yet for the minutes from {within:.0f} s after the first sweep's end: its newest datapoint "
+            f"is of the minute that began {newest - contained_at:.0f} s after the contain. It says the data can be an hour late",
+        )
+    return said(
+        "returned",
+        f"{len(known)} of the {len(judged)} minutes from {within:.0f} s after the first sweep's end were at most {at_most:.3g} "
+        f"(the highest was {max(known.values()):.3g}; {levels_said})",
+    )
+
+
 def error_code(error: BaseException) -> str:
     return str((getattr(error, "response", None) or {}).get("Error", {}).get("Code") or type(error).__name__)
 
@@ -1552,9 +1806,96 @@ def pick(resources: list[dict], kind: str, contains: str, excludes: tuple[str, .
     return matches[0]
 
 
+def audit_table(cloudformation: Any, stack: str) -> str:
+    """The name of the portal's audit table: the one table of the portal stack whose logical id says so.
+
+    Not "the table of the stack": where billed cost is on, the stack holds
+    a second table (the cost snapshot), and the order in which a stack's
+    resources are listed is not a thing to rest on.
+    """
+    pages = cloudformation.get_paginator("list_stack_resources").paginate(StackName=stack)
+    return pick([resource for page in pages for resource in page["StackResourceSummaries"]], "AWS::DynamoDB::Table", "AuditTable")
+
+
 def stack_outputs(cloudformation: Any, stack: str) -> dict[str, str]:
     described = cloudformation.describe_stacks(StackName=stack)["Stacks"][0]
     return {o["OutputKey"]: o["OutputValue"] for o in described.get("Outputs", [])}
+
+
+# How the application shell begins: the one document every page of the web application is served as.
+APPLICATION_SHELL = b"<!doctype html>"
+
+
+def web_addresses(proposal_id: str) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    """Addresses of the web application that are pages although they hold dots, and addresses of files that are not there.
+
+    `proposal_id` has the form of a proposal's id, `<tenant>.<agent id>.<serial>`:
+    its page is asked for as a link without the closing slash has it, as the
+    application writes it (with the slash), and with each dot written `%2E`.
+    The last page ends in an encoded dot and a kind of file the bundle
+    holds: a path is compared as it was sent, so it is no file either.
+
+    The files end in a dot and a kind of file every bundle holds (a script,
+    and `json` for `config.json`). They are not there, and a browser that
+    asks for a script must not be handed a page.
+    """
+    pages = (
+        f"/proposals/{proposal_id}",
+        f"/proposals/{proposal_id}/",
+        f"/proposals/{proposal_id.replace('.', '%2E')}",
+        "/agents/report%2Ejson",
+    )
+    return pages, ("/assets/does-not-exist.js", "/agents/report.json")
+
+
+def web_answers(portal_url: str, paths: Iterable[str]) -> dict[str, tuple[int, bool]]:
+    """What the portal's distribution answers for each address: (status, whether it is the application shell).
+
+    A path is sent as it is written here (a percent sign stays one), and
+    no token is sent: the files of the web application need none.
+    """
+    answered: dict[str, tuple[int, bool]] = {}
+    for path in paths:
+        try:
+            with urllib.request.urlopen(f"{portal_url.rstrip('/')}{path}", timeout=30) as response:
+                answered[path] = (response.status, APPLICATION_SHELL in response.read(400).lower())
+        except urllib.error.HTTPError as error:
+            answered[path] = (error.code, False)
+    return answered
+
+
+def published_configuration(portal_url: str) -> dict[str, Any]:
+    """The `config.json` the web application starts from, as the portal's distribution serves it."""
+    with urllib.request.urlopen(f"{portal_url.rstrip('/')}/config.json", timeout=30) as response:
+        return json.loads(response.read())
+
+
+def simulated(iam: Any, role_arn: str, action: str, resource: str, leading_key: str | None = None) -> str:
+    """What a role's policies decide for one action on one resource: `allowed`, `implicitDeny` or `explicitDeny`.
+
+    Asked of IAM's policy simulator (SimulatePrincipalPolicy), which
+    evaluates the role's policies and calls nothing with the role.
+
+    `leading_key` is the partition key of a request to a table of Amazon
+    DynamoDB. The portal's functions are held to their partitions by a
+    condition on `dynamodb:LeadingKeys` that must hold for every key of a
+    request, and such a condition holds for a request that carries none. So
+    the key is handed to the simulation, and a simulation that says it was
+    not handed the key is refused here: its decision would say nothing.
+    Raises what IAM raised when the caller may not ask (`NOT_ALLOWED_TO_ASK`).
+    """
+    arguments: dict[str, Any] = {"PolicySourceArn": role_arn, "ActionNames": [action], "ResourceArns": [resource]}
+    if leading_key is not None:
+        arguments["ContextEntries"] = [{"ContextKeyName": LEADING_KEYS, "ContextKeyValues": [leading_key], "ContextKeyType": "stringList"}]
+    results = iam.simulate_principal_policy(**arguments)["EvaluationResults"]
+    if len(results) != 1:
+        raise RuntimeError(f"IAM gave {len(results)} results for one action on one resource")
+    missing = set(results[0].get("MissingContextValues") or [])
+    for specific in results[0].get("ResourceSpecificResults") or []:
+        missing |= set(specific.get("MissingContextValues") or [])
+    if leading_key is not None and LEADING_KEYS in missing:
+        raise RuntimeError(f"IAM evaluated {action} without the partition key it was handed: its decision says nothing")
+    return results[0]["EvalDecision"]
 
 
 DEPTH_ATTRIBUTES = (
@@ -1751,6 +2092,10 @@ EXECUTION_RUNNING = ("InProgress", "Stopping")
 NOT_TO_STOP = frozenset({"PipelineExecutionNotStoppableException", "DuplicatedStopRequestException", "PipelineExecutionNotFoundException"})
 # The pipeline service takes a reason of at most 200 characters for a stop.
 STOP_REASON_LIMIT = 200
+# For how long after a start whose answer never came an execution is taken for that start's. The
+# pipeline service's clock and this machine's need not agree to the second, and a start that was
+# sent is carried out within moments.
+UNANSWERED_START_SECONDS = 300
 
 
 def require_fixture_pipeline(codepipeline: Any, name: str) -> dict[str, Any]:
@@ -1798,7 +2143,11 @@ def approval_of(codepipeline: Any, name: str, stage: str, action: str) -> dict[s
     approved, `Failed` when it was rejected or its time ran out, and
     `Abandoned` when its execution was stopped. `execution_id` is the
     execution the action's stage holds, `summary` what was said with the
-    decision, and `last_updated_by` the ARN of who decided.
+    decision, and `last_updated_by` the ARN of who decided. `changed_at`
+    comes with the decision: the state holds no time for an approval that
+    still waits (measured on 2026-11-30; `approval_began` reads it).
+    `action_execution_id` names this run of the action, which is no token
+    and answers nothing.
 
     `token` is the approval token of an action that waits. Whoever holds it
     and may call the pipeline service can decide the approval, so it is
@@ -1821,8 +2170,65 @@ def approval_of(codepipeline: Any, name: str, stage: str, action: str) -> dict[s
                 "summary": latest.get("summary"),
                 "last_updated_by": latest.get("lastUpdatedBy"),
                 "changed_at": latest.get("lastStatusChange"),
+                "action_execution_id": latest.get("actionExecutionId"),
             }
     return None
+
+
+def approval_began(codepipeline: Any, name: str, stage: str, action: str, execution_id: str, action_execution_id: str | None = None) -> dict[str, Any]:
+    """When an approval began to wait, as the pipeline service itself lists it: the start of its action execution.
+
+    The action executions of `execution_id` are listed (one request, read
+    only) and those of the approval action are kept. The one that counts is
+    the one that is in progress. Returned:
+
+    - `started`: its `startTime` as time.time counts, or None when the list
+      holds no run of the approval that is in progress, holds more than one,
+      or the run names no time;
+    - `runs_in_progress`: how many runs of the approval the list holds that
+      are in progress (one, for an approval that waits);
+    - `named_by_the_state`: whether `action_execution_id`, which is what the
+      pipeline's state names for the approval (`approval_of`), is the id of
+      that run. None when either of the two is not known.
+
+    The portal takes `waiting_since` from the run the state names, so the
+    last of these says whether the two answers of the service agree.
+    """
+    listed = codepipeline.list_action_executions(pipelineName=name, filter={"pipelineExecutionId": execution_id})
+    runs = [
+        run
+        for run in listed.get("actionExecutionDetails") or []
+        if (run.get("stageName"), run.get("actionName")) == (stage, action)
+        and run.get("pipelineExecutionId") in (None, execution_id)
+        and run.get("status") == "InProgress"
+    ]
+    run = runs[0] if len(runs) == 1 else {}
+    started = run.get("startTime")
+    listed_id = run.get("actionExecutionId")
+    return {
+        "started": started.timestamp() if hasattr(started, "timestamp") else None,
+        "runs_in_progress": len(runs),
+        "named_by_the_state": (listed_id == action_execution_id) if listed_id and action_execution_id else None,
+    }
+
+
+def source_of(codepipeline: Any, name: str) -> dict[str, Any] | None:
+    """What the pipeline service says of a pipeline's source action now, or None when its state holds none.
+
+    `status` is `InProgress`, `Succeeded` or `Failed`, `execution_id` the
+    execution the source stage holds, and `message` what the action says
+    when it failed: an execution that ended there never reaches an
+    approval, and this is the one place that says why.
+    """
+    stages = codepipeline.get_pipeline_state(name=name).get("stageStates", [])
+    if not stages or not stages[0].get("actionStates"):
+        return None
+    latest = stages[0]["actionStates"][0].get("latestExecution") or {}
+    return {
+        "status": latest.get("status"),
+        "execution_id": (stages[0].get("latestExecution") or {}).get("pipelineExecutionId"),
+        "message": (latest.get("errorDetails") or {}).get("message"),
+    }
 
 
 def waiting_approval(codepipeline: Any, name: str, stage: str, action: str, execution_id: str | None = None) -> dict[str, Any] | None:
@@ -1864,27 +2270,61 @@ def newest_start(codepipeline: Any, name: str) -> float | None:
     return max(starts) if starts and max(starts) > float("-inf") else None
 
 
-def running_executions(codepipeline: Any, name: str, execution_ids: Iterable[str] = (), since: float | None = None) -> list[str]:
-    """The executions of a pipeline that are still on their way and are named, or started at or after `since` (time.time).
+def running_executions(
+    codepipeline: Any, name: str, execution_ids: Iterable[str] = (), since: float | None = None, until: float | None = None
+) -> list[str]:
+    """The executions of a pipeline that are still on their way and are named, or started between `since` and `until` (time.time).
 
-    The pipeline's 100 most recent executions are looked at. A fixture has
-    never more than a few that are not ended.
+    With `since` alone, everything that started at or after it. With
+    `until` as well, nothing that started later: an execution somebody
+    started afterwards is not among them. The pipeline's 100 most recent
+    executions are looked at. A fixture has never more than a few that are
+    not ended.
     """
     wanted = set(execution_ids)
     listed = codepipeline.list_pipeline_executions(pipelineName=name, maxResults=100).get("pipelineExecutionSummaries", [])
+
+    def in_the_window(summary: dict[str, Any]) -> bool:
+        return since is not None and since <= _started_at(summary) and (until is None or _started_at(summary) <= until)
+
     return [
         summary["pipelineExecutionId"]
         for summary in listed
-        if summary.get("status") in EXECUTION_RUNNING
-        and (summary["pipelineExecutionId"] in wanted or (since is not None and _started_at(summary) >= since))
+        if summary.get("status") in EXECUTION_RUNNING and (summary["pipelineExecutionId"] in wanted or in_the_window(summary))
     ]
 
 
+def unanswered_window(since: float | None, asked: int, answered: int, asked_at: float | None) -> tuple[float | None, float | None]:
+    """From when to when an execution is taken for a run's by its start alone: (since, until), or (None, None).
+
+    A run knows the id of every execution whose start was answered, and
+    stops those by id. Only when it asked for more starts than were answered
+    can an execution of its own be on its way under an id it never learned.
+    That one began about when the last start was asked, so the window ends
+    `UNANSWERED_START_SECONDS` after that moment: what a person starts by
+    hand later is not the run's.
+    """
+    if since is None or asked <= answered:
+        return None, None
+    return since, (asked_at + UNANSWERED_START_SECONDS) if asked_at is not None else None
+
+
 def stop_executions(
-    codepipeline: Any, name: str, execution_ids: Iterable[str] = (), since: float | None = None, reason: str = "", timeout: float = 180
+    codepipeline: Any,
+    name: str,
+    execution_ids: Iterable[str] = (),
+    since: float | None = None,
+    reason: str = "",
+    timeout: float = 180,
+    until: float | None = None,
+    reason_by_start: str = "",
 ) -> list[str]:
     """Stop the executions of a fixture pipeline that a run started and that are still on their way. The ones that were stopped.
 
+    The executions that are named, and those that started between `since`
+    and `until` (see `running_executions`). One that is found by its start
+    alone is stopped with `reason_by_start`, where one is given, so that
+    the pipeline's history says how it was taken for the run's.
     An execution that waits at an approval is abandoned: nothing follows the
     approval in a fixture, so nothing is left half done. One that has ended
     by itself is left as it ended. Raises when one of them is still on its
@@ -1893,22 +2333,21 @@ def stop_executions(
     require_fixture_pipeline(codepipeline, name)
     execution_ids = list(execution_ids)
     stopped = []
-    for execution_id in running_executions(codepipeline, name, execution_ids, since):
+    for execution_id in running_executions(codepipeline, name, execution_ids, since, until):
+        said = reason or "Stopped by the live validation run that started it."
+        if execution_id not in execution_ids and reason_by_start:
+            said = reason_by_start
         try:
-            codepipeline.stop_pipeline_execution(
-                pipelineName=name,
-                pipelineExecutionId=execution_id,
-                abandon=True,
-                reason=(reason or "Stopped by the live validation run that started it.")[:STOP_REASON_LIMIT],
-            )
+            codepipeline.stop_pipeline_execution(pipelineName=name, pipelineExecutionId=execution_id, abandon=True, reason=said[:STOP_REASON_LIMIT])
         except Exception as error:  # noqa: BLE001
             if error_code(error) not in NOT_TO_STOP:
                 raise
             continue
         stopped.append(execution_id)
-    ended = wait_until(lambda: not running_executions(codepipeline, name, execution_ids, since), timeout=timeout, every=5)
+    ended = wait_until(lambda: not running_executions(codepipeline, name, execution_ids, since, until), timeout=timeout, every=5)
     if not ended:
-        raise RuntimeError(f"executions of the pipeline {name} are still on their way: {running_executions(codepipeline, name, execution_ids, since)}")
+        left = running_executions(codepipeline, name, execution_ids, since, until)
+        raise RuntimeError(f"executions of the pipeline {name} are still on their way: {left}")
     return stopped
 
 
@@ -1916,6 +2355,13 @@ def stop_executions(
 
 # A proposal that waits for a decision, as the portal's read names its status.
 PROPOSAL_WAITING = "proposed"
+# The two partitions of the portal's audit table that hold a Workstream's proposals, by the
+# function that writes each (apps/agent-factory-portal/api/portal_api/aws/audit.py:
+# `proposal_requests_key` and `proposals_key`). The two-person rule rests on them: IAM holds the
+# proposer function to the first and the change approver function to the second.
+PROPOSAL_PARTITIONS = {"proposer": "PROPOSAL-REQUESTS#{tenant_id}/{agent_id}", "change approver": "PROPOSALS#{tenant_id}/{agent_id}"}
+# A partition of the same table that neither of them may write: the release decisions of a Workstream.
+RELEASE_PARTITION = "RELEASE#{tenant_id}/{agent_id}"
 # A tenant or an agent id of a Workstream, as the portal's configuration holds them.
 WORKSTREAM_PART = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,127}", re.ASCII)
 PROPOSAL_ACTIONS = ("withdraw", "reject")

@@ -11,8 +11,11 @@ repository and changes nothing that is deployed: the descriptor takes
 effect only when a person has merged it and the Workstream's pipeline has
 run with the new value. This module proves on a deployed portal that the
 two-person rule holds, that the descriptor every reader is given is the
-proposal that was approved and says what it does not do, and that a
-proposal is read and decided only by those who hold its tenant.
+proposal that was approved and says what it does not do, that the file the
+portal serves for download is that descriptor byte for byte, that a row of
+the list holds a proposal without its history, its checks and its
+descriptor, and that a proposal is read and decided only by those who hold
+its tenant.
 
 Every refusal has its positive twin in the same run:
 
@@ -41,7 +44,25 @@ Every refusal has its positive twin in the same run:
   a rejection                           -> settled, and no   an approval -> settled, with the
                                            descriptor           descriptor, which every reader is
                                                                 given as it was approved
+  the download of a proposal that waits,
+    was rejected or was withdrawn       -> 404, and says     of an approved one -> 200, the file
+                                           that it has none     of that descriptor
+  the download by a person who does not
+    read the Workstream's tenant        -> 404, as for a     by a person who reads it -> 200
+                                           proposal that
+                                           does not exist
   somebody else withdraws a proposal    -> 403               its proposer -> 200
+  the proposer function's role writes
+    the part of the history that holds
+    decisions, the change approver
+    function's role the part that
+    holds proposals                     -> not allowed       each writes its own part -> allowed
+
+The last of these is asked of IAM itself (SimulatePrincipalPolicy, which
+evaluates a role's policies and calls nothing with the role): a decision on
+a proposal is nothing but an entry of the portal's audit table, so the
+two-person rule holds in IAM only as far as each of the two functions can
+write one partition of that table and not the other's.
 
 WHAT IT CHANGES, AND WHAT PUTS IT BACK. It records proposals and decisions
 in the portal's audit trail under the Workstream that is named, through the
@@ -59,6 +80,13 @@ another of the run's people, and the run's users are deleted. After
 
 which rejects what still waits, as a second person it makes for that.
 
+A request to propose that the portal must refuse is sent like any other. If
+the portal takes one all the same, the check fails, and the proposal it
+made is taken back at once, by the id the portal answered with: a proposal
+whose reason is too short to name the run, or one for a Workstream that no
+cell names, would be found neither by the end of the run nor by a
+recovery, and would wait for ever.
+
 What stays: the proposals and what was decided about them are in the
 Workstream's history, which is never shortened. Each names the run in its
 reason, and none is left waiting. The one the run had approved counts for
@@ -74,12 +102,30 @@ Configuration: the variables of test_agent_factory_portal.py, plus
   PORTAL_PROPOSALS_TOOL_ID            optional: the tool a subscription is asked for, an APPROVED
                                       record of the Platform Registry (default: the first
                                       approved tool of GET /catalog/tools)
+  PORTAL_PROPOSALS_EXPECT_OTHER_TENANT_DECIDER=1
+                                      optional: the deployment has a group whose role may decide a
+                                      change of tool subscriptions and that does not hold the
+                                      Workstream's tenant (`human-approvers`, say), so a decider
+                                      of another tenant, who does not read the proposal either,
+                                      must be shown to be answered 404. Without it that check is
+                                      skipped, and says so, when the run has no such person
+  PORTAL_PROPOSALS_EXPECT_OTHER_TENANT_PROPOSER=1
+                                      optional: the same for a group whose role may propose such
+                                      a change (`product-teams`): a proposer of another tenant
+                                      must be shown to be answered 404 for a proposal, and for
+                                      the withdrawal of somebody's proposal
   PORTAL_PROPOSALS_EXPECT_OTHER_TENANT=1
-                                      optional: one of the run's people must not hold the
-                                      Workstream's tenant (the 404 checks are skipped otherwise
-                                      when every one of them holds it)
+                                      optional: both of the two above
+  PORTAL_STACK_NAME                   optional (default AgenticAI-AgentFactoryPortal-<environment>),
+                                      to find the two proposal functions and their roles
   PORTAL_LIVE_REPORT_DIR              optional: where the run's figures and its state file
                                       are written (default: the temporary directory)
+
+The Platform credentials need, beyond those of the other modules, for the
+check of the two roles: cloudformation:ListStackResources on the portal
+stack, lambda:GetFunctionConfiguration on its two proposal functions and
+iam:SimulatePrincipalPolicy on their roles. Without the last, that check is
+skipped and says so.
 """
 from __future__ import annotations
 
@@ -111,7 +157,13 @@ CLIENT = support.required("PORTAL_CLIENT_ID")
 TENANT = support.required("PORTAL_PROPOSALS_TENANT")
 WORKSTREAM = support.required("PORTAL_PROPOSALS_AGENT_ID")
 TOOL_ID = os.environ.get("PORTAL_PROPOSALS_TOOL_ID", "")
-EXPECT_OTHER_TENANT = support.opted_in("PORTAL_PROPOSALS_EXPECT_OTHER_TENANT")
+# What the deployment is said to hold among the run's people: a person of another tenant whose
+# role may decide such a change, and one whose role may propose it. The first variable says both.
+_EXPECT_BOTH = support.opted_in("PORTAL_PROPOSALS_EXPECT_OTHER_TENANT")
+EXPECT_OTHER_TENANT_DECIDER = _EXPECT_BOTH or support.opted_in("PORTAL_PROPOSALS_EXPECT_OTHER_TENANT_DECIDER")
+EXPECT_OTHER_TENANT_PROPOSER = _EXPECT_BOTH or support.opted_in("PORTAL_PROPOSALS_EXPECT_OTHER_TENANT_PROPOSER")
+ENVIRONMENT = os.environ.get("PORTAL_ENVIRONMENT", "nonprod")
+STACK = os.environ.get("PORTAL_STACK_NAME") or f"AgenticAI-AgentFactoryPortal-{ENVIRONMENT}"
 
 RUN = uuid.uuid4().hex[:10]
 MARKER = f"portal-live-{RUN}"
@@ -134,6 +186,12 @@ WAITING, APPROVED, REJECTED, WITHDRAWN = "proposed", "approved", "rejected", "wi
 # The whole answers for what does not exist, and for what belongs to a tenant the caller does not hold.
 NO_WORKSTREAM = {"detail": "Workstream not found"}
 NO_PROPOSAL = {"detail": "Proposal not found"}
+# The whole answer of the download for a proposal the caller reads that was not approved.
+NO_DESCRIPTOR = {"detail": "This proposal has no change descriptor: only an approved proposal has one."}
+# What a row of the list leaves out of a proposal. The proposal's own read holds them, and the download the descriptor.
+LARGE_PARTS = ("events", "check", "decision_check", "descriptor")
+# The two proposal functions, by the part of their logical ids in the portal's stack that names them.
+FUNCTIONS = {"proposer": "ProposerFunction", "change approver": "ChangeApproverFunction"}
 # A proposal's id names its Workstream. This one is well formed, of this Workstream, and was never made.
 NEVER_MADE = f"{TENANT}.{WORKSTREAM}.20200101T000000Z-{RUN}00"
 # What the answer to a proposal, the answer that hands a descriptor out, and every descriptor say of a descriptor.
@@ -190,6 +248,8 @@ def live(request, platform_session):
     state = {
         "say": say,
         "journal": journal,
+        "session": platform_session,
+        "accepted": [],  # proposals the portal took although it must refuse them, and that are not settled yet
         "report": {"run": MARKER, "tenant_id": TENANT, "agent_id": WORKSTREAM, "checks": {}},
     }
     with support.cleanup_on_termination():
@@ -237,9 +297,13 @@ def _settle_what_waits(live) -> None:
             settled += support.settle_proposals(API, live["people"][persona], *where, "withdraw")
         for persona in ("platform_b", "platform"):
             settled += support.settle_proposals(API, live["people"][persona], *where, "reject")
+        # What the portal took although it must refuse it, and that could not be taken back at once: by its id.
+        for proposal_id in list(live["accepted"]):
+            if _take_back(live, proposal_id, None):
+                settled.append(proposal_id)
         left = support.waiting_proposals(API, live["people"]["platform_b"], *where)
-        if left:
-            raise RuntimeError(f"{len(left)} proposals of this run still wait for a decision")
+        if left or live["accepted"]:
+            raise RuntimeError(f"{len(left) + len(live['accepted'])} proposals of this run still wait for a decision {live['accepted'] or ''}".strip())
         return settled
 
     live["report"]["settled_at_the_end"] = support.insist(settle, "settling the proposals of this run that still wait", live["say"], by_hand)
@@ -344,8 +408,58 @@ def _made(live, persona: str, what: str) -> str:
     return answer["proposal_id"]
 
 
+def _refused(live, persona: str | None, body: dict):
+    """A request to propose that the portal must refuse: (status, answer).
+
+    Should the portal take it all the same, the proposal it made is taken
+    back at once, by its id. A reason that is too short names no run, and a
+    Workstream that no cell names is not the one this run looks through: the
+    end of the run and a recovery find a proposal by both, so neither would
+    find such a one, and it would wait for ever and count against the ten
+    that may wait.
+    """
+    status, answer = _post("/proposals", live["people"][persona] if persona else None, body)
+    if status == 201 and isinstance(answer, dict) and isinstance(answer.get("proposal_id"), str):
+        live["accepted"].append(answer["proposal_id"])
+        _take_back(live, answer["proposal_id"], persona)
+    return status, answer
+
+
+def _take_back(live, proposal_id: str, made_by: str | None) -> bool:
+    """Settle, by its id, a proposal the portal should not have taken. Whether it is settled now.
+
+    Withdrawn by the person who made it, or rejected by another of the
+    run's people who may decide every change.
+    """
+    why = {"reason": f"Live validation {MARKER}: the portal took a request that it must refuse. Taken back."}
+    tries = [("withdraw", made_by)] if made_by and made_by != "nogroup" else []
+    tries += [("reject", other) for other in ("platform_b", "platform") if other != made_by]
+    settled_by = None
+    for action, persona in tries:
+        # 409: it does not wait any more, so somebody settled it meanwhile.
+        if _post(f"/proposals/{proposal_id}/{action}", live["people"][persona], why)[0] in (200, 409):
+            settled_by = f"{action} by {persona}"
+            break
+    record = live["report"]["checks"].setdefault("taken_though_it_must_be_refused", {})
+    record[proposal_id] = settled_by or "NOT SETTLED: settle it by hand"
+    if settled_by and proposal_id in live["accepted"]:
+        live["accepted"].remove(proposal_id)
+    return settled_by is not None
+
+
 def _read(live, proposal_id: str, persona: str = "platform_b"):
     return _get(f"/proposals/{proposal_id}", live["people"][persona])
+
+
+def _download(live, proposal_id: str, persona: str | None = "platform_b"):
+    """The file the read API serves as a proposal's change descriptor: (status, headers by lower-case name, the body as it came)."""
+    return support.api_request(API, "GET", f"/proposals/{proposal_id}/descriptor", live["people"][persona] if persona else None, tries=3)
+
+
+def _no_file(live, proposal_id: str, persona: str = "platform_b"):
+    """The answer of the download as (status, body), for a proposal that has no file to give."""
+    status, _, raw = _download(live, proposal_id, persona)
+    return status, support.decoded(raw)
 
 
 def _proposal(live, proposal_id: str, persona: str = "platform_b") -> dict:
@@ -368,11 +482,11 @@ def test_a_proposal_is_made_by_those_who_hold_the_role_and_the_tenant_and_by_nob
     people = live["people"]
     standing = _standing(live)
     body = _input(live, "an attempt that must be refused")
-    assert _post("/proposals", None, body)[0] == 401
+    assert _refused(live, None, body)[0] == 401
     assert _get("/proposals")[0] == 401
     # Refused by the API (403) where it is reached directly, and by the gateway (401) behind the distribution.
     without_a_role = support.refusal_without_a_role(API, people["platform"])
-    assert _post("/proposals", people["nogroup"], body)[0] == without_a_role
+    assert _refused(live, "nogroup", body)[0] == without_a_role
     assert _get("/proposals", people["nogroup"])[0] == without_a_role
     proposers = _who(live, "proposes")
     assert proposers, (
@@ -380,7 +494,7 @@ def test_a_proposal_is_made_by_those_who_hold_the_role_and_the_tenant_and_by_nob
         f"(agenticai/portalChangeProposals), and is the Workstream one a cell names? {standing}"
     )
     # A Workstream that no cell names: the whole answer, which a Workstream of another tenant must equal.
-    unknown = _post("/proposals", people[proposers[0]], {**body, "agent_id": f"no-such-agent-{RUN}"})
+    unknown = _refused(live, proposers[0], {**body, "agent_id": f"no-such-agent-{RUN}"})
     assert unknown == (404, NO_WORKSTREAM), unknown
     refused = {}
     for persona, part in standing.items():
@@ -389,7 +503,7 @@ def test_a_proposal_is_made_by_those_who_hold_the_role_and_the_tenant_and_by_nob
         assert bool(me["can_propose"]) is (part["role"] in ANY_PROPOSE) and bool(me["can_decide_proposals"]) is (part["role"] in DECIDE), (persona, me)
         if part["proposes"]:
             continue
-        status, answer = _post("/proposals", people[persona], body)
+        status, answer = _refused(live, persona, body)
         if part["role"] in PROPOSE:
             # The role may propose such a change, and the person does not hold the tenant: answered as for a Workstream that no cell names.
             assert (status, answer) == unknown, (persona, status, answer)
@@ -400,10 +514,10 @@ def test_a_proposal_is_made_by_those_who_hold_the_role_and_the_tenant_and_by_nob
     # A request names a kind, a Workstream, a change and a reason, and nothing else.
     proposer = proposers[0]
     for change in ({"reason": "too short"}, {"kind": "something else"}, {"change": {"add": [], "remove": []}}, {"note": "something more"}):
-        status, answer = _post("/proposals", people[proposer], {**body, **change})
+        status, answer = _refused(live, proposer, {**body, **change})
         assert status == 422, (change, status, answer)
     # A tool that is no approved record of the Platform Registry cannot be asked for.
-    status, answer = _post("/proposals", people[proposer], {**body, "change": {"add": [f"no-such-tool-{RUN}"], "remove": []}})
+    status, answer = _refused(live, proposer, {**body, "change": {"add": [f"no-such-tool-{RUN}"], "remove": []}})
     assert status == 403 and "PRO-04-N" in json.dumps(answer), (status, answer)
     # Twin: every person who may propose can. Each of these proposals is taken back at once by the person who made it.
     for persona in proposers:
@@ -418,9 +532,9 @@ def test_a_proposal_is_made_by_those_who_hold_the_role_and_the_tenant_and_by_nob
     live["report"]["checks"]["refused_to_propose"] = refused
     live["report"]["checks"]["proposed"] = proposers
     if not [persona for persona, status in refused.items() if status == 404]:
-        if EXPECT_OTHER_TENANT:
+        if EXPECT_OTHER_TENANT_PROPOSER:
             pytest.fail(f"every one of the run's people whose role may propose holds the tenant {TENANT}: {standing}")
-        pytest.skip(f"every one of the run's people whose role may propose holds the tenant {TENANT}: the 404 of another tenant was not shown")
+        pytest.skip(f"every one of the run's people whose role may propose holds the tenant {TENANT}: the 404 of a proposer of another tenant was not shown")
 
 
 def test_the_proposer_cannot_decide_their_own_proposal_and_a_second_person_approves_it(live):
@@ -486,7 +600,39 @@ def test_the_descriptor_every_reader_is_given_is_the_proposal_that_was_approved(
     # Its hash is that of the document without the hash, so that whoever merges it can tell that it is the one that was approved.
     document = json.dumps({key: value for key, value in descriptor.items() if key != "sha256"}, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
     assert descriptor["sha256"] == hashlib.sha256(document.encode()).hexdigest(), "the hash is not that of the descriptor"
-    live["report"]["checks"]["descriptor"] = {"path": descriptor["path"], "sha256": descriptor["sha256"], "fields": sorted(descriptor)}
+    # The file the portal serves for download is that document, byte for byte and for every reader: the text
+    # a page writes from the proposal (indented by two, the fields in the order the approval handed them out
+    # in, a final newline), under the name of the proposal's serial, and kept by no cache on the way.
+    written = (json.dumps(descriptor, indent=2, ensure_ascii=False) + "\n").encode()
+    for persona in _who(live, "reads"):
+        status, headers, raw = _download(live, proposal_id, persona)
+        differs_at = next((at for at, (got, wanted) in enumerate(zip(raw, written, strict=False)) if got != wanted), min(len(raw), len(written)))
+        assert status == 200 and raw == written, (
+            f"{persona}: the download ({status}, {len(raw)} bytes) is not the descriptor ({len(written)} bytes); they differ from byte {differs_at}"
+        )
+        assert headers.get("content-type", "").split(";")[0].strip() == "application/json", (persona, headers.get("content-type"))
+        assert headers.get("content-disposition") == f'attachment; filename="{serial}.json"', (persona, headers.get("content-disposition"))
+        assert headers.get("cache-control") == "no-store", (persona, headers.get("cache-control"))
+    # It is given to those who read the proposal, and to nobody else: no token, a person in no group, and a
+    # person who does not read the Workstream's tenant, who is answered as for a proposal that was never made.
+    assert _download(live, proposal_id, None)[0] == 401
+    assert _download(live, proposal_id, "nogroup")[0] == support.refusal_without_a_role(API, live["people"]["platform"])
+    never_made = _no_file(live, NEVER_MADE)
+    assert never_made == (404, NO_PROPOSAL), never_made
+    strangers = [persona for persona, part in _standing(live).items() if not part["reads"]]
+    for persona in strangers:
+        assert _no_file(live, proposal_id, persona) == never_made, persona
+    live["report"]["checks"]["descriptor"] = {
+        "path": descriptor["path"],
+        "sha256": descriptor["sha256"],
+        "fields": sorted(descriptor),
+        "download": {
+            "bytes": len(written),
+            "sha256_of_the_file": hashlib.sha256(written).hexdigest(),
+            "equal_for": _who(live, "reads"),
+            "refused_to": strangers,
+        },
+    }
 
 
 def test_a_proposal_that_was_approved_is_not_decided_or_withdrawn_again(live):
@@ -514,6 +660,8 @@ def test_a_rejection_settles_a_proposal_and_yields_no_descriptor(live):
     rejected = _proposal(live, proposal_id)
     assert rejected["status"] == REJECTED and rejected["descriptor"] is None, rejected
     assert MARKER in rejected["decision_reason"] and _by({"actor_label": rejected["decided_by_label"]}, second), rejected
+    # Nor is there a file to download, and the answer says why.
+    assert _no_file(live, proposal_id, second) == (404, NO_DESCRIPTOR)
     # Settled: neither an approval nor a withdrawal follows a rejection.
     assert _settle(live, "approve", second, proposal_id, "an approval after the rejection")[0] == 409
     assert _settle(live, "withdraw", proposer, proposal_id, "a withdrawal after the rejection")[0] == 409
@@ -540,10 +688,14 @@ def test_a_proposal_is_read_and_settled_only_by_those_who_hold_its_tenant(live):
         in_list = proposal_id in [item["proposal_id"] for item in listed]
         if part["reads"]:
             assert answer[0] == 200 and in_list and answer[1]["proposed_by_me"] is (persona == proposer), (persona, answer[0], in_list)
+            # A proposal that waits has no file yet: the download says so to a person who reads it.
+            assert _no_file(live, proposal_id, persona) == (404, NO_DESCRIPTOR), persona
             shown.append(persona)
         else:
-            # Answered as for a proposal that does not exist, and listed nowhere.
+            # Answered as for a proposal that does not exist, and listed nowhere. The download is answered the
+            # same, and not with what would tell that the proposal is there.
             assert answer == unknown and not in_list and not listed, (persona, answer, listed)
+            assert _no_file(live, proposal_id, persona) == unknown, persona
             hidden.append(persona)
     # A decision and a withdrawal: the role is asked first, then the tenant, and the proposal only then.
     second = _second(live, proposer)
@@ -564,12 +716,19 @@ def test_a_proposal_is_read_and_settled_only_by_those_who_hold_its_tenant(live):
     # None of those who have no part in the Workstream's proposals is in the proposal's history.
     written = [event for event in after["events"] if any(_by(event, persona) for persona in strangers)]
     assert not written, f"people who do not hold the tenant wrote {len(written)} entries into the proposal's history"
+    # Who was answered 404 for what: a person who does not read the tenant for the read, one whose role may
+    # decide for a decision, and one whose role may propose for a withdrawal.
+    deciders = [persona for persona in strangers if standing[persona]["role"] in DECIDE]
+    proposers = [persona for persona in strangers if standing[persona]["role"] in ANY_PROPOSE]
     live["report"]["checks"]["read_by"] = {"shown": shown, "hidden": hidden, "do_not_hold_the_tenant": strangers}
-    if not hidden or not [persona for persona in strangers if standing[persona]["role"] in DECIDE]:
+    live["report"]["checks"]["answered_404"] = {"read": hidden, "decide": deciders, "withdraw": proposers}
+    if EXPECT_OTHER_TENANT_PROPOSER and not proposers:
+        pytest.fail(f"among the run's people there is no person whose role may propose and who does not hold the tenant {TENANT}: {standing}")
+    if not hidden or not deciders:
         missing = "nobody who does not read" if not hidden else "no person whose role may decide and who does not hold"
-        if EXPECT_OTHER_TENANT:
+        if EXPECT_OTHER_TENANT_DECIDER:
             pytest.fail(f"among the run's people there is {missing} the tenant {TENANT}: {standing}")
-        pytest.skip(f"among the run's people there is {missing} the tenant {TENANT}: that 404 was not shown")
+        pytest.skip(f"among the run's people there is {missing} the tenant {TENANT}: the 404 of a decider of another tenant was not shown")
 
 
 def test_only_its_proposer_withdraws_a_proposal(live):
@@ -589,6 +748,7 @@ def test_only_its_proposer_withdraws_a_proposal(live):
     assert status == 200 and (answer["action"], answer["status"], answer["descriptor"]) == ("proposal_withdraw", WITHDRAWN, None), (status, answer)
     withdrawn = _proposal(live, proposal_id)
     assert withdrawn["status"] == WITHDRAWN and withdrawn["descriptor"] is None and MARKER in withdrawn["withdrawal_reason"], withdrawn
+    assert _no_file(live, proposal_id, proposer) == (404, NO_DESCRIPTOR)
     # Settled: nobody decides a proposal that was taken back, and it is not taken back twice.
     assert _settle(live, "approve", _second(live, proposer), proposal_id, "an approval after the withdrawal")[0] == 409
     assert _settle(live, "withdraw", proposer, proposal_id, "a second withdrawal")[0] == 409
@@ -599,7 +759,16 @@ def test_no_proposal_of_this_run_is_left_waiting(live):
     assert status == 200, (status, listed)
     mine = [item for item in listed if MARKER in item["reason"]]
     assert mine, "the list holds none of the proposals this run made"
-    assert all(item["events"] is None for item in mine), "the list carries the history of each proposal"
+    # A row is the proposal without its large parts: its history, its two checks and, for the one that was
+    # approved, its descriptor. A list that carried them would grow with every proposal a caller reads.
+    carried = sorted({part for item in mine for part in LARGE_PARTS if item.get(part) is not None})
+    assert not carried, f"the list carries {carried} of a proposal: a row holds none of {list(LARGE_PARTS)}"
+    approved = live.get("approved")
+    if approved:
+        # Twin: the same proposal, read by its id, holds what its row leaves out.
+        row = [item for item in mine if item["proposal_id"] == approved["proposal_id"]]
+        whole = _proposal(live, approved["proposal_id"])
+        assert len(row) == 1 and row[0]["status"] == APPROVED and whole["descriptor"] == approved["descriptor"] and whole["events"], (row, whole)
     counted = {word: sum(1 for item in mine if item["status"] == word) for word in (WAITING, APPROVED, REJECTED, WITHDRAWN)}
     assert counted[WAITING] == 0, f"proposals of this run still wait for a decision: {counted}"
     assert sum(counted.values()) == len(mine), f"a proposal of this run has a status that is none of the four: {counted}"
@@ -610,3 +779,56 @@ def test_no_proposal_of_this_run_is_left_waiting(live):
     ids = [item["proposal_id"] for item in waiting] if status == 200 else None
     assert ids == [item["proposal_id"] for item in listed if item["status"] == WAITING], (status, ids)
     live["report"]["checks"]["proposals_of_the_run"] = counted
+    live["report"]["checks"]["a_row_of_the_list_holds_none_of"] = list(LARGE_PARTS)
+
+
+def test_each_proposal_function_may_write_its_own_part_of_the_history_and_not_the_others(live):
+    """Asked of IAM, which evaluates each role's policies and calls nothing with the role.
+
+    What a person proposed and what a second person decided are two
+    partitions of the portal's audit table. The proposer function writes
+    the first and the change approver function the second, each under a
+    role of its own, so that neither can record what the other records.
+    """
+    session = live["session"]
+    stack = support.stack_resources(session.client("cloudformation", region_name=REGION), STACK)
+    functions, iam = session.client("lambda", region_name=REGION), session.client("iam")
+    keys = {part: partition.format(tenant_id=TENANT, agent_id=WORKSTREAM) for part, partition in support.PROPOSAL_PARTITIONS.items()}
+    release = support.RELEASE_PARTITION.format(tenant_id=TENANT, agent_id=WORKSTREAM)
+    found = {}
+    for part, other in (("proposer", "change approver"), ("change approver", "proposer")):
+        # The role and the table are read from the function itself: what it runs as, and where it writes.
+        configuration = functions.get_function_configuration(FunctionName=support.pick(stack, "AWS::Lambda::Function", FUNCTIONS[part]))
+        role = configuration["Role"]
+        named = ((configuration.get("Environment") or {}).get("Variables") or {}).get("PORTAL_AUDIT_TABLE")
+        table = f"arn:{role.split(':')[1]}:dynamodb:{REGION}:{role.split(':')[4]}:table/{named or support.pick(stack, 'AWS::DynamoDB::Table', 'AuditTable')}"
+
+        def decision(action: str, key: str, role: str = role, table: str = table) -> str:
+            try:
+                return support.simulated(iam, role, action, table, key)
+            except Exception as error:  # noqa: BLE001 - what the operator may not ask is said, everything else is raised
+                if support.error_code(error) not in support.NOT_ALLOWED_TO_ASK:
+                    raise
+                pytest.skip(
+                    "these credentials may not ask IAM to evaluate the roles' policies (iam:SimulatePrincipalPolicy): "
+                    "what the two roles may write was not shown"
+                )
+
+        may = {
+            "write its own part": ("dynamodb:PutItem", keys[part]),
+            "read its own part": ("dynamodb:Query", keys[part]),
+            "read the other's part": ("dynamodb:Query", keys[other]),
+        }
+        may_not = {
+            "write the other's part": ("dynamodb:PutItem", keys[other]),
+            "write a release decision": ("dynamodb:PutItem", release),
+            "read the release decisions": ("dynamodb:Query", release),
+            "change an item of its own part": ("dynamodb:UpdateItem", keys[part]),
+            "remove an item of its own part": ("dynamodb:DeleteItem", keys[part]),
+        }
+        found[part] = {"may": {what: decision(*asked) for what, asked in may.items()}, "may_not": {what: decision(*asked) for what, asked in may_not.items()}}
+    live["report"]["checks"]["roles"] = found
+    for part, answers in found.items():
+        assert set(answers["may"].values()) == {"allowed"}, f"the role of the {part} function may not do what the function does: {answers['may']}"
+        wider = sorted(what for what, decided in answers["may_not"].items() if decided == "allowed")
+        assert not wider, f"the role of the {part} function may also: {', '.join(wider)}"

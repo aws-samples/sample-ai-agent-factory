@@ -84,7 +84,7 @@ from pycognito.aws_srp import AWSSRP  # noqa: E402
 RUN = uuid.uuid4().hex[:10]
 MARKER = f"portal-live-{RUN}"
 GROUPS = {"developer": "product-teams", "approver": "human-approvers", "platform": "platform-engineering"}
-TODAY = dt.datetime.now(dt.timezone.utc).date()
+TODAY = dt.datetime.now(dt.timezone.utc).date()  # noqa: UP017 - also on a Python older than 3.11
 # The shape of a record id, and no record's id (as test_agent_factory_portal_read_scope.py uses it).
 UNKNOWN_RECORD = "A" * 12
 
@@ -352,14 +352,7 @@ def test_a_record_has_one_latest_attestation_however_often_it_is_approved(sessio
     tokens = session["tokens"]
     record_id = session["dated"]
     stack = os.environ.get("PORTAL_STACK_NAME") or f"AgenticAI-AgentFactoryPortal-{os.environ.get('PORTAL_ENVIRONMENT', 'nonprod')}"
-    table = next(
-        resource["PhysicalResourceId"]
-        for page in platform_session.client("cloudformation", region_name=REGION)
-        .get_paginator("list_stack_resources")
-        .paginate(StackName=stack)
-        for resource in page["StackResourceSummaries"]
-        if resource["ResourceType"] == "AWS::DynamoDB::Table"
-    )
+    table = support.audit_table(platform_session.client("cloudformation", region_name=REGION), stack)
     dynamodb = platform_session.client("dynamodb", region_name=REGION)
 
     def latest() -> list[dict]:

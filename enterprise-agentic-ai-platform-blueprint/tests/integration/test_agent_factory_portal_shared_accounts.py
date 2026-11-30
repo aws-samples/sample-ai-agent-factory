@@ -42,6 +42,16 @@ never by this module. To see the state change, attach or detach it there,
 wait for the 15 minutes the portal keeps a state, and name what is expected:
 PORTAL_SHARED_ACCOUNTS_EXPECT_STATES.
 
+This module changes no tag and asks the guard itself nothing: what it
+compares is the portal's report with itself (the fleet's list, a tenant's
+list, an agent's containment view) and with what is expected, and none of
+those follows a tag. A live check that does ask the guard, with a tag
+request to a Runtime or Tool Gateway whose tenant tag it has just changed,
+must leave two minutes after the change and then ask until the answers
+agree, before it calls an answer a difference. Measured on 2026-11-30: a
+tag request was still decided on the tag as it had been up to 119 seconds
+after a change, while ListTagsForResource showed the new tag at once.
+
 Configuration: the variables of test_agent_factory_portal.py, plus
 
   PORTAL_SHARED_ACCOUNTS=1               opt in to this module

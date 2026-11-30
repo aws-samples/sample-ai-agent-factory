@@ -729,11 +729,91 @@ def test_the_first_module_holds_behind_the_distribution_and_against_an_api_reach
             # address when it is reached directly, a path on the portal's own origin behind the distribution.
             module.test_web_application_serves_its_shell_config_and_security_headers()
     assert [r.headers.get("x-portal-caller") for r in portal.asked("/agents", "GET")][-1] is None
+    # The web check asked for a proposal's page in the three ways it can be written, each as it is written here.
+    asked_for = [path for path in portal.site_asked if path.startswith("/proposals/")]
+    assert len(asked_for) == 3 and asked_for[0].startswith("/proposals/ws1.some-agent.20200101T000000Z-"), asked_for
+    assert asked_for[1] == asked_for[0] + "/" and asked_for[2] == asked_for[0].replace(".", "%2E") and "/agents/report%2Ejson" in portal.site_asked
     # Twin: a web application that is configured with another API is not passed.
     portal.configured_api = "https://another-api.example/api/v1"
     with _loaded("test_agent_factory_portal", portal) as module:
         with pytest.raises(AssertionError):
             module.test_web_application_serves_its_shell_config_and_security_headers()
+    portal.configured_api = None
+    # Twin: a distribution that takes any dot in an address for a file, as it did. The page of a proposal could
+    # then not be loaded again, bookmarked or opened from a link (it was answered 403).
+    portal.defects = {"any dot in an address makes a file"}
+    with _loaded("test_agent_factory_portal", portal) as module:
+        with pytest.raises(AssertionError, match="addresses of pages that were not answered with the application") as failure:
+            module.test_web_application_serves_its_shell_config_and_security_headers()
+    assert "/proposals/ws1.some-agent.20200101T000000Z-" in str(failure.value) and "(403, False)" in str(failure.value)
+    # Twin: a distribution that answers a file that is not there with the application. A browser that asks
+    # for a script is handed a page. The check of a missing script, which was there before, says so first.
+    portal.defects = {"a file that is not there is answered with a page"}
+    with _loaded("test_agent_factory_portal", portal) as module:
+        with pytest.raises(pytest.fail.Exception, match="DID NOT RAISE"):
+            module.test_web_application_serves_its_shell_config_and_security_headers()
+    assert support.web_answers(portal.url, ["/agents/report.json"]) == {"/agents/report.json": (200, True)}
+
+
+PROPOSAL = "ws1.some-agent.20200101T000000Z-0123456789ab"
+
+
+def test_the_stand_in_tells_a_file_from_a_page_as_the_portal_stack_deploys_it():
+    """The two lines of the distribution's viewer-request function that decide it, as the stack writes them."""
+    construct = HERE.parents[1] / "packages" / "agent-factory-portal" / "src" / "portal-web-construct.ts"
+    source = construct.read_text()
+    assert "var dot = last.lastIndexOf('.');" in source
+    assert "if (dot > 0 && FILES.indexOf(last.substring(dot + 1)) !== -1) { return request; }" in source
+    # `is_bundle_file` does the same: a dot that is not the first character, and after the last dot a kind of file the bundle holds.
+    is_file = stand_in_module.is_bundle_file
+    assert all(is_file(path) for path in ("/config.json", "/assets/index-0a1b2c3d.js", "/agents/report.json", "/a.b/c.d.css", "/favicon.svg"))
+    pages = ("/", "/agents/anything", f"/proposals/{PROPOSAL}", f"/proposals/{PROPOSAL}/", "/agents/report%2Ejson", "/agents/.json", "/agents/report.JS")
+    assert not any(is_file(path) for path in (*pages, "/agents/report.json/", "/agents/report.txt", "/agents/report."))
+
+
+def test_a_page_whose_address_holds_dots_is_told_from_a_file_that_is_not_there(portal):
+    pages, files = support.web_addresses(PROPOSAL)
+    assert pages[0] == f"/proposals/{PROPOSAL}" and pages[1] == pages[0] + "/" and "." not in pages[2] and pages[2].count("%2E") == 2
+    answered = support.web_answers(portal.url + "/", (*pages, *files))
+    assert {page: answered[page] for page in pages} == dict.fromkeys(pages, (200, True)), answered
+    assert {file: answered[file] for file in files} == dict.fromkeys(files, (403, False)), answered
+    # Each path arrived as it was written: a percent sign stayed one, and no slash was added or taken away.
+    assert portal.site_asked == [*pages, *files]
+    # Twin: a file that is there is the file, and not the application.
+    assert support.web_answers(portal.url, ["/config.json"]) == {"/config.json": (200, False)}
+    assert support.published_configuration(portal.url)["apiBaseUrl"] == "/api/v1"
+    # The rule as it was: any dot in the last segment made a file, and a proposal's address was asked of the bucket.
+    portal.defects = {"any dot in an address makes a file"}
+    before = support.web_answers(portal.url, pages)
+    assert before == {pages[0]: (403, False), pages[1]: (200, True), pages[2]: (200, True), pages[3]: (200, True)}, before
+
+
+def test_the_federated_module_holds_the_published_configuration_to_the_sign_in_the_deployment_has(portal):
+    """The web application words its sign-in by `federatedSignIn` of config.json: there, and true, exactly with workforce sign-in."""
+    pytest.importorskip("botocore")
+    with _loaded("test_agent_factory_portal_federated", portal, PORTAL_FEDERATED="saml") as module:
+        workforce = {"ClientName": "workforce", "SupportedIdentityProviders": [module.PROVIDER], "ExplicitAuthFlows": ["ALLOW_REFRESH_TOKEN_AUTH"]}
+        workforce |= {"AllowedOAuthScopes": ["email", "openid", "profile"], "WriteAttributes": ["custom:groups", "email"]}
+        report: dict = {}
+        portal.published = {"federatedSignIn": True}
+        module.test_the_app_client_is_the_one_for_this_mode({"client": workforce, "report": report, "portal": portal.url})
+        assert report["published_configuration"] == {"federatedSignIn": True}
+        # People sign in through the identity source, and the page is not told: it would word its sign-in for the user pool.
+        for published in ({}, {"federatedSignIn": False}, {"federatedSignIn": "true"}):
+            portal.published = published
+            with pytest.raises(AssertionError, match="config.json says federatedSignIn"):
+                module.test_the_app_client_is_the_one_for_this_mode({"client": workforce, "report": {}, "portal": portal.url})
+    # Twin: a deployment whose user pool signs people in itself. The key is absent, and a key that is there is a defect.
+    with _loaded("test_agent_factory_portal_federated", portal, PORTAL_FEDERATED="local") as module:
+        own = {"ClientName": "local", "ExplicitAuthFlows": ["ALLOW_USER_SRP_AUTH", "ALLOW_REFRESH_TOKEN_AUTH"]}
+        own |= {"AllowedOAuthScopes": ["openid"], "WriteAttributes": ["email"]}
+        report = {}
+        portal.published = {}
+        module.test_the_app_client_is_the_one_for_this_mode({"client": own, "report": report, "portal": portal.url})
+        assert report["published_configuration"] == {"federatedSignIn": "absent"}
+        portal.published = {"federatedSignIn": True}
+        with pytest.raises(AssertionError, match="the user pool signs people in itself"):
+            module.test_the_app_client_is_the_one_for_this_mode({"client": own, "report": {}, "portal": portal.url})
 
 
 def test_the_inventory_module_refuses_a_person_with_no_role_in_both_forms(portal, direct):
@@ -942,3 +1022,43 @@ def test_the_firewalls_sentence_and_the_header_names_are_the_ones_the_portal_sta
     assert 'CALLER_HEADER = "x-portal-caller"' in (identity / "verify.py").read_text()
     assert '_SHAPE = re.compile(r"[A-Za-z0-9_-]{43}", re.ASCII)' in (identity / "caller_key.py").read_text()
     assert "caller_key=issued_caller_key(request)" in (identity.parent / "routes" / "users.py").read_text()
+
+
+
+def test_the_federated_module_expects_the_profile_to_list_the_groups_that_were_sent_and_not_the_user_pools_own(portal, monkeypatch):
+    """Amazon Cognito puts every federated user into a group of its own making. The profile listed it with the person's groups."""
+    pytest.importorskip("botocore")
+    pool = "eu-west-1_Example01"
+    sent = ["9067e4f8-0001-4abc-8def-000000000001", "9067e4f8-0002-4abc-8def-000000000002"]
+    with _loaded("test_agent_factory_portal_federated", portal, PORTAL_FEDERATED="saml") as module:
+        automatic = f"{pool}_{module.PROVIDER}"
+        claims = {"custom:groups": f"[{', '.join(sent)}]", "cognito:groups": [automatic]}
+        tokens = {name: _token(f"subject-of-{name}", **claims) for name in module.EXPECTED_ROLE}
+        people = {token: name for name, token in tokens.items()}
+        listed: list[str] = []
+
+        def me(token):
+            if token is None:
+                return 401, {"message": "Unauthorized"}
+            role = module.EXPECTED_ROLE[people[token]]
+            return 200, {"portal_role": role, "can_contain": role == "security", "identity_provider": "cognito", "groups": list(listed)}
+
+        monkeypatch.setattr(module, "_me", me)
+        monkeypatch.setattr(module, "_tokens", lambda federated, name: {"id_token": tokens[name]})
+        parser = types.SimpleNamespace(parse_saml_groups=lambda text: tuple(part.strip() for part in text.strip("[]").split(",")))
+        monkeypatch.setattr(module.support, "product", lambda name: parser)
+        refused = {"tokens": None, "ended_at_host": "sign-in", "page_text": "Application sign in error", "refused_with": "Bad input", "seconds": 2.0}
+        deployment, federated = {"pool": pool, "report": {}}, {"results": {"nogroup": refused}}
+        # The profile as it was: the user pool's own group stands beside the two that were sent.
+        listed[:] = [*sent, automatic]
+        with pytest.raises(AssertionError, match="lists 3 groups, and the user pool's own group is among them"):
+            module.test_roles_follow_the_groups_and_no_group_means_no_access(deployment, federated)
+        # A profile that lists one of the two.
+        listed[:] = sent[:1]
+        with pytest.raises(AssertionError, match="lists 1 groups, and they are not the two that were sent"):
+            module.test_roles_follow_the_groups_and_no_group_means_no_access(deployment, federated)
+        # Twin: the two that were sent, in whatever order, and nothing else.
+        listed[:] = sent[::-1]
+        module.test_roles_follow_the_groups_and_no_group_means_no_access(deployment, federated)
+        assert deployment["report"]["the_user_pools_own_group"] == {"in_the_token": True, "in_the_profile": False}
+        assert deployment["report"]["roles"]["nogroup"] == {"signed_in": False, **{key: refused[key] for key in refused if key != "tokens"}}

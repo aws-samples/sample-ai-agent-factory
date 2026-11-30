@@ -9,6 +9,9 @@ Every denial has a positive twin in the same run:
   any non-GET method  -> no route GET on the same path           -> 200
   another principal assuming the fleet reader role -> AccessDenied
                                   the portal reading every cell  -> reachable
+  a file of the web application that is not there -> 403 or 404
+                                  a page, also one whose address
+                                  holds dots (a proposal's)      -> 200, the application
 
 Configuration (environment):
 
@@ -275,6 +278,15 @@ def test_web_application_serves_its_shell_config_and_security_headers():
     with pytest.raises(urllib.error.HTTPError) as missing:
         urllib.request.urlopen(f"{PORTAL_URL}/assets/does-not-exist.js", timeout=30)
     assert missing.value.code in (403, 404)
+    # A page is a page whatever dots its address holds: a proposal's address ends in
+    # <tenant>.<agent id>.<serial>, and must load again, from a bookmark and from a link. Only a path that
+    # ends in a dot and a kind of file the bundle holds is a file, and one that is not there is no page.
+    pages, files = support.web_addresses(f"ws1.some-agent.20200101T000000Z-{RUN}00")
+    answered = support.web_answers(PORTAL_URL, (*pages, *files))
+    not_served = {page: answered[page] for page in pages if answered[page] != (200, True)}
+    assert not not_served, f"addresses of pages that were not answered with the application (status, whether it is the application): {not_served}"
+    not_refused = {file: answered[file] for file in files if answered[file][0] not in (403, 404) or answered[file][1]}
+    assert not not_refused, f"files that are not there were not answered with 403 or 404 (status, whether it is the application): {not_refused}"
 
 
 def test_run_is_recent():

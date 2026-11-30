@@ -11,7 +11,10 @@ loopback address, what a deployed portal serves:
                      first the firewall (the two request limits, and the
                      block of a body over 8 KB outside the API's paths), then
                      the API's gateway and its authorizer, then what a
-                     function of the API answers
+                     function of the API answers. An address that is no
+                     file of the bundle is a page and is answered with the
+                     application, also one whose last segment holds dots
+                     (`is_bundle_file`)
   the API's own      the same API without the distribution in front of it: it
   endpoint           answers nobody who does not bring the origin secret
 
@@ -37,6 +40,7 @@ import threading
 import time
 import types
 import uuid
+from collections.abc import Iterable
 from typing import Any
 
 UNAUTHORIZED = (401, {"message": "Unauthorized"})
@@ -51,6 +55,29 @@ SITE_HEADERS = {
     "content-security-policy": "default-src 'self'; frame-ancestors 'none'",
     "strict-transport-security": "max-age=63072000",
 }
+# The application shell, and the kinds of file the web application's bundle holds here.
+SITE_SHELL = b"<!doctype html><html><body>portal</body></html>"
+SITE_FILE_KINDS = frozenset({"css", "js", "json", "svg"})
+# What the bucket answers a reader that may not list it, for a file that is not there.
+SITE_NO_FILE = b"<Error><Code>AccessDenied</Code><Message>Access Denied</Message></Error>"
+
+
+def is_bundle_file(path: str, kinds: Iterable[str] = SITE_FILE_KINDS) -> bool:
+    """Whether the portal's distribution takes a path for a file of the web application's bundle.
+
+    As its viewer-request function decides it (`portalShellRewriteCode` of
+    the portal's web construct): the last segment of the path ends in a
+    dot, which is not its first character, and a kind of file the bundle
+    holds. The path is compared as it was sent, so an encoded dot (`%2E`)
+    is no dot and `.JS` is not `.js`. Every other path is a page, also one
+    whose last segment holds dots: a proposal's address ends in
+    `<tenant>.<agent id>.<serial>`.
+    """
+    last = path[path.rfind("/") + 1 :]
+    dot = last.rfind(".")
+    return dot > 0 and last[dot + 1 :] in kinds
+
+
 # What a registration must hold, and what else it may hold.
 REGISTRATION_REQUIRED = {"tenant_id", "agent_id", "environment", "owner_group", "business_purpose", "risk_class", "data_classification", "cost_centre"}
 REGISTRATION_OPTIONAL = {"subscribed_tool_ids", "golden_path", "runtime_arn", "gateway_arn", "memory_id", "review_by"}
@@ -70,6 +97,8 @@ DEFECTS = frozenset(
         "a large body is let through everywhere",  # the firewall blocks it nowhere
         "a person is not limited",  # the firewall has no limit for one person
         "refusals use up a budget",  # a request the gateway refuses is counted against the route's request budget
+        "any dot in an address makes a file",  # the distribution takes every last segment that holds a dot for a file
+        "a file that is not there is answered with a page",  # the distribution hands the application to whoever asks for a missing file
     }
 )
 
@@ -103,6 +132,8 @@ class StandIn:
         self.seen: list[types.SimpleNamespace] = []  # every request to the API, in the order it arrived
         self.script: dict[tuple[str, str], list] = {}  # (method, path) -> answers given before any other
         self.configured_api: str | None = None  # what config.json names as the API, when it is not this one
+        self.published: dict[str, Any] = {}  # what else config.json holds, for example {"federatedSignIn": True}
+        self.site_asked: list[str] = []  # every path asked of the web application, as it was sent
         self.defects: set[str] = set()
         self.registrations: dict[str, dict[str, Any]] = {}
         # The firewall's two limits, for one person and for one address, over `window` seconds.
@@ -392,16 +423,24 @@ class StandIn:
     # --- the web application's files --------------------------------------------------------------
 
     def _site(self, target: str) -> tuple[int, Any, dict[str, str]]:
-        if target == "/config.json":
+        path = target.split("?", 1)[0]  # as it was sent: nothing is decoded
+        self.site_asked.append(path)
+        if path == "/config.json":
             # Behind the distribution the web application calls the API on its own origin.
             config = {
                 "apiBaseUrl": self.configured_api or ("/api/v1" if self.edge else self.api),
                 "features": {"readOnly": not self.governed, "governedActions": self.governed},
+                **self.published,
             }
             return 200, config, SITE_HEADERS
-        if target.startswith("/assets/"):
-            return 404, b"not found", {"content-type": "text/plain"}
-        return 200, b"<!doctype html><html><body>portal</body></html>", {"content-type": "text/html", **SITE_HEADERS}
+        if "any dot in an address makes a file" in self.defects:
+            is_file = "." in path[path.rfind("/") + 1 :]
+        else:
+            is_file = is_bundle_file(path)
+        if is_file and "a file that is not there is answered with a page" not in self.defects:
+            # The bundle here holds no file but config.json, and a file that is not there is no page.
+            return 403, SITE_NO_FILE, {"content-type": "application/xml"}
+        return 200, SITE_SHELL, {"content-type": "text/html", **SITE_HEADERS}
 
 
 # --- the pipeline service, as far as a release approval meets it ------------------------------
@@ -440,6 +479,17 @@ class PipelineService:
     an older one there is not modelled. It proves that the callers' own
     logic holds together, and nothing about the service.
 
+    Two things it does as they were measured on a deployed pipeline on
+    2026-11-30, because a stand-in that was kinder than the service had
+    hidden what the service does. The state of an approval that still waits
+    holds no `lastStatusChange`: the time it began to wait is the
+    `startTime` of its action execution, which `list_action_executions`
+    gives. And an execution can end in its source action, whose state then
+    says why in `errorDetails` (`fail_source`): seen on a pipeline whose
+    service role had been made seconds before. `hold_source` keeps an
+    execution in its source action until `release_source`, as a source
+    that is only slow does.
+
     One object stands for the pipelines of one account and Region.
     `client(caller)` is the same object seen by another caller: what that
     caller decides is on record under its ARN.
@@ -448,7 +498,14 @@ class PipelineService:
     def __init__(self, account: str = "111111111111", region: str = "eu-west-1", caller: str | None = None, shared: dict[str, Any] | None = None) -> None:
         self.account, self.region = account, region
         self.caller = caller or f"arn:aws:iam::{account}:user/operator"
-        self._shared = shared if shared is not None else {"pipelines": {}, "tokens": {}, "calls": [], "clock": [1_800_000_000.0]}
+        self._shared = shared if shared is not None else {
+            "pipelines": {},
+            "tokens": {},
+            "calls": [],
+            "clock": [1_800_000_000.0],
+            "source_failures": [],  # what the next executions' source actions fail with, one for each
+            "held_sources": set(),  # the pipelines whose executions stay in their source action
+        }
         self.pipelines: dict[str, dict[str, Any]] = self._shared["pipelines"]
         self.calls: list[tuple[str, str]] = self._shared["calls"]  # (operation, caller), in the order they came
 
@@ -486,6 +543,34 @@ class PipelineService:
             if execution["status"] == "InProgress" and execution["waiting"] is not None:
                 self._decide(self.pipelines[name], execution, "Failed", None, None)
 
+    def fail_source(self, message: str = "The provided role does not have permissions", times: int = 1) -> None:
+        """The next `times` executions that start end in their source action, which says `message`.
+
+        As an execution does whose pipeline's service role cannot read the
+        source yet. It never reaches an approval, and nothing starts another.
+        """
+        self._shared["source_failures"] += [message] * times
+
+    def hold_source(self, name: str) -> None:
+        """From now on an execution of this pipeline stays in its source action, on its way, until `release_source`."""
+        self._shared["held_sources"].add(name)
+
+    def release_source(self, name: str) -> None:
+        """The source actions that were held hand over, and the executions go on to their approval."""
+        self._shared["held_sources"].discard(name)
+        pipeline = self._pipeline(name)
+        for execution in pipeline["executions"]:
+            if execution["status"] == "InProgress" and execution.get("in_source"):
+                execution["in_source"] = False
+                self._source_of(pipeline, execution).update(status="Succeeded", lastUpdateTime=self._now())
+        self._advance(pipeline)
+
+    @staticmethod
+    def _source_of(pipeline: dict[str, Any], execution: dict[str, Any]) -> dict[str, Any]:
+        """The run of the source action in one execution."""
+        first = pipeline["declaration"]["stages"][0]["name"]
+        return next(run for run in pipeline["actions"] if run["pipelineExecutionId"] == execution["id"] and run["stageName"] == first)
+
     # --- the operations ---------------------------------------------------------------------------
 
     def create_pipeline(self, pipeline: dict[str, Any], tags: list[dict[str, str]] | None = None) -> dict[str, Any]:
@@ -494,7 +579,7 @@ class PipelineService:
             raise ServiceFailure("PipelineNameInUseException", "A pipeline with this name already exists")
         if len(pipeline["stages"]) < 2 or pipeline["stages"][0]["actions"][0]["actionTypeId"]["category"] != "Source":
             raise ServiceFailure("InvalidStructureException", "A pipeline has at least two stages, and the first holds its sources")
-        self.pipelines[pipeline["name"]] = {"declaration": {**pipeline, "version": 1}, "tags": list(tags or []), "executions": [], "decided": {}}
+        self.pipelines[pipeline["name"]] = {"declaration": {**pipeline, "version": 1}, "tags": list(tags or []), "executions": [], "decided": {}, "actions": []}
         # A pipeline that is made starts an execution by itself.
         self._start(self.pipelines[pipeline["name"]], "CreatePipeline")
         return {"pipeline": pipeline, "tags": list(tags or [])}
@@ -522,10 +607,32 @@ class PipelineService:
             "trigger": trigger,
             "waiting": None,  # (stage, action) of the approval it waits at
             "next": 0,  # which of the pipeline's approvals it meets next
+            "in_source": False,  # it is still in its source action
         }
         execution["updated"] = execution["started"]
         pipeline["executions"].append(execution)
-        self._advance(pipeline)
+        first = pipeline["declaration"]["stages"][0]
+        # Every run of an action is on record, as the service lists them (`list_action_executions`).
+        source = {
+            "pipelineExecutionId": execution["id"],
+            "actionExecutionId": str(uuid.uuid4()),
+            "stageName": first["name"],
+            "actionName": first["actions"][0]["name"],
+            "status": "InProgress",
+            "startTime": execution["started"],
+            "lastUpdateTime": execution["started"],
+        }
+        pipeline["actions"].append(source)
+        if self._shared["source_failures"]:
+            # The source action is refused: the execution ends there and never reaches an approval.
+            message = self._shared["source_failures"].pop(0)
+            source.update(status="Failed", lastUpdateTime=self._now(), errorDetails={"code": "PermissionError", "message": message})
+            execution["status"], execution["updated"] = "Failed", source["lastUpdateTime"]
+        elif pipeline["declaration"]["name"] in self._shared["held_sources"]:
+            execution["in_source"] = True
+        else:
+            source["status"] = "Succeeded"
+            self._advance(pipeline)
         return execution
 
     def _advance(self, pipeline: dict[str, Any]) -> None:
@@ -537,7 +644,7 @@ class PipelineService:
             if action["actionTypeId"]["category"] == "Approval"
         ]
         for execution in pipeline["executions"]:
-            if execution["status"] != "InProgress" or execution["waiting"] is not None:
+            if execution["status"] != "InProgress" or execution["waiting"] is not None or execution.get("in_source"):
                 continue
             if execution["next"] >= len(approvals):
                 execution["status"], execution["updated"] = "Succeeded", self._now()
@@ -549,20 +656,36 @@ class PipelineService:
             execution["waiting"] = (stage, action)
             token = str(uuid.uuid4())
             self._shared["tokens"][token] = (pipeline["declaration"]["name"], execution["id"], stage, action)
+            began = self._now()
+            run = {
+                "pipelineExecutionId": execution["id"],
+                "actionExecutionId": str(uuid.uuid4()),
+                "stageName": stage,
+                "actionName": action,
+                "status": "InProgress",
+                "startTime": began,
+                "lastUpdateTime": began,
+            }
+            pipeline["actions"].append(run)
+            # While it waits the state says that it is in progress and hands out its token, and holds no
+            # time: `lastStatusChange` comes with the decision (measured on a deployed pipeline).
             pipeline["decided"][(stage, action)] = {
                 "execution_id": execution["id"],
-                "latest": {"actionExecutionId": str(uuid.uuid4()), "status": "InProgress", "lastStatusChange": self._now(), "token": token},
+                "run": run,
+                "latest": {"actionExecutionId": run["actionExecutionId"], "status": "InProgress", "token": token},
             }
 
     def _decide(self, pipeline: dict[str, Any], execution: dict[str, Any], status: str, summary: str | None, by: str | None) -> None:
         stage, action = execution["waiting"]
-        latest = pipeline["decided"][(stage, action)]["latest"]
+        latest, run = pipeline["decided"][(stage, action)]["latest"], pipeline["decided"][(stage, action)]["run"]
         self._shared["tokens"].pop(latest.pop("token", None), None)
-        latest.update(status=status, lastStatusChange=self._now())
+        changed = self._now()
+        latest.update(status=status, lastStatusChange=changed)
+        run.update(status=status, lastUpdateTime=changed)
         if summary is not None:
-            latest["summary"] = summary
+            latest["summary"] = run["summary"] = summary
         if by is not None:
-            latest["lastUpdatedBy"] = by
+            latest["lastUpdatedBy"] = run["updatedBy"] = by
         execution["waiting"] = None
         if status == "Succeeded":
             execution["next"] += 1
@@ -595,6 +718,9 @@ class PipelineService:
             self._decide(pipeline, found[0], "Abandoned", None, None)
         else:
             found[0]["status"], found[0]["updated"] = "Stopped", self._now()
+            if found[0].get("in_source"):
+                found[0]["in_source"] = False
+                self._source_of(pipeline, found[0]).update(status="Abandoned", lastUpdateTime=found[0]["updated"])
             self._advance(pipeline)
         return {"pipelineExecutionId": pipelineExecutionId}
 
@@ -621,26 +747,51 @@ class PipelineService:
         raise ServiceFailure("PipelineExecutionNotFoundException", "The pipeline execution was not found")
 
     def list_action_executions(self, pipelineName: str, filter: dict[str, Any] | None = None, **_more: Any) -> dict[str, Any]:  # noqa: A002, N803
-        """The approval actions an execution has met. A fixture has no other action worth listing."""
+        """Every run of an action, newest first: the source and each approval an execution has met.
+
+        `startTime` is when a run began: for an approval, when it began to
+        wait. `filter` narrows the list to the runs of one execution. `input`
+        is what the action was given, in the form the API reference gives it
+        (`ActionExecutionInput`): the type of the action as the pipeline
+        declares it, its settings, its Region, and its role when it names one.
+        """
         self._called("ListActionExecutions")
         pipeline = self._pipeline(pipelineName)
         wanted = (filter or {}).get("pipelineExecutionId")
+        declared = {(stage["name"], action["name"]): action for stage in pipeline["declaration"]["stages"] for action in stage["actions"]}
         details = []
-        for (stage, action), decided in pipeline["decided"].items():
-            if wanted in (None, decided["execution_id"]):
-                latest = decided["latest"]
-                details.append(
-                    {
-                        "pipelineExecutionId": decided["execution_id"],
-                        "actionExecutionId": latest["actionExecutionId"],
-                        "stageName": stage,
-                        "actionName": action,
-                        "status": latest["status"],
-                        "lastUpdateTime": latest["lastStatusChange"],
-                        "updatedBy": latest.get("lastUpdatedBy"),
-                        "output": {"executionResult": {"externalExecutionSummary": latest.get("summary")}},
-                    }
-                )
+        for run in sorted(pipeline["actions"], key=lambda run: run["startTime"], reverse=True):
+            if wanted not in (None, run["pipelineExecutionId"]):
+                continue
+            result: dict[str, Any] = {"externalExecutionSummary": run.get("summary")}
+            if run.get("errorDetails"):
+                result["errorDetails"] = dict(run["errorDetails"])
+            action = declared.get((run["stageName"], run["actionName"]), {})
+            given: dict[str, Any] = {
+                "actionTypeId": dict(action.get("actionTypeId") or {}),
+                "configuration": dict(action.get("configuration") or {}),
+                "resolvedConfiguration": dict(action.get("configuration") or {}),
+                "region": action.get("region") or self.region,
+                "inputArtifacts": [],
+            }
+            for optional in ("roleArn", "namespace"):
+                if action.get(optional):
+                    given[optional] = action[optional]
+            details.append(
+                {
+                    "pipelineExecutionId": run["pipelineExecutionId"],
+                    "actionExecutionId": run["actionExecutionId"],
+                    "pipelineVersion": 1,
+                    "stageName": run["stageName"],
+                    "actionName": run["actionName"],
+                    "status": run["status"],
+                    "startTime": run["startTime"],
+                    "lastUpdateTime": run["lastUpdateTime"],
+                    "updatedBy": run.get("updatedBy"),
+                    "input": given,
+                    "output": {"executionResult": result},
+                }
+            )
         return {"actionExecutionDetails": details}
 
     def get_paginator(self, operation: str) -> _Pages:
@@ -655,9 +806,20 @@ class PipelineService:
             for action in stage["actions"]:
                 state: dict[str, Any] = {"actionName": action["name"]}
                 decided = pipeline["decided"].get((stage["name"], action["name"]))
+                ran = [run for run in pipeline["actions"] if (run["stageName"], run["actionName"]) == (stage["name"], action["name"])]
                 if decided is not None:
                     state["latestExecution"] = dict(decided["latest"])
                     holder = decided["execution_id"]
+                elif ran:
+                    # An action that is no approval: here the source. When it failed it says why.
+                    newest = ran[-1]
+                    latest: dict[str, Any] = {"actionExecutionId": newest["actionExecutionId"], "status": newest["status"]}
+                    if newest["status"] != "InProgress":
+                        latest["lastStatusChange"] = newest["lastUpdateTime"]
+                    if newest.get("errorDetails"):
+                        latest["errorDetails"] = dict(newest["errorDetails"])
+                    state["latestExecution"] = latest
+                    holder = newest["pipelineExecutionId"]
                 actions.append(state)
             stage_state: dict[str, Any] = {"stageName": stage["name"], "inboundTransitionState": {"enabled": True}, "actionStates": actions}
             if holder is not None:

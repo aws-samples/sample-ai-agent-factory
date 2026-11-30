@@ -48,6 +48,11 @@ It records the exact text Amazon Cognito stores in `custom:groups` for a
 person in one group and for a person in two, and whether Identity Center
 sent group ids or names, so that the role map can be written with certainty.
 
+In both modes it reads the `config.json` the web application starts from,
+through the portal's own address and without a token: the key
+`federatedSignIn` is there, and true, in `saml` mode, and absent in `local`
+mode. The web application words its sign-in by it.
+
 WHAT IT CHANGES. In `saml` mode the test people exist in Identity Center
 already (see below). Signing in creates their user profiles in the user pool,
 as any first sign-in does; the module deletes exactly those profiles at the
@@ -121,6 +126,13 @@ person's password, and the code of an authenticator when the personas file
 holds its secret, are typed by the module; nothing else is. Neither is ever
 printed. The Platform credentials need cognito-idp:ListUsers on the user
 pool in `saml` mode, to find the profile of a sign-in that was cut off.
+
+A person the identity provider does not let into the application (one who
+is not assigned to it, or who is in no group at all while groups are
+mapped) is shown a page of AWS IAM Identity Center headed "Application sign
+in error", and nothing is sent to the user pool. The module knows that page
+and ends such a sign-in at once, with what the page says, where it would
+otherwise wait out its 90 seconds for a callback that cannot come.
 """
 from __future__ import annotations
 
@@ -165,6 +177,9 @@ MARKER = f"portal-live-{RUN}"
 # The name the portal gives its SAML identity provider. The recovery command knows a federated profile by it.
 PROVIDER = support.FEDERATED_PROVIDER
 GROUPS_ATTRIBUTE = "custom:groups"
+# The key of the published config.json that says that people sign in through the workforce identity source
+# (PORTAL_FEDERATED_SIGN_IN_KEY of the portal stack). It is written only then.
+FEDERATED_SIGN_IN_KEY = "federatedSignIn"
 SCOPES = "openid email profile"
 ADMIN_SCOPE = "aws.cognito.signin.user.admin"
 # Who must get tokens, and the portal role each one's groups give.
@@ -237,6 +252,7 @@ def deployment(platform_session):
                 "hosted": outputs["PortalSamlAcsUrl"].removesuffix("/saml2/idpresponse"),
                 "acs": outputs["PortalSamlAcsUrl"],
                 "redirect": outputs["PortalUrl"].rstrip("/") + "/auth/callback",
+                "portal": outputs["PortalUrl"].rstrip("/"),
                 "audience": outputs["PortalSamlAudience"],
                 "report": report,
                 "journal": journal,
@@ -265,6 +281,16 @@ def test_the_app_client_is_the_one_for_this_mode(deployment):
     else:
         assert "ALLOW_USER_SRP_AUTH" in client["ExplicitAuthFlows"]
         assert written and GROUPS_ATTRIBUTE not in written, f"the local client may write {written}"
+    # The published configuration tells the web application which of the two sign-ins the deployment has,
+    # so that it words its sign-in for it: the key is there, and true, exactly when people sign in through
+    # the workforce identity source. An absent key says that the user pool signs people in itself.
+    published = support.published_configuration(deployment["portal"])
+    told = published.get(FEDERATED_SIGN_IN_KEY, "absent")
+    deployment["report"]["published_configuration"] = {FEDERATED_SIGN_IN_KEY: told}
+    if MODE == "saml":
+        assert told is True, f"people sign in through the workforce identity source, and config.json says {FEDERATED_SIGN_IN_KEY}: {told!r}"
+    else:
+        assert told == "absent", f"the user pool signs people in itself, and config.json says {FEDERATED_SIGN_IN_KEY}: {told!r}"
 
 
 # --- local mode --------------------------------------------------------------------------
@@ -386,6 +412,10 @@ def _identity_center_sign_in(page, person: dict, captured: dict, seconds: int) -
     control, so the fields are found by kind and not by id. A step this does
     not know (an MFA prompt without a stored secret) is left to a person when
     the browser is shown.
+
+    It returns when the callback was captured, when the identity provider's
+    page says that it refuses the person (`captured["refused"]` then holds
+    why: no callback will ever come), or when `seconds` have passed.
     """
     from playwright.sync_api import Error as BrowserError
 
@@ -420,6 +450,12 @@ def _identity_center_sign_in(page, person: dict, captured: dict, seconds: int) -
                     field.fill(code)
                     field.press("Enter")
                     codes.append(code)
+            else:
+                # Nothing to fill in and no callback yet. The identity provider may have refused the person.
+                refusal = support.sign_in_refusal(page.inner_text("body"))
+                if refusal:
+                    captured["refused"] = refusal
+                    return
         except BrowserError:
             pass  # the page was navigating; look again
         page.wait_for_timeout(1000)
@@ -492,13 +528,17 @@ def _hosted_sign_in(browser, deployment, name: str, person: dict, shots: Path, s
     context.route(lambda url: url.startswith(portal), at_the_portal)
     page.on("framenavigated", navigated)
     try:
+        began = time.monotonic()
         page.goto(f"{deployment['hosted']}/oauth2/authorize?{query}", wait_until="domcontentloaded")
         _identity_center_sign_in(page, person, captured, seconds)
+        took = round(time.monotonic() - began, 1)
         page.screenshot(path=str(shots / f"portal-live-federated-{name}.png"))
         if "url" not in captured:
             host = urllib.parse.urlparse(page.url).hostname or ""
             text = f"{captured.get('user_pool_answered', '')} {page.inner_text('body')[:300]}".strip()
-            return {"tokens": None, "ended_at_host": host, "page_text": text}
+            # `refused_with`: what the identity provider's page said when it turned the person away, else None
+            # (the sign-in then ran out of its time). `seconds`: how long the sign-in was waited for.
+            return {"tokens": None, "ended_at_host": host, "page_text": text, "refused_with": captured.get("refused"), "seconds": took}
     finally:
         context.close()
     returned = urllib.parse.parse_qs(urllib.parse.urlparse(captured["url"]).query)
@@ -628,7 +668,7 @@ def test_an_assigned_person_gets_tokens_and_an_unassigned_one_does_not(deploymen
         assert {"id_token", "access_token", "refresh_token"} <= set(tokens), sorted(tokens)
     unassigned = federated["results"]["unassigned"]
     assert unassigned["tokens"] is None, "a person who is not assigned to the SAML application was signed in"
-    deployment["report"]["unassigned"] = {"ended_at_host": unassigned["ended_at_host"], "page_text": unassigned["page_text"]}
+    deployment["report"]["unassigned"] = {key: unassigned.get(key) for key in ("ended_at_host", "page_text", "refused_with", "seconds")}
 
 
 def test_a_federated_token_carries_the_groups_as_the_api_reads_them(deployment, federated):
@@ -681,12 +721,15 @@ def test_roles_follow_the_groups_and_no_group_means_no_access(deployment, federa
     # A person in both groups has the higher of the two roles, and the API read both groups. Amazon
     # Cognito also puts every federated user into a group of the user pool that is named after the
     # pool and the provider (`<user pool id>_workforce`), and the token carries it in cognito:groups.
-    # The API lists it with the others, so the two groups are looked for and not counted.
+    # That one is the user pool's own and no group of the person: the profile lists the groups that
+    # were sent, and nothing else.
     both = _tokens(federated, "both")["id_token"]
     sent = support.product("portal_api.identity.provider").parse_saml_groups(support.claims_of(both)[GROUPS_ATTRIBUTE])
     read = _me(both)[1]["groups"]
-    assert len(sent) == 2 and set(sent) <= set(read), (sent, read)
-    assert set(read) - set(sent) <= {f"{deployment['pool']}_{PROVIDER}"}, read
+    automatic = f"{deployment['pool']}_{PROVIDER}"
+    listed = "the user pool's own group is among them" if automatic in read else "they are not the two that were sent"
+    assert len(sent) == 2 and sorted(read) == sorted(sent), f"the profile of the person in both groups lists {len(read)} groups, and {listed}: {read}"
+    in_the_token = automatic in (support.claims_of(both).get("cognito:groups") or [])
     # A person the application lets in and no mapped group names. Either the user pool signs them
     # in and the API refuses them, or the sign-in itself ends without tokens; both are no access.
     nobody = federated["results"]["nogroup"]
@@ -695,9 +738,11 @@ def test_roles_follow_the_groups_and_no_group_means_no_access(deployment, federa
         assert status == 403, (status, body)
         outcome = {"signed_in": True, "api": status, "claim": support.claims_of(nobody["tokens"]["id_token"]).get(GROUPS_ATTRIBUTE)}
     else:
-        outcome = {"signed_in": False, "ended_at_host": nobody["ended_at_host"], "page_text": nobody["page_text"]}
+        outcome = {"signed_in": False, **{key: nobody.get(key) for key in ("ended_at_host", "page_text", "refused_with", "seconds")}}
     assert _me(None)[0] == 401
     deployment["report"]["roles"] = {**roles, "nogroup": outcome}
+    # What the token of a federated person carries beside the groups that were sent, and the profile does not list.
+    deployment["report"]["the_user_pools_own_group"] = {"in_the_token": in_the_token, "in_the_profile": False}
 
 
 def test_a_local_user_gets_no_token_on_the_workforce_client_and_a_federated_refresh_does(deployment, federated):

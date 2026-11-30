@@ -18,19 +18,23 @@ user that is made for it and deleted.
 
 Every refusal has its positive twin: a pipeline without the tag and one
 with it, a tagged pipeline that would release something and one that only
-waits, an execution of this run and one of somebody else, a proposal of
-this run and one of somebody else, a state file that names what a run does
-not make and one a run wrote.
+waits, an execution of this run and one of somebody else, an execution a
+person started by hand during the run and one whose start the run was never
+answered, a proposal of this run and one of somebody else, a state file
+that names what a run does not make and one a run wrote, a role asked about
+its own partition of the audit table and about another's.
 """
 from __future__ import annotations
 
 import importlib.util
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
 import time
+import types
 from pathlib import Path
 
 import pytest
@@ -355,12 +359,110 @@ def test_an_execution_that_cannot_be_stopped_is_said_and_another_failure_is_rais
     assert support.stop_executions(pipelines, FIXTURE, [mine], reason="x" * 500) == [mine]
 
 
+# --- an execution is a run's by its id, and by when it started only for a start that was never answered ---
+
+
+def _later(pipelines, seconds: float) -> None:
+    """Time passes in the pipeline service."""
+    pipelines._shared["clock"][0] += seconds
+
+
+def test_an_execution_somebody_starts_by_hand_during_a_run_is_not_stopped_with_the_runs_own(pipelines, clock):
+    """Every start of the run was answered, so the run knows its executions by their ids and takes no other."""
+    since = pipelines._now().timestamp() + 0.5
+    mine = support.start_execution(pipelines, FIXTURE, f"{RUN}-1")
+    by_hand = pipelines.start_pipeline_execution(name=FIXTURE)["pipelineExecutionId"]  # a person's, for a decision by hand
+    # One start asked for and one answered: no execution is taken by when it started.
+    assert support.unanswered_window(since, 1, 1, since + 1) == (None, None)
+    assert support.stop_executions(pipelines, FIXTURE, [mine], None, "the run's own") == [mine]
+    assert support.execution_status(pipelines, FIXTURE, by_hand) == "InProgress", "an execution the run did not start was stopped"
+    # Twin: with the moment of the run's first start and no end to it, as the modules did before, it is taken for the run's.
+    assert support.running_executions(pipelines, FIXTURE, [], since) == [by_hand]
+
+
+def test_an_execution_whose_start_was_never_answered_is_taken_by_when_it_started_and_a_later_one_is_not(pipelines, clock):
+    since = pipelines._now().timestamp() + 0.5
+    mine = support.start_execution(pipelines, FIXTURE, f"{RUN}-1")
+    asked_at = pipelines._now().timestamp()
+    never_answered = pipelines.start_pipeline_execution(name=FIXTURE)["pipelineExecutionId"]  # the run's: its answer never came
+    _later(pipelines, support.UNANSWERED_START_SECONDS + 100)
+    by_hand = pipelines.start_pipeline_execution(name=FIXTURE)["pipelineExecutionId"]  # a person's, started much later
+    # Two starts asked for and one answered: what began within five minutes of the second start is the run's.
+    window = support.unanswered_window(since, 2, 1, asked_at)
+    assert window == (since, asked_at + support.UNANSWERED_START_SECONDS)
+    assert sorted(support.running_executions(pipelines, FIXTURE, [mine], *window)) == sorted([mine, never_answered])
+    said = []
+    real = pipelines.stop_pipeline_execution
+    pipelines.stop_pipeline_execution = lambda **asked: (said.append((asked["pipelineExecutionId"], asked["reason"])), real(**asked))[1]
+    stopped = support.stop_executions(pipelines, FIXTURE, [mine], window[0], "started by the run", until=window[1], reason_by_start="taken by when it started")
+    assert sorted(stopped) == sorted([mine, never_answered]) and support.execution_status(pipelines, FIXTURE, by_hand) == "InProgress"
+    # Each is told how it was taken for the run's.
+    assert dict(said) == {mine: "started by the run", never_answered: "taken by when it started"}
+    # A state file that does not say when the last start was asked for has no end to its window, as before.
+    assert support.unanswered_window(since, 2, 1, None) == (since, None)
+
+
+def test_what_the_pipeline_service_says_of_a_source_action_that_failed_is_handed_on(pipelines, clock):
+    assert support.source_of(pipelines, FIXTURE) == {
+        "status": "Succeeded",
+        "execution_id": pipelines.pipelines[FIXTURE]["executions"][0]["id"],
+        "message": None,
+    }
+    pipelines.fail_source("The provided role does not have permissions")
+    failed = support.start_execution(pipelines, FIXTURE, f"{RUN}-1")
+    assert support.source_of(pipelines, FIXTURE) == {"status": "Failed", "execution_id": failed, "message": "The provided role does not have permissions"}
+    # It ended there: it is not on its way, and no approval is its own. The one before it still waits.
+    assert support.execution_status(pipelines, FIXTURE, failed) == "Failed" and failed not in support.running_executions(pipelines, FIXTURE, since=0)
+    assert support.waiting_approval(pipelines, FIXTURE, STAGE, ACTION, failed) is None
+    assert support.waiting_approval(pipelines, FIXTURE, STAGE, ACTION) is not None
+    # Twin: a source that is only slow. The execution is on its way, and goes on to the stage when the source hands over.
+    pipelines.hold_source(FIXTURE)
+    slow = support.start_execution(pipelines, FIXTURE, f"{RUN}-2")
+    assert support.source_of(pipelines, FIXTURE)["status"] == "InProgress" and slow in support.running_executions(pipelines, FIXTURE, since=0)
+    pipelines.release_source(FIXTURE)
+    assert support.source_of(pipelines, FIXTURE)["status"] == "Succeeded" and support.execution_status(pipelines, FIXTURE, slow) == "InProgress"
+    # A pipeline whose state holds no stage has no source to speak of.
+    assert support.source_of(types.SimpleNamespace(get_pipeline_state=lambda name: {"stageStates": []}), FIXTURE) is None
+
+
+def test_the_stand_in_answers_for_an_approval_that_waits_as_the_pipeline_service_was_measured_to(pipelines):
+    """Measured on 2026-11-30: the state of an approval that waits holds no time. Its action execution's start does."""
+    waiting = support.waiting_approval(pipelines, FIXTURE, STAGE, ACTION)
+    latest = pipelines.get_pipeline_state(name=FIXTURE)["stageStates"][1]["actionStates"][0]["latestExecution"]
+    assert latest["status"] == "InProgress" and latest["token"] == waiting["token"] and "lastStatusChange" not in latest, sorted(latest)
+    assert waiting["changed_at"] is None
+    runs = pipelines.list_action_executions(pipelineName=FIXTURE, filter={"pipelineExecutionId": waiting["execution_id"]})["actionExecutionDetails"]
+    approval = next(run for run in runs if (run["stageName"], run["actionName"]) == (STAGE, ACTION))
+    assert approval["status"] == "InProgress" and approval["startTime"] is not None and approval["pipelineExecutionId"] == waiting["execution_id"]
+    # What each action was given says what kind of action it is, as the API reference lists it: nothing here deploys.
+    kinds = {run["actionName"]: (run["input"]["actionTypeId"]["category"], run["input"]["actionTypeId"]["provider"]) for run in runs}
+    assert kinds == {"Source": ("Source", "S3"), ACTION: ("Approval", "Manual")} and all("roleArn" not in run["input"] for run in runs), kinds
+    # The state names the approval's run by its id, and `approval_began` reads when that run started.
+    began = support.approval_began(pipelines, FIXTURE, STAGE, ACTION, waiting["execution_id"], waiting["action_execution_id"])
+    assert began == {"started": approval["startTime"].timestamp(), "runs_in_progress": 1, "named_by_the_state": True}, began
+    assert waiting["action_execution_id"] == approval["actionExecutionId"] != waiting["token"]
+    # Twins: a state that names another run is told from one that names this run, and one that names none is not judged.
+    assert support.approval_began(pipelines, FIXTURE, STAGE, ACTION, waiting["execution_id"], "another-run")["named_by_the_state"] is False
+    assert support.approval_began(pipelines, FIXTURE, STAGE, ACTION, waiting["execution_id"])["named_by_the_state"] is None
+    # Twin: once it is decided, the state says when, and no run of the approval is in progress any more.
+    approved = {"status": "Approved", "summary": "x"}
+    pipelines.put_approval_result(pipelineName=FIXTURE, stageName=STAGE, actionName=ACTION, result=approved, token=waiting["token"])
+    decided = support.approval_of(pipelines, FIXTURE, STAGE, ACTION)
+    assert decided["status"] == "Succeeded" and decided["changed_at"] is not None
+    after = support.approval_began(pipelines, FIXTURE, STAGE, ACTION, waiting["execution_id"], waiting["action_execution_id"])
+    assert after == {"started": None, "runs_in_progress": 0, "named_by_the_state": None}, after
+    # The runs of another execution are not among those of this one.
+    other = support.start_execution(pipelines, FIXTURE, f"{RUN}-1")
+    listed = pipelines.list_action_executions(pipelineName=FIXTURE, filter={"pipelineExecutionId": other})["actionExecutionDetails"]
+    assert {run["pipelineExecutionId"] for run in listed} == {other} and {run["stageName"] for run in listed} == {"Source", STAGE}
+
+
 # --- what a killed run left waiting is stopped from its state file ---------------------------------
 
 
-def _killed(tmp_path: Path, pipelines, ids: list[str], since: float, pipeline: str = FIXTURE):
+def _killed(tmp_path: Path, pipelines, ids: list[str], since: float, pipeline: str = FIXTURE, **more):
     journal = support.Journal("release", RUN, {"api": API, "region": REGION, "pool": "pool", "platform_account": ACCOUNT}, directory=tmp_path)
-    journal.intend("executions", "pipeline_execution", pipeline=pipeline, execution_ids=ids, since=since)
+    journal.intend("executions", "pipeline_execution", pipeline=pipeline, execution_ids=ids, since=since, **more)
     asked: list[tuple[str, str, str]] = []
 
     def client(account: str, service: str, region: str):
@@ -408,6 +510,40 @@ def test_a_recovery_finds_an_execution_whose_start_was_never_answered_by_when_it
     assert run(True)[0] == 0 and _calls(pipelines, "StopPipelineExecution") == before and not again.path.exists()
 
 
+def test_a_recovery_leaves_an_execution_that_somebody_started_by_hand_after_the_runs_own(pipelines, clock, tmp_path):
+    """The state file says that every start of the run was answered: the run's executions are known by their ids."""
+    since = pipelines._now().timestamp() + 0.5
+    asked_at = pipelines._now().timestamp()
+    mine = support.start_execution(pipelines, FIXTURE, f"{RUN}-1")
+    by_hand = pipelines.start_pipeline_execution(name=FIXTURE)["pipelineExecutionId"]  # a person's, started before the recovery
+    journal, _asked, run = _killed(tmp_path, pipelines, [mine], since, asked=1, asked_at=asked_at)
+    code, said = run(False)
+    assert "not answered" not in "\n".join(said) and mine in "\n".join(said)
+    code, said = run(True)
+    assert code == 0 and not journal.path.exists() and "1 stopped" in "\n".join(said), said
+    assert support.execution_status(pipelines, FIXTURE, mine) == "Stopped"
+    assert support.execution_status(pipelines, FIXTURE, by_hand) == "InProgress", "the recovery stopped an execution the run did not start"
+
+
+def test_a_recovery_takes_by_its_start_only_the_execution_of_a_start_that_was_never_answered(pipelines, clock, tmp_path):
+    since = pipelines._now().timestamp() + 0.5
+    mine = support.start_execution(pipelines, FIXTURE, f"{RUN}-1")
+    asked_at = pipelines._now().timestamp()
+    never_answered = pipelines.start_pipeline_execution(name=FIXTURE)["pipelineExecutionId"]
+    _later(pipelines, support.UNANSWERED_START_SECONDS + 100)
+    by_hand = pipelines.start_pipeline_execution(name=FIXTURE)["pipelineExecutionId"]
+    journal, _asked, run = _killed(tmp_path, pipelines, [mine], since, asked=2, asked_at=asked_at)
+    code, said = run(False)
+    assert "and 1 whose start was not answered, looked for by when it started" in "\n".join(said), said
+    code, said = run(True)
+    assert code == 0 and not journal.path.exists() and "2 stopped" in "\n".join(said), said
+    assert (support.execution_status(pipelines, FIXTURE, mine), support.execution_status(pipelines, FIXTURE, never_answered)) == ("Stopped", "Stopped")
+    assert support.execution_status(pipelines, FIXTURE, by_hand) == "InProgress", "an execution that began long after the unanswered start was stopped"
+    # Twin: a state file of an earlier version of the modules does not count its starts. Everything after the first start is taken, as then.
+    again, _asked, run = _killed(tmp_path, pipelines, [mine], since)
+    assert run(True)[0] == 0 and support.execution_status(pipelines, FIXTURE, by_hand) == "Stopped"
+
+
 def test_a_recovery_does_not_stop_an_execution_of_a_pipeline_without_the_fixture_tag(pipelines, clock, tmp_path):
     pipelines.create_pipeline(pipeline=_declaration("agenticai-workload-ws1-agent"), tags=[{"key": "tenant-id", "value": "ws1"}])
     waiting = support.approval_of(pipelines, "agenticai-workload-ws1-agent", STAGE, ACTION)["execution_id"]
@@ -429,6 +565,11 @@ def test_a_recovery_does_not_stop_an_execution_of_a_pipeline_without_the_fixture
         {"execution_ids": [None]},
         {"since": "yesterday"},
         {"since": None},
+        {"asked": "all", "asked_at": 1_800_000_000},
+        {"asked": 0, "asked_at": 1_800_000_000},
+        {"asked": 2},
+        {"asked": 2, "asked_at": "then"},
+        {"asked": True, "asked_at": 1_800_000_000},
     ],
 )
 def test_a_state_file_that_names_what_a_run_does_not_start_is_refused_before_anything_is_stopped(pipelines, clock, tmp_path, change):
@@ -640,3 +781,122 @@ def test_a_state_file_that_names_no_portal_or_no_workstream_is_refused_before_a_
     with pytest.raises(support.Refused, match="Nothing was changed"):
         run(True)
     assert asked == [] and portal.asked == [] and not [name for what, name in pool.asked if what == "create"] and journal.path.exists()
+
+
+# --- what a role may do, asked of IAM ----------------------------------------------------------------
+
+TABLE = f"arn:aws:dynamodb:{REGION}:{ACCOUNT}:table/portal-audit"
+PROPOSER = f"arn:aws:iam::{ACCOUNT}:role/AgenticAI-PortalProposer-nonprod"
+CHANGE_APPROVER = f"arn:aws:iam::{ACCOUNT}:role/AgenticAI-PortalChangeApprover-nonprod"
+
+
+def _audit_keys() -> dict[str, list[str]]:
+    """The partitions the stack lets each proposal function write, and both read, as its source declares them."""
+    source = (support.BLUEPRINT / "packages" / "agent-factory-portal" / "src" / "portal-actions-construct.ts").read_text()
+    found = {}
+    for name in ("PORTAL_PROPOSER_AUDIT_KEYS", "PORTAL_CHANGE_APPROVER_AUDIT_KEYS", "PORTAL_PROPOSAL_AUDIT_READ_KEYS"):
+        declared = re.search(rf"export const {name}: readonly string\[\] = \[([^\]]*)\];", source)
+        assert declared, f"{name} is not declared as a list of leading keys any more"
+        found[name] = re.findall(r'"([^"]+)"', declared.group(1))
+    return found
+
+
+class Simulator:
+    """IAM's policy simulator for the two proposal roles, as the stack declares their audit statements.
+
+    Each statement allows its actions on the table when every leading key
+    of the request matches one of its patterns. A request that carries no
+    key matches, as such a condition does in IAM, and the answer then says
+    that the key was missing.
+    """
+
+    def __init__(self) -> None:
+        keys = _audit_keys()
+        read = ("dynamodb:Query", keys["PORTAL_PROPOSAL_AUDIT_READ_KEYS"])
+        self.statements = {
+            PROPOSER: [read, ("dynamodb:PutItem", keys["PORTAL_PROPOSER_AUDIT_KEYS"])],
+            CHANGE_APPROVER: [read, ("dynamodb:PutItem", keys["PORTAL_CHANGE_APPROVER_AUDIT_KEYS"])],
+        }
+        self.asked: list[dict] = []
+        self.drops_the_context = False  # a simulation that does not take the key it was handed
+
+    def simulate_principal_policy(self, PolicySourceArn, ActionNames, ResourceArns, ContextEntries=None):  # noqa: N803 - the SDK's own names
+        import fnmatch
+
+        self.asked.append({"role": PolicySourceArn, "action": ActionNames, "resource": ResourceArns, "context": ContextEntries})
+        (action,), (resource,) = ActionNames, ResourceArns
+        entries = [] if self.drops_the_context else (ContextEntries or [])
+        handed = [value for entry in entries if entry["ContextKeyName"] == "dynamodb:LeadingKeys" for value in entry["ContextKeyValues"]]
+        allowed = resource == TABLE and any(
+            action == allows and all(any(fnmatch.fnmatchcase(key, pattern) for pattern in patterns) for key in handed)
+            for allows, patterns in self.statements[PolicySourceArn]
+        )
+        result = {"EvalActionName": action, "EvalDecision": "allowed" if allowed else "implicitDeny"}
+        result["ResourceSpecificResults"] = [{"EvalResourceName": resource, "MissingContextValues": [] if handed else ["dynamodb:LeadingKeys"]}]
+        return {"EvaluationResults": [result]}
+
+
+def test_each_proposal_role_is_asked_about_a_partition_and_is_allowed_its_own_and_not_the_others():
+    iam = Simulator()
+    keys = {part: partition.format(tenant_id="ws1", agent_id="alpha-agent") for part, partition in support.PROPOSAL_PARTITIONS.items()}
+    assert keys == {"proposer": "PROPOSAL-REQUESTS#ws1/alpha-agent", "change approver": "PROPOSALS#ws1/alpha-agent"}
+    for role, own, other in ((PROPOSER, "proposer", "change approver"), (CHANGE_APPROVER, "change approver", "proposer")):
+        assert support.simulated(iam, role, "dynamodb:PutItem", TABLE, keys[own]) == "allowed"
+        assert support.simulated(iam, role, "dynamodb:PutItem", TABLE, keys[other]) == "implicitDeny", f"{role} may write the other's partition"
+        # Both read both, and neither writes a release decision or changes what is written.
+        assert support.simulated(iam, role, "dynamodb:Query", TABLE, keys[other]) == "allowed"
+        release = support.RELEASE_PARTITION.format(tenant_id="ws1", agent_id="alpha-agent")
+        assert release == "RELEASE#ws1/alpha-agent" and support.simulated(iam, role, "dynamodb:PutItem", TABLE, release) == "implicitDeny"
+        assert support.simulated(iam, role, "dynamodb:DeleteItem", TABLE, keys[own]) == "implicitDeny"
+    # The key was handed to IAM as the one value of a list, under the name of the condition key.
+    context = iam.asked[0]["context"]
+    assert context == [{"ContextKeyName": "dynamodb:LeadingKeys", "ContextKeyValues": [keys["proposer"]], "ContextKeyType": "stringList"}], context
+
+
+def test_a_decision_that_was_made_without_the_partition_key_is_not_taken_for_an_answer():
+    """A condition that must hold for every leading key holds for a request that carries none: IAM then says `allowed` for any partition."""
+    iam = Simulator()
+    other = support.PROPOSAL_PARTITIONS["change approver"].format(tenant_id="ws1", agent_id="alpha-agent")
+    # What such a simulation answers: the proposer's role may write the change approver's partition.
+    iam.drops_the_context = True
+    assert iam.simulate_principal_policy(PROPOSER, ["dynamodb:PutItem"], [TABLE])["EvaluationResults"][0]["EvalDecision"] == "allowed"
+    with pytest.raises(RuntimeError, match="without the partition key it was handed"):
+        support.simulated(iam, PROPOSER, "dynamodb:PutItem", TABLE, other)
+    # Twin: with the key taken into account the same question is answered, and with no.
+    iam.drops_the_context = False
+    assert support.simulated(iam, PROPOSER, "dynamodb:PutItem", TABLE, other) == "implicitDeny"
+    # A question that names no partition is asked without one, and its answer is handed on (the release role and a pipeline).
+    approval = f"arn:aws:codepipeline:{REGION}:{ACCOUNT}:{FIXTURE}/Prod/ProdApproval"
+    assert support.simulated(iam, PROPOSER, "codepipeline:PutApprovalResult", approval) == "implicitDeny"
+    assert iam.asked[-1]["context"] is None
+    # More than one result for one action on one resource is not an answer either.
+    iam.simulate_principal_policy = lambda **asked: {"EvaluationResults": [{"EvalDecision": "allowed"}, {"EvalDecision": "implicitDeny"}]}
+    with pytest.raises(RuntimeError, match="2 results"):
+        support.simulated(iam, PROPOSER, "dynamodb:PutItem", TABLE, other)
+
+
+def test_the_partitions_the_roles_are_asked_about_are_the_ones_the_product_writes():
+    """Read from the product's own source as text, so that this needs none of the API's dependencies."""
+    import ast
+
+    made = {}
+    for node in ast.parse((support.API_SOURCE / "portal_api" / "aws" / "audit.py").read_text()).body:
+        if isinstance(node, ast.FunctionDef) and node.name in ("proposal_requests_key", "proposals_key", "release_key"):
+            returned = next(statement.value for statement in node.body if isinstance(statement, ast.Return))
+            assert isinstance(returned, ast.JoinedStr), f"{node.name} no longer builds its key from a template"
+            made[node.name] = "".join(part.value if isinstance(part, ast.Constant) else "{" + part.value.id + "}" for part in returned.values)
+    assert made == {
+        "proposal_requests_key": support.PROPOSAL_PARTITIONS["proposer"],
+        "proposals_key": support.PROPOSAL_PARTITIONS["change approver"],
+        "release_key": support.RELEASE_PARTITION,
+    }, made
+    # And each is a partition the stack lets that function write: the pattern of its role's condition matches it.
+    import fnmatch
+
+    keys = _audit_keys()
+    for part, declared in (("proposer", "PORTAL_PROPOSER_AUDIT_KEYS"), ("change approver", "PORTAL_CHANGE_APPROVER_AUDIT_KEYS")):
+        key = support.PROPOSAL_PARTITIONS[part].format(tenant_id="ws1", agent_id="alpha-agent")
+        assert any(fnmatch.fnmatchcase(key, pattern) for pattern in keys[declared]), (key, keys[declared])
+        the_other = {"proposer": "change approver", "change approver": "proposer"}[part]
+        other = support.PROPOSAL_PARTITIONS[the_other].format(tenant_id="ws1", agent_id="alpha-agent")
+        assert not any(fnmatch.fnmatchcase(other, pattern) for pattern in keys[declared]), (other, keys[declared])

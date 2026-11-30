@@ -16,7 +16,9 @@ account id, a token or a password.
 Every refusal has its positive twin: a state file that names what a run does
 not make and one a run wrote, keys that end and keys that last, a block of
 this run and a block of somebody else, a signal that was inherited as
-ignored and one that was not.
+ignored and one that was not, a page of the identity provider that refuses
+a person and one that only asks for more, a Runtime whose usage went back
+to its level and one whose sessions stayed.
 """
 from __future__ import annotations
 
@@ -1261,3 +1263,250 @@ def test_what_pytest_shows_of_a_live_module_holds_no_account_id_and_no_token(tmp
     assert ACCOUNT not in shown and token not in shown and "eyJ" not in shown
     assert shown.count("<account>") >= 4 and "<token>" in shown
     assert ACCOUNT in run("test_other_probe.py")
+
+
+# --- a sign-in the identity provider refuses is known by its page -------------------------------
+
+# What AWS IAM Identity Center showed, word for word, on 2026-11-30: to a person who is not assigned to the
+# application, and to a person who is in no group while the application maps groups.
+NOT_ASSIGNED = (
+    "Application sign in error\nAn error occurred while signing in to the application\nNo access\n"
+    "Confirm with your administrator that you have access to the application and that your primary email address is assigned in IAM Identity Center.\nTry again"
+)
+IN_NO_GROUP = NOT_ASSIGNED.replace("No access", "Bad input")
+
+
+def test_the_identity_providers_refusal_page_is_known_and_says_why():
+    assert support.sign_in_refusal(NOT_ASSIGNED) == "No access"
+    assert support.sign_in_refusal(IN_NO_GROUP) == "Bad input"
+    # Whatever stands around it, and however the heading is written.
+    assert support.sign_in_refusal(f"AWS access portal\n\n  {NOT_ASSIGNED.upper()}  ") == "NO ACCESS"
+    assert support.sign_in_refusal("Application sign in error") == "Application sign in error"
+    # Twin: the pages a sign-in passes on its way are not refusals, and neither is running text that holds the words.
+    for page in (
+        "",
+        None,
+        "Sign in\nUsername\nNext",
+        "Additional verification required\nEnter the code from your authenticator app",
+        "Incorrect username or password",
+        "portal live validation: signed in",
+        "If you see an application sign in error, ask your administrator.",
+        "An error occurred while signing in to the application",
+    ):
+        assert support.sign_in_refusal(page) is None, page
+
+
+def _live_module(monkeypatch, name: str, **environment: str):
+    """A live module, loaded as it is when it is opted in. Loading it makes no call."""
+    for key in [key for key in os.environ if key.startswith("PORTAL_")]:
+        monkeypatch.delenv(key)
+    for key, value in {"PORTAL_API_BASE_URL": API, "PORTAL_REGION": REGION, **environment}.items():
+        monkeypatch.setenv(key, value)
+    # The module registers a copy of the shared helper under its name: put back afterwards.
+    monkeypatch.setitem(sys.modules, "portal_live_support", sys.modules.get("portal_live_support"))
+    spec = importlib.util.spec_from_file_location(f"{name}_under_test", HERE / f"{name}.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+class SignInPages:
+    """An identity provider's sign-in pages as the federated module's loop meets them: fields by kind, and the page's text.
+
+    `pages` are (the kinds of field the page holds, its text), in the order
+    a person passes them. Sending a field with Enter leads to the next.
+    """
+
+    def __init__(self, module, clock, pages: list[tuple[set[str], str]], captured: dict | None = None) -> None:
+        self.kinds = {module.USERNAME_FIELD: "username", module.PASSWORD_FIELD: "password", module.CODE_FIELD: "code"}
+        self.clock, self.pages, self.at, self.typed, self.captured = clock, pages, 0, [], captured
+
+    def locator(self, selector: str):
+        page, kind = self, self.kinds[selector]
+
+        def press(key: str) -> None:
+            page.at = min(page.at + 1, len(page.pages) - 1)
+            if page.captured is not None and page.at == len(page.pages) - 1:
+                page.captured["url"] = "https://portal.example/auth/callback?code=c"  # the user pool answered with the callback
+
+        field = types.SimpleNamespace(fill=lambda value: page.typed.append(kind), press=press)
+        return types.SimpleNamespace(count=lambda: int(kind in page.pages[page.at][0]), first=field)
+
+    def inner_text(self, selector: str) -> str:
+        return self.pages[self.at][1]
+
+    def wait_for_timeout(self, milliseconds: int) -> None:
+        self.clock.sleep(milliseconds / 1000)
+
+
+@pytest.fixture
+def federated(monkeypatch):
+    pytest.importorskip("botocore")
+    # The loop takes the browser's own error type from the package: a stand-in where it is not installed.
+    browser = types.ModuleType("playwright.sync_api")
+    browser.Error = type("Error", (Exception,), {})
+    monkeypatch.setitem(sys.modules, "playwright", types.ModuleType("playwright"))
+    monkeypatch.setitem(sys.modules, "playwright.sync_api", browser)
+    return _live_module(monkeypatch, "test_agent_factory_portal_federated", PORTAL_FEDERATED="saml")
+
+
+PERSON = {"username": "portal-saml-ab12cd34-unassigned", "password": "x", "totp_secret": None}
+SIGN_IN = [({"username"}, "Sign in\nUsername"), ({"password"}, "Sign in\nPassword")]
+
+
+def test_a_sign_in_the_identity_provider_refuses_ends_at_once_and_says_why(federated, clock):
+    """It waited out its 90 seconds before: no callback comes for a person the identity provider turns away."""
+    for page_text, why in ((NOT_ASSIGNED, "No access"), (IN_NO_GROUP, "Bad input")):
+        clock.slept.clear()
+        captured: dict = {}
+        page = SignInPages(federated, clock, [*SIGN_IN, (set(), page_text)])
+        federated._identity_center_sign_in(page, PERSON, captured, federated.SIGN_IN_SECONDS)
+        assert captured == {"refused": why} and page.typed == ["username", "password"]
+        assert sum(clock.slept) <= 5, f"a refused sign-in was waited for {sum(clock.slept)} seconds"
+
+
+def test_a_sign_in_that_only_takes_its_time_is_waited_for_and_one_that_arrives_ends_with_its_callback(federated, clock):
+    # A page the module does not know (a prompt it has no secret for) is no refusal: the whole time is given to it.
+    captured: dict = {}
+    page = SignInPages(federated, clock, [*SIGN_IN, (set(), "Additional verification required\nEnter the code from your authenticator app")])
+    federated._identity_center_sign_in(page, PERSON, captured, federated.SIGN_IN_SECONDS)
+    assert captured == {} and federated.SIGN_IN_SECONDS <= sum(clock.slept) <= federated.SIGN_IN_SECONDS + 2
+    # Twin: a person who is let in. The loop ends with the callback, and no page was taken for a refusal on the way.
+    clock.slept.clear()
+    captured = {}
+    page = SignInPages(federated, clock, [*SIGN_IN, (set(), "portal live validation: signed in")], captured)
+    federated._identity_center_sign_in(page, PERSON, captured, federated.SIGN_IN_SECONDS)
+    assert set(captured) == {"url"} and sum(clock.slept) <= 5
+
+
+# --- a Runtime's usage, as the service's own metric shows it --------------------------------------
+
+MINUTE = 60
+M0 = 1_800_000_040 - 1_800_000_040 % MINUTE  # the start of the minute in which the Runtime was contained
+# The run as it was measured on 2026-11-30 with 2,200 sessions: the load began five minutes before the contain
+# and took 156 seconds; the first sweep had ended 130 seconds after the contain; the Runtime was invoked again
+# in the 24th minute.
+RUN_TIMES = {"load_began": M0 - 5 * MINUTE, "load_ended": M0 - 5 * MINUTE + 156, "contained_at": M0 + 10, "swept_at": M0 + 140, "until": M0 + 23 * MINUTE + 30}
+
+
+def _measured(after: dict[int, float] | None = None, probe: bool = True) -> dict[int, float]:
+    """The one-minute sums as they were measured, by the minute after the contain: 0.027 before the load, about 55 live, 41, 17, 0.055."""
+    series = {M0 + minute * MINUTE: 0.027 for minute in range(-21, -5)}
+    series.update({M0 - 5 * MINUTE: 9.1, M0 - 4 * MINUTE: 31.0, M0 - 3 * MINUTE: 52.4, M0 - 2 * MINUTE: 55.2, M0 - MINUTE: 54.8})
+    series.update({M0: 41.0, M0 + MINUTE: 17.0, M0 + 2 * MINUTE: 0.055})
+    series.update({M0 + minute * MINUTE: value for minute, value in (after or {}).items()})
+    if probe:
+        # The hundred sessions the last probe starts, from the minute the Runtime is invoked again.
+        series.update({M0 + 23 * MINUTE: 1.3, M0 + 24 * MINUTE: 2.5})
+    return series
+
+
+def test_usage_that_went_back_to_its_level_before_the_load_is_said_to_have_returned():
+    found = support.usage_verdict(_measured(), **RUN_TIMES)
+    assert found["verdict"] == "returned", found
+    assert (found["before"], found["before_minutes"], found["live"], found["live_minutes"]) == (0.027, 15, 55.0, 2), found
+    # At most the level before the load and one percent of what the load added.
+    assert found["at_most"] == pytest.approx(0.027 + 0.01 * (55.0 - 0.027))
+    # The minutes from five minutes after the first sweep's end to the one before the Runtime was invoked again.
+    # None of them holds a datapoint, and a later minute does: the service had published past them, so nothing ran.
+    assert (found["judged_minutes"], found["known_minutes"], found["highest_judged"]) == (15, 15, 0.0), found
+    assert found["minutes_after_the_contain"] == {"+0": 41.0, "+1": 17.0, "+2": 0.055} and "15 of the 15 minutes" in found["detail"]
+    # A little that is left, as it was measured in the third minute, is about the level before the load.
+    assert support.usage_verdict(_measured({minute: 0.055 for minute in range(8, 23)}), **RUN_TIMES)["verdict"] == "returned"
+
+
+def test_usage_of_sessions_that_were_left_running_is_said_not_to_have_returned():
+    """Three hundred of the 2,200 sessions go on using what they used: 7.5 a minute."""
+    found = support.usage_verdict(_measured({minute: 7.5 for minute in range(2, 23)}), **RUN_TIMES)
+    assert found["verdict"] == "not_returned" and found["highest_judged"] == 7.5, found
+    assert "15 of the 15 minutes that are known" in found["detail"] and "the highest was 7.5" in found["detail"], found["detail"]
+    # One such minute among the judged ones is enough, and what is left of the contain's own minutes is not judged.
+    assert support.usage_verdict(_measured({12: 0.7}), **RUN_TIMES)["verdict"] == "not_returned"
+    assert support.usage_verdict(_measured({3: 9.0, 7: 0.9}), **RUN_TIMES)["verdict"] == "returned"
+
+
+def test_a_minute_the_service_has_not_published_yet_is_not_taken_for_no_usage():
+    # Nothing after the third minute, and the minutes of the last probe are not there yet: the service may be late.
+    late = support.usage_verdict(_measured(probe=False), **RUN_TIMES)
+    assert late["verdict"] == "not_shown" and late["known_minutes"] == 0 and "published nothing yet" in late["detail"], late
+    assert "its newest datapoint is of the minute that began 110 s after the contain" in late["detail"], late["detail"]
+    # Published up to the tenth minute: the minutes up to it are known, the ones after it are not.
+    partly = support.usage_verdict(_measured({10: 0.03}, probe=False), **RUN_TIMES)
+    assert (partly["verdict"], partly["known_minutes"], partly["judged_minutes"]) == ("returned", 3, 15), partly
+    # Published up to the tenth minute, where sessions still ran: that is known already.
+    assert support.usage_verdict(_measured({10: 7.5}, probe=False), **RUN_TIMES)["verdict"] == "not_returned"
+    # Nothing at all for the time the sessions were live, or a load that does not show: nothing can be said.
+    nothing = {minute: value for minute, value in _measured().items() if minute < RUN_TIMES["load_began"]}
+    assert support.usage_verdict(nothing, **RUN_TIMES)["verdict"] == "not_shown"
+    assert "no datapoint for the time the sessions were live" in support.usage_verdict({}, **RUN_TIMES)["detail"]
+    flat = dict.fromkeys(_measured(), 0.027)
+    assert "does not show this load" in support.usage_verdict(flat, **RUN_TIMES)["detail"]
+    # The Runtime was invoked again before a whole minute could be judged.
+    early = support.usage_verdict(_measured(), **{**RUN_TIMES, "until": M0 + 8 * MINUTE + 30})
+    assert early["verdict"] == "not_shown" and early["judged_minutes"] == 0 and "no whole minute" in early["detail"], early
+
+
+def test_the_levels_before_a_load_and_while_its_sessions_live_are_read_from_the_minutes_that_are_whole():
+    levels = support.usage_levels(_measured(), RUN_TIMES["load_began"], RUN_TIMES["load_ended"], RUN_TIMES["contained_at"])
+    # The middle value of the quarter of an hour before the load, and of the whole minutes between its end and the contain.
+    assert levels == {"before": 0.027, "before_minutes": 15, "live": 55.0, "live_minutes": 2}, levels
+    # A Runtime that ran nothing before the load: the service published nothing, and that is no usage.
+    fresh = {minute: value for minute, value in _measured().items() if minute >= RUN_TIMES["load_began"]}
+    assert support.usage_levels(fresh, RUN_TIMES["load_began"], RUN_TIMES["load_ended"], RUN_TIMES["contained_at"])["before"] == 0.0
+    # Contained half a minute after the load: no whole minute lies between, so the highest minute since the load began stands for it.
+    at_once = support.usage_levels(_measured(), RUN_TIMES["load_began"], RUN_TIMES["load_ended"], RUN_TIMES["load_ended"] + 30)
+    assert (at_once["live"], at_once["live_minutes"]) == (55.2, 0), at_once
+    assert support.usage_levels({}, RUN_TIMES["load_began"], RUN_TIMES["load_ended"], RUN_TIMES["contained_at"])["live"] is None
+
+
+def test_the_usage_is_asked_for_as_the_service_publishes_it():
+    import datetime as dt
+
+    asked: list[dict] = []
+    runtime = RUNTIME_ARN
+
+    def get_metric_statistics(**arguments):
+        asked.append(arguments)
+        # As the service answers: in no order, each with the start of its minute.
+        points = [(M0 + 2 * MINUTE, 0.055), (M0, 41.0), (M0 + MINUTE, 17.0)]
+        stamped = [(dt.datetime.fromtimestamp(at, dt.timezone.utc), value) for at, value in points]  # noqa: UP017 - also on a Python older than 3.11
+        return {"Label": "MemoryUsed-GBHours", "Datapoints": [{"Timestamp": at, "Sum": value, "Unit": "None"} for at, value in stamped]}
+
+    series = support.runtime_usage(types.SimpleNamespace(get_metric_statistics=get_metric_statistics), runtime, M0 - 20 * MINUTE + 7, M0 + 3 * MINUTE + 20)
+    assert series == {M0: 41.0, M0 + MINUTE: 17.0, M0 + 2 * MINUTE: 0.055}
+    (request,) = asked
+    asked_for = (request["Namespace"], request["MetricName"], request["Period"], request["Statistics"])
+    assert asked_for == ("AWS/Bedrock-AgentCore", "MemoryUsed-GBHours", 60, ["Sum"])
+    assert request["Dimensions"] == [{"Name": "Resource", "Value": runtime}, {"Name": "Service", "Value": "AgentCore.Runtime"}]
+    # Whole minutes, from the one that holds the first moment to the end of the one that holds the last.
+    assert (request["StartTime"].timestamp(), request["EndTime"].timestamp()) == (M0 - 20 * MINUTE, M0 + 4 * MINUTE)
+    # More minutes than one answer holds are asked for in turn.
+    asked.clear()
+    support.runtime_usage(types.SimpleNamespace(get_metric_statistics=get_metric_statistics), runtime, M0 - 2000 * MINUTE, M0)
+    assert len(asked) == 2 and asked[0]["EndTime"] == asked[1]["StartTime"]
+    assert (asked[0]["EndTime"] - asked[0]["StartTime"]).total_seconds() == support.USAGE_MINUTES_A_REQUEST * MINUTE
+
+
+# --- the portal stack's audit table ----------------------------------------------------------------
+
+
+def test_the_audit_table_is_taken_by_its_name_and_not_by_its_place_in_the_stack():
+    """Where billed cost is on, the portal stack holds two tables. Three checks took the first one that was listed."""
+
+    def stack(*resources):
+        listed = [{"ResourceType": kind, "LogicalResourceId": logical, "PhysicalResourceId": physical} for kind, logical, physical in resources]
+        pages = [{"StackResourceSummaries": listed[:1]}, {"StackResourceSummaries": listed[1:]}]
+        return types.SimpleNamespace(get_paginator=lambda operation: types.SimpleNamespace(paginate=lambda StackName: pages))  # noqa: N803
+
+    table = "AWS::DynamoDB::Table"
+    audit, cost = (table, "AuditTable1C2D3E4F", "portal-audit"), (table, "CostSnapshots2AA149D8", "portal-cost-snapshots")
+    function = ("AWS::Lambda::Function", "ApiHandler5E7490E8", "portal-api")
+    for listed in ((audit, cost, function), (cost, function, audit)):
+        assert support.audit_table(stack(*listed), "portal") == "portal-audit"
+    # A stack without governed actions has no audit table: said, and the other table is not taken for it.
+    with pytest.raises(RuntimeError, match="holds 0 resources of type AWS::DynamoDB::Table"):
+        support.audit_table(stack(cost, function), "portal")
+    # No live module takes "the table of the stack" by itself any more.
+    for module in sorted(HERE.glob("test_agent_factory_portal*.py")):
+        assert '== "AWS::DynamoDB::Table"' not in module.read_text(), f"{module.name} takes a table of the stack by its type alone"
+

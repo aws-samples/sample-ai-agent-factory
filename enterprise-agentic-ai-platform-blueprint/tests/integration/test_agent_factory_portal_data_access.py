@@ -355,13 +355,21 @@ def test_the_names_reach_only_the_roles_that_are_shown_them(live):
             for key in ("basis", "policies_read", "policies_truncated", "unbounded", "counts", "guardrail"):
                 assert answer["observed"][key] == shown["observed"][key], (persona, key)
     live["report"]["readers"] = readers
+    not_shown = []
     if "approver" in readers:
         # Twin: an approver decides on the data classification and is shown the names here, and is
         # not shown the findings of the security services.
         status, posture = _get(f"/agents/{agent_id}/posture", tokens["approver"])
         assert status == 200 and posture["details_shown"] is False, (status, posture.get("details_shown"))
+    else:
+        not_shown.append(
+            "the human-approvers group does not hold the agent's tenant, so no approver reads it: that an approver is shown "
+            "the names, and not the findings of the security services, was not shown"
+        )
     if not [persona for persona, detail_role in readers.items() if not detail_role]:
-        pytest.skip("neither the product-teams nor the portal-readonly group holds the agent's tenant, so no role without the names reads it")
+        not_shown.append("neither the product-teams nor the portal-readonly group holds the agent's tenant, so no role without the names reads it")
+    if not_shown:
+        pytest.skip("; ".join(not_shown))
 
 
 def test_an_agent_of_a_cell_that_did_not_grant_the_read_says_so_and_holds_nothing_observed(live):
