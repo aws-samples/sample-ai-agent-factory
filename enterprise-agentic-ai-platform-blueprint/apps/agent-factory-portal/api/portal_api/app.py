@@ -22,6 +22,7 @@ from portal_api.identity import verify as tokens
 from portal_api.identity.deps import KEYS_UNAVAILABLE
 from portal_api.identity.provider import NotAuthenticated, NotAuthorized
 from portal_api.logging_setup import set_log_level
+from portal_api.mappers.proposals import LIST_TRUNCATED_HEADER
 from portal_api.read_scope import HEADER as READ_SCOPE_HEADER
 from portal_api.routes import (
     agents,
@@ -126,8 +127,9 @@ def create_app() -> FastAPI:
             allow_origins=origins,
             allow_methods=["GET"],
             allow_headers=["authorization", "content-type", tokens.CALLER_HEADER],
-            # Lets a browser script read the export's file name, and how the answer was scoped.
-            expose_headers=["content-disposition", READ_SCOPE_HEADER.lower()],
+            # Lets a browser script read the export's file name, how the answer was scoped, and
+            # whether a list left proposals out.
+            expose_headers=["content-disposition", READ_SCOPE_HEADER.lower(), LIST_TRUNCATED_HEADER.lower()],
             max_age=600,
         )
 

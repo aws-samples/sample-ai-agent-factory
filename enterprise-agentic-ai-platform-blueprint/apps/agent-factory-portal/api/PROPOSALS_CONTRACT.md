@@ -69,6 +69,33 @@ may decide one of some kind). Both are `false` in a deployment that takes no
 proposals. Neither says anything about a tenant: that is decided for each
 Workstream.
 
+**What a client offers.** What a caller reads is wider than what the caller
+acts for: a member of a `security` group reads every Workstream of the
+fleet and holds only the tenants the tenant map gives that group. So a
+client does not offer a proposal for every Workstream it can list:
+
+- **The tenants.** `registration_tenants` of `/users/me` names the tenants
+  the caller acts for: `["*"]` is every tenant (the `platform` role), a
+  list is those tenants and no other, and an empty list is none. It is
+  `null` only where the read API was given no tenant map: the profile then
+  does not say, and the function decides. They are
+  the tenants PRO-02 passes, by the same code
+  (`tests/test_review_wave5_proposals.py` holds the two equal). A form
+  lists a Workstream, and a page draws a link that opens the form for one,
+  only when the Workstream's tenant is among them.
+- **The Workstream's Tool Gateways.** PRO-04 (a tool to remove), PRO-05 and
+  PRO-08 are decided on the gateways of the Workstream, not on those of its
+  tenant: the gateways whose `tenant-id` and `agent-id` tags name it. A row
+  of `GET /mcp-servers` carries both as `tenant_id` and `agent_id`. A client
+  that shows the policy mode, the promotion check or the removable tools
+  beside a Workstream filters by both; by the tenant alone it shows the
+  check of another Workstream of the tenant. A reference row (a gateway of
+  another tenant) carries neither.
+- **A 404 of `POST /proposals` is about the Workstream**, never about a
+  proposal: none exists yet. It says "Workstream not found" for a
+  Workstream that is not configured and for one of a tenant the caller does
+  not act for, alike. A client words it so.
+
 The rules, in `portal_api/proposals.py` (pure):
 
 | Rule | What it asks | Refused with |
@@ -96,6 +123,15 @@ The rules, in `portal_api/proposals.py` (pure):
   proposal can carry `acknowledge_denies`. When the check counts denials at
   the approval and the proposal does not hold the acknowledgement, the
   approval is refused and says to reject the proposal and propose again.
+- **An acknowledgement is of denials that were counted.** It is recorded
+  only with a check whose verdict is `would_deny`. Sent with a check that
+  counted no denial, the request is taken and `acknowledged` is `false`:
+  nobody was shown a denial, so nothing was acknowledged, and an approval
+  that then finds denials is refused as above. A proposal that was stored
+  with a clean check and `acknowledged: true` before this rule is read the
+  same way. An acknowledgement that was given on denials still stands when
+  the approval counts more of them: the counts of that moment are in
+  `decision_check` and in the descriptor.
 - **A change of mode that is not a promotion** (`ENFORCE` to `LOG_ONLY`)
   needs no promotion check and holds none.
 - **What cannot be proposed.** Attaching a policy engine (`OFF` to
@@ -211,10 +247,16 @@ four items, in this order (`portal_api/proposals.py`, `State.status`):
   proposal's status says what became of it.
 - **An approval reads the proposal once more** after its checks, which ask a
   cell and take their time, and before it writes anything.
-- PRO-06 counts the proposals that wait among the newest 100 of the
-  Workstream, when the request reads them. Two proposals that are made at
-  the same moment can both pass it, so a Workstream can for a time hold one
-  more than the rule says. A decision is never affected.
+- PRO-06 counts the proposals that wait among the newest 1,000 of the
+  Workstream, when the request reads them: more than a list shows, so that
+  proposals which are made and withdrawn again do not push the ones that
+  wait out of the count. **A Workstream that holds more than 1,000
+  proposals takes no further one** (403, `PRO-06-N`): the count would be of
+  a part, and the rule refuses rather than guess. Nothing removes a
+  proposal from the audit table, so that is a limit of a Workstream's
+  whole life (see "What is not built"). Two proposals that are made at the
+  same moment can both pass the rule, so a Workstream can for a time hold
+  one more than it says. A decision is never affected.
 
 ## The change descriptor
 
@@ -369,7 +411,7 @@ interface ProposalReasonInput {        // withdraw, approve, reject
   reason: string;                      // 10 to 500 characters, more than blanks
 }
 
-interface Proposal {                   // GET /proposals (each row) and GET /proposals/{proposal_id}
+interface Proposal {                   // GET /proposals/{proposal_id}, and each row of GET /proposals
   proposal_id: string;
   tenant_id: string;
   agent_id: string;
@@ -387,21 +429,21 @@ interface Proposal {                   // GET /proposals (each row) and GET /pro
   decision_reason: string | null;
   withdrawn_at: string | null;         // set once it is withdrawn
   withdrawal_reason: string | null;
-  check: ProposalCheck | null;         // a promotion: the check when the proposal was made
-  decision_check: ProposalCheck | null;// an approved promotion: the check when it was approved
-  descriptor: ChangeDescriptor | null; // an approved proposal: its change descriptor
+  check: ProposalCheck | null;         // a promotion: the check when the proposal was made; null in the list
+  decision_check: ProposalCheck | null;// an approved promotion: the check when it was approved; null in the list
+  descriptor: ChangeDescriptor | null; // an approved proposal: its change descriptor; null in the list
   events: AuditEvent[] | null;         // GET /proposals/{proposal_id} only, newest first; null in the list
   events_truncated: boolean;           // the proposal has older events than the ones listed
 }
 
-interface ProposalCheck {
+interface ProposalCheck {             // never 'not_applicable': a Workstream with no gateway in LOG_ONLY is refused by PRO-08
   verdict: string;                     // 'clean' | 'would_deny' | 'no_traffic' | 'not_readable': the one that says least
   totals: { allow: number | null; deny: number | null; no_determining_policy: number | null; mismatch_errors: number | null } | null;
   window: { from: string; to: string; days: number } | null;
   gateways: Array<{ gateway_id: string; gateway_name: string; environment: string | null; verdict: string;
                     totals: Record<string, number | null> | null; check_sha256: string | null; warnings: string[] }>;
   check_sha256: string;                // of this summary without the hash and the acknowledgement
-  acknowledged: boolean;               // the proposer acknowledged the denials
+  acknowledged: boolean;               // the proposer acknowledged the denials: true only with 'would_deny'
 }
 
 interface ProposalCreated {            // 201
@@ -473,11 +515,37 @@ made and a decision as soon as it is taken.
 
 Query: `tenant_id`, `agent_id`, `status` (`proposed`, `approved`, `rejected`
 or `withdrawn`), all optional. A filter narrows the list and never widens
-it. Answer: a bare array of `Proposal`, newest first, `events` null. Of each
-Workstream the newest 100 proposals are listed; an older one is still read
-by its id. A caller who reads no Workstream is sent an empty array. A
-Workstream whose proposals cannot be read fails the whole read (502): a
-shorter list would read as a Workstream with no proposals.
+it. Answer: a bare array of `Proposal`, newest first. A caller who reads no
+Workstream is sent an empty array. A Workstream whose proposals cannot be
+read fails the whole read (502): a shorter list would read as a Workstream
+with no proposals.
+
+- **A row is the proposal without its large parts.** `events`, `check`,
+  `decision_check` and `descriptor` are `null` in every row. A list page
+  reads none of them, an approved promotion carries about 4 KB of them, and
+  with them the list of a caller who reads many Workstreams passed the 6 MB
+  an AWS Lambda function may answer. `GET /proposals/{proposal_id}` holds
+  all four, and the download the descriptor.
+- **Which proposals.** Of each Workstream the newest 100, and every older
+  one that still waits for a decision, so a proposal a person has to decide
+  does not leave the list because newer ones were made. The older ones are
+  looked for among the Workstream's newest 1,000. Any other proposal is
+  still read by its id.
+- **At most 500 rows in one answer**, over every Workstream the caller
+  reads. Beyond that the proposals that wait are kept, and the oldest
+  settled ones are left out.
+- **A list that left proposals out says so**: the response header
+  `X-Portal-List-Truncated: true`. It is set when more than 500 rows were
+  found, and when a Workstream holds more than 1,000 proposals (one that
+  waits beyond them is not found). It is absent on a list that is whole.
+  The filters get a caller under either bound: `status=proposed` lists the
+  ones that wait, and `tenant_id` with `agent_id` one Workstream. The
+  header is among the ones a script of another origin may read
+  (`Access-Control-Expose-Headers`).
+- **Its size.** A row holds at most 40 tool ids of 63 characters and two
+  reasons of 500 characters, which in UTF-8 can be 4 bytes each: under
+  9,000 bytes. 500 such rows are under 5 MB
+  (`tests/test_review_wave5_proposals.py`).
 
 ### `GET /proposals/{proposal_id}`
 
@@ -530,7 +598,7 @@ carries `descriptor` and `note`; a rejection carries neither.
 | Status | When | Body |
 | --- | --- | --- |
 | 401 | No valid token | `detail` |
-| 403 | The role (`PRO-01-N`); the caller's own proposal (`PRO-03-N`); a tool (`PRO-04-N`); the promotion check (`PRO-05-N`); too many proposals wait, or a change of mode already waits (`PRO-06-N`); not the proposer (`PRO-07-N`) | `detail`, `action`, `request_id`. An identity that no group maps to a portal role is answered with `detail` alone |
+| 403 | The role (`PRO-01-N`); the caller's own proposal (`PRO-03-N`); a tool (`PRO-04-N`); the promotion check (`PRO-05-N`); too many proposals wait, a change of mode already waits, or the Workstream holds more proposals than are counted (`PRO-06-N`); not the proposer (`PRO-07-N`) | `detail`, `action`, `request_id`. An identity that no group maps to a portal role is answered with `detail` alone |
 | 404 | `POST /proposals`: a Workstream that is not configured, or of a tenant the caller does not hold ("Workstream not found"). The other three: an id that names no proposal, or a proposal of such a Workstream ("Proposal not found") | `detail` only: the same answer for what does not exist and for what the caller has no part in |
 | 409 | The proposal does not wait any more; `from` is not the mode of every gateway, or there is no gateway (`PRO-08-N`); a cell of the Workstream does not let the portal check there; another decision was recorded first; the proposal was withdrawn, or decided, at the same moment | `detail`, `action`, `request_id` |
 | 422 | The body is not a proposal, or not a reason | `detail`: a list of items with `loc` and `msg` |
@@ -540,6 +608,22 @@ carries `descriptor` and `note`; a rejection carries neither.
 After a `502` that says "It is not known whether ..." or "... was recorded
 and could not be confirmed", a client reads the proposal again and shows its
 status. It does not repeat the request without reading.
+
+**What a client says above a 403.** Not every 403 is about authority. The
+rules that refuse a caller for who the caller is are `PRO-01` (the role),
+`PRO-02` (the tenant, answered 404), `PRO-03` (the caller's own proposal)
+and `PRO-07` (not the proposer): `AUTHORITY_RULES` in
+`portal_api/proposals.py`, one line a client's tests can read. `PRO-04`,
+`PRO-05` and `PRO-06` refuse for what the Workstream, the proposal or what
+is deployed is at that moment, whoever asks: the caller holds the authority,
+and what helps is in the sentence (another tool, the acknowledgement, a
+decision on a proposal that waits). The heading over such a refusal must not
+say that the caller lacks authority. Every refusal's sentence ends with the
+id of its rule in parentheses, for example `(PRO-05-N)`, so a client tells
+the two apart by that id. A 403 with no `detail`, or with a `detail` that
+carries no rule id, is not a function's: the gateway or the firewall refused
+the request. The statuses stay as they are (403 for the rules, 409 for a
+state of the proposal): the live checks and the audit trail read them.
 
 ## Routing
 
@@ -677,7 +761,17 @@ To be measured on a deployed portal:
   catalogue.
 - A limit on how many proposals one person makes over time, beyond the ten
   that wait and the request budget of the route.
-- A page of older proposals in the list (the newest 100 of each Workstream
-  are listed), and a mark that says the list was cut.
+- A page of older settled proposals in the list: the newest 100 of each
+  Workstream are listed, with the older ones that still wait, and an older
+  settled one is read by its id.
+- A count of the proposals that wait that does not grow with a Workstream's
+  history. PRO-06 reads the Workstream's newest 1,000 proposals and refuses
+  beyond that, so a Workstream takes 1,000 proposals in its whole life, and
+  a person who holds the role and the tenant can use that up by making and
+  withdrawing proposals (each on record under that person's name). Nothing
+  in the portal lifts the limit afterwards: the audit table is append-only.
+  What would: an item that is written once and says up to which serial
+  every proposal is settled, so that the count reads from there; or one
+  write-once slot for each proposal that may wait. Neither is built.
 - Hints on the read about what the caller may do with one proposal beyond
   `proposed_by_me` and the two fields of `/users/me`. The functions decide.

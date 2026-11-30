@@ -186,17 +186,28 @@ One read, made with the read function's own role, and only when
 Two reads of AWS CodePipeline, made with the read function's own role, and
 only when `PORTAL_RELEASE_APPROVAL` is `true`
 (`portal_api/aws/pipeline_state.py`). They say whether the production
-approval of an agent's Workload pipeline waits, for which execution, and what
-the evaluation gate of that execution ended with.
+approval of an agent's Workload pipeline waits, for which execution and
+since when, what the evaluation gate of that execution ended with, and
+which deployment actions of the execution succeeded before the approval.
 
 | Action | Resource it can be narrowed to | Needed by |
 | --- | --- | --- |
 | `codepipeline:GetPipelineState` | `arn:aws:codepipeline:REGION:PLATFORM:<pipelineName>` for each `pipelineName` in `PORTAL_CELLS` | `/agents/{id}/evals/runs`: the state of the stages of the pipeline the agent's cell names. One request, kept in the process for `PORTAL_CACHE_TTL_SECONDS`. It is made again, once, when a release decision is on record that is newer than what was kept |
-| `codepipeline:ListActionExecutions` | Same pipeline ARNs. The read role holds this action already (section 1) | `/agents/{id}/evals/runs`, only while an approval waits in a pipeline that has an `EvaluationGate` action: the runs of that action in the execution that waits |
+| `codepipeline:ListActionExecutions` | Same pipeline ARNs. The read role holds this action already (section 1), with release approval and without, so nothing is added for it | `/agents/{id}/evals/runs`, only while an approval waits: the action executions of the execution that waits, asked for by execution (`filter.pipelineExecutionId`), at most 1000 of them. One list for a pipeline, kept like the state. From it: when the approval began to wait (`startTime` of the approval's own action execution; the state of a pipeline holds no time for an approval that still waits), the runs of the `EvaluationGate` action in a pipeline that has one, and the deployment actions that succeeded before the approval (the category and the provider of an action's type, the account of its role, and for an AWS CloudFormation action its mode and its stack's name). Before, the list was asked for only in a pipeline that has an `EvaluationGate` action |
 
 - Without the variable neither request is made, the read role does not need
   `GetPipelineState`, and the answer says so
   (`release_approval.state: "not_active"`).
+- AWS CodePipeline authorizes `ListActionExecutions` against the pipeline
+  (Service Authorization Reference: resource type `pipeline`, no condition
+  key but `aws:ResourceTag`). So the statement that holds it for the release
+  evidence covers this read, on exactly the pipelines the cells name. A read
+  role that was narrowed and no longer holds it loses nothing but the facts:
+  the approval is still shown, `waiting_since` and `deployed_before` are
+  `null`, `warnings` gives the error code, and the answer is not kept.
+- The answer of `ListActionExecutions` holds no token of an approval. Of the
+  settings of an action it holds, the read keeps the mode and the stack name
+  of an AWS CloudFormation action and nothing else.
 - The answer of `GetPipelineState` holds the token of an approval that waits.
   The read function drops it where it reads the answer
   (`pipeline_state.read`): it keeps nothing that holds a token and sends it
@@ -1053,7 +1064,11 @@ when every answer fits in one page, and one more to the payer account when a
 billing tag reader is configured. A reading follows at most five pages; an
 account whose first reading was cut at five pages takes one request more,
 for its total. So one run sends at most 16 requests for an account, and the
-run stores how many it sent (`requests`). The function takes nothing from
+run stores how many it sent (`requests`). Each is sent once: the clients
+that use a cost reader role or the billing tag reader are made without the
+SDK's retries, so no request is sent a second time after a timeout, a
+server error or a throttle, and the bound and the count are of what was
+sent. The next scheduled run is the retry. The function takes nothing from
 the event that invokes it: whoever may invoke it starts exactly the run the
 schedule starts, billed like any other. Treat `lambda:InvokeFunction` on
 the collector as an authority that spends money.

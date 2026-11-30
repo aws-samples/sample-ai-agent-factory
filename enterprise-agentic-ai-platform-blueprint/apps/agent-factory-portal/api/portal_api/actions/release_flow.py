@@ -374,19 +374,31 @@ class ReleaseService:
     def _failed(self, target: Target, request_id: str, exc: BaseException, evidence: dict[str, Any]) -> ActionError:
         """Record an answer the pipeline did not take, or may not have taken, and the error to raise for it.
 
-        Three cases, told apart by what the pipeline service replied. The
-        answer was sent once, so a reply that says the approval was already
-        answered means that somebody else answered it.
+        Told apart by what the pipeline service replied. The answer was
+        sent once, so a reply that says the approval was already answered
+        means that somebody else answered it.
+
+        ``status_after`` of the event says what became of the approval, and
+        never what the pipeline was told: on a failed result the pipeline
+        took nothing from this request, as far as is known.
+
+        - ``InProgress``: the pipeline refused the answer, and the approval
+          still waits. Nothing was told and nothing changed.
+        - ``unknown``: it is not known whether the pipeline took the answer.
+        - absent: the approval is not there to be answered any more.
+          Somebody else answered it, it expired, or the pipeline no longer
+          has the stage or the action.
         """
         code = error_code(exc)
         logger.error("The answer to a production approval failed: %s", code)
-        after: str | None = release.IN_PROGRESS  # a refusal changed nothing
+        after: str | None = release.IN_PROGRESS  # a refusal changed nothing: the approval still waits
         if code in release_calls.ANSWERED_CODES:
             status, reason, after = 409, release.ANSWERED_MEANWHILE.format(code=code), None
         elif release_calls.may_have_been_applied(exc):
             status, reason, after = 502, NOT_KNOWN_WHETHER_SENT.format(code=code), UNKNOWN
         elif code in release_calls.NOT_THERE_CODES:
-            status, reason = 409, APPROVAL_NOT_THERE.format(code=code)
+            # The approval does not wait: the pipeline has none under this name any more.
+            status, reason, after = 409, APPROVAL_NOT_THERE.format(code=code), None
         else:
             status, reason = 502, PIPELINE_REFUSED.format(code=code)
         failed = self._event(

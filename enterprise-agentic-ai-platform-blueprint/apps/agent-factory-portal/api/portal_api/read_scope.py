@@ -125,6 +125,22 @@ def _place_tenants(place: frozenset[str], tag: str | None) -> frozenset[str]:
     return frozenset({tenant}) if tenant else place
 
 
+def cost_tenants(cells: Iterable[Cell], account_id: str, tenant_tag: str | None) -> frozenset[str]:
+    """The tenants a caller must hold to be shown the billed cost that carries a Runtime's tags in its account.
+
+    Billed cost is read for a whole account, in every Region, so here the
+    place is the account and not the account and Region: every tenant with a
+    cell in the account, whatever the Region of the cell. With one tenant
+    there, that tenant. With several, the tenant the Runtime's own
+    ``tenant-id`` tag names when it is one of them, else every one of them:
+    cost under such tags can be any of theirs. The same rule as for who
+    reads a Runtime in a shared place (``authorities.tenant_for``), applied
+    to the account. Empty for an account with no cell: only a fleet reader.
+    """
+    hosts = frozenset(cell.tenant_id for cell in cells if cell.account_id == account_id)
+    return _place_tenants(hosts, tenant_tag)
+
+
 def agent_tenants(entry: AgentEntry, cells: Iterable[Cell]) -> frozenset[str]:
     """The tenants a caller must hold to read this agent. Empty: only a fleet reader reads it.
 

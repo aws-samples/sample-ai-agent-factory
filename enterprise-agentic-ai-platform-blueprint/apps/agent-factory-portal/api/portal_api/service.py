@@ -268,14 +268,24 @@ class _ReloadLimiter:
 class _ReleaseFacts:
     """What was read of one pipeline for release approval, whoever asked. It holds no token."""
 
+    # With an approval that waits: since when, as far as the action executions of its execution
+    # said it (``state.waiting.waiting_since``; the state itself holds no such time).
     state: release_approval.ApprovalState
     # The newest run of the evaluation gate in the execution whose approval waits. None when
     # nothing waits, when the pipeline has no such action, and when its runs could not be read.
     gate: release_approval.GateRun | None
-    gate_error: str | None  # the error code when they could not be read
+    # The error code when the action executions of the execution that waits could not be read:
+    # the gate, the time the approval began to wait and what was deployed before it are then
+    # not known.
+    actions_error: str | None
     # When the pipeline was asked, to the microsecond and taken before the request: a release
     # decision that is on record later than this may not be in what was read.
     read_at: str
+    # The deployment actions of that execution that succeeded before the approval. None when
+    # nothing waits and when it could not be told (``release.deployments_before``). Of the
+    # pipeline, whoever asked: which of them ran in production is said for the agent's own
+    # Workstream when the answer is made.
+    deployments: tuple[release_approval.ActionRun, ...] | None = None
 
 
 @dataclass
@@ -1692,6 +1702,14 @@ class PortalService:
         (``aws/pipeline_state.read``), so it is in nothing this service
         keeps and in no answer.
 
+        Since when the approval waits, and which deployment actions of its
+        execution succeeded before it, come from the action executions of
+        that execution: the state holds neither. When they could not be
+        read, the time and the list are null and ``warnings`` says why.
+        Which of those deployments ran in production is said by the cells
+        of the agent's own Workstream, so that nothing in the answer rests
+        on a cell of another tenant that names the same pipeline.
+
         The release decisions listed are those of the Workstream of the
         agent's cell, which the caller reads. They are read when they are
         asked for, not from the cache, and a decision that is newer than
@@ -1742,8 +1760,12 @@ class PortalService:
             return
         view.state = "waiting"
         view.attestation_required = not state.has_gate
-        if facts.gate_error:
-            runs.warnings.append(release_mapper.GATE_NOT_READ.format(code=facts.gate_error))
+        if facts.actions_error:
+            if state.has_gate:
+                runs.warnings.append(release_mapper.GATE_NOT_READ.format(code=facts.actions_error))
+            runs.warnings.append(release_mapper.WAITING_NOT_READ.format(code=facts.actions_error))
+        elif waiting.waiting_since is None:
+            runs.warnings.append(release_mapper.WAITING_NOT_LISTED)
 
         # The approved proposals of every Workstream the pipeline releases: the rule about the
         # proposer reads them all. The evidence lists those of the agent's own Workstream.
@@ -1755,7 +1777,14 @@ class PortalService:
         own_read = own is not None and own.settled
         if not own_read:
             runs.warnings.append(release_mapper.PROPOSALS_NOT_READ)
-        runs.pending_approval = release_mapper.pending_approval(waiting, cell)
+        # Which account is production is said by the cells of the agent's own Workstream, which
+        # the caller reads, and by no other cell that names the pipeline.
+        production, nonproduction = release_approval.workstream_accounts(
+            self.settings.cells, cell.tenant_id, cell.agent_id
+        )
+        runs.pending_approval = release_mapper.pending_approval(
+            waiting, cell, release_mapper.deployed_before(facts.deployments, production, nonproduction)
+        )
         runs.release_evidence = release_mapper.release_evidence(
             entry=entry,
             cell=cell,
@@ -1793,31 +1822,50 @@ class PortalService:
         view.can_reject, view.reject_refusal = reject.allowed, None if reject.allowed else reject.reason
 
     def _release_facts(self, pipeline_name: str) -> _ReleaseFacts:
-        """What the pipeline's state says about its production approval, kept for the cache's lifetime.
+        """What the pipeline says about its production approval, kept for the cache's lifetime.
 
         Of the pipeline, whoever asked first. Two reads at most: the state
-        of its stages and, when an approval waits in a pipeline that has an
-        evaluation gate, the actions of that execution. A state that cannot
-        be read raises and is not kept. A gate that cannot be read does not
-        fail the state: the facts say so, and are not kept either, so that
-        the next request asks again.
+        of its stages and, when an approval waits, the action executions of
+        that execution. The state says which approval waits and holds no
+        time for it. The action executions say when it began to wait (the
+        start of the approval's own), what the evaluation gate ended with
+        in a pipeline that has one, and which deployment actions succeeded
+        before the approval.
+
+        A state that cannot be read raises and is not kept. Action
+        executions that cannot be read do not fail the state: the approval
+        is still shown, the facts say what is not known, and they are not
+        kept either, so that the next request asks again. The same holds
+        when the list does not hold the approval that waits.
         """
 
         def load() -> _ReleaseFacts:
             read_at = now_precise()
             client = self.clients.platform("codepipeline", self.settings.registry_region)
             state = pipeline_state.read(client, pipeline_name)
-            gate, gate_error = None, None
-            if state.waiting is not None and state.has_gate:
-                try:
-                    gate = pipeline_state.gate_run(client, pipeline_name, state.waiting.execution_id)
-                except Exception as exc:  # noqa: BLE001 - the approval is still shown, and an approval is refused
-                    gate_error = error_code(exc)
-                    logger.warning("The evaluation gate of an execution could not be read: %s", gate_error)
-            return _ReleaseFacts(state, gate, gate_error, read_at)
+            waiting = state.waiting
+            if waiting is None:
+                return _ReleaseFacts(state, None, None, read_at)
+            try:
+                listing = pipeline_state.action_runs(client, pipeline_name, waiting.execution_id)
+            except Exception as exc:  # noqa: BLE001 - the approval is still shown, and an approval is refused
+                code = error_code(exc)
+                logger.warning("The action executions of an execution could not be read: %s", code)
+                return _ReleaseFacts(state, None, code, read_at)
+            approval = release_approval.waiting_run(listing, waiting)
+            since = release_approval.began_to_wait(approval)
+            return _ReleaseFacts(
+                replace(state, waiting=replace(waiting, waiting_since=since)),
+                release_approval.newest_gate(listing) if state.has_gate else None,
+                None,
+                read_at,
+                release_approval.deployments_before(listing, approval),
+            )
 
         def lifetime(facts: _ReleaseFacts) -> float:
-            return 0.0 if facts.gate_error else self.settings.cache_ttl_seconds
+            waiting = facts.state.waiting
+            gap = facts.actions_error or (waiting is not None and waiting.waiting_since is None)
+            return 0.0 if gap else self.settings.cache_ttl_seconds
 
         key = ("release-approval", pipeline_name)
         return self.cache.get_or_load(
@@ -2346,17 +2394,27 @@ class PortalService:
         tenant_id: str | None = None,
         agent_id: str | None = None,
         status: str | None = None,
-    ) -> list[Proposal]:
-        """The change proposals of the Workstreams whose tenant the caller reads, newest first.
+    ) -> tuple[list[Proposal], bool]:
+        """The change proposals of the Workstreams whose tenant the caller reads, newest first, and whether it was cut.
 
         A proposal belongs to its Workstream, and a Workstream to the tenant
         the cells' configuration gives it. Only the partitions of such
         Workstreams are read, so what a caller is sent does not depend on
         what any other tenant proposed. Of each Workstream the newest
-        ``proposals.LIST_LIMIT`` proposals are listed; an older one is still
-        read by its id. Read when it is asked for, never from the cache: a
-        person who has just proposed or decided is shown what is on record.
-        The filters narrow the list and never widen it.
+        ``proposals.LIST_LIMIT`` proposals are listed, and every older one
+        that still waits for a decision; any other is still read by its id.
+        Read when it is asked for, never from the cache: a person who has
+        just proposed or decided is shown what is on record. The filters
+        narrow the list and never widen it.
+
+        A row holds neither the proposal's checks nor its descriptor
+        (``proposal_mapper.row``), and the answer holds at most
+        ``proposals.LIST_TOTAL`` rows, so its size has a bound however many
+        Workstreams the caller reads. When there are more, the proposals
+        that wait are kept and the oldest settled ones are left out. The
+        second value is true when that happened, or when a Workstream holds
+        more proposals than are read to find the ones that wait: the route
+        says so in a header, and a filter gets a caller under either.
         """
         scope = self._require_scope()
         table = self._proposals_table()
@@ -2369,17 +2427,31 @@ class PortalService:
             and agent_id in (None, workstream.agent_id)
         ]
 
-        def read(workstream: proposal_rules.Workstream) -> list[proposal_rules.State]:
-            return proposal_store.list_states(dynamodb, table, workstream.tenant_id, workstream.agent_id)[0]
+        def read(workstream: proposal_rules.Workstream) -> tuple[list[proposal_rules.State], bool]:
+            return proposal_store.list_shown(dynamodb, table, workstream.tenant_id, workstream.agent_id)
 
         found: list[proposal_rules.State] = []
+        truncated = False
         for result in pmap(read, wanted):
             if isinstance(result, BaseException):
                 # A list that left a Workstream out would read as one with no proposals there.
                 raise result
-            found.extend(state for state in result if status in (None, state.status))
-        found.sort(key=lambda state: (state.made.proposed_at, state.made.proposal_id), reverse=True)
-        return [proposal_mapper.proposal(state, caller_subject) for state in found]
+            states, beyond = result
+            truncated = truncated or beyond
+            found.extend(state for state in states if status in (None, state.status))
+
+        def newest_first(states: list[proposal_rules.State]) -> list[proposal_rules.State]:
+            return sorted(states, key=lambda state: (state.made.proposed_at, state.made.proposal_id), reverse=True)
+
+        found = newest_first(found)
+        if len(found) > proposal_rules.LIST_TOTAL:
+            # The ones that wait are what a person has to act on: they are kept before any settled one.
+            waiting = [state for state in found if state.status == proposal_rules.PROPOSED]
+            settled = [state for state in found if state.status != proposal_rules.PROPOSED]
+            kept = waiting[: proposal_rules.LIST_TOTAL]
+            found = newest_first([*kept, *settled[: proposal_rules.LIST_TOTAL - len(kept)]])
+            truncated = True
+        return [proposal_mapper.row(state, caller_subject) for state in found], truncated
 
     def proposal(self, proposal_id: str, caller_subject: str) -> Proposal:
         """One change proposal with its history, for a caller who reads the tenant of its Workstream.
@@ -3098,9 +3170,16 @@ class PortalService:
         the caller reads. The budget is the one of the agent's cell, whose
         tenant the caller holds.
 
+        A snapshot is of a whole account, in every Region, and whose a
+        Runtime is, is decided by its account and Region. So a caller who
+        reads the agent is shown the cost under its Runtime's tags only when
+        that cost is of tenants the caller holds, judged on every tenant of
+        the account (``read_scope.cost_tenants``); otherwise the answer says
+        that it is not shown, with no figure.
+
         Nothing here asks AWS Cost Explorer or AWS Budgets anything.
         """
-        self._require_scope()
+        scope = self._require_scope()
         inventory = self.inventory()
         entry = self._entry_of(inventory, agent_id)
         if entry is None:
@@ -3127,6 +3206,10 @@ class PortalService:
             tenant_tag=runtime.tenant_tag if runtime is not None else None,
             budget_cell=entry.cell,
             shared_with=shared,
+            withheld=runtime is not None
+            and not scope.holds_all(
+                read_scope.cost_tenants(self.settings.cells, runtime.account_id, runtime.tenant_tag)
+            ),
         )
         return cost_view.agent_cost(self._cost_source(), self.settings.cells, facts, _now())
 

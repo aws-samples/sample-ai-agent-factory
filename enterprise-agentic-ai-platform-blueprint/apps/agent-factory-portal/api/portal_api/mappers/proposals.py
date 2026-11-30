@@ -14,6 +14,8 @@ NOT_FOUND = "Proposal not found"
 NOT_ACTIVE = "Change proposals are not switched on in this deployment."
 # The answer of the download for a proposal the caller reads that is not approved.
 NO_DESCRIPTOR = "This proposal has no change descriptor: only an approved proposal has one."
+# The header of a list that left proposals out, with the value "true". Absent on a list that is whole.
+LIST_TRUNCATED_HEADER = "X-Portal-List-Truncated"
 
 
 def proposal(
@@ -54,4 +56,18 @@ def proposal(
         descriptor=state.descriptor,
         events=events,
         events_truncated=events_truncated,
+    )
+
+
+def row(state: proposals.State, caller_subject: str) -> Proposal:
+    """One proposal as a row of the list: everything but its history, its two checks and its descriptor.
+
+    Those three are the large part of a proposal (an approved promotion
+    carries about 4 KB of them), a list page reads none of them, and they
+    are on the proposal's own read and on the download. Left in, the list of
+    a caller who reads many Workstreams would pass what a function may
+    answer. They are ``null`` in a row, as the history is.
+    """
+    return proposal(state, caller_subject).model_copy(
+        update={"check": None, "decision_check": None, "descriptor": None}
     )

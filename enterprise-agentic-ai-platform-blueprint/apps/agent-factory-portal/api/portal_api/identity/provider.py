@@ -142,6 +142,58 @@ def parse_saml_groups(value: Any) -> tuple[str, ...]:
     return tuple(dict.fromkeys(part for part in parts if part))
 
 
+# The issuer of a user pool's tokens: its last segment is the user pool's id.
+_USER_POOL_ISSUER = re.compile(
+    r"https://cognito-idp\.[a-z0-9-]{1,30}\.amazonaws\.com(?:\.cn)?/(?P<pool>[A-Za-z0-9-]{1,30}_[A-Za-z0-9]{1,60})",
+    re.ASCII,
+)
+
+
+def provider_group_prefix(claims: Mapping[str, Any]) -> str | None:
+    """How the name of a user pool's own group for an identity provider begins: ``<user pool id>_``.
+
+    Amazon Cognito makes a group for each identity provider of a user pool,
+    names it ``<user pool id>_<provider name>`` and puts every profile it
+    creates for a person of that provider into it (Developer Guide, "Adding
+    groups to a user pool"). Measured on a sign-in through AWS IAM Identity
+    Center on 2026-11-30: ``cognito:groups`` of every federated person held
+    exactly that one name.
+
+    The user pool's id is the last segment of the token's issuer, which the
+    function has verified against its own configuration before it reads any
+    claim. ``None`` when the claims name no user pool as their issuer (the
+    header-based identity of local development): nothing is then taken for
+    such a group.
+    """
+    issuer = claims.get("iss")
+    match = _USER_POOL_ISSUER.fullmatch(issuer) if isinstance(issuer, str) else None
+    return f"{match['pool']}_" if match else None
+
+
+def user_pool_groups(claims: Mapping[str, Any]) -> tuple[str, ...]:
+    """The user pool groups of ``cognito:groups`` that are groups of the person.
+
+    Not among them: the group the user pool itself keeps for an identity
+    provider (``provider_group_prefix``). Membership of it says how a person
+    signed in, not what the person is: every federated person is in it, and
+    nobody chose that. Were it one of the person's groups, a deployment that
+    made its name a key of the role map or of the tenant map would hand that
+    role, or that tenant, to every federated person at once, also to one
+    whose directory groups map to nothing. So a name that begins with the
+    token's own user pool id and an underscore is in no profile and is
+    matched against no map, whoever carries it and however they came by it
+    (an administrator can add any profile to that group).
+
+    A group an administrator named that way by hand is left out with it:
+    the names that begin so are the user pool's, one for each identity
+    provider it has or will have. A group named after another user pool is
+    an ordinary group of this one, and stays.
+    """
+    listed = parse_multi_value(claims.get("cognito:groups"))
+    prefix = provider_group_prefix(claims)
+    return tuple(group for group in listed if not group.startswith(prefix)) if prefix else listed
+
+
 def resolve_role(groups: Iterable[str], role_map: Mapping[str, str]) -> str | None:
     """Highest-privilege portal role among the caller's mapped groups, or ``None``."""
     best = -1
@@ -217,7 +269,13 @@ def _build(
 
 
 class CognitoProvider:
-    """Amazon Cognito ID tokens: groups in ``cognito:groups`` and ``custom:groups``, subject ``sub``."""
+    """Amazon Cognito ID tokens: groups in ``cognito:groups`` and ``custom:groups``, subject ``sub``.
+
+    The groups of a person are the user pool groups an administrator put
+    the person into and, for a federated person, the groups the identity
+    provider sent. The user pool's own group for an identity provider is
+    neither (``user_pool_groups``).
+    """
 
     name = "cognito"
 
@@ -230,7 +288,7 @@ class CognitoProvider:
         # the attribute on themselves gains nothing by it.
         federated = _present(claims.get("identities"))
         saml = parse_saml_groups(claims.get("custom:groups")) if federated else ()
-        groups = tuple(dict.fromkeys((*parse_multi_value(claims.get("cognito:groups")), *saml)))
+        groups = tuple(dict.fromkeys((*user_pool_groups(claims), *saml)))
         return _build(
             _text(claims, "sub"),
             _text(claims, "email"),

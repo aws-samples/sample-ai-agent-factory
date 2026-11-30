@@ -172,8 +172,13 @@ def test_an_approved_proposal_carries_the_descriptor_the_approval_handed_out_for
         ("proposal_create", "result", "allowed"),
         ("proposal_create", "intent", "allowed"),
     ]
-    # The list carries the descriptor too: a page that lists approved proposals can offer the download.
-    assert next(p for p in listed(world, w.DEV1) if p["proposal_id"] == WS1["approved"])["descriptor"] == descriptor
+    # A row of the list holds neither the descriptor nor the two checks: they are the large part of a
+    # proposal, and the proposal's own read and the download carry them.
+    row = next(p for p in listed(world, w.DEV1) if p["proposal_id"] == WS1["approved"])
+    assert (row["descriptor"], row["check"], row["decision_check"], row["events"]) == (None, None, None, None)
+    assert {name: row[name] for name in row if name not in ("descriptor", "check", "decision_check", "events")} == {
+        name: body[name] for name in body if name not in ("descriptor", "check", "decision_check", "events")
+    }
 
 
 NO_DESCRIPTOR = (404, {"detail": "This proposal has no change descriptor: only an approved proposal has one."})
@@ -473,9 +478,11 @@ def test_the_list_holds_the_newest_proposals_of_a_workstream_and_an_older_one_is
     world, monkeypatch
 ):
     monkeypatch.setattr(proposals, "LIST_LIMIT", 2)
-    assert [p["proposal_id"] for p in listed(world, w.DEV1)] == [WS1["withdrawn"], WS1["rejected"]]
-    # The statuses of those two are still exact: what was settled about them was read down to the older of the two.
-    assert [p["status"] for p in listed(world, w.DEV1)] == ["withdrawn", "rejected"]
+    # The two newest, and the older one that still waits: the older one that is settled is left out.
+    assert [p["proposal_id"] for p in listed(world, w.DEV1)] == [WS1["withdrawn"], WS1["rejected"], WS1["waiting"]]
+    assert [p["status"] for p in listed(world, w.DEV1)] == ["withdrawn", "rejected", "proposed"]
+    # Nothing was left out that the list is meant to hold, so the answer does not say that it was cut.
+    assert "x-portal-list-truncated" not in world.call("/proposals", w.DEV1)[2]
     for which in ("approved", "waiting"):
         assert one(world, WS1[which])["proposal_id"] == WS1[which]
 

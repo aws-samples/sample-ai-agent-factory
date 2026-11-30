@@ -350,6 +350,7 @@ def budget_row(status: str | None = "active", **budget: Any) -> Any:
             "actual": Decimal("25"),
             "forecast": None,
             "unit": "USD",
+            "time_unit": "MONTHLY",  # the budget the blueprint creates, as the collector stores it
             "filter_tag_keys": ("application-id",),
             **budget,
         }
@@ -808,6 +809,7 @@ STATES: dict[str, Any] = {
         replace(stored, accounts={**stored.accounts, ONE: replace(stored.accounts[ONE], outcome="role_missing")})
     ),
     "untagged": lambda stored: agent(stored, facts_of(ALPHA, agent_tag=None, tenant_tag=None)),
+    "not_attributable": lambda stored: agent(stored, facts_of(ALPHA, withheld=True)),
     "tag_not_active": lambda stored: agent(with_payer(**{"agent-id": ("Inactive", None)})),
     "tag_status_unknown": lambda stored: agent(
         replace(stored, run=replace(stored.run, tags=(), payer_reader="not_configured"))
@@ -857,6 +859,11 @@ def test_what_each_state_of_an_agents_cost_says(stored):
     )
     assert said["untagged"] == (
         "This agent's Runtime carries no agent-id tag, so no billed cost can be attributed to it."
+    )
+    assert said["not_attributable"] == (
+        "The account of this agent's Runtime holds cells of more than one tenant, and a figure is of the whole "
+        "account, in every Region. The tenant-id tag of the Runtime names no tenant of that account that you hold, "
+        "so the cost under its tags could be another tenant's. It is not shown to you."
     )
     assert said["tag_not_active"] == (
         "agent-id is not an active cost allocation tag in the payer account, so no cost carries a value of it and "

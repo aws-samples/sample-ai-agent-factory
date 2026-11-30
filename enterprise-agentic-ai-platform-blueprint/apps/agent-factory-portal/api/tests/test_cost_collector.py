@@ -729,8 +729,20 @@ def test_the_collector_keeps_to_the_leading_key_of_its_role(scene):
     assert refused.items == {} and [operation for operation, _ in refused.denied] == ["PutItem"] * 3
 
 
+def refuse_writes_of(table: Any, partition_key: str) -> None:
+    """Make every write of one item fail. By its key, not by its number: the accounts are stored as each is read."""
+    write = table.put_item
+
+    def put_item(**kwargs: Any) -> Any:
+        if kwargs["Item"]["pk"]["S"] == partition_key:
+            raise client_error("ProvisionedThroughputExceededException", "PutItem")
+        return write(**kwargs)
+
+    table.put_item = put_item
+
+
 def test_a_run_that_cannot_store_an_item_fails_and_still_stores_the_others(scene):
-    scene.dynamo.fail_put_numbers = {1}  # the item of the first account
+    refuse_writes_of(scene.dynamo, f"COST#ACCOUNT#{ONE}")
     with pytest.raises(CollectionNotStored, match="1 account snapshot"):
         scene.run()
     assert sorted(pk for pk, _ in scene.dynamo.items) == [f"COST#ACCOUNT#{TWO}", "COST#RUN"]
@@ -738,7 +750,7 @@ def test_a_run_that_cannot_store_an_item_fails_and_still_stores_the_others(scene
     assert listed == {ONE: False, TWO: True}
     # A run that cannot be stored fails too.
     late = Scene()
-    late.dynamo.fail_put_numbers = {3}
+    refuse_writes_of(late.dynamo, "COST#RUN")
     with pytest.raises(CollectionNotStored, match="the run could not be stored"):
         late.run()
     assert sorted(pk for pk, _ in late.dynamo.items) == [f"COST#ACCOUNT#{ONE}", f"COST#ACCOUNT#{TWO}"]
@@ -893,14 +905,20 @@ class Context:
         return 120_000
 
 
+# How the handler asked for its clients with an assumed role to be made, at each start of the function.
+configured: list[Any] = []
+
+
 @pytest.fixture
 def entry(scene, monkeypatch):
     """The collector function's handler over the scene's accounts and table."""
     made: list[tuple[str, str]] = []
+    configured.clear()
 
     class Clients:
-        def __init__(self, home_region: str, session_name: str) -> None:
+        def __init__(self, home_region: str, session_name: str, assumed_config: Any = None) -> None:
             made.append((home_region, session_name))
+            configured.append(assumed_config)
 
         def platform(self, service: str, region: str) -> Any:
             assert (service, region) == ("dynamodb", REGION)
@@ -923,6 +941,8 @@ def test_the_function_runs_once_under_a_session_name_of_its_own(scene, entry):
     answer = collector_module.lambda_handler({}, Context())
     assert answer == {"accounts": 2, "outcomes": {"ok": 2}, "tag_status": "ok", "requests": 7}
     assert entry == [(REGION, "portal-cost")] and aws_session.SESSION_COST == "portal-cost"
+    # Its clients with a cost reader role are made to send every request once (COST-5).
+    assert configured == [aws_session.ONE_ATTEMPT_CONFIG]
     assert len(scene.dynamo.items) == 3
     # The run is dated by the function's clock, and asks about the months of that day.
     stored = scene.stored().run

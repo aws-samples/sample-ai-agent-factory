@@ -42,17 +42,18 @@ import pytest
 from portal_api import release
 from portal_api import service as service_module
 from portal_api.actions import audit_writer, release_flow
+from portal_api.mappers import release as release_mapper
 from portal_api.models.release import ReleaseApproval, ReleaseDecisionResult
 from portal_api.models.wire import EvalRuns
 from tests import read_scope_world as w
 from tests.fakes import client_error
 from tests.read_scope_world import World
-from tests.release_fakes import workload_stages
 from tests.test_release_read import (
     ALPHA,
     APPROVER_TOO,
     BETA,
     PIPELINE_WS1,
+    PIPELINE_WS2,
     PROPOSER,
     Decider,
     answer_directly,
@@ -64,6 +65,8 @@ ASKED = dt.datetime(2026, 11, 30, 10, 0, tzinfo=dt.UTC)
 SEEDED = "2026-11-29T10:00:00.000000Z"
 READ_AT = "2026-11-30T09:59:00.000000Z"
 OMEGA = f"/agents/{w.REC_OMEGA}/evals/runs"
+# An account of neither tenant's cells: where the pipelines of this file deploy what is not production.
+ELSEWHERE = "555555555555"
 
 
 class Fleet:
@@ -104,8 +107,24 @@ def _gate(world: World, status: str) -> None:
 
 
 def _no_gate(world: World) -> None:
-    world.pipelines.add(PIPELINE_WS1, workload_stages("ProdGatewayApproval", gate=False))
+    """The blueprint's Workload pipeline of a Workstream with a Tool Gateway, which has no evaluation gate.
+
+    For ws1, whose one configured cell is its nonproduction cell: the
+    portal does not know which account is production, and says nothing of
+    what the roles stage deployed there.
+    """
+    world.pipelines.add_blueprint(
+        PIPELINE_WS1, "ws1", "alpha-agent", gateway=True, nonprod_account=w.PLACE_ONE, prod_account=ELSEWHERE
+    )
     world.pipelines.start(PIPELINE_WS1, "cccccccc-3333-4333-8333-ccccccccccc3")
+
+
+def _tool_gateway(world: World) -> None:
+    """The same pipeline for ws2, whose configured cell is its production cell: the roles stage is named."""
+    world.pipelines.add_blueprint(
+        PIPELINE_WS2, "ws2", "beta-agent", gateway=True, nonprod_account=ELSEWHERE, prod_account=w.PLACE_TWO
+    )
+    world.pipelines.start(PIPELINE_WS2, "ffffffff-5555-4555-8555-fffffffffff5")
 
 
 def answers_of(fleet: Fleet) -> dict[str, Any]:
@@ -168,6 +187,11 @@ def answers_of(fleet: Fleet) -> dict[str, Any]:
     world, _ = fleet()
     world.pipelines.fail["list_action_executions"] = client_error("ThrottlingException")
     read("evals-runs.waiting.gate-not-read.json", world, ALPHA, w.APPROVER1)
+
+    # --- what the execution deployed before the approval, where the pipeline did ---
+    world, _ = fleet()
+    _tool_gateway(world)
+    read("evals-runs.waiting.tool-gateway.json", world, BETA, w.PLATFORM)
 
     # --- the answer to the pipeline fails ---
     world, function = fleet()
@@ -237,7 +261,7 @@ def test_the_files_show_the_states_a_screen_has_to_draw(answers):
     reads = {name: body for name, body in answers.items() if name.startswith("evals-runs.")}
     decisions = {name: answer for name, answer in answers.items() if name.startswith("release-decision.")}
     refusals = {name: answer for name, answer in answers.items() if name.startswith("release-refusal.")}
-    assert (len(reads), len(decisions), len(refusals)) == (13, 3, 12)
+    assert (len(reads), len(decisions), len(refusals)) == (14, 3, 12)
     # Every answer of the read has every field of its model, null where there is nothing.
     for name, body in reads.items():
         assert set(body) == set(EvalRuns.model_fields), name
@@ -273,6 +297,7 @@ def test_the_files_show_the_states_a_screen_has_to_draw(answers):
         "gate-failed": (False, True),
         "no-gate": (True, True),
         "gate-not-read": (False, True),
+        "tool-gateway": (True, True),
     }
     refused = {
         name: body["release_approval"]["approve_refusal"]
@@ -281,6 +306,38 @@ def test_the_files_show_the_states_a_screen_has_to_draw(answers):
     }
     assert {rule_id(reason) for reason in refused.values()} == {"REL-01-N", "REL-03-N", "REL-04-N"}
     assert reads["evals-runs.waiting.no-gate.json"]["release_approval"]["attestation_required"] is True
+    # Since when the approval waits: a time in every file but the one whose action executions were not read,
+    # which holds null and says why.
+    since = {name: body["pending_approval"]["waiting_since"] for name, body in reads.items() if ".waiting." in name}
+    assert [name for name, at in since.items() if at is None] == ["evals-runs.waiting.gate-not-read.json"]
+    unread = reads["evals-runs.waiting.gate-not-read.json"]
+    assert unread["warnings"] == [
+        release_mapper.GATE_NOT_READ.format(code="ThrottlingException"),
+        release_mapper.WAITING_NOT_READ.format(code="ThrottlingException"),
+    ]
+    for name, body in reads.items():
+        if ".waiting." in name:
+            assert body["release_evidence"]["waiting_since"] == since[name], name
+    # What the execution deployed before the approval, in each of its three forms: sentences, an
+    # empty list, and null for what cannot be told. The name of the approval action decides none.
+    before = {
+        name.removeprefix("evals-runs.waiting.").removesuffix(".json"): body["pending_approval"]["deployed_before"]
+        for name, body in reads.items()
+        if ".waiting." in name
+    }
+    assert set(before) == set(offered)
+    assert before["approver"] == before["developer"] == before["proposer"] == before["other-tenant"] == []
+    assert before["gate-failed"] == [] and before["gate-not-read"] is None and before["no-gate"] is None
+    gateway = reads["evals-runs.waiting.tool-gateway.json"]["pending_approval"]
+    assert (gateway["action"], reads["evals-runs.waiting.no-gate.json"]["pending_approval"]["action"]) == (
+        "ProdGatewayApproval",
+        "ProdGatewayApproval",
+    )
+    assert before["tool-gateway"] == [
+        "In stage RegistryRoles, the deployment action AgenticAI-ws2-beta-agent-prod-RegistryRoles.Deploy succeeded "
+        "in the account of the Workstream's production cell: AWS CloudFormation stack "
+        "AgenticAI-ws2-beta-agent-prod-RegistryRoles."
+    ]
     # The evidence is the same document for the approver, the developer and the proposer.
     evidence = reads["evals-runs.waiting.approver.json"]["release_evidence"]
     for other in ("developer", "proposer"):
@@ -344,6 +401,7 @@ def test_the_files_show_the_states_a_screen_has_to_draw(answers):
 def test_no_file_holds_a_token_an_account_id_or_a_dash_that_is_not_a_hyphen(answers, fleet):
     text = "\n".join(rendered(answer) for answer in answers.values())
     assert w.PLACE_ONE not in text and w.PLACE_TWO not in text and w.PLATFORM_ACCOUNT not in text
+    assert ELSEWHERE not in text and not re.search(r"(?<![0-9a-f-])[0-9]{12}(?![0-9a-f-])", text)
     assert "\u2014" not in text and "\u2013" not in text and '"token"' not in text
     # Every id in the files is one this test fixed: a token is random, and none of them is.
     fixed = (
@@ -351,6 +409,7 @@ def test_no_file_holds_a_token_an_account_id_or_a_dash_that_is_not_a_hyphen(answ
         *w.RELEASE_EARLIER.values(),
         "cccccccc-3333-4333-8333-ccccccccccc3",
         "dddddddd-4444-4444-8444-ddddddddddd4",
+        "ffffffff-5555-4555-8555-fffffffffff5",
     )
     for found in set(re.findall(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", text)):
         assert found in fixed or found.startswith(("00000000-0000-4000-8000-", "eeeeeeee-0000-4000-8000-")), found

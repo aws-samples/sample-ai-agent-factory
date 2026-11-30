@@ -37,11 +37,19 @@ class PendingApproval(BaseModel):
     execution_id: str  # the pipeline execution that waits; a decision names it
     stage: str  # the pipeline's stage, for example Prod
     action: str  # its manual approval action, for example ProdApproval
-    waiting_since: str | None = None  # when the approval began to wait
+    # When the approval began to wait: the start of its action execution. Null when that could
+    # not be read; ``warnings`` of the answer then says why.
+    waiting_since: str | None = None
     pipeline_name: str
     # What a decision is addressed to: POST /agents/{cell.agent_id}/release/approve or /reject,
     # with cell.tenant_id and cell.environment in the body.
     cell: ReleaseCell
+    # What this execution deployed before the approval and a rejection, or an approval nobody
+    # answers, does not take back: one sentence for each deployment action that succeeded in the
+    # account of the Workstream's production cell, or in the pipeline's own account. Empty: no
+    # deployment action of the execution succeeded there before the approval. Null: it cannot be
+    # told. The same for every caller.
+    deployed_before: list[str] | None = None
 
 
 class ReleaseGate(BaseModel):

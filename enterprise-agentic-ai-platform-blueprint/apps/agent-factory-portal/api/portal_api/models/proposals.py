@@ -101,7 +101,8 @@ class PolicyModeInput(_ProposalInput):
     kind: Literal["policy_mode"]
     change: ModeChange
     # A promotion to ENFORCE only: the proposer has read the promotion check and proposes the
-    # change although it counted decisions that would have been denied.
+    # change although it counted decisions that would have been denied. It is recorded only with
+    # a check that did count such decisions: sent with any other, it acknowledges nothing.
     acknowledge_denies: bool = False
 
     @field_validator("acknowledge_denies")
@@ -164,12 +165,13 @@ class Proposal(BaseModel):
     withdrawn_at: str | None = None
     withdrawal_reason: str | None = None
     # A promotion to ENFORCE: the promotion check as it stood when the proposal was made, with
-    # ``acknowledged`` (the proposer acknowledged the denials). Null for every other proposal.
+    # ``acknowledged`` (the proposer acknowledged the denials it counted). Null for every other
+    # proposal, and in the list.
     check: dict[str, Any] | None = None
-    # The same check as it stood when the proposal was approved. Null until then.
+    # The same check as it stood when the proposal was approved. Null until then, and in the list.
     decision_check: dict[str, Any] | None = None
     # The change descriptor of an approved proposal, exactly as the approval handed it out. Null
-    # for every other proposal.
+    # for every other proposal, and in the list.
     descriptor: dict[str, Any] | None = None
     # GET /proposals/{proposal_id} only: the proposal's events, newest first. Null in the list.
     events: list[AuditEvent] | None = None

@@ -42,6 +42,12 @@ BOTO_CONFIG = Config(
     user_agent_extra="agent-factory-portal",
 )
 
+# The same, with every request sent once and never again by the SDK. For the cost collector's
+# reads with an assumed role: a request to AWS Cost Explorer is billed, so one the SDK sent again
+# would be a billed request that the run neither bounds nor counts, and four tries of a request
+# that hangs would outlast the time the run keeps back. The next scheduled run is the retry.
+ONE_ATTEMPT_CONFIG = BOTO_CONFIG.merge(Config(retries={"total_max_attempts": 1, "mode": "standard"}))
+
 _REFRESH_MARGIN = dt.timedelta(minutes=5)
 _SESSION_DURATION_SECONDS = 900
 # The role session name of each function that assumes a role in a cell. It is in every CloudTrail
@@ -63,10 +69,14 @@ class AwsClients:
         session: boto3.session.Session | None = None,
         home_region: str | None = None,
         session_name: str = SESSION_READER,
+        assumed_config: Config | None = None,
     ) -> None:
         self._session = session or boto3.session.Session()
         self._home_region = home_region
         self._session_name = session_name
+        # How the clients that use an assumed role are made. The function's own clients, and the
+        # request that assumes a role, always use ``BOTO_CONFIG``.
+        self._assumed_config = assumed_config or BOTO_CONFIG
         self._lock = threading.Lock()
         self._clients: dict[tuple[Any, ...], Any] = {}
         self._cell_credentials: dict[tuple[Any, ...], tuple[dt.datetime, dict[str, str]]] = {}
@@ -106,7 +116,7 @@ class AwsClients:
                 client = self._session.client(
                     service,
                     region_name=region,
-                    config=BOTO_CONFIG,
+                    config=self._assumed_config,
                     aws_access_key_id=credentials["AccessKeyId"],
                     aws_secret_access_key=credentials["SecretAccessKey"],
                     aws_session_token=credentials["SessionToken"],

@@ -486,7 +486,7 @@ def test_a_browser_script_may_read_the_header(world):
 
     response = world.handler(event("/agents", "GET", w.DEV1, headers=request_headers), None)
     exposed = {h.strip() for h in response["headers"]["access-control-expose-headers"].split(",")}
-    assert exposed == {"content-disposition", "x-portal-read-scope"}
+    assert exposed == {"content-disposition", "x-portal-read-scope", "x-portal-list-truncated"}
 
 
 @pytest.mark.parametrize("fmt", ["csv", "json"])

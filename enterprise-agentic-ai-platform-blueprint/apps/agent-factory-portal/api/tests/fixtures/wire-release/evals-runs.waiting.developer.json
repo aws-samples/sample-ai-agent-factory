@@ -168,7 +168,8 @@
       "tenant_id": "ws1",
       "agent_id": "alpha-agent",
       "environment": "nonprod"
-    }
+    },
+    "deployed_before": []
   },
   "release_evidence": {
     "agent_id": "recAlpha0001",

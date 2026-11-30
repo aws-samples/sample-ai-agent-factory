@@ -30,6 +30,10 @@ class UserInfo(BaseModel):
     tenants: list[dict[str, Any]] = Field(default_factory=list)
     # portal additions
     portal_role: str
+    # The person's own groups: the user pool groups an administrator put the person into and,
+    # for a federated person, the groups the identity provider sent. Not the group a user pool
+    # keeps for an identity provider (``<user pool id>_<provider name>``), which every federated
+    # person is in: it is no group of the person (``portal_api/identity/provider.py``).
     groups: list[str] = Field(default_factory=list)
     identity_provider: str
     read_only: bool = True

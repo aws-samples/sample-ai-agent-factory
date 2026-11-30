@@ -63,13 +63,13 @@ Run locally there is no authorizer, neither header is needed, and
 | Path | Source |
 | --- | --- |
 | `/health` | Liveness only. No authentication, no data, no configuration |
-| `/users/me` | The claims of the caller's token, which the function verified itself, `PORTAL_GROUP_ROLE_MAP`, and what the caller reads (`read_scope`). `can_approve_release` is true where release approval is switched on and the caller's role may decide a release. `can_propose` and `can_decide_proposals` are true where change proposals are switched on and the caller's role may propose, or decide, a change of some kind. Also `caller_key`, the caller's own [caller key](#the-caller-key) as the gateway authorizer made it for the request, or `null` where no such authorizer stands in front of the function. The answer is sent with `Cache-Control: no-store` |
+| `/users/me` | The claims of the caller's token, which the function verified itself, `PORTAL_GROUP_ROLE_MAP`, and what the caller reads (`read_scope`). `groups` lists the person's own groups: the group a user pool keeps for an identity provider is not among them ([Identity](#identity)). `can_approve_release` is true where release approval is switched on and the caller's role may decide a release. `can_propose` and `can_decide_proposals` are true where change proposals are switched on and the caller's role may propose, or decide, a change of some kind. Also `caller_key`, the caller's own [caller key](#the-caller-key) as the gateway authorizer made it for the request, or `null` where no such authorizer stands in front of the function. The answer is sent with `Cache-Control: no-store` |
 | `/agents`, `/agents/{id}` | AWS Agent Registry records with the `agenticai.agent-governance/1.0` document, merged with Amazon Bedrock AgentCore runtimes found in cell accounts. A runtime that no record references is returned with `lifecycle_state` and `registration` set to `discovered`. A registered agent's `name` is its agent id; the registry record name is in `record_name` |
 | `/agents/{id}/runtime` | Runtime status from the cell account |
 | `/agents/{id}/deployments` | Runtime versions of the agent's runtime |
 | `/agents/{id}/traces` | CloudWatch Logs Insights over the `aws/spans` log group of the cell account, one row per trace |
 | `/agents/{id}/metrics` | `GetMetricData` on `AWS/Bedrock-AgentCore` (invocations, errors, throttles, latency) and token usage read from spans |
-| `/agents/{id}/evals/runs` | Release evidence: recent executions of the cell's Workload pipeline with the `EvaluationGate` action result. Where release approval is switched on, also whether the pipeline's production approval waits, for which execution, the evidence that stands beside a decision, what the caller may do about it, and the newest release decisions of the Workstream. See [Release approval](#release-approval) |
+| `/agents/{id}/evals/runs` | Release evidence: recent executions of the cell's Workload pipeline with the `EvaluationGate` action result. Where release approval is switched on, also whether the pipeline's production approval waits, for which execution and since when, what that execution deployed in production before the approval, the evidence that stands beside a decision, what the caller may do about it, and the newest release decisions of the Workstream. See [Release approval](#release-approval) |
 | `/agents/{id}/mcp-grants` | Derived, read-only edges from the agent to Tool Gateways |
 | `/agents/{id}/tool-access` | What the policy engine of each Tool Gateway the agent is linked to decides for a call by this agent, tool by tool. One layer of what decides a call, with the other layers named; `unknown` for any policy that is not one of the permits the blueprint compiles. See [Policy views](#policy-views) |
 | `/mcp-servers`, `/mcp-servers/{id}` | One per AgentCore Gateway that a cell reader read or the organization registry detected. Tools are the gateway targets joined with registry tool records (`agenticai.tool-governance/1.0`). A gateway that no reader read has `reader_status` other than `ok` and no tools; see "Gateways no reader read" |
@@ -100,8 +100,8 @@ Run locally there is no authorizer, neither header is needed, and
 | `/registrations` | Agent governance records in the registry, with `status` and `tenant_id` filters |
 | `/registrations/{record_id}` | One record, with who created, submitted, decided and last reviewed it (from the audit trail), and its effective review date |
 | `/registrations/{record_id}/history` | The newest 200 events of the record's audit trail, newest first, and whether there are older ones |
-| `/proposals` | The change proposals of the Workstreams the caller reads, newest first, with `tenant_id`, `agent_id` and `status` filters: what was proposed, by whom, and what a second person decided. An approved proposal carries its change descriptor. Only where change proposals are switched on; `404` with a sentence that says so otherwise. See [Change proposals](#change-proposals) |
-| `/proposals/{proposal_id}` | One proposal, with its history |
+| `/proposals` | The change proposals of the Workstreams the caller reads, newest first, with `tenant_id`, `agent_id` and `status` filters: what was proposed, by whom, and what a second person decided. Of each Workstream its newest 100 and the older ones that still wait, at most 500 rows in all; a row holds no history, no check and no descriptor, and an answer that left proposals out carries the header `X-Portal-List-Truncated: true`. Only where change proposals are switched on; `404` with a sentence that says so otherwise. See [Change proposals](#change-proposals) |
+| `/proposals/{proposal_id}` | One proposal, with its history, its promotion checks and, once it is approved, its change descriptor |
 | `/proposals/{proposal_id}/descriptor` | The change descriptor of an approved proposal as a JSON download: the file a person adds to the repository. It changes nothing by itself. `404` with a sentence for a proposal that is not approved |
 
 **How fresh a read is.** The lists are served from an inventory that is
@@ -2055,25 +2055,52 @@ like any other. One run:
    (`ListCostAllocationTags` for the five keys `agent-id`, `tenant-id`,
    `application-id`, `cost-centre`, `environment`). A member account is
    refused that list (measured).
-4. It stores one item for each account and one for the run.
+4. It stores one item for each account, as soon as that account was read
+   and before any other account is waited for, and one for the run at the
+   end.
 
 **Bounds.** A reading follows at most 5 pages. When the reading by agent
 still names a next page after that, one more request, without groups, asks
 for the account's total, and what the groups did not cover is stored as not
 read: it is in the total and in no tagged or untagged amount. So one run
 sends at most 16 requests for an account, 3 when every answer fits in one
-page, and one more to the payer account. A daily reading that was cut keeps
+page, and one more to the payer account. **Each of them is sent once.** The
+clients that use a cost reader role or the billing tag reader are made
+without the SDK's retries (`portal_api/aws/session.py`,
+`ONE_ATTEMPT_CONFIG`): a request the SDK sent again after a timeout, a
+server error or a throttle would be a billed request that this bound and
+the stored count (`requests`) leave out. A request that fails is the
+account's state until the next run, which is the retry; the function's own
+clients (the snapshot table, the request that assumes a role) keep their
+retries. A daily reading that was cut keeps
 no series at all, so a gap never looks like a day without cost. An
 account's item keeps the 500 largest groups of each monthly reading and the
 200 largest daily series; the sums over every group that was read are kept
 beside them, so no total and no allocation figure changes with what is
 kept. An item above 350,000 bytes is not written and nothing is cut to make
 it fit: the account is stored as `error` with `SnapshotTooLarge`, and the
-run fails. An account is not begun when the function has 45 seconds or less
-left: it is stored as `not_reached` and read by the next run.
+run fails.
+
+**Time.** The function's time is watched before every request. With 45
+seconds or less left nothing more is asked of an account: no account is
+begun, no budget is asked for, and no request, and no further page of a
+reading, is sent to AWS Cost Explorer. Such an account is stored as
+`not_reached`, with the budgets it had read and the requests it had sent; a
+budget that was not asked for says `RunEnded`. A request is sent once and
+ends within the client's timeouts (3 seconds to connect, 10 to read), which
+is what the 45 seconds are kept back for, beside the tag status and the
+writes. With 20 seconds or less left the tag status of the payer account is
+not asked for either (`RunEnded`), and the run is stored with what the
+accounts' own readings say. Each run begins half the list of accounts
+further on than the run before (`run_order`), so the accounts one run did
+not come to are the first of the next, and no account is last at every
+run.
 
 **How the read of an account went** is a state of the account, never a
-failure of the run, and one account never stops another:
+failure of the run, and one account never stops another. Each account's
+item is written as soon as that account was read, on the account's own
+thread: a slow account cannot keep back what was read for the others, and
+when the function's time runs out on it they are already stored.
 
 | Account state | When |
 | --- | --- |
@@ -2082,7 +2109,7 @@ failure of the run, and one account never stops another:
 | `cost_explorer_denied` | The role was assumed and AWS Cost Explorer answered `AccessDeniedException`. The error does not say why, so the sentence names the three causes: the role lacks `ce:GetCostAndUsage`, AWS Cost Explorer has not been enabled for the account, or the payer account switched off Cost Explorer access for member accounts (which refuses the API "regardless of the IAM actions", AWS Cost Management policy examples) |
 | `data_unavailable` | `DataUnavailableException`: AWS Cost Explorer has no data to give yet. After it is enabled, the current month appears in about 24 hours |
 | `error` | Anything else, with the error code alone. Also `UnitNotUSD` (the account is answered for in another currency, which is never added to dollars or shown as dollars), `MalformedAnswer` (an answer that is not of the documented form is used for nothing) and `SnapshotTooLarge` |
-| `not_reached` | The run ended before it came to the account |
+| `not_reached` | The function's time ran out before the account was read whole. Nothing more was asked of it, and the next run begins with it |
 
 **The status of a tag.** Only the payer account can say whether a tag is an
 active cost allocation tag, and from a member account an inactive tag and
@@ -2224,10 +2251,16 @@ interface CostBudget {
 | `snapshot_unreadable` | The run could not be read, or what is stored is not a run of the stored form | `detail` with the error code alone, or `SnapshotNotReadable` |
 
 - **Accounts.** One row for each account of the last run, then one
-  (`not_collected`) for each account whose cells say `cost` that no run has
-  read yet. An account whose item cannot be read, or is not there, is
-  `error` with `SnapshotNotReadable` or `SnapshotMissing`. An account that
-  gave no figures is in no total, and a warning counts those accounts.
+  (`not_collected`) for each account whose cells say `cost` that the last
+  run did not read. Whatever is stored for such an account is of an earlier
+  collection, which the collector cannot remove, and nothing of it is
+  shown: not its figures, which can be of any month, and not its budgets.
+  An account whose item cannot be read, or is not there, is `error` with
+  `SnapshotNotReadable` or `SnapshotMissing`. An account of the last run
+  whose item is of other months than that run's (the run could not store
+  it across the end of a month) is `error` with `SnapshotOfOtherMonths`:
+  no figure is counted under a month it is not of. An account that gave no
+  figures is in no total, and a warning counts those accounts.
   `accounts_without_cost_reader` names the accounts of configured cells
   that have no cost reader. An account is shown by its alias and the last
   four digits of its id, never by the id.
@@ -2253,13 +2286,20 @@ interface CostBudget {
   limit, or an account has more groups than are kept as rows. The tagged
   cost of the groups that are not listed is one row named `other`
   (`folded: true`), and cost in groups that were not read is in
-  `not_read_usd`.
+  `not_read_usd`. A reading that was cut lists no group at all: a group
+  that was read holds 0 for a month whose group was not, so no row of it is
+  a figure. Its tagged cost is in the allocation and in the rows `other`.
 - **Budgets.** One for each tenant and environment of the cells of an
   account with a cost reader. `not_found` is a state, with a sentence: the
   account has no budget of that name. A budget that filters on a tag that
   is not an active cost allocation tag carries the note "The budget filters
   on a tag that is not an active cost allocation tag, so AWS Budgets counts
-  no spend against it." The portal never creates or changes a budget.
+  no spend against it." Only a monthly budget is shown with figures
+  (`TimeUnit` `MONTHLY`, which is what the blueprint creates): every figure
+  of these answers is of a month. A budget of another period under the
+  blueprint's name is `ok` with no figure and a note that says its period
+  ("The budget is not a monthly one: its period is a quarter. ..."). The
+  portal never creates or changes a budget.
 - **Tag coverage of the Runtimes** (`resource_tag_coverage`) is read from
   the Runtimes of the inventory, not from billing: how many of the Runtimes
   a cell reader read carry each of the five tags. It needs no cost reader
@@ -2270,14 +2310,17 @@ interface CostBudget {
 `GET /cost/agents/{id}`. Open to every mapped role, like the other reads of
 an agent, and scoped the same way: an agent the caller does not read
 answers `404` as one that does not exist, before anything of the snapshot
-is read. The answer is the same for every caller who reads the agent.
+is read. The answer is the same for every caller who reads the agent, with
+one exception: `not_attributable` (below) is said to a caller who reads by
+tenant, where a caller who holds every tenant of the account is shown the
+figure.
 
 ```ts
 interface AgentCost {
   agent_id: string;
   state: 'ok' | 'no_spend' | 'disabled' | 'never_collected' | 'snapshot_unreadable' | 'no_runtime'
-       | 'runtime_not_read' | 'no_cost_reader' | 'account_unreadable' | 'untagged' | 'tag_not_active'
-       | 'tag_status_unknown';
+       | 'runtime_not_read' | 'no_cost_reader' | 'account_unreadable' | 'untagged' | 'not_attributable'
+       | 'tag_not_active' | 'tag_status_unknown';
   detail: string;                    // why the state is what it is, as a sentence to show
   collected_at: string | null;       // when the agent's account was read
   stale: boolean;                    // older than twice the collector's interval
@@ -2302,8 +2345,9 @@ interface AgentCost {
 | `no_runtime` | The agent has no Runtime: there are no tags to attribute cost by |
 | `runtime_not_read` | The agent names a Runtime that no cell reader read (no reader in its account, a reader that failed, or a Runtime the reader did not list), so its tags are not known |
 | `no_cost_reader` | The account of the agent's Runtime has no cost reader role |
-| `account_unreadable` | The account has one and gave no figures: the sentence is the account's own. Also when the account has more groups than are read or kept and the agent's is not among them: that is not "no spend" |
+| `account_unreadable` | The account has one and gave no figures: the sentence is the account's own. Also when the account's reading by agent was cut at its page limit (no group of it is a figure, whether the agent's was read or not), and when the account has more groups than are kept and the agent's is not among them: neither is "no spend" |
 | `untagged` | The Runtime carries no `agent-id` tag |
+| `not_attributable` | The account of the Runtime holds cells of more than one tenant, in any Region, and the Runtime's `tenant-id` tag does not say that the cost under its tags is of tenants the caller holds. No figure, and no word about whether a row exists |
 | `tag_not_active` | `agent-id`, or `tenant-id` when the Runtime carries one, is `inactive` or `not_seen` in the payer account |
 | `tag_status_unknown` | The status of one of them is `unknown` |
 | `no_spend` | The tags are active and no cost carries them in the two months |
@@ -2323,10 +2367,25 @@ runs in that account and carries exactly the row's two tag values: the same
 - Cost that carries the agent's `agent-id` and another `tenant-id`, or no
   `tenant-id` where the Runtime carries one, is not the agent's. In an
   account several tenants share it can be another tenant's resource with
-  the same agent id. The rule is the same in every account, so an answer
-  does not say whether an account is shared, and what another tenant bills
-  in a shared account changes nothing a caller of one tenant is sent
-  (`tests/test_cost_routes.py`).
+  the same agent id.
+- **Who is shown a row.** A snapshot is of a whole account, in every
+  Region (the request filters on the linked account and on nothing else),
+  and the read scope decides whose a Runtime is by its account and Region.
+  The two differ in an account that tenants hold in different Regions:
+  there a Runtime in one tenant's Region can carry the tags of another
+  tenant's cost, or none that says whose the cost is. So a caller who reads
+  by tenant is shown the cost under a Runtime's tags only when it is of
+  tenants the caller holds, judged on every tenant with a cell in the
+  account, whatever the Region (`portal_api/read_scope.py`,
+  `cost_tenants`): with one tenant in the account, that tenant; with
+  several, the tenant the Runtime's own `tenant-id` tag names when it is
+  one of them, else every one of them. Otherwise the answer is
+  `not_attributable`, with no figure. That answer does say that the account
+  holds another tenant. In an account of one tenant nothing is withheld,
+  and a caller who reads the fleet is shown every row. What another tenant
+  bills in an account changes nothing a caller of one tenant is sent
+  (`tests/test_cost_routes.py` for tenants in one Region,
+  `tests/test_review_wave5_cost.py` for tenants in two).
 - The figure is of the tag pair. When several Runtimes carry the same pair
   in one account, each of them shows the same figure, and
   `tag_shared_with` and `detail` say how many others the caller reads.
@@ -2369,6 +2428,8 @@ Read in the AWS documentation on 2026-11-30:
 - The two endpoints: `ce.us-east-1.amazonaws.com` and
   `budgets.amazonaws.com` for the `aws` partition, as the pinned SDK
   resolves them.
+- The time unit of a budget is one of `DAILY`, `MONTHLY`, `QUARTERLY`,
+  `ANNUALLY` and `CUSTOM` (AWS Budgets API reference).
 
 Measured in the three accounts of the validation organization (2026-11-28
 and 2026-11-29): `GetCostAndUsage` answers in every account; a member
@@ -2376,10 +2437,20 @@ account is refused `ListCostAllocationTags`; an inactive tag and an active
 tag with no tagged cost come back alike; the five tags were activated in
 the payer account on 2026-11-29 at 00:15 UTC; no budget exists.
 
+Held by the tests against the pinned SDK, with no request sent: a client
+made with `ONE_ATTEMPT_CONFIG` sends a request that is answered with a
+server error once, and a client made with the configuration every other
+function uses sends it four times (`tests/test_review_wave5_cost.py`).
+
 Not documented, and to be measured before relying on it:
 
 - How many groups one page of `GetCostAndUsage` holds, so how many agents
   an account can have before a reading is cut at five pages.
+- Whether a request to AWS Cost Explorer that is throttled, or that fails
+  with a server error, is billed. The collector sends each request once, so
+  the question does not change what a run can cost.
+- That the number of `GetCostAndUsage` events AWS CloudTrail holds for one
+  run under the session `portal-cost` is the run's stored `requests`.
 - What `GetCostAndUsage` answers in an account for which AWS Cost Explorer
   was never enabled. The portal reports any `AccessDeniedException` as
   `cost_explorer_denied` and names the three causes.
@@ -2438,6 +2509,25 @@ approval function does not exist.
   `evidence_sha256` is the SHA-256 of the document as canonical JSON.
   `can_approve`, `can_reject` and the two refusal sentences say what the
   function would decide for the caller, by the same rules.
+- **Since when it waits, and what preceded it.** Two reads of the pipeline:
+  the state of its stages, which says which approval waits, and, while one
+  does, the action executions of that execution
+  (`portal_api/aws/pipeline_state.py`). The state holds no time for an
+  approval that still waits (measured on a deployed pipeline), so
+  `waiting_since` is the start of the approval's own action execution. From
+  the same list comes `pending_approval.deployed_before`: one sentence for
+  each deployment action of the execution that succeeded before the
+  approval in the account of the Workstream's production cell. A rejection
+  fails the execution at the approval and takes none of that back. The
+  Workload pipeline of a Workstream with a Tool Gateway
+  (`ProdGatewayApproval`) deploys the Workstream's production roles in a
+  stage before the approval; the one without (`ProdApproval`) deploys
+  nothing to production before it. The read concludes neither from the name
+  of the action: it says what the pipeline service recorded, an empty list
+  when no such deployment preceded the approval, and `null` when it cannot
+  tell. When the action executions cannot be read, the approval is still
+  shown, both are `null`, `warnings` says why, and the next request asks
+  again.
 - **The decision** (`POST /agents/{agent_id}/release/approve` and
   `/reject`, release approval function). `agent_id` is the agent id of the
   cell (`pending_approval.cell.agent_id`), not a registration's record id:
@@ -2521,8 +2611,8 @@ exist.
   | PRO-02 | The caller holds the tenant of the Workstream, as the cells' configuration gives it. Otherwise the answer is 404, as for a Workstream or a proposal that does not exist |
   | PRO-03 | The person who made a proposal does not decide it. The `platform` role does not bypass it |
   | PRO-04 | A tool to add is an `APPROVED` record of the Platform Registry; a tool to remove is served by a Tool Gateway of the Workstream now |
-  | PRO-05 | A promotion to `ENFORCE`: the promotion check of every Tool Gateway of the Workstream was read. `clean` passes, `would_deny` only with the proposer's acknowledgement, `no_traffic` and `not_readable` never |
-  | PRO-06 | A Workstream holds at most 10 proposals that wait, and one change of the policy mode among them |
+  | PRO-05 | A promotion to `ENFORCE`: the promotion check of every Tool Gateway of the Workstream was read. `clean` passes, `would_deny` only with the proposer's acknowledgement, `no_traffic` and `not_readable` never. An acknowledgement is of denials that were counted: sent with a check that counted none, it is not recorded and stands for nothing later |
+  | PRO-06 | A Workstream holds at most 10 proposals that wait, and one change of the policy mode among them. They are counted over the Workstream's newest 1,000 proposals, not over the hundred a list shows; a Workstream that holds more takes no further proposal |
   | PRO-07 | Only the person who made a proposal takes it back |
   | PRO-08 | A change of mode starts from the mode every Tool Gateway of the Workstream is in now |
 
@@ -2561,6 +2651,16 @@ exist.
   is answered 404 before anything is read. The third serves the descriptor
   of an approved proposal as a download: the proposal's own document as
   indented JSON, the same file for every reader.
+- **The size of the list.** A row of `GET /proposals` holds neither the
+  proposal's two checks nor its descriptor (they are `null`, as the history
+  is; the proposal's own read and the download carry them). Of each
+  Workstream the newest 100 proposals are listed and every older one that
+  still waits, and one answer holds at most 500 rows: beyond that the
+  proposals that wait are kept and the oldest settled ones are left out. An
+  answer that left proposals out says so in the header
+  `X-Portal-List-Truncated: true`, and the filters `tenant_id`, `agent_id`
+  and `status` get a caller under the bound. With the largest rows the API
+  takes, 500 rows are under 5 MB, and a function may answer 6 MB.
 - **What release approval reads.** The approval of a proposal is an event
   `proposal_approve` under `PROPOSALS#<tenant>/<agent id>` that names who
   proposed. `REL-03` reads it there: the proposer of a change that was
@@ -3249,18 +3349,53 @@ The two action functions and their endpoints are specified in
 
 ## Identity
 
-The API runs behind an Amazon API Gateway HTTP API with a JWT authorizer, which
-validates signature, issuer and audience before a function is invoked.
-`PORTAL_IDENTITY_PROVIDER` selects how the claims are read:
+The API runs behind an Amazon API Gateway HTTP API. Its Lambda authorizer,
+the portal's authorizer function, checks the origin secret, the token and
+the caller key before a function is invoked (see "The gateway authorizer"),
+and every function verifies the token again: its signature, issuer,
+audience and expiry. There is no JWT authorizer, so no issuer or audience
+setting of the gateway to look for: both are the functions'
+(`PORTAL_JWT_ISSUER`, `PORTAL_JWT_AUDIENCE`). `PORTAL_IDENTITY_PROVIDER`
+selects how the claims are read:
 
 - `cognito`: subject `sub`, groups from the union of `cognito:groups` and
   `custom:groups` (the claim a SAML workforce identity provider's groups are
-  mapped to). The API receives the Cognito ID token.
+  mapped to), without the user pool's own group for an identity provider
+  (below). The API receives the Cognito ID token.
 - `entra`: subject `oid`, app roles from `roles`, groups from `groups`.
 
 `PORTAL_GROUP_ROLE_MAP` maps a group or app role name to one of `platform`,
 `security`, `sre`, `approver`, `finops`, `developer`, `readonly`. The highest
 mapped role wins. No identity is `401`; no mapped group is `403`.
+
+**The user pool's own group is not a group of the person.** Amazon Cognito
+makes a group for each identity provider of a user pool, names it
+`<user pool id>_<provider name>` and puts every profile it creates for a
+person of that provider into it (Developer Guide, "Adding groups to a user
+pool"). On a sign-in through AWS IAM Identity Center (2026-11-30) the
+`cognito:groups` claim of every federated person held exactly that one name,
+for example `eu-west-1_EXAMPLE_workforce`, and the person's own groups were
+in `custom:groups`. Membership of it says how a person signed in, and nobody
+chose it. So a name in `cognito:groups` that begins with the token's own
+user pool id and an underscore (`user_pool_groups` in
+`portal_api/identity/provider.py`):
+
+- is not in `groups` of `/users/me`, and
+- is matched against neither `PORTAL_GROUP_ROLE_MAP` nor
+  `PORTAL_GROUP_TENANT_MAP`: as a key of either map it gives nothing to
+  anybody. Before, such a key gave its role and its tenants to every
+  federated person at once, also to one whose directory groups map to
+  nothing, and a role that reads the fleet with it.
+
+The user pool's id is the last segment of the token's issuer, which the
+function has verified against `PORTAL_JWT_ISSUER`. The rule holds for
+whoever carries such a name: an administrator can add any profile to that
+group, and gains nothing for it by doing so. A user pool group that an
+administrator named `<user pool id>_...` by hand is left out with it, so do
+not name one that way. A group of the directory that happens to carry such a
+name arrives in `custom:groups` and is a group of the person like any other.
+To give every federated person a role, map a group of the directory that
+holds them all.
 
 **How `custom:groups` is read.** Exactly as Amazon Cognito writes a mapped
 SAML attribute, and in no other form (`parse_saml_groups` in
@@ -3291,14 +3426,21 @@ and `Dev Team` therefore arrive as `[Platform+Admins, Dev+Team]`.
   and maps to nothing.
 - A group name must match its key in `PORTAL_GROUP_ROLE_MAP` and
   `PORTAL_GROUP_TENANT_MAP` exactly, spaces and capitals included.
-- The form is taken from the documentation. It has not been recorded from a
-  live sign-in with two groups, which is the check to make before relying on
-  group names that contain spaces or punctuation. A single value that itself
-  begins with `[` and ends with `]` cannot be told from a list.
+- The form of one value and of two was recorded from a sign-in through AWS
+  IAM Identity Center on 2026-11-30: one group is stored bare, with no
+  brackets, and two as `[<id>, <id>]`, in square brackets with a comma and
+  one space between them. IAM Identity Center sends the ids of the
+  directory's groups there, not their names, so with it both maps are keyed
+  by group id. The decoding of a name that holds a space or punctuation is
+  still taken from the documentation: an id holds only hexadecimal digits
+  and hyphens, so that sign-in did not exercise it. Record it from a sign-in
+  before relying on such names. A single value that itself begins with `[`
+  and ends with `]` cannot be told from a list.
 - A mapped value longer than 2,048 characters, the most a custom attribute
   holds, is not cut: Amazon Cognito refuses the sign-in, so the API never
-  sees part of a list and never answers such a user at all. With
-  36-character group identifiers that is about 54 groups. Have the SAML
+  sees part of a list and never answers such a user at all. In the stored
+  form each group id of 36 characters takes 38, so 53 groups are 2,014
+  characters and a 54th makes the value 2,052: 53 fit. Have the SAML
   application send only the groups the portal maps (a filter, or an
   attribute of its own). A user who cannot sign in for this reason sees
   Cognito's error on the sign-in page, not a message from the portal.
@@ -3781,7 +3923,7 @@ a key while a page is open.
 | `PORTAL_READ_SCOPE` | no | `tenant` (the default, also when unset): reads are scoped by the caller's tenants. `fleet`: every mapped role reads the fleet. Any other value is a configuration error |
 | `PORTAL_DATA_CLASSIFICATION_TAG` | no | The key of the tag that carries a data store's classification, read for `/agents/{id}/data-access`. Default `data-classification`, also when the value is empty. One to 128 characters of letters, digits, spaces and `_ . : / = + @ -`, beginning with a letter or a digit, and not beginning with `aws:` in any case; anything else is a configuration error |
 | `PORTAL_COST_TABLE` | no | The name of the table the cost collector stores its snapshot in. Set: `/cost/summary` and `/cost/agents/{id}` serve billed cost from it. Unset: both answer that billed cost is not switched on (`disabled`). The read function never writes that table |
-| `PORTAL_RELEASE_APPROVAL` | no | `true`: release approval is switched on, so `/agents/{id}/evals/runs` reads the state of the pipeline of the agent's cell and says whether its production approval waits, and `/users/me` reports `can_approve_release`. The read role then needs `codepipeline:GetPipelineState` on the pipelines the cells name. Unset, empty or `false`: nothing of a pipeline's state is read, and the answer says `not_active`. Any other value is a configuration error ([Release approval](#release-approval)) |
+| `PORTAL_RELEASE_APPROVAL` | no | `true`: release approval is switched on, so `/agents/{id}/evals/runs` reads the state of the pipeline of the agent's cell and says whether its production approval waits, and `/users/me` reports `can_approve_release`. The read role then needs `codepipeline:GetPipelineState` on the pipelines the cells name. While an approval waits the read also lists the action executions of that execution, with `codepipeline:ListActionExecutions`, which the role holds on those pipelines already. Unset, empty or `false`: nothing of a pipeline's state is read, and the answer says `not_active`. Any other value is a configuration error ([Release approval](#release-approval)) |
 | `PORTAL_CHANGE_PROPOSALS` | no | `true`: change proposals are switched on, so `/proposals`, `/proposals/{proposal_id}` and `/proposals/{proposal_id}/descriptor` read the proposals from the audit table, and `/users/me` reports `can_propose` and `can_decide_proposals`. It needs `PORTAL_AUDIT_TABLE`. Unset, empty or `false`: nothing of a proposal is read, and the three reads answer 404 with a sentence that says so. Any other value is a configuration error ([Change proposals](#change-proposals)) |
 | `PORTAL_DEV_AUTH` | no | Local development only, see below |
 
@@ -4122,7 +4264,11 @@ read together with the function over one pipeline service, and the
 properties of the read scope on every route with release approval switched
 on. `tests/release_fakes.py` holds the stand-in for AWS CodePipeline: it
 answers the four operations as the API reference documents them, and plays
-the part of the role's policy for the answer to an approval.
+the part of the role's policy for the answer to an approval. Where the
+service was measured to do otherwise it follows the measurement: an approval
+that waits holds no time in the state of the pipeline. It also builds the
+blueprint's two Workload pipelines, with and without a Tool Gateway, as
+`pipelines/workload-pipeline-stack.ts` orders their stages.
 `tests/test_release_wire.py` holds `tests/fixtures/wire-release/*.json` equal
 to what the read and the function answer, in every state and for every
 refusal, for the front end to take its fixtures from; write them again with
@@ -4165,6 +4311,15 @@ an action on a record of another tenant, a contain repeated after a failed
 sweep, a malformed item in the sweeper's partition, and sweep events in the
 containment partition. `tests/test_identity.py` holds the cases for
 `custom:groups`.
+
+`tests/test_live_findings.py` holds one regression test, with its twin, for
+each thing the live runs of 2026-11-30 found in this package, on the shapes
+that were measured and not on the ones a stand-in had assumed: the user
+pool's own group for an identity provider, which is not a group of the
+person; since when a production approval waits, which the state of a
+pipeline does not hold; and what an execution deployed before its approval.
+`tests/release_fakes.py` answers as the pipeline service was measured to: an
+approval that waits holds no time in the state.
 
 ## Licence
 

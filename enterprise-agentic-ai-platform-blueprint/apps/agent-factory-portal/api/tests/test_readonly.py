@@ -550,7 +550,9 @@ def test_the_read_api_never_takes_the_token_of_an_approval():
         assert "read_for_decision" not in text and "approval_token" not in text, path.name
         assert "get_pipeline_state" not in text, path.name
     service = (PACKAGE / "service.py").read_text()
-    assert service.count("pipeline_state.read(") == 1 and "pipeline_state.gate_run(" in service
+    # Its other read of a pipeline is the action executions of the execution that waits, which hold no token.
+    assert service.count("pipeline_state.read(") == 1 and service.count("pipeline_state.action_runs(") == 1
+    assert "pipeline_state.gate_run(" not in service  # the gate is taken from that one list, not asked for again
     # Twin: the function that decides does ask for it, in one place.
     flow = (ACTIONS / "release_flow.py").read_text()
     assert flow.count("pipeline_state.read_for_decision(") == 1

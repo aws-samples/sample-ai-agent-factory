@@ -145,19 +145,21 @@
     }
   },
   "warnings": [
-    "The evaluation gate of the execution that waits could not be read (ThrottlingException)."
+    "The evaluation gate of the execution that waits could not be read (ThrottlingException).",
+    "When this approval began to wait, and what the execution deployed before it, is not known: the action executions of the execution could not be read (ThrottlingException)."
   ],
   "pending_approval": {
     "execution_id": "aaaaaaaa-1111-4111-8111-aaaaaaaaaaa1",
     "stage": "Prod",
     "action": "ProdApproval",
-    "waiting_since": "2026-11-30T09:00:12Z",
+    "waiting_since": null,
     "pipeline_name": "agenticai-workload-ws1-alpha-agent",
     "cell": {
       "tenant_id": "ws1",
       "agent_id": "alpha-agent",
       "environment": "nonprod"
-    }
+    },
+    "deployed_before": null
   },
   "release_evidence": {
     "agent_id": "recAlpha0001",
@@ -171,7 +173,7 @@
     "execution_id": "aaaaaaaa-1111-4111-8111-aaaaaaaaaaa1",
     "stage": "Prod",
     "action": "ProdApproval",
-    "waiting_since": "2026-11-30T09:00:12Z",
+    "waiting_since": null,
     "source_revision": "0123456789abcdef0123456789abcdef01234567",
     "source_summary": "Change of alpha-agent",
     "evaluation_gate": {
@@ -209,7 +211,7 @@
       "The agent's security posture, its data access and its billed cost. Each is a read of its own.",
       "What the release changes beyond the revision and its summary. That is in the repository."
     ],
-    "evidence_sha256": "39fa204b90a344711f6ab9cd1c21f23c7b2dbc00c7f71f8069ec0ce007688d3b"
+    "evidence_sha256": "10096926f9dc8dbe875a7d6aad550c020181e5331506931d9ca409303bf38a8c"
   },
   "release_approval": {
     "state": "waiting",

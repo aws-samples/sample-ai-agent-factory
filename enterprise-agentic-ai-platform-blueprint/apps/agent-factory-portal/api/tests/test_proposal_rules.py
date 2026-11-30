@@ -532,11 +532,16 @@ def test_what_a_proposal_is_follows_from_its_four_items(withdrawal, verdict, sta
 
 
 def test_each_item_is_read_back_as_it_was_written_and_an_incomplete_one_is_not_one():
-    proposal = made(kind=KIND_POLICY_MODE, change={"from": "LOG_ONLY", "to": "ENFORCE"}, check={"acknowledged": True})
+    counted = {"verdict": "would_deny", "acknowledged": True}
+    proposal = made(kind=KIND_POLICY_MODE, change={"from": "LOG_ONLY", "to": "ENFORCE"}, check=counted)
     fields = {name: value for name, value in proposal.fields().items() if value is not None}
     assert fields["kind"] == "made" and fields["proposal_kind"] == KIND_POLICY_MODE
     assert all(isinstance(value, str) for value in fields.values())
     assert Made.of(fields) == proposal and Made.of(fields).acknowledged is True
+    # An acknowledgement is of denials that were counted: beside any other verdict a stored one is not one.
+    for verdict in ("clean", "no_traffic", "not_readable", None):
+        assert made(check={"verdict": verdict, "acknowledged": True}).acknowledged is False, verdict
+    assert made(check={"verdict": "would_deny", "acknowledged": False}).acknowledged is False
     assert Made.of(made().fields()).acknowledged is False and made().fields()["check"] is None
     for broken in (
         {"proposal_id": "no-such-proposal"},
@@ -1059,8 +1064,13 @@ def test_the_contract_says_who_may_do_what_and_what_each_rule_refuses_with():
     # The figures.
     assert proposals.MAX_OPEN == 10 and "has fewer than 10 proposals that wait" in said
     assert proposals.MAX_TOOL_IDS == 20 and "each list holds at most 20" in said
-    assert proposals.LIST_LIMIT == 100 and "the newest 100 proposals are listed" in said
-    assert "among the newest 100 of the Workstream" in said
+    assert proposals.LIST_LIMIT == 100 and "Of each Workstream the newest 100, and every older one that still" in said
+    # The count of the ones that wait reads more than a list shows, and one answer of the list has a bound.
+    assert proposals.COUNT_LIMIT == 1000 and "among the newest 1,000 of the Workstream" in said
+    assert "A Workstream that holds more than 1,000 proposals takes no further one" in said
+    assert proposals.LIST_TOTAL == 500 and "At most 500 rows in one answer" in said
+    assert "`X-Portal-List-Truncated: true`" in said
+    assert "among the newest 100 of the Workstream" not in said  # what PRO-06 counted before (PROP-2)
     assert (proposals.REASON_MIN, proposals.REASON_MAX) == (10, 500) and "10 to 500 characters" in said
     assert audit_reader.MAX_VIEW_EVENTS == 200 and "newest first, at most 200" in said
     assert f"`{proposals.TOOL_ID_PATTERN}`" in said

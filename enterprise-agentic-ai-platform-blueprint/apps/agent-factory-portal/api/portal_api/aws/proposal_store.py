@@ -8,7 +8,8 @@ partitions of its Workstream: what was proposed, and what was decided.
 What a proposal is at any moment is read from those four by their keys
 (``read_state``), which costs four requests however long the Workstream's
 history is. The newest proposals of a Workstream are read with one bounded
-request for each kind of item (``list_states``). Only the history of one
+request for each kind of item (``list_states``); a list shows the newest of
+them and the older ones that still wait (``list_shown``). Only the history of one
 proposal follows events, back to the moment the proposal was made and no
 further (``read_events``).
 
@@ -133,6 +134,23 @@ def list_states(
             )
         )
     return states, truncated
+
+
+def list_shown(client: Any, table: str, tenant_id: str, agent_id: str) -> tuple[list[proposals.State], bool]:
+    """What a list shows of one Workstream, newest first, and whether one that waits may be missing.
+
+    The newest ``proposals.LIST_LIMIT`` proposals, and every older one that
+    still waits for a decision, so that a proposal a person has to decide
+    does not leave the list because newer ones were made. The older ones
+    are looked for among the Workstream's newest ``proposals.COUNT_LIMIT``
+    proposals, in the same read: a Workstream with fewer costs what
+    ``list_states`` costs. ``True`` is returned beside them when the
+    Workstream holds more than that: one that waits beyond them is not
+    found, and the list says that it was cut.
+    """
+    read, beyond = list_states(client, table, tenant_id, agent_id, limit=proposals.COUNT_LIMIT)
+    newest, older = read[: proposals.LIST_LIMIT], read[proposals.LIST_LIMIT :]
+    return [*newest, *(state for state in older if state.status == proposals.PROPOSED)], beyond
 
 
 def read_events(

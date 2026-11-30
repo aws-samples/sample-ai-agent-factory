@@ -35,6 +35,7 @@ from tests.release_fakes import FakeCodePipeline, workload_stages
 TABLE = BASE_ENV["PORTAL_AUDIT_TABLE"]
 EXECUTION = "0a1b2c3d-0000-4000-8000-00000000000a"
 OTHER_EXECUTION = "0a1b2c3d-0000-4000-8000-00000000000b"
+APPROVAL_RUN = "0a1b2c3d-0000-4000-8000-0000000000aa"  # the action execution of an approval that waits
 GATE_OK = release.GateRun(found=True, status="Succeeded")
 
 
@@ -243,8 +244,10 @@ def test_an_approval_that_waits_is_read_from_the_state_without_its_token():
     execution = service.start("p")
     state = state_of(service)
     found = release.approval_state(state)
-    assert found.waiting == release.Waiting("Prod", "ProdApproval", execution, found.waiting.waiting_since)
-    assert found.waiting.waiting_since.endswith("Z") and (found.undecidable, found.has_gate) == (False, True)
+    # The state holds no time for an approval that still waits (measured on a deployed pipeline):
+    # what it names is the approval's own action execution, by which its start is found.
+    assert found.waiting == release.Waiting("Prod", "ProdApproval", execution, None, service.approval("p").run_id)
+    assert (found.undecidable, found.has_gate) == (False, True)
     token = service.approval("p").token
     assert token and release.approval_token(state, found.waiting) == token
     # Nothing that is kept or shown of the state holds the token.
@@ -454,13 +457,9 @@ def _state_as_the_sdk_returns_it(token: str) -> dict[str, Any]:
                         },
                     },
                     {
+                        # As measured on a deployed pipeline: an approval that waits holds no lastStatusChange.
                         "actionName": "ProdApproval",
-                        "latestExecution": {
-                            "actionExecutionId": str(uuid.uuid4()),
-                            "status": "InProgress",
-                            "lastStatusChange": NOW,
-                            "token": token,
-                        },
+                        "latestExecution": {"actionExecutionId": APPROVAL_RUN, "status": "InProgress", "token": token},
                     },
                     {"actionName": "CanaryDeploy"},
                 ],
@@ -481,9 +480,7 @@ def test_the_state_of_a_pipeline_is_asked_for_and_read_as_the_pinned_sdk_models_
     assert (
         found
         == again
-        == release.ApprovalState(
-            release.Waiting("Prod", "ProdApproval", EXECUTION, "2026-11-30T12:00:00Z"), False, True
-        )
+        == release.ApprovalState(release.Waiting("Prod", "ProdApproval", EXECUTION, None, APPROVAL_RUN), False, True)
     )
     assert handed == token and token not in repr(found)
     # The token is of the form the model gives it, which is the one the rules take.

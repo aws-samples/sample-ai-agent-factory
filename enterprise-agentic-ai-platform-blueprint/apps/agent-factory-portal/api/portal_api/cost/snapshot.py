@@ -84,6 +84,9 @@ UNIT_NOT_SUPPORTED = "UnitNotUSD"  # AWS Cost Explorer answered in another curre
 ITEM_TOO_LARGE = "SnapshotTooLarge"  # the account has more tag groups than one item can hold
 NOT_A_SNAPSHOT = "SnapshotNotReadable"  # what is stored for the account is not of the stored form
 MISSING = "SnapshotMissing"  # the last run names the account, and no item of it is stored
+# What is stored for the account is of other months than the last run's: its figures are of no
+# month the answer names, and are not added to the figures of the accounts that run read.
+OTHER_MONTHS = "SnapshotOfOtherMonths"
 
 # The status of a cost allocation tag, and where it is known from.
 ACTIVE, INACTIVE, NOT_SEEN, UNKNOWN = "active", "inactive", "not_seen", "unknown"
@@ -96,12 +99,22 @@ PAYER_OK, PAYER_NOT_CONFIGURED = "ok", "not_configured"
 # How the read of one budget went.
 BUDGET_OK, BUDGET_NOT_FOUND, BUDGET_NOT_PERMITTED, BUDGET_ERROR = "ok", "not_found", "not_permitted", "error"
 BUDGET_STATES: tuple[str, ...] = (BUDGET_OK, BUDGET_NOT_FOUND, BUDGET_NOT_PERMITTED, BUDGET_ERROR)
+# The period of the budget the blueprint creates (``TimeUnit``). Every figure of the portal is of a
+# month, so only such a budget is shown with figures.
+BUDGET_MONTHLY = "MONTHLY"
+# Said in place of an error code for a budget, and for the tag status of the payer account, that
+# the run ended before: it was not asked for.
+RUN_ENDED = "RunEnded"
 
 _ACCOUNT_ID = re.compile(r"[0-9]{12}", re.ASCII)
 _MONTH = re.compile(r"[0-9]{4}-[0-9]{2}", re.ASCII)
 _DAY = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", re.ASCII)
-# A plain decimal number, as AWS Cost Explorer writes an amount: no exponent, no NaN, no infinity.
-_AMOUNT = re.compile(r"-?[0-9]{1,30}(\.[0-9]{1,30})?", re.ASCII)
+# A plain decimal number, as AWS Cost Explorer writes an amount: no exponent, no NaN, no infinity,
+# and no more than fifteen digits before the point, which is more than any cost. The collector
+# takes no amount of another form from a service, and nothing of another form is read back: every
+# sum of such amounts can be rounded and shown (``view.usd``), whatever a writer of the table put there.
+AMOUNT_PATTERN = r"-?[0-9]{1,15}(\.[0-9]{1,30})?"
+_AMOUNT = re.compile(AMOUNT_PATTERN, re.ASCII)
 _CODE = re.compile(r"[A-Za-z0-9_.:-]{1,128}", re.ASCII)
 
 Amounts = tuple[Decimal, Decimal]  # of the previous month, of the current month

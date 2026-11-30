@@ -23,6 +23,7 @@ from typing import Any
 
 from portal_api.aws.session import error_code
 from portal_api.cost.snapshot import (
+    AMOUNT_PATTERN,
     BUDGET_ERROR,
     BUDGET_NOT_FOUND,
     BUDGET_NOT_PERMITTED,
@@ -39,7 +40,8 @@ MALFORMED = "MalformedAnswer"
 # How a budget names a user-defined tag in its filter: ``user:<key>$<value>``.
 USER_TAG_PREFIX = "user:"
 
-_AMOUNT = re.compile(r"-?[0-9]{1,30}(\.[0-9]{1,30})?", re.ASCII)
+# The one form of an amount the snapshot holds: a spend of any other form is not one.
+_AMOUNT = re.compile(AMOUNT_PATTERN, re.ASCII)
 
 
 def describe(client: Any, account_id: str, name: str) -> dict[str, Any]:

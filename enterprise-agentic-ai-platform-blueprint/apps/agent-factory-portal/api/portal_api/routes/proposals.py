@@ -15,6 +15,7 @@ from typing import Annotated
 from fastapi import APIRouter, Path, Query, Response
 
 from portal_api.deps import CurrentPrincipal, Service
+from portal_api.mappers.proposals import LIST_TRUNCATED_HEADER
 from portal_api.models.proposals import Proposal
 
 router = APIRouter(prefix="/proposals", tags=["proposals"])
@@ -27,14 +28,23 @@ ProposalId = Annotated[str, Path(max_length=320)]
 
 @router.get("", response_model=list[Proposal])
 def list_proposals(
+    response: Response,
     principal: CurrentPrincipal,
     service: Service,
     tenant_id: Annotated[str | None, Query(pattern=_SLUG)] = None,
     agent_id: Annotated[str | None, Query(pattern=_SLUG)] = None,
     status: Annotated[str | None, Query(pattern="^(proposed|approved|rejected|withdrawn)$")] = None,
 ) -> list[Proposal]:
-    """The newest proposals of the Workstreams the caller reads, newest first. A filter never widens the list."""
-    return service.proposals(principal.subject, tenant_id, agent_id, status)
+    """The newest proposals of the Workstreams the caller reads, and the older ones that wait. Newest first.
+
+    A row holds no history, no check and no descriptor: the proposal's own
+    read does. A filter never widens the list. An answer that left
+    proposals out says so in the header ``X-Portal-List-Truncated: true``.
+    """
+    rows, truncated = service.proposals(principal.subject, tenant_id, agent_id, status)
+    if truncated:
+        response.headers[LIST_TRUNCATED_HEADER] = "true"
+    return rows
 
 
 @router.get("/{proposal_id}", response_model=Proposal)

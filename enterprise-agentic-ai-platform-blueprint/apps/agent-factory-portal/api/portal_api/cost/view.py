@@ -31,11 +31,21 @@ The Runtime's tags are read by the cell reader, never taken from a
 registration, so a registration cannot bring another tenant's cost into its
 writer's view. Cost that carries the agent's ``agent-id`` and another
 ``tenant-id``, or none where the Runtime carries one, is not the agent's:
-in an account several tenants share it can be another tenant's. The rule is
-the same in every account, so an answer does not say whether an account is
-shared. The figure is of the tag pair: when several Runtimes the caller
-reads carry the same pair in one account, each of them shows it, and says
-how many share it.
+in an account several tenants share it can be another tenant's. The figure
+is of the tag pair: when several Runtimes the caller reads carry the same
+pair in one account, each of them shows it, and says how many share it.
+
+**Who is shown a row.** A snapshot is of a whole account, in every Region,
+and the read scope decides whose a Runtime is by its account and Region. So
+the two can differ: in an account that tenants hold in different Regions, a
+Runtime of one tenant's Region can carry the tags of another tenant's cost,
+or none that says whose it is. A caller who reads by tenant is therefore
+shown the cost under a Runtime's tags only when the tenants of the account,
+in every Region, and the Runtime's own ``tenant-id`` tag say that it is of
+tenants the caller holds (``read_scope.cost_tenants``). Otherwise the answer
+is ``not_attributable`` and carries no figure, which also says that the
+account holds another tenant. In an account of one tenant, and for a caller
+who reads the fleet, nothing changes.
 
 The cost of an agent is what is billed in the account of its Runtime.
 What the agent uses in another account is not in the figure.
@@ -46,7 +56,7 @@ from __future__ import annotations
 import datetime as dt
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
-from decimal import ROUND_HALF_EVEN, Decimal
+from decimal import ROUND_HALF_EVEN, Context, Decimal
 
 from portal_api.config import Cell
 from portal_api.cost import snapshot as snap
@@ -77,6 +87,8 @@ NO_SPEND = "no_spend"
 NO_RUNTIME, RUNTIME_NOT_READ = "no_runtime", "runtime_not_read"
 NO_COST_READER, ACCOUNT_UNREADABLE = "no_cost_reader", "account_unreadable"
 UNTAGGED, TAG_NOT_ACTIVE, TAG_STATUS_UNKNOWN = "untagged", "tag_not_active", "tag_status_unknown"
+# The cost under the Runtime's tags could be another tenant's, so the caller is not shown it.
+NOT_ATTRIBUTABLE = "not_attributable"
 AGENT_STATES: tuple[str, ...] = (
     OK,
     NO_SPEND,
@@ -88,6 +100,7 @@ AGENT_STATES: tuple[str, ...] = (
     NO_COST_READER,
     ACCOUNT_UNREADABLE,
     UNTAGGED,
+    NOT_ATTRIBUTABLE,
     TAG_NOT_ACTIVE,
     TAG_STATUS_UNKNOWN,
 )
@@ -107,6 +120,9 @@ DIMENSIONS: tuple[tuple[str, str], ...] = (
     ("cost_centre", snap.TAG_COST_CENTRE),
 )
 _SIX_PLACES = Decimal("0.000001")
+# Wide enough for any sum of the amounts a snapshot can hold (``snapshot.AMOUNT_PATTERN``): rounding
+# an amount to six places never fails for want of digits.
+_ROUNDING = Context(prec=60, rounding=ROUND_HALF_EVEN)
 
 LAG_NOTE = "AWS Cost Explorer data can be up to 24 hours behind, and the figures of the current month are an estimate."
 COST_OVERVIEW_FORBIDDEN = "The cost overview requires the finops or platform role"
@@ -152,6 +168,10 @@ OWN_CODE_DETAILS: Mapping[str, str] = {
     snap.ITEM_TOO_LARGE: ("This account has more tag groups than one snapshot can hold, so nothing was stored for it."),
     snap.NOT_A_SNAPSHOT: "What is stored for this account is not a snapshot the portal can read.",
     snap.MISSING: "The last run names this account, and no snapshot of it is stored.",
+    snap.OTHER_MONTHS: (
+        "What is stored for this account is of other months than the last run's, so its figures are not "
+        "shown with them. The next run that stores this account replaces it."
+    ),
 }
 
 # What an operator can do about a tag, by its status. Null for an active tag.
@@ -207,6 +227,21 @@ BUDGET_NOT_FOUND = (
 BUDGET_NOT_PERMITTED = "The cost reader role may not read this budget ({code})."
 BUDGET_ERROR = "The budget could not be read ({code})."
 BUDGET_NOT_IN_DOLLARS = "The budget is not in US dollars, so its figures are not shown."
+BUDGET_NOT_MONTHLY = (
+    "The budget is not a monthly one: its period is {period}. Every figure here is of a month, so the "
+    "figures of this budget are not shown beside them."
+)
+BUDGET_PERIOD_UNKNOWN = (
+    "The budget does not say what period it is for. Every figure here is of a month, so the figures of this "
+    "budget are not shown beside them."
+)
+# The period of a budget that is not monthly, as it is said, by the word AWS Budgets has for it.
+BUDGET_PERIODS: Mapping[str, str] = {
+    "DAILY": "a day",
+    "QUARTERLY": "a quarter",
+    "ANNUALLY": "a year",
+    "CUSTOM": "one of its own",
+}
 
 BASIS = (
     "Billed cost (the unblended cost AWS Cost Explorer reports) of the resources in the account of this "
@@ -232,7 +267,16 @@ ROWS_NOT_KEPT_DETAIL = (
     "The account of this agent's Runtime has more tag groups than the collector reads or keeps, and the one "
     "of this agent is not among them, so its cost is not known."
 )
+READING_CUT_DETAIL = (
+    "The account of this agent's Runtime has more tag groups than the collector reads. A month of this "
+    "agent's cost may be among what was not read, so its cost is not known."
+)
 UNTAGGED_DETAIL = "This agent's Runtime carries no agent-id tag, so no billed cost can be attributed to it."
+NOT_ATTRIBUTABLE_DETAIL = (
+    "The account of this agent's Runtime holds cells of more than one tenant, and a figure is of the whole "
+    "account, in every Region. The tenant-id tag of the Runtime names no tenant of that account that you hold, "
+    "so the cost under its tags could be another tenant's. It is not shown to you."
+)
 TAG_NOT_ACTIVE_DETAIL = (
     "{key} is not an active cost allocation tag in the payer account, so no cost carries a value of it and "
     "none can be attributed to this agent. {what_to_do}"
@@ -292,14 +336,22 @@ class AgentFacts:
     tenant_tag: str | None = None
     budget_cell: Cell | None = None  # the configured cell of the agent's tenant, agent id and environment
     shared_with: int | None = None  # other Runtimes the caller reads with the same two tags in that account
+    # True when the cost under the Runtime's tags, in its account, is not of tenants the caller holds
+    # alone (``read_scope.cost_tenants``): no figure and no word about a row is then given.
+    withheld: bool = False
 
 
 # --- small rules -----------------------------------------------------------------------------------------
 
 
 def usd(amount: Decimal) -> float:
-    """An amount as the answers carry it: US dollars, six decimal places, and never a negative zero."""
-    return float(amount.quantize(_SIX_PLACES, rounding=ROUND_HALF_EVEN)) + 0.0
+    """An amount as the answers carry it: US dollars, six decimal places, and never a negative zero.
+
+    Never raises for an amount of the stored form, or a sum of such: the
+    two routes answer a state, and a figure that cannot be rounded would be
+    an error answer instead.
+    """
+    return float(amount.quantize(_SIX_PLACES, context=_ROUNDING)) + 0.0
 
 
 def alias_of(account_id: str, cells: Iterable[Cell], stored: str | None = None) -> str:
@@ -433,6 +485,12 @@ def _budget_row(budget: snap.BudgetRead, account_alias: str, statuses: Mapping[s
     if budget.unit not in (None, snap.SUPPORTED_UNIT):
         row.note = BUDGET_NOT_IN_DOLLARS
         return row
+    if budget.time_unit != snap.BUDGET_MONTHLY:
+        # A limit and a spend of a quarter or a year beside the figures of a month would be read as a
+        # month's. The budget is named, and why it has no figure here.
+        period = BUDGET_PERIODS.get(budget.time_unit or "")
+        row.note = BUDGET_NOT_MONTHLY.format(period=period) if period else BUDGET_PERIOD_UNKNOWN
+        return row
     row.limit_usd = None if budget.limit is None else usd(budget.limit)
     row.actual_usd = None if budget.actual is None else usd(budget.actual)
     row.forecast_usd = None if budget.forecast is None else usd(budget.forecast)
@@ -456,14 +514,34 @@ def _accounts_with_reader(cells: Iterable[Cell], stored: snap.Stored | None) -> 
     return known
 
 
+def _of_the_run(run: snap.RunSnapshot, account_id: str, snapshot: snap.AccountSnapshot | None) -> bool:
+    """Whether an account's item is one the fleet answer can add up under the months of the last run.
+
+    The run names the account, and the item is of the run's two months. An
+    item of an account the run did not read is of an earlier collection,
+    which the collector cannot remove: it can be of any month. So can the
+    item of an account whose newer item could not be stored.
+    """
+    named = any(account.account_id == account_id for account in run.accounts)
+    return (
+        named and snapshot is not None and (snapshot.previous_month, snapshot.month) == (run.previous_month, run.month)
+    )
+
+
 def _account_row(
     account_id: str,
     listed: snap.RunAccount | None,
     snapshot: snap.AccountSnapshot | None,
     unreadable: str | None,
     cells: tuple[Cell, ...],
+    months: tuple[str, str],
 ) -> CostAccountRow:
-    """One account as the fleet answer lists it: its state in a word and a sentence, and its totals when it has them."""
+    """One account as the fleet answer lists it: its state in a word and a sentence, and its totals when it has them.
+
+    ``months`` are the previous and the current month of the last run. An
+    account that run did not read is ``not_collected`` whatever is stored
+    for it, and an item of other months gives no figures.
+    """
     stored_alias = (snapshot.alias if snapshot else None) or (listed.alias if listed else None)
     row = CostAccountRow(
         account_alias=alias_of(account_id, cells, stored_alias),
@@ -471,12 +549,14 @@ def _account_row(
         state=snap.ERROR,
         cells=sorted(cell.key for cell in cells if cell.account_id == account_id),
     )
-    if unreadable is not None:
-        row.error_code = unreadable
-    elif snapshot is None and listed is None:
+    if listed is None:
         row.state = NOT_COLLECTED
+    elif unreadable is not None:
+        row.error_code = unreadable
     elif snapshot is None:
         row.error_code = snap.MISSING
+    elif (snapshot.previous_month, snapshot.month) != months:
+        row.error_code, row.collected_at = snap.OTHER_MONTHS, snapshot.collected_at
     else:
         row.state, row.error_code, row.collected_at = snapshot.outcome, snapshot.error_code, snapshot.collected_at
         if snapshot.outcome == snap.OK and snapshot.total is not None:
@@ -561,11 +641,16 @@ def summary(
     listed = {account.account_id: account for account in run.accounts}
     order = [*listed, *sorted(with_reader - set(listed))]
     read: list[tuple[str, snap.AccountSnapshot]] = []
+    months = (run.previous_month, run.month)
     for account_id in order:
         snapshot = stored.accounts.get(account_id)
-        row = _account_row(account_id, listed.get(account_id), snapshot, stored.unreadable.get(account_id), cells)
+        row = _account_row(
+            account_id, listed.get(account_id), snapshot, stored.unreadable.get(account_id), cells, months
+        )
         answer.accounts.append(row)
-        if snapshot is not None:
+        # Nothing of an item that is not of this run's months is used: not its figures, which
+        # would be counted under a month they are not of, and not its budgets either.
+        if snapshot is not None and _of_the_run(run, account_id, snapshot):
             for budget in snapshot.budgets:
                 answer.budgets.append(_budget_row(budget, row.account_alias, statuses))
             if row.state == snap.OK and snapshot.total is not None:
@@ -576,7 +661,7 @@ def summary(
     not_stored = [
         alias_of(account.account_id, cells, account.alias)
         for account in run.accounts
-        if not account.stored and account.account_id in stored.accounts
+        if not account.stored and _of_the_run(run, account.account_id, stored.accounts.get(account.account_id))
     ]
     if not_stored:
         answer.warnings.append(NOT_STORED_WARNING.format(aliases=", ".join(sorted(not_stored))))
@@ -610,7 +695,9 @@ def summary(
                 allocated[name][0] += sums[0]
                 allocated[name][1] += sums[1]
                 not_read[name] += table.unread[1]
-            for row in table.rows:
+            # A reading that was cut names no group: a month of a group may be among what was not
+            # read, and would show as 0.00. Its tagged cost is in the allocation, so in "other".
+            for row in table.rows if table.complete else ():
                 if row.second:
                     _merged(by_value[second], row.second, row.previous, row.current)
                 if row.first and first != "agent":
@@ -619,7 +706,7 @@ def summary(
         if table is None or statuses[snap.TAG_AGENT].status != snap.ACTIVE:
             continue
         kept = [Decimal(0), Decimal(0)]
-        for row in table.rows:
+        for row in table.rows if table.complete else ():
             if not row.first:
                 continue
             kept[0] += row.previous
@@ -742,6 +829,10 @@ def agent_cost(source: Source, cells: tuple[Cell, ...], facts: AgentFacts, now: 
         return said(ACCOUNT_UNREADABLE, ACCOUNT_UNREADABLE_DETAIL.format(detail=detail or ""))
     if not facts.agent_tag:
         return said(UNTAGGED, UNTAGGED_DETAIL)
+    if facts.withheld:
+        # Before the rows are looked at: neither a figure nor "no spend" is said of a row that
+        # could be another tenant's.
+        return said(NOT_ATTRIBUTABLE, NOT_ATTRIBUTABLE_DETAIL)
     # The tags the figure is attributed by: agent-id, and tenant-id when the Runtime carries one.
     needed = [snap.TAG_AGENT, *([snap.TAG_TENANT] if facts.tenant_tag else [])]
     for key in needed:
@@ -754,10 +845,14 @@ def agent_cost(source: Source, cells: tuple[Cell, ...], facts: AgentFacts, now: 
     notes = "".join(
         SINCE_NOTE.format(keys=", ".join(keys), date=day) for day, keys in sorted(_since_within(run, needed).items())
     )
+    if not table.complete:
+        # The reading was cut at its page limit. A group that was read holds 0 for a month whose
+        # group was not, so no row of it is a figure: what was not read is said, never guessed.
+        return said(ACCOUNT_UNREADABLE, READING_CUT_DETAIL)
     wanted = (facts.agent_tag, facts.tenant_tag or "")
     row = next((row for row in table.rows if (row.first, row.second) == wanted), None)
     if row is None:
-        if not table.complete or table.dropped > 0:
+        if table.dropped > 0:
             return said(ACCOUNT_UNREADABLE, ROWS_NOT_KEPT_DETAIL)
         detail = NO_SPEND_DETAIL.format(previous_month=account.previous_month, month=account.month, pair=pair)
         return said(NO_SPEND, detail + notes)

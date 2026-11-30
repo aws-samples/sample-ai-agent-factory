@@ -37,10 +37,17 @@ The rules, in the order they are applied. The first that fails decides.
 ``access_refusal`` holds REL-01. A caller it refuses has no part in the
 release: nothing is read of the pipeline for such a caller and nothing is
 written into its history. ``evaluate`` applies all four.
+
+The read API also says since when the approval waits and what its execution
+deployed before it. Neither is in the state of a pipeline: both are taken
+from the action executions of the execution that waits (``waiting_run``,
+``began_to_wait``, ``deployments_before``), as ``aws/pipeline_state`` read
+them. No rule rests on either.
 """
 
 from __future__ import annotations
 
+import datetime as dt
 import hashlib
 import json
 import re
@@ -50,7 +57,7 @@ from typing import Any
 
 from portal_api.authorities import RELEASE_APPROVER_ROLES
 from portal_api.config import Cell
-from portal_api.mappers.common import iso
+from portal_api.mappers.common import iso, text
 
 # The production approval of a Workload pipeline (``pipelines/workload-pipeline-stack.ts``). The
 # stack names the same stage and the same two actions in the one statement that lets the release
@@ -62,6 +69,20 @@ GATE_ACTION = "EvaluationGate"
 GATE_SUCCEEDED = "Succeeded"
 # What the pipeline service calls an action that is running: an approval that waits is one.
 IN_PROGRESS = "InProgress"
+# What it calls an action that ended well, and the category of an action that deploys.
+SUCCEEDED = "Succeeded"
+DEPLOY_CATEGORY = "Deploy"
+# An AWS CloudFormation action in this mode makes a change set and executes none: it deploys nothing.
+CHANGE_SET_ONLY = ("CloudFormation", "CHANGE_SET_REPLACE")
+# The environment of a cell that is production, as the cell configuration spells it.
+PRODUCTION = "prod"
+
+# The rules that refuse a caller for who the caller is: the role and the tenant, and having
+# proposed a change that was approved. The other two refuse for what the pipeline is at that
+# moment, whoever asks. Every refusal's sentence ends with the id of its rule, so a front end that
+# words a refusal tells the two apart by that id. One line, as a frozenset of rule ids, like the
+# role lists of ``authorities.py``: the front end's tests can read it and hold their own list equal.
+AUTHORITY_RULES = frozenset({"REL-01", "REL-03"})
 
 ACTIONS = ("approve", "reject")
 # The answer the pipeline is given for each, in the two words AWS CodePipeline takes.
@@ -135,7 +156,48 @@ class Waiting:
     stage: str
     action: str
     execution_id: str
-    waiting_since: str | None  # when the approval began to wait, ISO-8601 in UTC
+    # When the approval began to wait, ISO-8601 in UTC: the start of its action execution
+    # (``waiting_run``). The state of a pipeline holds no time for an approval that still waits,
+    # so this is None as the state is read, and stays None when the action executions of the
+    # execution were not read or do not hold the approval.
+    waiting_since: str | None
+    # The id of the approval's action execution, as the state names it. It is no token: it
+    # answers nothing, and only tells this run of the approval from an earlier one of the same
+    # execution (a stage that was retried).
+    action_execution_id: str | None = None
+
+
+@dataclass(frozen=True)
+class ActionRun:
+    """One action execution of a pipeline execution, as far as release approval reads it."""
+
+    stage: str | None
+    action: str | None
+    status: str | None  # the pipeline service's word: InProgress | Succeeded | Failed | Abandoned
+    started: dt.datetime | None = None
+    updated: dt.datetime | None = None
+    run_id: str | None = None  # the id of the action execution
+    # The pipeline service's category of the action: Source, Build, Test, Deploy, Approval,
+    # Invoke or Compute. None when the action execution does not say.
+    category: str | None = None
+    provider: str | None = None  # for example CloudFormation, CodeBuild, Manual
+    # The account of the role the action ran with, which is the account it acted in.
+    account: str | None = None
+    # True when the action names no role: the pipeline's own role ran it, in the pipeline's own
+    # account. False with no account: it names a role whose account could not be read.
+    own_role: bool = False
+    mode: str | None = None  # of an AWS CloudFormation action: its ActionMode
+    stack: str | None = None  # of an AWS CloudFormation action: the stack it names
+    summary: str | None = None  # of the evaluation gate: what it reported of its run
+
+
+@dataclass(frozen=True)
+class ActionRuns:
+    """The action executions of one pipeline execution, in the order the service listed them."""
+
+    runs: tuple[ActionRun, ...] = ()
+    # False when the list was not read to its end: an action execution can then be missing from it.
+    complete: bool = True
 
 
 @dataclass(frozen=True)
@@ -206,6 +268,13 @@ def approval_state(state: Mapping[str, Any]) -> ApprovalState:
     would be for is not the caller's to say. A pipeline that runs its
     executions in parallel gives no token in its state (AWS CodePipeline API
     reference, ``PutApprovalResult``).
+
+    Since when it waits is not read here. The state holds no time for an
+    approval that still waits: measured on a deployed pipeline on
+    2026-11-30, its latest execution said ``InProgress`` and held no
+    ``lastStatusChange``, which comes with the decision. The time is the
+    start of the approval's action execution (``waiting_run``,
+    ``began_to_wait``), which the state names by its id.
     """
     has_gate = any(
         action.get("actionName") == GATE_ACTION
@@ -218,7 +287,7 @@ def approval_state(state: Mapping[str, Any]) -> ApprovalState:
     stage, action, execution, run = running[0]
     if len(running) > 1 or not isinstance(execution, str) or not execution or _token_of(run) is None:
         return ApprovalState(None, True, has_gate)
-    return ApprovalState(Waiting(stage, action, execution, iso(run.get("lastStatusChange"))), False, has_gate)
+    return ApprovalState(Waiting(stage, action, execution, None, text(run.get("actionExecutionId"))), False, has_gate)
 
 
 def approval_token(state: Mapping[str, Any], waiting: Waiting) -> str | None:
@@ -232,6 +301,99 @@ def approval_token(state: Mapping[str, Any], waiting: Waiting) -> str | None:
         if (stage, action, execution) == (waiting.stage, waiting.action, waiting.execution_id):
             return _token_of(run)
     return None
+
+
+# --- what the action executions of the execution that waits say -----------------------------------
+
+
+def _began(run: ActionRun) -> float:
+    return run.started.timestamp() if run.started is not None else float("-inf")
+
+
+def waiting_run(listing: ActionRuns, waiting: Waiting) -> ActionRun | None:
+    """The action execution of the approval that waits, among those of its execution, or ``None``.
+
+    The run of that action the state named by its id, when the list holds
+    a run of that id. Otherwise the one run of that action that the list
+    shows in progress: the state may name no id, and that the two answers
+    of the service give one action execution the same id is not written in
+    its documentation. ``None`` when the list holds neither, and when two
+    runs of the action are in progress and cannot be told apart. A stage
+    that was retried leaves the earlier run of the approval in the list as
+    one that ended: it is never taken, so a time is the time of the
+    approval that waits now, or none.
+    """
+    named = [run for run in listing.runs if (run.stage, run.action) == (waiting.stage, waiting.action)]
+    by_id = [run for run in named if waiting.action_execution_id and run.run_id == waiting.action_execution_id]
+    found = by_id or [run for run in named if run.status == IN_PROGRESS]
+    return found[0] if len(found) == 1 else None
+
+
+def began_to_wait(run: ActionRun | None) -> str | None:
+    """When the approval began to wait: the start of its action execution, ISO-8601 in UTC. ``None``: not known."""
+    return iso(run.started) if run is not None and run.started is not None else None
+
+
+def newest_gate(listing: ActionRuns) -> GateRun:
+    """The newest run of the ``EvaluationGate`` action among the action executions of one execution.
+
+    An execution can run the action more than once (a stage that was
+    retried): the run that started last is the one that counts. The service
+    does not say in which order it lists them, so the newest is known only
+    when the list was read to its end (``GateRun.complete``).
+    """
+    runs = [run for run in listing.runs if run.action == GATE_ACTION]
+    if not runs:
+        return GateRun(found=False, complete=listing.complete)
+    newest = max(runs, key=_began)
+    return GateRun(
+        found=True,
+        status=newest.status,
+        summary=newest.summary,
+        started_at=iso(newest.started),
+        finished_at=iso(newest.updated),
+        complete=listing.complete,
+    )
+
+
+def deployments_before(listing: ActionRuns, approval: ActionRun | None) -> tuple[ActionRun, ...] | None:
+    """The deployment actions of the execution that succeeded before its approval began to wait, oldest first.
+
+    What a rejection does not take back: a rejection fails the execution at
+    the approval, and the pipeline service undoes nothing that an earlier
+    action did. A deployment action is one the pipeline service files under
+    its category ``Deploy``. An AWS CloudFormation action that only makes a
+    change set is left out: it deploys nothing until another action executes
+    the change set. Whether a deployment changed anything is not known here:
+    one that found nothing to change succeeds as well. A deployment that
+    started after the approval began to wait is not among them, and one
+    whose start the list does not say is: it succeeded, and nothing shows
+    that it followed the approval.
+
+    ``None`` says that it cannot be told, which is never the same as an
+    empty answer: the list was not read to its end; it does not hold the
+    approval, so nothing in it can be placed before it; or an action that
+    succeeded before the approval does not say which category it is of.
+
+    Not among them, by what this reads: what a build, test, invoke or
+    compute action did. Such an action runs the pipeline's own code (the
+    synth, the publishing of the release's files, a gate), and what that
+    code wrote, and where, is not in the pipeline service's record of it.
+    """
+    if approval is None or approval.started is None or not listing.complete:
+        return None
+    found: list[ActionRun] = []
+    for run in listing.runs:
+        if run is approval or run.status != SUCCEEDED:
+            continue
+        if run.started is not None and run.started > approval.started:
+            continue
+        if run.category is None:
+            return None
+        if run.category != DEPLOY_CATEGORY or (run.provider, run.mode) == CHANGE_SET_ONLY:
+            continue
+        found.append(run)
+    return tuple(sorted(found, key=_began))
 
 
 # --- the cells a pipeline belongs to --------------------------------------------------------------
@@ -257,6 +419,19 @@ def pipeline_workstreams(cells: Iterable[Cell], pipeline_name: str | None) -> tu
     if not pipeline_name:
         return ()
     return tuple(sorted({(cell.tenant_id, cell.agent_id) for cell in cells if cell.pipeline_name == pipeline_name}))
+
+
+def workstream_accounts(cells: Iterable[Cell], tenant_id: str, agent_id: str) -> tuple[frozenset[str], frozenset[str]]:
+    """The accounts of one Workstream's production cells, and those of its nonproduction cells.
+
+    From the portal's cell configuration, which is the operator's. Both are
+    empty for a Workstream with no configured cell, and the first is empty
+    for one whose production cell is not configured: the portal then does
+    not know which account is production.
+    """
+    own = [cell for cell in cells if (cell.tenant_id, cell.agent_id) == (tenant_id, agent_id)]
+    production = frozenset(cell.account_id for cell in own if cell.environment == PRODUCTION)
+    return production, frozenset(cell.account_id for cell in own if cell.environment != PRODUCTION)
 
 
 # --- the rules ---------------------------------------------------------------------------------

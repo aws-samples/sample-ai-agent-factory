@@ -121,7 +121,12 @@ def test_the_approval_that_waits_is_shown_with_the_cell_a_decision_names(world):
         "waiting_since": body["pending_approval"]["waiting_since"],
         "pipeline_name": PIPELINE_WS1,
         "cell": {"tenant_id": "ws1", "agent_id": "alpha-agent", "environment": "nonprod"},
+        # No deployment action of this execution succeeded before the approval.
+        "deployed_before": [],
     }
+    # Since when it waits: the start of the approval's own action execution.
+    started = world.pipelines.approval(PIPELINE_WS1).started
+    assert body["pending_approval"]["waiting_since"] == started.strftime("%Y-%m-%dT%H:%M:%SZ")
     assert body["pending_approval"]["waiting_since"].startswith("2026-11-30T09:")
     assert body["release_approval"] == {
         "state": "waiting",
@@ -383,9 +388,11 @@ def test_a_pipeline_without_a_gate_asks_for_the_attestation(world):
         "started_at": None,
         "finished_at": None,
     }
-    # A pipeline that has no gate is not asked for its runs on the approval's account.
+    # A pipeline that has no gate is asked for the action executions of the execution that waits all
+    # the same, once: they say when the approval began to wait. Nothing of them is taken for a gate.
     asked = [a for o, a in world.pipelines.calls if o == "list_action_executions" and "PaginationConfig" in a]
-    assert asked == []
+    assert [call["filter"] for call in asked] == [{"pipelineExecutionId": execution}]
+    assert body["pending_approval"]["waiting_since"] is not None and body["warnings"] == []
 
 
 def test_a_gate_that_cannot_be_read_stops_the_approval_and_is_asked_for_again(world):

@@ -6,9 +6,13 @@ Two reads of AWS CodePipeline, both of the pipeline a cell names and both
 with the role of the function that asks:
 
 - the state of the pipeline's stages (``GetPipelineState``): which approval
-  is in progress, for which execution and since when;
-- the actions of one execution (``ListActionExecutions``): the newest run of
-  its ``EvaluationGate`` action.
+  is in progress, and for which execution. Not since when: the state holds
+  no time for an approval that still waits (measured on a deployed pipeline
+  on 2026-11-30);
+- the action executions of one execution (``ListActionExecutions``): when
+  its approval began to wait, which is the start of the approval's own
+  action execution; the newest run of its ``EvaluationGate`` action; and
+  the deployment actions that succeeded in it before the approval.
 
 The read API makes them only where release approval is switched on (its role
 holds ``GetPipelineState`` only then), and the release approval function
@@ -17,22 +21,31 @@ makes them before it decides.
 The answer of ``GetPipelineState`` also holds the token of an approval that
 waits. ``read`` drops it before it returns: the read API has no use for it,
 keeps nothing that holds it and sends it to nobody. ``read_for_decision``
-hands it on, and only the release approval function calls that.
+hands it on, and only the release approval function calls that. The answer
+of ``ListActionExecutions`` holds no token.
 """
 
 from __future__ import annotations
 
 import datetime as dt
+import re
+from collections.abc import Mapping
 from typing import Any
 
 from portal_api import release
-from portal_api.mappers.common import iso, text
+from portal_api.mappers.common import text
 
-# The most action executions of one execution that are looked through for its evaluation gate.
-# The service does not say in which order it lists them, so the newest run is known only when
-# the list was read to its end: a longer one is reported as not read (``GateRun.complete``).
+# The most action executions of one execution that are read. The service does not say in which
+# order it lists them, so what the list says as a whole (the newest run of the gate, that no
+# deployment preceded the approval) is known only when it was read to its end: a longer one is
+# reported as not read to its end (``ActionRuns.complete``).
 MAX_ACTION_EXECUTIONS = 1000
 MAX_GATE_SUMMARY = 500
+
+# The account of an IAM role, from its ARN, as the service model writes the ARN of an action's role.
+_ROLE_ACCOUNT = re.compile(r"arn:aws(?:-[a-z]+)*:iam::(?P<account>[0-9]{12}):role/.+", re.ASCII)
+# The name of an AWS CloudFormation stack. A setting of an action that is not one is not shown as one.
+_STACK_NAME = re.compile(r"[A-Za-z][A-Za-z0-9-]{0,127}", re.ASCII)
 
 
 def read(client: Any, pipeline_name: str) -> release.ApprovalState:
@@ -51,9 +64,70 @@ def read_for_decision(client: Any, pipeline_name: str) -> tuple[release.Approval
     return found, token
 
 
-def _started(action: dict[str, Any]) -> float:
-    started = action.get("startTime")
-    return started.timestamp() if isinstance(started, dt.datetime) else float("-inf")
+def _part(value: Any) -> Mapping[str, Any]:
+    return value if isinstance(value, Mapping) else {}
+
+
+def _time(value: Any) -> dt.datetime | None:
+    return value if isinstance(value, dt.datetime) else None
+
+
+def _run(detail: Mapping[str, Any]) -> release.ActionRun:
+    """One action execution as the service lists it, reduced to what release approval reads of it.
+
+    Of what the action was given, only this is kept: the category and the
+    provider of its type, the account of the role it ran with, and for an
+    AWS CloudFormation action its mode and the stack it names. The settings
+    of an action are read with the execution's variables put in, where the
+    service lists them so. Nothing else of them is kept or shown.
+    """
+    given = _part(detail.get("input"))
+    kind = _part(given.get("actionTypeId"))
+    settings = {**_part(given.get("configuration")), **_part(given.get("resolvedConfiguration"))}
+    role = given.get("roleArn")
+    account = _ROLE_ACCOUNT.fullmatch(role) if isinstance(role, str) else None
+    stack = text(settings.get("StackName"))
+    action = text(detail.get("actionName"))
+    reported = _part(_part(detail.get("output")).get("executionResult")).get("externalExecutionSummary")
+    return release.ActionRun(
+        stage=text(detail.get("stageName")),
+        action=action,
+        status=text(detail.get("status")),
+        started=_time(detail.get("startTime")),
+        updated=_time(detail.get("lastUpdateTime")),
+        run_id=text(detail.get("actionExecutionId")),
+        category=text(kind.get("category")),
+        provider=text(kind.get("provider")),
+        account=account["account"] if account else None,
+        own_role=role is None,
+        mode=text(settings.get("ActionMode")),
+        stack=stack if stack and _STACK_NAME.fullmatch(stack) else None,
+        summary=(text(reported) or "")[:MAX_GATE_SUMMARY] or None if action == release.GATE_ACTION else None,
+    )
+
+
+def action_runs(client: Any, pipeline_name: str, execution_id: str) -> release.ActionRuns:
+    """The action executions of one execution of the pipeline, and whether the list was read to its end.
+
+    One request for each page of 100, and at most ``MAX_ACTION_EXECUTIONS``
+    action executions. An action execution that names another execution is
+    not taken: the list is asked for by execution, and is held to it. Any
+    failure raises: an execution whose actions could not be read is never
+    handed on as one in which nothing ran.
+    """
+    paginator = client.get_paginator("list_action_executions")
+    pages = paginator.paginate(
+        pipelineName=pipeline_name,
+        filter={"pipelineExecutionId": execution_id},
+        PaginationConfig={"MaxItems": MAX_ACTION_EXECUTIONS},
+    )
+    runs: list[release.ActionRun] = []
+    for page in pages:
+        for detail in page.get("actionExecutionDetails") or []:
+            if isinstance(detail, Mapping) and detail.get("pipelineExecutionId") in (None, execution_id):
+                runs.append(_run(detail))
+    # The page iterator of the SDK says so when the limit cut the list short.
+    return release.ActionRuns(tuple(runs), getattr(pages, "resume_token", None) is None)
 
 
 def gate_run(client: Any, pipeline_name: str, execution_id: str) -> release.GateRun:
@@ -64,28 +138,4 @@ def gate_run(client: Any, pipeline_name: str, execution_id: str) -> release.Gate
     raises: an execution whose actions could not be read is never handed on
     as one whose gate did not run.
     """
-    paginator = client.get_paginator("list_action_executions")
-    pages = paginator.paginate(
-        pipelineName=pipeline_name,
-        filter={"pipelineExecutionId": execution_id},
-        PaginationConfig={"MaxItems": MAX_ACTION_EXECUTIONS},
-    )
-    runs: list[dict[str, Any]] = []
-    for page in pages:
-        for action in page.get("actionExecutionDetails") or []:
-            if action.get("actionName") == release.GATE_ACTION:
-                runs.append(action)
-    # The page iterator of the SDK says so when the limit cut the list short.
-    complete = getattr(pages, "resume_token", None) is None
-    if not runs:
-        return release.GateRun(found=False, complete=complete)
-    newest = max(runs, key=_started)
-    output = (newest.get("output") or {}).get("executionResult") or {}
-    return release.GateRun(
-        found=True,
-        status=text(newest.get("status")),
-        summary=(text(output.get("externalExecutionSummary")) or "")[:MAX_GATE_SUMMARY] or None,
-        started_at=iso(newest.get("startTime")),
-        finished_at=iso(newest.get("lastUpdateTime")),
-        complete=complete,
-    )
+    return release.newest_gate(action_runs(client, pipeline_name, execution_id))

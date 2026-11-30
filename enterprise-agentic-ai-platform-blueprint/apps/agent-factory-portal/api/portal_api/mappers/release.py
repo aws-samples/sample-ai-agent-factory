@@ -8,6 +8,7 @@ waits and the evidence that stands beside a decision on it.
 
 from __future__ import annotations
 
+import re
 from typing import Any
 
 from portal_api import release
@@ -134,6 +135,18 @@ NOT_DECIDABLE = (
     "token for it, or more than one waits. Decide it in the AWS CodePipeline console."
 )
 GATE_NOT_READ = "The evaluation gate of the execution that waits could not be read ({code})."
+# Why ``waiting_since`` is null. The state of a pipeline holds no time for an approval that still
+# waits: the time is the start of the approval's action execution, which is read with the others
+# of its execution.
+WAITING_NOT_READ = (
+    "When this approval began to wait, and what the execution deployed before it, is not known: the action "
+    "executions of the execution could not be read ({code})."
+)
+WAITING_NOT_LISTED = (
+    "When this approval began to wait, and what the execution deployed before it, is not known: the pipeline's "
+    "list of the execution's action executions does not hold the approval that waits, or does not say when it "
+    "started."
+)
 PROPOSALS_NOT_READ = (
     "The proposals that were approved for this Workstream could not be read, so the release evidence does "
     "not list them and an approval would be refused."
@@ -153,8 +166,93 @@ def release_cell(cell: Cell) -> ReleaseCell:
     return ReleaseCell(tenant_id=cell.tenant_id, agent_id=cell.agent_id, environment=cell.environment)
 
 
-def pending_approval(waiting: release.Waiting, cell: Cell) -> PendingApproval:
-    """The approval that waits, with the cell a decision on it names. It holds no token: ``waiting`` has none."""
+# --- what the execution that waits deployed before its approval -------------------------------------
+
+# One sentence for each deployment action. Each is read after "this execution has already done
+# the following, which a rejection does not take back". It says that the action succeeded, which
+# is what was read, and never that it changed something: a deployment that found nothing to
+# change succeeds as well.
+DEPLOYED_STACK = "In stage {stage}, the deployment action {action} succeeded {where}: AWS CloudFormation stack {stack}."
+DEPLOYED_OTHER = "In stage {stage}, the deployment action {action} ({provider}) succeeded {where}."
+IN_PRODUCTION = "in the account of the Workstream's production cell"
+IN_SHARED = "in the account that holds the Workstream's production cell and its nonproduction cell"
+IN_PIPELINE_ACCOUNT = "in the pipeline's own account, because the action names no role of another account"
+DEPLOYED_MORE = (
+    "{count} more deployment actions of this execution succeeded in those accounts before the approval and "
+    "are not listed here."
+)
+MAX_DEPLOYED_BEFORE = 20
+MAX_NAME = 128
+_NOT_IN_A_NAME = re.compile(r"[^A-Za-z0-9._@:/+=-]", re.ASCII)
+
+
+def _named(value: str | None, otherwise: str) -> str:
+    """A name the pipeline service gave, as plain text: its letters, digits and marks, and no more than ``MAX_NAME``."""
+    return _NOT_IN_A_NAME.sub("", value or "")[:MAX_NAME] or otherwise
+
+
+def deployed_before(
+    deployments: tuple[release.ActionRun, ...] | None, production: frozenset[str], nonproduction: frozenset[str]
+) -> list[str] | None:
+    """What the execution that waits deployed before its approval, where a rejection would leave it, as sentences.
+
+    ``deployments`` are the deployment actions of the execution that
+    succeeded before the approval (``release.deployments_before``), or
+    ``None`` when that could not be told. ``production`` and
+    ``nonproduction`` are the accounts of the Workstream's production and
+    nonproduction cells, as the portal's configuration has them.
+
+    The answer names the deployments that ran in an account of the
+    Workstream's production cell, and those that ran in the pipeline's own
+    account, which the portal cannot place. A deployment in any other
+    account is not listed: it is not in production.
+
+    - A list of sentences: one for each such deployment, oldest first, at
+      most ``MAX_DEPLOYED_BEFORE`` and then one that says how many more.
+    - An empty list: no deployment action of the execution succeeded before
+      the approval in such an account. It says nothing of what a build
+      action did (``release.deployments_before``).
+    - ``None``: it cannot be told. The action executions were not read, or
+      not to their end, or do not hold the approval; or deployments
+      preceded the approval and the portal does not know which account is
+      production (no production cell of the Workstream is configured), or
+      cannot read the account of one of them.
+
+    Nothing here depends on who asks, and no sentence holds an account id.
+    """
+    if deployments is None:
+        return None
+    if not deployments:
+        return []
+    if not production or any(run.account is None and not run.own_role for run in deployments):
+        return None
+    sentences: list[str] = []
+    for run in deployments:
+        if run.account is None:
+            where = IN_PIPELINE_ACCOUNT
+        elif run.account in production:
+            where = IN_SHARED if run.account in nonproduction else IN_PRODUCTION
+        else:
+            continue
+        said = {"stage": _named(run.stage, "not named"), "action": _named(run.action, "not named"), "where": where}
+        if run.provider == "CloudFormation" and run.stack:
+            sentences.append(DEPLOYED_STACK.format(stack=run.stack, **said))
+        else:
+            sentences.append(DEPLOYED_OTHER.format(provider=_named(run.provider, "provider not named"), **said))
+    # The same action can have succeeded twice in one execution (a stage that was retried): said once.
+    sentences = list(dict.fromkeys(sentences))
+    if len(sentences) > MAX_DEPLOYED_BEFORE:
+        more = len(sentences) - MAX_DEPLOYED_BEFORE
+        sentences = [*sentences[:MAX_DEPLOYED_BEFORE], DEPLOYED_MORE.format(count=more)]
+    return sentences
+
+
+def pending_approval(waiting: release.Waiting, cell: Cell, deployed: list[str] | None = None) -> PendingApproval:
+    """The approval that waits, with the cell a decision on it names. It holds no token: ``waiting`` has none.
+
+    ``deployed`` is what the execution deployed before the approval
+    (``deployed_before``): ``None`` when that cannot be told.
+    """
     return PendingApproval(
         execution_id=waiting.execution_id,
         stage=waiting.stage,
@@ -162,6 +260,7 @@ def pending_approval(waiting: release.Waiting, cell: Cell) -> PendingApproval:
         waiting_since=waiting.waiting_since,
         pipeline_name=str(cell.pipeline_name),
         cell=release_cell(cell),
+        deployed_before=deployed,
     )
 
 

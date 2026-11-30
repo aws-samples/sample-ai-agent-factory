@@ -451,14 +451,23 @@ class ProposalService:
         target = Target(CREATE, workstream, body.kind)
         change = body.change.stored()
 
+        # The ones that wait are counted over the Workstream's newest ``COUNT_LIMIT`` proposals, and
+        # not over the hundred a list shows: made and withdrawn often enough, newer proposals would
+        # otherwise push the ones that wait out of the count. Beyond that bound the count is not
+        # known, and the rule refuses.
         try:
-            listed, _ = proposal_store.list_states(
-                self.dynamodb, self.settings.audit_table, workstream.tenant_id, workstream.agent_id
+            listed, beyond = proposal_store.list_states(
+                self.dynamodb,
+                self.settings.audit_table,
+                workstream.tenant_id,
+                workstream.agent_id,
+                limit=proposals.COUNT_LIMIT,
             )
         except Exception as exc:  # noqa: BLE001 - no trail, nothing recorded
             logger.error("Audit trail could not be read: %s", error_code(exc))
             raise ActionError(503, TRAIL_NOT_READ) from exc
-        refusal = proposals.open_refusal(body.kind, [state.made.kind for state in listed if state.status == PROPOSED])
+        waiting = [state.made.kind for state in listed if state.status == PROPOSED]
+        refusal = proposals.open_refusal(body.kind, waiting, counted=not beyond)
         if refusal is not None:
             raise self._deny(target, refusal)
         held, check = self._checked(target, change, bool(body.acknowledge_denies))

@@ -1,0 +1,218 @@
+{
+  "runs": [
+    {
+      "run_id": "ffffffff-5555-4555-8555-fffffffffff5",
+      "repo_id": "",
+      "agent_id": "recBeta00001",
+      "project_id": "",
+      "stage": "prod",
+      "git_sha": "0123456789abcdef0123456789abcdef01234567",
+      "item_count": null,
+      "digest": null,
+      "build_tag": null,
+      "trigger": "auto",
+      "started_by": "pipeline",
+      "started_at": "2026-11-30T09:00:13Z",
+      "finished_at": null,
+      "status": "running",
+      "config": {
+        "version": 1,
+        "dataset": "",
+        "checks": {
+          "tools": "off",
+          "args": "off",
+          "no_error": false
+        },
+        "judges": [],
+        "gate": {
+          "checks": "all_pass",
+          "judge_min_mean": 0
+        }
+      },
+      "summary": null,
+      "gate": null,
+      "regressions": [],
+      "pipeline": {
+        "pipeline_name": "agenticai-workload-ws2-beta-agent",
+        "execution_id": "ffffffff-5555-4555-8555-fffffffffff5",
+        "status": "InProgress",
+        "source_revision": "0123456789abcdef0123456789abcdef01234567",
+        "source_summary": "Add the returns tool",
+        "trigger_type": "Webhook",
+        "evaluation_gate_status": null,
+        "evaluation_gate_summary": null,
+        "evaluation_gate_started_at": null,
+        "evaluation_gate_finished_at": null
+      }
+    }
+  ],
+  "overrides": [],
+  "current_digest": null,
+  "current_build_tag": "0123456789abcdef0123456789abcdef01234567",
+  "current_run": {
+    "run_id": "ffffffff-5555-4555-8555-fffffffffff5",
+    "repo_id": "",
+    "agent_id": "recBeta00001",
+    "project_id": "",
+    "stage": "prod",
+    "git_sha": "0123456789abcdef0123456789abcdef01234567",
+    "item_count": null,
+    "digest": null,
+    "build_tag": null,
+    "trigger": "auto",
+    "started_by": "pipeline",
+    "started_at": "2026-11-30T09:00:13Z",
+    "finished_at": null,
+    "status": "running",
+    "config": {
+      "version": 1,
+      "dataset": "",
+      "checks": {
+        "tools": "off",
+        "args": "off",
+        "no_error": false
+      },
+      "judges": [],
+      "gate": {
+        "checks": "all_pass",
+        "judge_min_mean": 0
+      }
+    },
+    "summary": null,
+    "gate": null,
+    "regressions": [],
+    "pipeline": {
+      "pipeline_name": "agenticai-workload-ws2-beta-agent",
+      "execution_id": "ffffffff-5555-4555-8555-fffffffffff5",
+      "status": "InProgress",
+      "source_revision": "0123456789abcdef0123456789abcdef01234567",
+      "source_summary": "Add the returns tool",
+      "trigger_type": "Webhook",
+      "evaluation_gate_status": null,
+      "evaluation_gate_summary": null,
+      "evaluation_gate_started_at": null,
+      "evaluation_gate_finished_at": null
+    }
+  },
+  "warnings": [],
+  "pending_approval": {
+    "execution_id": "ffffffff-5555-4555-8555-fffffffffff5",
+    "stage": "Prod",
+    "action": "ProdGatewayApproval",
+    "waiting_since": "2026-11-30T09:00:25Z",
+    "pipeline_name": "agenticai-workload-ws2-beta-agent",
+    "cell": {
+      "tenant_id": "ws2",
+      "agent_id": "beta-agent",
+      "environment": "prod"
+    },
+    "deployed_before": [
+      "In stage RegistryRoles, the deployment action AgenticAI-ws2-beta-agent-prod-RegistryRoles.Deploy succeeded in the account of the Workstream's production cell: AWS CloudFormation stack AgenticAI-ws2-beta-agent-prod-RegistryRoles."
+    ]
+  },
+  "release_evidence": {
+    "agent_id": "recBeta00001",
+    "agent_name": "beta-agent",
+    "cell": {
+      "tenant_id": "ws2",
+      "agent_id": "beta-agent",
+      "environment": "prod"
+    },
+    "pipeline_name": "agenticai-workload-ws2-beta-agent",
+    "execution_id": "ffffffff-5555-4555-8555-fffffffffff5",
+    "stage": "Prod",
+    "action": "ProdGatewayApproval",
+    "waiting_since": "2026-11-30T09:00:25Z",
+    "source_revision": "0123456789abcdef0123456789abcdef01234567",
+    "source_summary": "Add the returns tool",
+    "evaluation_gate": {
+      "in_pipeline": false,
+      "read": true,
+      "status": null,
+      "summary": null,
+      "started_at": null,
+      "finished_at": null
+    },
+    "registration": {
+      "registered": true,
+      "status": "APPROVED",
+      "lifecycle_state": "approved",
+      "review_by": "2099-12-31",
+      "last_reviewed_at": null
+    },
+    "risk_level": "high",
+    "risk_reasons": [
+      "CELL_HEALTH_CRITICAL",
+      "DATA_CONFIDENTIAL",
+      "INACTIVE"
+    ],
+    "contained": null,
+    "approved_proposals": [
+      {
+        "proposal_id": "proposal-ws2-0001",
+        "approved_at": "2026-11-29T10:00:00.000000Z"
+      }
+    ],
+    "proposals_read": true,
+    "proposals_window_days": 30,
+    "not_included": [
+      "The tools and the policy mode of the Workstream's Tool Gateways in nonproduction and in production, and how they differ. Each gateway is shown under Tool Gateways.",
+      "The pre-promotion check of a Tool Gateway whose policy engine only logs. It is a read of the gateway.",
+      "The agent's security posture, its data access and its billed cost. Each is a read of its own.",
+      "What the release changes beyond the revision and its summary. That is in the repository."
+    ],
+    "evidence_sha256": "212953c8ee28c33670322ae8e7493fd8825e628d32f2f8697c382f2145762468"
+  },
+  "release_approval": {
+    "state": "waiting",
+    "detail": null,
+    "error_code": null,
+    "can_approve": true,
+    "can_reject": true,
+    "approve_refusal": null,
+    "reject_refusal": null,
+    "attestation_required": true
+  },
+  "release_decisions": [
+    {
+      "event_id": "release-of-ws2",
+      "request_id": "request-release-of-ws2",
+      "at": "2026-11-29T10:00:00.000000Z",
+      "phase": "result",
+      "action": "release_approve",
+      "outcome": "allowed",
+      "reason": "Released after the review of beta-agent.",
+      "actor_subject": "releaser-of-ws2",
+      "actor_label": "releaser-of-ws2@example.com",
+      "actor_role": "approver",
+      "tenant_id": "ws2",
+      "record_id": null,
+      "record_name": null,
+      "document_sha256": null,
+      "status_before": "InProgress",
+      "status_after": "Approved",
+      "next_review_by": null,
+      "attested_at": null,
+      "agent_id": "beta-agent",
+      "runtime_arn": null,
+      "sessions_found": null,
+      "sessions_stopped": null,
+      "sessions_failed": null,
+      "sweeps_scheduled": null,
+      "sweeps_scheduled_numbers": null,
+      "sweeps_wanted": null,
+      "sweep": null,
+      "sessions_not_active": null,
+      "duration_ms": null,
+      "detail": null,
+      "pipeline_name": "agenticai-workload-ws2-beta-agent",
+      "execution_id": "bbbbbbbb-0000-4000-8000-bbbbbbbbbbb0",
+      "approval_action": "Prod/ProdApproval",
+      "evidence_sha256": "abababababababababababababababababababababababababababababababab",
+      "evidence_attested": null,
+      "proposal_id": null,
+      "proposed_by": null
+    }
+  ],
+  "release_decisions_truncated": false
+}

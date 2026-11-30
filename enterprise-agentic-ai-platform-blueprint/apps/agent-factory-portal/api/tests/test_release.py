@@ -620,10 +620,11 @@ def test_nothing_is_decided_when_the_state_of_the_pipeline_cannot_be_read(world,
         # Somebody answered between the read and the answer, or the approval expired.
         (client_error("InvalidApprovalTokenException"), 409, "REL-02-N", None),
         (client_error("ApprovalAlreadyCompletedException"), 409, "REL-02-N", None),
-        # The pipeline was changed in between.
-        (client_error("ActionNotFoundException"), 409, "no longer has this approval", "InProgress"),
-        (client_error("StageNotFoundException"), 409, "no longer has this approval", "InProgress"),
-        # A refusal: nothing was decided.
+        # The pipeline was changed in between: the approval is not there, so it does not wait either.
+        (client_error("ActionNotFoundException"), 409, "no longer has this approval", None),
+        (client_error("StageNotFoundException"), 409, "no longer has this approval", None),
+        (client_error("PipelineNotFoundException"), 409, "no longer has this approval", None),
+        # A refusal: nothing was told, nothing was decided, and the approval still waits.
         (client_error("AccessDeniedException"), 502, "refused the decision (AccessDeniedException)", "InProgress"),
         (client_error("ThrottlingException"), 502, "refused the decision (ThrottlingException)", "InProgress"),
         (client_error("ValidationException"), 502, "refused the decision (ValidationException)", "InProgress"),
@@ -636,6 +637,7 @@ def test_nothing_is_decided_when_the_state_of_the_pipeline_cannot_be_read(world,
         "completed",
         "action-gone",
         "stage-gone",
+        "pipeline-gone",
         "denied",
         "throttled",
         "invalid",
@@ -655,9 +657,14 @@ def test_an_answer_the_pipeline_did_not_take_is_recorded_as_what_it_is(world, fa
     assert (result["phase"], result["outcome"], result["reason"]) == ("result", "failed", body["detail"])
     assert intent["request_id"] == result["request_id"] == body["request_id"]
     assert result.get("status_after") == after and result["status_before"] == "InProgress"
+    # What became of the approval, never what the pipeline was told: only a result that says
+    # ``allowed`` names an answer the pipeline took (REL-WEB-3).
+    assert result.get("status_after") not in ("Approved", "Rejected")
     # Twin: the pipeline takes the answer.
     del world.pipelines.fail["put_approval_result"]
     assert world.post("approve")[0] == 200
+    taken = world.dynamo.events()[-1]
+    assert (taken["outcome"], taken["status_after"]) == ("allowed", "Approved")
 
 
 def test_an_answer_whose_reply_was_lost_is_not_known_and_the_pipeline_names_the_request(world):

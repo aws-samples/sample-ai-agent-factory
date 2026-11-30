@@ -98,6 +98,96 @@ that is the canary deploy and its soak, and production is deployed only when
 the soak passes. A rejection fails the approval action, and the execution
 with it.
 
+## What precedes the approval, and what a rejection leaves
+
+A rejection fails the execution at the approval, and nothing that follows
+the approval in the stage `Prod` runs. An approval that nobody answers ends
+the same way when the pipeline's time limit for it runs out (seven days
+unless the pipeline sets another). Neither takes anything back: the pipeline
+service undoes nothing that an earlier action of the execution did, and the
+blueprint's Workload pipeline configures no rollback of a stage. So what a
+rejection leaves in production is whatever the execution deployed there
+before the approval, and that differs between the two approval actions.
+
+What the blueprint's Workload pipeline runs before each of them
+(`pipelines/workload-pipeline-stack.ts`):
+
+| | `ProdGatewayApproval`: a Workstream with a Tool Gateway | `ProdApproval`: a Workstream without one |
+| --- | --- | --- |
+| Stages before the stage `Prod` | `Source`, `Build`, `UpdatePipeline`, `Assets`, `RegistryRoles`, `Nonprod` | `Source`, `Build`, `UpdatePipeline`, `Assets`, `Nonprod` |
+| Deployed to the production account by a deployment action before the approval | By the stage `RegistryRoles`: the stack `AgenticAI-<tenant>-<agent>-prod-RegistryRoles`. It holds the Workstream's production roles: the service role of the Tool Gateway with the list of tools it may invoke, the Registry validator role, the Gateway administration role and, with the pipeline's Runtime and Memory, the Runtime's execution role. Where an audit sink is configured, also the Workstream's observability stack of the production account. The stage then waits at an approval of its own, `GatewayPermissionReady`, which the portal does not answer | Nothing |
+| In the stage `Prod`, before the approval | With the evaluation gate: `EvaluationGate`, and `GoldenDatasetGate` where one is configured. Without it: nothing | `EvaluationGate`, and `GoldenDatasetGate` where one is configured |
+| After the approval: what a rejection keeps from running | With the evaluation gate: `CanaryDeploy`, `CanarySoak`, then the deployment of the production stacks. Without it: the deployment of the production stacks | `CanaryDeploy`, `CanarySoak`, then the deployment of the production stacks |
+
+So a rejection of `ProdApproval` leaves production as it was, as far as the
+pipeline's deployment actions go. A rejection of `ProdGatewayApproval` does
+not: the Workstream's production roles are already as this execution has
+them. An execution that takes a tool out of the Workstream's subscriptions,
+for example, has by then taken the right to invoke that tool from the
+production gateway's role, while the production gateway itself is unchanged
+until the stage `Prod` deploys it.
+
+**What the API says of it.** The name of an approval action is not a fact
+about a pipeline: a pipeline that was changed, or one that is not the
+blueprint's, can carry either name. So the read does not conclude anything
+from the name. It reads what the pipeline service recorded of the execution
+that waits and says it in `pending_approval.deployed_before`:
+
+- A list of sentences, one for each **deployment action** of the execution
+  that **succeeded before the approval began to wait** and ran **in the
+  account of the Workstream's production cell**, oldest first. For the
+  blueprint's pipeline of a Workstream with a Tool Gateway:
+  `"In stage RegistryRoles, the deployment action AgenticAI-ws1-orders-prod-RegistryRoles.Deploy succeeded in the account of the Workstream's production cell: AWS CloudFormation stack AgenticAI-ws1-orders-prod-RegistryRoles."`
+  A stage that was retried after production was deployed lists that
+  deployment too: it is there already.
+- `[]`: no deployment action of the execution succeeded there before the
+  approval.
+- `null`: it cannot be told (below). A client then claims nothing, and in
+  particular not that nothing was deployed.
+
+How each word is meant:
+
+- **A deployment action** is one the pipeline service files under its
+  category `Deploy`, whatever its provider. An AWS CloudFormation action
+  that only makes a change set (`CHANGE_SET_REPLACE`, the `Prepare` action
+  of a stack in a pipeline that CDK Pipelines builds) is left out: it
+  deploys nothing until another action executes the change set.
+- **Succeeded** is what was read, and it is all a sentence says. A
+  deployment that found nothing to change succeeds as well, so a sentence
+  says that the deployment ran, not that it changed the stack.
+- **The account** is the account of the role the action ran with, which the
+  pipeline service lists with the action. It is held against the accounts of
+  the production cells of the agent's own Workstream in the portal's
+  configuration (`agenticai/portalCells`, `environment: "prod"`), and
+  against no cell of another tenant that names the same pipeline. Where the
+  Workstream's nonproduction cell is in the same account, every deployment
+  there is listed and the sentence says that the two cells share the
+  account. An action that names no role ran with the pipeline's own, in the
+  pipeline's own account, which the portal cannot place: it is listed, and
+  the sentence says so. A deployment in any other account is not listed.
+- At most 20 sentences, then one that says how many more there are. Each is
+  plain text of at most 500 characters and holds no account id. They are the
+  same for every caller who reads the agent, and are no part of the release
+  evidence or of its hash.
+
+`null`, with nothing claimed, when: the action executions of the execution
+could not be read, or not to their end (more than 1000); the list does not
+hold the approval that waits, so nothing in it can be placed before it; an
+action that succeeded before the approval does not say which category it is
+of; deployments preceded the approval and no production cell of the
+Workstream is configured, so the portal does not know which account is
+production; or the account of a deployment's role could not be read.
+
+**What it does not cover.** Only what the pipeline service records as a
+deployment action. A build, test, invoke or compute action runs code of the
+pipeline's own, and what that code wrote, and where, is not in the service's
+record of the action. In the blueprint's Workload pipeline those are the
+synth, the pipeline's update of itself, the publishing of the release's
+files and images by the stage `Assets` (to the staging bucket and repository
+of the accounts the pipeline deploys to, as CDK Pipelines does it), and the
+gates. An empty list is therefore a statement about deployment actions, and
+a client words it as such.
+
 ## What a decision does
 
 One request, in this order:
@@ -159,8 +249,21 @@ function writes there, and each write is append-only.
 | --- | --- | --- | --- | --- |
 | A decision is about to be sent | `release_approve` or `release_reject` | `intent` | `allowed` | `reason`: the rules that held, by id. `status_before: "InProgress"`, `evidence_sha256`, `evidence_attested` when it was given |
 | The pipeline took it | the same | `result` | `allowed` | `reason`: the person's reason. `status_after`: `Approved` or `Rejected` |
-| The pipeline did not take it, or may not have | the same | `result` | `failed` | `reason`: what happened. `status_after`: `InProgress` (refused, nothing changed), `unknown` (not known whether it was taken), or absent (the approval was answered by someone else, or expired) |
+| The pipeline did not take it, or may not have | the same | `result` | `failed` | `reason`: what happened. `status_after`: `InProgress` (the pipeline refused the answer and the approval still waits), `unknown` (not known whether it was taken), or absent (the approval is not there to be answered any more: somebody else answered it, it expired, or the pipeline no longer has the stage or the action) |
 | A refusal of a person who may decide (`REL-02`, `REL-03`, `REL-04`) | the same | `result` | `denied` | `reason`: the rule's sentence |
+
+**`status_after` says what became of the approval, never what the pipeline
+was told.** Only a `result` that says `allowed` names an answer the pipeline
+took: `Approved` or `Rejected`. On a `failed` result the pipeline took
+nothing from the request, as far as is known, so a history that shows what
+the pipeline was told shows it for `allowed` results alone:
+
+| `outcome` | `status_after` | What a history row says |
+| --- | --- | --- |
+| `allowed` | `Approved`, `Rejected` | The pipeline was told this answer |
+| `failed` | `InProgress` | The pipeline refused the answer (`reason` holds the error code). It was told nothing, and the approval still waits |
+| `failed` | `unknown` | It is not known whether the pipeline took the answer. The pipeline's own approval tells |
+| `failed` | absent | Nothing was decided by this request: somebody else answered the approval, it expired, or the pipeline no longer has it |
 
 Every event carries `tenant_id` and `agent_id` (the Workstream's),
 `pipeline_name`, `approval_action` (`<stage>/<action>`) and `execution_id`
@@ -236,9 +339,10 @@ interface PendingApproval {
   execution_id: string;          // the pipeline execution that waits; a decision names it
   stage: string;                 // "Prod"
   action: string;                // "ProdApproval" | "ProdGatewayApproval"
-  waiting_since: string | null;  // when the approval began to wait
+  waiting_since: string | null;  // when the approval began to wait: the start of its action execution. null: not read, and warnings says why
   pipeline_name: string;
   cell: ReleaseCell;             // what a decision is addressed to
+  deployed_before: string[] | null;   // what the execution deployed in production before the approval; [] none; null: cannot be told
 }
 
 interface ReleaseApproval {
@@ -340,8 +444,22 @@ its pipeline.
 | `not_readable` | The state of the pipeline could not be read. `error_code` holds the error code | The request failed; it is not kept, and the next request asks again |
 | `none` | No production approval waits | The state |
 | `not_decidable` | A production approval is in progress and cannot be decided through the portal: the pipeline gives no token for it, or more than one waits. Decide it in the AWS CodePipeline console | The state |
-| `waiting` | One waits. `pending_approval` and `release_evidence` describe it | The state, the runs of the evaluation gate in that execution, and the two histories below |
+| `waiting` | One waits. `pending_approval` and `release_evidence` describe it | The state, the action executions of that execution, and the two histories below |
 
+- **Since when it waits.** `waiting_since` is the start of the approval's
+  own action execution, read from the action executions of the execution
+  that waits. The state of a pipeline holds no time for an approval that
+  still waits (measured on a deployed pipeline: its latest execution says
+  `InProgress` and has no `lastStatusChange`, which comes with the
+  decision), so the state is never read for it. When a stage was retried
+  and the same execution waits again, the time is that of the approval that
+  waits now: it is later than `decided_at` of a decision that answered the
+  earlier one, which is how a client tells a new approval of an execution
+  from one it has just answered. `release_evidence.waiting_since` holds the
+  same value.
+- **What it deployed before.** `pending_approval.deployed_before`, from the
+  same action executions ("What precedes the approval, and what a rejection
+  leaves").
 - **The evidence.** It is made of what the portal reads anyway: the
   execution, its revision and its evaluation gate, the agent's registration,
   risk and containment, and the proposals that were approved for the
@@ -367,7 +485,9 @@ its pipeline.
   agent is shown them, as every caller who reads a registration is shown its
   history.
 - **How fresh it is.** The state of a pipeline is kept in the process for
-  `PORTAL_CACHE_TTL_SECONDS` (30 by default), like the executions beside it.
+  `PORTAL_CACHE_TTL_SECONDS` (30 by default), like the executions beside it,
+  and with it what the action executions of the execution that waits said:
+  one list of them for a pipeline, whoever asks, in that time.
   The release decisions are read when they are asked for. When the newest
   of them is newer than what was kept of the pipeline, the pipeline is read
   again, once: a person who has just decided in the portal is not shown the
@@ -378,7 +498,15 @@ its pipeline.
   shown `can_approve: true`. The release approval function reads the
   proposals when it is asked, and refuses that person all the same
   (`REL-03-N`).
-- **What a failed read says.** A gate that could not be read: the evidence
+- **What a failed read says.** The action executions of the execution that
+  waits could not be read: the approval is shown all the same,
+  `waiting_since` and `deployed_before` are `null`, and `warnings` says
+  "When this approval began to wait, and what the execution deployed before
+  it, is not known: the action executions of the execution could not be read
+  (`<error code>`)." The same two are `null`, with a sentence that says so,
+  when the list was read and does not hold the approval that waits. Neither
+  answer is kept: the next request asks again. A gate that could not be read
+  (the same read, in a pipeline that has one): the evidence
   says `evaluation_gate.read: false`, `warnings` says why, an approval is
   not offered (`REL-04-N`), a rejection is. Proposals that could not be
   read: `proposals_read: false`, a warning, an approval is not offered
@@ -433,6 +561,17 @@ proposer of an approved change; or who proposed could not be established),
 read; or the attestation is missing). The reasons of an allowed decision
 name the rules that held as `REL-01-P` to `REL-04-P`.
 
+**What a client says above a 403.** Two of the rules refuse a caller for who
+the caller is: `REL-01` (the role and the tenant) and `REL-03` (the proposer
+of an approved change). They are `AUTHORITY_RULES` in
+`portal_api/release.py`, one line a client's tests can read. `REL-04`
+refuses for what the pipeline is at that moment, whoever asks: the caller
+holds the authority, and the heading over such a refusal must not say
+otherwise. Every refusal's sentence ends with the id of its rule in
+parentheses, so a client tells the two apart by that id. A 403 with no
+`detail`, or with a `detail` that carries no rule id, is not the
+function's: the gateway or the firewall refused the request.
+
 ## Routing
 
 The release approval function serves only the two `POST` routes above and
@@ -458,7 +597,11 @@ which needs governed actions and at least one cell with `pipelineName`):
   caller is known to hold the role and the pipeline's tenants.
 - The read function is told `PORTAL_RELEASE_APPROVAL=true` and its role
   gains `codepipeline:GetPipelineState` on the pipelines the cells name.
-  Without the opt-in neither exists.
+  Without the opt-in neither exists. While an approval waits it also lists
+  the action executions of that execution, with
+  `codepipeline:ListActionExecutions`, which its role holds on the same
+  pipelines for the release evidence, with the opt-in and without
+  (IAM_ACTIONS.md, sections 1 and 1c).
 
 ## What rests on documentation, and what is to be measured
 
@@ -467,8 +610,10 @@ Reference (30 November 2026):
 
 - `GetPipelineState` returns, for each stage, the execution it holds
   (`latestExecution.pipelineExecutionId`) and for each action its latest run
-  with `status`, `lastStatusChange`, `summary`, `lastUpdatedBy` and, for an
-  approval that waits, `token`.
+  with `actionExecutionId`, `status`, `lastStatusChange`, `summary`,
+  `lastUpdatedBy` and, for an approval that waits, `token`. Every member is
+  optional in the API reference: which of them an approval that waits
+  holds was measured (below).
 - `PutApprovalResult` takes the pipeline, the stage, the action, the token
   and a result of `Approved` or `Rejected` with a summary of at most 512
   characters. It refuses a token whose approval was answered or has expired
@@ -483,10 +628,49 @@ Reference (30 November 2026):
 - `ListActionExecutions` takes an execution id as a filter. The order of its
   answer is not documented, so the newest run of the gate is chosen by its
   start time, and a list that was cut at 1000 action executions is treated
-  as not read.
+  as not read to its end. Each action execution holds `actionExecutionId`,
+  `stageName`, `actionName`, `status`, `startTime` ("the start time of the
+  action execution") and `input`: the type of the action
+  (`actionTypeId.category`, one of Source, Build, Test, Deploy, Invoke,
+  Approval and Compute, and `provider`), its settings (`configuration`, and
+  `resolvedConfiguration` with the execution's variables put in), and
+  `roleArn`, "the ARN of the IAM service role that performs the declared
+  action", which "is assumed through the roleArn for the pipeline". The
+  member is optional, and the example answer in the AWS CLI guide shows a
+  deployment action whose input holds none: the read takes such an action
+  as run by the pipeline's own role, in the pipeline's own account.
+- A manual approval that is rejected, or that nobody answers within seven
+  days, fails like any action that fails, and the execution does not go on
+  (AWS CodePipeline User Guide, "Add a manual approval action to a stage").
+  Nothing there says that an earlier action is undone.
+
+Measured on a deployed pipeline (30 November 2026), with a pipeline that
+holds one manual approval in a stage named `Prod`:
+
+- While the approval waits, its latest run in the state of the pipeline
+  says `status: "InProgress"` and holds no `lastStatusChange`. The first
+  build of the read took the time from there, and so answered
+  `waiting_since: null` for every approval. The time is now the start of
+  the approval's action execution.
 
 To be measured on a deployed portal, with a fixture pipeline:
 
+- That `waiting_since` of an approval that waits is a time, and the time the
+  approval began to wait: the `startTime` of its action execution is read
+  from documentation, not yet from the service.
+- Whether the state of the pipeline and the list of action executions give
+  the approval's action execution the same `actionExecutionId`. The read
+  finds the approval by that id where the list holds it, and otherwise by
+  being the one run of the action that is in progress, so the time does not
+  rest on the answer.
+- With a Workload pipeline of a Workstream with a Tool Gateway, and the
+  Workstream's production cell configured: that `deployed_before` names the
+  `Deploy` action of the production roles stack, which rests on the action
+  execution listing `input.actionTypeId`, `input.roleArn` and the stack's
+  name in its settings as CDK Pipelines sets them: for a stack of another
+  account, the deployment role of that account. Until then the three forms
+  of the answer are proven on a stand-in that answers as the API reference
+  and the pinned SDK's model describe the list.
 - That the approval that waits is the one shown, and that an approval and a
   rejection through the portal end the action as `Succeeded` and `Failed`.
 - What `lastUpdatedBy` and `summary` of the approval action show afterwards,

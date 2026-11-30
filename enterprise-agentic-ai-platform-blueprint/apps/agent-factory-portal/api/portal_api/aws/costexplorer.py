@@ -39,7 +39,7 @@ from dataclasses import dataclass, field
 from decimal import Decimal, InvalidOperation
 from typing import Any
 
-from portal_api.cost.snapshot import ACTIVE, EXCLUDED_RECORD_TYPES, INACTIVE, METRIC, NOT_SEEN
+from portal_api.cost.snapshot import ACTIVE, AMOUNT_PATTERN, EXCLUDED_RECORD_TYPES, INACTIVE, METRIC, NOT_SEEN
 
 MONTHLY, DAILY = "MONTHLY", "DAILY"
 # The most pages one grouped reading follows. Each page is a billed request.
@@ -48,7 +48,8 @@ MAX_PAGES = 5
 ENDPOINT_REGION = {"aws": "us-east-1", "aws-cn": "cn-northwest-1"}
 USER_DEFINED = "UserDefined"
 
-_AMOUNT = re.compile(r"-?[0-9]{1,30}(\.[0-9]{1,30})?", re.ASCII)
+# The one form of an amount the snapshot holds: an answer with any other is used for nothing.
+_AMOUNT = re.compile(AMOUNT_PATTERN, re.ASCII)
 _DAY = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", re.ASCII)
 _INSTANT = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(Z|[+-][0-9]{2}:[0-9]{2})", re.ASCII)
 

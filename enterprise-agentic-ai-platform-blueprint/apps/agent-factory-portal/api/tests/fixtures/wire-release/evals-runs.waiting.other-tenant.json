@@ -168,7 +168,8 @@
       "tenant_id": "ws2",
       "agent_id": "beta-agent",
       "environment": "prod"
-    }
+    },
+    "deployed_before": []
   },
   "release_evidence": {
     "agent_id": "recBeta00001",

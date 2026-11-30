@@ -37,7 +37,9 @@ The rules. The first that fails decides.
   passes only when the proposer acknowledged the denials. ``no_traffic`` and
   ``not_readable`` are refused.
 - PRO-06: a Workstream holds at most ``MAX_OPEN`` proposals that wait, and
-  at most one of them is a change of the policy mode.
+  at most one of them is a change of the policy mode. They are counted over
+  the Workstream's newest ``COUNT_LIMIT`` proposals; a Workstream that holds
+  more takes no further proposal.
 - PRO-07: only the person who made a proposal takes it back.
 - PRO-08 (the policy mode): ``from`` is the mode the reader reports for
   every Tool Gateway of the Workstream now.
@@ -95,8 +97,17 @@ MAX_OPEN = 10
 MAX_TOOL_IDS = 20
 # A tool id, as the agent governance schema writes one (``schemas/agent-governance-1.0.json``).
 TOOL_ID_PATTERN = r"^[a-z0-9][a-z0-9-]{0,62}$"
-# How many of a Workstream's newest proposals a list and the rule about waiting proposals read.
+# How many of a Workstream's newest proposals a list shows. An older one that still waits is listed too.
 LIST_LIMIT = 100
+# How many of a Workstream's newest proposals are read to find the ones that wait: by the rule
+# about waiting proposals (PRO-06), and by a list, which keeps the older ones that still wait. A
+# Workstream that holds more is not counted and takes no further proposal (``TOO_MANY_TO_COUNT``):
+# a count over a part would let the newest proposals push the ones that wait out of it.
+COUNT_LIMIT = 1000
+# The most proposals one answer of the list holds, over every Workstream the caller reads. With
+# the largest rows the API takes (40 tool ids of 63 characters, two reasons of 500 characters of
+# four bytes each) that is under 5 MB, and a function may answer 6 MB.
+LIST_TOTAL = 500
 
 # The CDK context key the Workload pipeline takes each value from today.
 CONTEXT_KEY = {
@@ -212,6 +223,14 @@ class Refusal:
     reason: str
 
 
+# The rules that refuse a caller for who the caller is: the role, the tenant, and being (or not
+# being) the person who made the proposal. Every other rule refuses for what the Workstream, the
+# proposal or what is deployed is at that moment, whoever asks. Both kinds answer 403 (PRO-02 is
+# answered 404), and every refusal's sentence ends with the id of its rule, so a front end that
+# words a refusal tells the two apart by that id. One line, as a frozenset of rule ids, like the
+# role lists of ``authorities.py``: the front end's tests can read it and hold their own list equal.
+AUTHORITY_RULES = frozenset({"PRO-01", "PRO-02", "PRO-03", "PRO-07"})
+
 PROPOSE_ROLES = {KIND_POLICY_MODE: PROPOSE_POLICY_MODE_ROLES, KIND_TOOL_SUBSCRIPTION: PROPOSE_TOOL_SUBSCRIPTION_ROLES}
 DECIDE_ROLES = {KIND_POLICY_MODE: DECIDE_POLICY_MODE_ROLES, KIND_TOOL_SUBSCRIPTION: DECIDE_TOOL_SUBSCRIPTION_ROLES}
 # Every role that may propose a change of some kind, and every role that may decide one.
@@ -239,8 +258,9 @@ CHECK_NO_TRAFFIC = (
     "what enforcing would block; the proposal cannot be {verb} (PRO-05-N)"
 )
 CHECK_WOULD_DENY = (
-    "the promotion check counted {denials} decision(s) that would have been denied ({gateways}); propose the "
-    "change with acknowledge_denies to go on all the same (PRO-05-N)"
+    "the promotion check counted {denials} decision(s) that would have been denied ({gateways}); the proposal "
+    "goes on all the same only when its proposer acknowledges them, with acknowledge_denies in the request "
+    "(PRO-05-N)"
 )
 CHECK_WOULD_DENY_NOW = (
     "the promotion check now counts {denials} decision(s) that would have been denied ({gateways}), and the "
@@ -254,6 +274,10 @@ TOO_MANY_OPEN = (
 MODE_ALREADY_PROPOSED = (
     "a change of the policy mode of this Workstream already waits for a decision; decide or withdraw it "
     "first (PRO-06-N)"
+)
+TOO_MANY_TO_COUNT = (
+    f"this Workstream holds more than {COUNT_LIMIT} proposals, which is more than are read to count the "
+    "ones that wait for a decision; the count is not known, so no further proposal is taken (PRO-06-N)"
 )
 NOT_THE_PROPOSER = "only the person who made a proposal can withdraw it (PRO-07-N)"
 NO_GATEWAY = (
@@ -339,8 +363,16 @@ def status_refusal(action: str, status: str) -> Refusal | None:
     return None if status == PROPOSED else Refusal(409, NOT_WAITING.format(status=status, verb=_VERB[action]))
 
 
-def open_refusal(kind: str, waiting_kinds: Sequence[str]) -> Refusal | None:
-    """PRO-06: the kinds of the Workstream's proposals that wait leave room for one more of this kind."""
+def open_refusal(kind: str, waiting_kinds: Sequence[str], counted: bool = True) -> Refusal | None:
+    """PRO-06: the kinds of the Workstream's proposals that wait leave room for one more of this kind.
+
+    ``waiting_kinds`` are the kinds of every proposal of the Workstream
+    that waits. ``counted`` is false when they could not all be read (the
+    Workstream holds more than ``COUNT_LIMIT`` proposals): how many wait is
+    then not known, and the rule refuses rather than count a part.
+    """
+    if not counted:
+        return Refusal(403, TOO_MANY_TO_COUNT)
     if len(waiting_kinds) >= MAX_OPEN:
         return Refusal(403, TOO_MANY_OPEN)
     if kind == KIND_POLICY_MODE and KIND_POLICY_MODE in waiting_kinds:
@@ -417,6 +449,11 @@ def check_summary(checks: Sequence[Mapping[str, Any]], acknowledged: bool) -> di
     whole. ``check_sha256`` identifies what was counted: the SHA-256 of the
     summary as canonical JSON, without the hash and without the
     acknowledgement, which is the proposer's and not the check's.
+
+    ``acknowledged`` is kept only with a check that counted denials
+    (``would_deny``): an acknowledgement is of denials a person was shown.
+    Sent with a check that counted none, it acknowledges nothing and is not
+    recorded, so it cannot stand for denials that are counted later.
     """
     gateways = [
         {
@@ -444,7 +481,7 @@ def check_summary(checks: Sequence[Mapping[str, Any]], acknowledged: bool) -> di
         "gateways": gateways,
     }
     summary["check_sha256"] = canonical_sha256(summary)
-    summary["acknowledged"] = bool(acknowledged)
+    summary["acknowledged"] = bool(acknowledged) and summary["verdict"] == WOULD_DENY
     return summary
 
 
@@ -541,7 +578,14 @@ class Made:
 
     @property
     def acknowledged(self) -> bool:
-        return bool(self.check and self.check.get("acknowledged") is True)
+        """Whether the proposer acknowledged denials the check of the proposal counted.
+
+        Only a check that counted denials holds an acknowledgement
+        (``check_summary``). A stored one that says so beside any other
+        verdict is not taken for one: nobody was shown a denial.
+        """
+        check = self.check or {}
+        return check.get("acknowledged") is True and check.get("verdict") == WOULD_DENY
 
     def fields(self) -> dict[str, str | None]:
         return {

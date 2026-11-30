@@ -99,13 +99,14 @@
     "execution_id": "cccccccc-3333-4333-8333-ccccccccccc3",
     "stage": "Prod",
     "action": "ProdGatewayApproval",
-    "waiting_since": "2026-11-30T09:00:17Z",
+    "waiting_since": "2026-11-30T09:00:25Z",
     "pipeline_name": "agenticai-workload-ws1-alpha-agent",
     "cell": {
       "tenant_id": "ws1",
       "agent_id": "alpha-agent",
       "environment": "nonprod"
-    }
+    },
+    "deployed_before": null
   },
   "release_evidence": {
     "agent_id": "recAlpha0001",
@@ -119,7 +120,7 @@
     "execution_id": "cccccccc-3333-4333-8333-ccccccccccc3",
     "stage": "Prod",
     "action": "ProdGatewayApproval",
-    "waiting_since": "2026-11-30T09:00:17Z",
+    "waiting_since": "2026-11-30T09:00:25Z",
     "source_revision": "0123456789abcdef0123456789abcdef01234567",
     "source_summary": "Add the returns tool",
     "evaluation_gate": {
@@ -157,7 +158,7 @@
       "The agent's security posture, its data access and its billed cost. Each is a read of its own.",
       "What the release changes beyond the revision and its summary. That is in the repository."
     ],
-    "evidence_sha256": "4ee5c0813f9bf75d344855a3c96e45ab0c92ff54d4b08760d64f9cd5c107bdcc"
+    "evidence_sha256": "b1de4898dbc9e44099272cb1caec2228a0ca6adc4227474846c1dbd78a0d8135"
   },
   "release_approval": {
     "state": "waiting",
