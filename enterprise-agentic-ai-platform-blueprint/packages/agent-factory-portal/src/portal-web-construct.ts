@@ -2,7 +2,9 @@
  * Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
  * SPDX-License-Identifier: MIT-0
  */
-import { Duration, RemovalPolicy, Stack } from "aws-cdk-lib";
+import * as fs from "fs";
+import * as path from "path";
+import { Annotations, Duration, Lazy, RemovalPolicy, Stack } from "aws-cdk-lib";
 import {
   AllowedMethods,
   CachePolicy,
@@ -60,6 +62,160 @@ export const PORTAL_API_BASE_PATH = "/api/v1";
  * CloudFront's default of 10 seconds either.
  */
 export const PORTAL_UNCACHED_ERROR_CODES: readonly number[] = [400, 403, 404, 405, 414, 500, 501, 502, 503, 504];
+
+/** The application shell: the one document every page of the web application is served as. */
+export const PORTAL_SHELL_PATH = "/index.html";
+
+/** The runtime configuration the stack publishes beside the bundle. */
+export const PORTAL_CONFIG_FILE = "config.json";
+
+/**
+ * The kinds of file a build of the web application can hold, by file
+ * extension. It is what the distribution goes by when no bundle was read at
+ * synthesis; a bundle that is published is read instead (see
+ * {@link portalStaticFiles}), so the list is then exactly what that bundle
+ * holds.
+ *
+ * The first line is what a Vite build is itself made of, and `json` is also
+ * the `config.json` beside it. The rest are the asset types Vite knows by
+ * default (`KNOWN_ASSET_TYPES` of Vite 8.4.0, read 2026-11-30): images,
+ * media, fonts, and a web manifest, a PDF and a text file.
+ */
+export const PORTAL_STATIC_FILE_EXTENSIONS_DEFAULT: readonly string[] = [
+  "html", "js", "mjs", "css", "json", "map", "wasm",
+  "apng", "bmp", "png", "jpg", "jpeg", "jfif", "pjpeg", "pjp", "gif", "svg", "ico", "webp", "avif", "cur", "jxl",
+  "mp4", "webm", "ogg", "mp3", "wav", "flac", "aac", "opus", "mov", "m4a", "vtt",
+  "woff", "woff2", "eot", "ttf", "otf",
+  "webmanifest", "pdf", "txt",
+];
+
+/** A file extension the distribution can know a file by: letters and digits, as the files of a bundle carry them. */
+export const PORTAL_STATIC_FILE_EXTENSION_PATTERN = /^[A-Za-z0-9]{1,16}$/;
+
+/**
+ * The extension of a file name, as the distribution reads one: what follows
+ * the last dot of the name, when the name does not begin with that dot and
+ * something follows it. Undefined for a name that has none, or whose
+ * extension is not letters and digits. The viewer-request function applies
+ * the same rule to the last segment of a path (see
+ * {@link portalShellRewriteCode}); keep the two alike.
+ */
+export function portalFileExtension(name: string): string | undefined {
+  const dot = name.lastIndexOf(".");
+  if (dot <= 0) return undefined;
+  const extension = name.slice(dot + 1);
+  return PORTAL_STATIC_FILE_EXTENSION_PATTERN.test(extension) ? extension : undefined;
+}
+
+/** What a bundle holds, as the distribution has to know it. */
+export interface PortalStaticFiles {
+  /**
+   * The file extensions of the bundle, sorted, with the one of `config.json`.
+   * They are taken as they are written: a file is asked for by its own name.
+   */
+  readonly extensions: string[];
+  /**
+   * Files of the bundle the distribution cannot serve, by their path in the
+   * bundle: their names have no extension it could know them by, so their
+   * addresses are answered with the application shell.
+   */
+  readonly unaddressable: string[];
+}
+
+/**
+ * Reads a built web application (`apps/agent-factory-portal/web/dist`) for
+ * what the distribution has to know of it: which kinds of file it holds.
+ *
+ * Every address that is not such a file is a page of the application, so the
+ * list decides what is answered with the application shell. It is read from
+ * the bundle that is published, and not written down here, so that a build
+ * that starts to ship a font or an image is served it without a change to
+ * this construct, and a page address is never mistaken for a kind of file
+ * the bundle does not hold.
+ */
+export function portalStaticFiles(webDistPath: string): PortalStaticFiles {
+  const extensions = new Set<string>();
+  const unaddressable: string[] = [];
+  const seen = new Set<string>();
+  const walk = (directory: string, prefix: string): void => {
+    // A directory is read once, whatever links lead to it.
+    const real = fs.realpathSync(directory);
+    if (seen.has(real)) return;
+    seen.add(real);
+    for (const name of fs.readdirSync(directory).sort()) {
+      const entry = path.join(directory, name);
+      // A link is read as what it leads to, and one that leads nowhere holds no file.
+      const stat = fs.statSync(entry, { throwIfNoEntry: false });
+      if (stat === undefined) continue;
+      if (stat.isDirectory()) {
+        walk(entry, `${prefix}${name}/`);
+      } else if (stat.isFile()) {
+        const extension = portalFileExtension(name);
+        if (extension === undefined) unaddressable.push(`${prefix}${name}`);
+        else extensions.add(extension);
+      }
+    }
+  };
+  walk(webDistPath, "");
+  extensions.add(portalFileExtension(PORTAL_CONFIG_FILE)!);
+  return { extensions: [...extensions].sort(), unaddressable };
+}
+
+/**
+ * The code of the distribution's viewer-request function: which addresses
+ * are files, and which are pages of the web application.
+ *
+ * - A path under the API prefix is left as it is. The API has a behaviour of
+ *   its own, on which no function runs, so such a path does not reach this
+ *   function. Should one ever do, it is not answered with the shell: a client
+ *   of the API must never be handed a page with status 200.
+ * - A path whose last segment ends in a dot and one of `extensions` is a
+ *   file, and is left as it is. A file that is not there is then answered by
+ *   the bucket (403), not with the shell: a browser that asks for a script
+ *   must not be handed a page.
+ * - Every other path is a page and becomes the application shell. That
+ *   includes a path whose last segment holds dots that end no file
+ *   extension (a proposal's address ends in `<tenant>.<agent id>.<serial>`),
+ *   a path that ends in a slash, and the root.
+ *
+ * The comparison is exact, on the path the function is handed. Documented
+ * (Amazon CloudFront Developer Guide, "Restrictions on all edge functions",
+ * read 2026-11-30): a path in UTF-8 is handed to a function unchanged, so
+ * what the viewer wrote with a percent sign arrives with it. So `.JS` is not
+ * `.js`, and an encoded dot (`%2E`) is not a dot: neither addresses a file
+ * of the bundle as the bundle names it, and both are answered with the
+ * shell. A page address stays a page either way: with its dots encoded it
+ * ends in no file extension, and with them as they are it ends in none the
+ * bundle holds.
+ *
+ * The code is ECMAScript 5.1, which both versions of the CloudFront
+ * Functions runtime run, and far below the 10 KB a function may hold.
+ */
+export function portalShellRewriteCode(extensions: readonly string[]): string {
+  for (const extension of extensions) {
+    if (!PORTAL_STATIC_FILE_EXTENSION_PATTERN.test(extension)) {
+      throw new Error(
+        `Portal web hosting: '${String(extension)}' is not a file extension the distribution can know a file by (letters and digits, at most 16).`,
+      );
+    }
+  }
+  const files = [...new Set(extensions)].sort();
+  // "/api/*" is the behaviour's path pattern; the paths it takes begin with "/api/".
+  const apiPrefix = PORTAL_API_PATH_PATTERN.replace(/\*$/, "");
+  return [
+    `var FILES = ${JSON.stringify(files)};`,
+    "function handler(event) {",
+    "  var request = event.request;",
+    "  var uri = request.uri;",
+    `  if (uri.indexOf(${JSON.stringify(apiPrefix)}) === 0) { return request; }`,
+    "  var last = uri.substring(uri.lastIndexOf('/') + 1);",
+    "  var dot = last.lastIndexOf('.');",
+    "  if (dot > 0 && FILES.indexOf(last.substring(dot + 1)) !== -1) { return request; }",
+    `  request.uri = ${JSON.stringify(PORTAL_SHELL_PATH)};`,
+    "  return request;",
+    "}",
+  ].join("\n");
+}
 
 /**
  * The repository that receives onboarding descriptors, as the web application
@@ -181,6 +337,16 @@ export function resolvePortalOnboardingRepository(raw: unknown): PortalOnboardin
   return { provider: "github", webUrl, branch, pathTemplate };
 }
 
+/** Said at synthesis when a bundle holds files the distribution cannot serve. Names at most five of them. */
+export function portalUnaddressableFilesNote(files: readonly string[]): string {
+  const named = files.slice(0, 5).join(", ");
+  const more = files.length > 5 ? ` and ${files.length - 5} more` : "";
+  return (
+    `Portal web hosting: the web bundle holds ${files.length} file${files.length === 1 ? "" : "s"} whose name has no file extension of letters and digits (${named}${more}). ` +
+    "The distribution tells a file from a page of the web application by that extension, so it answers the address of such a file with the application shell."
+  );
+}
+
 export interface PortalWebApiOrigin {
   /** Host name of the HTTP API's own endpoint (`PortalApi.originDomainName`). */
   readonly apiDomainName: string;
@@ -212,6 +378,11 @@ export class PortalWebHosting extends Construct {
   readonly origin: string;
   private readonly securityHeaders: ResponseHeadersPolicy;
   private apiAttached = false;
+  /**
+   * The kinds of file the distribution serves as files: those of the bundle
+   * that was published, or the kinds a build can hold while none was.
+   */
+  private staticFileExtensions: readonly string[] = PORTAL_STATIC_FILE_EXTENSIONS_DEFAULT;
 
   constructor(scope: Construct, id: string, props: PortalWebHostingProps) {
     super(scope, id);
@@ -271,22 +442,23 @@ export class PortalWebHosting extends Construct {
 
     this.securityHeaders = headers;
 
-    // Client-side routes (paths with no file extension) resolve to the
-    // application shell. This is done at the viewer request, not with custom
+    // Every address that is not a file of the bundle is a page of the web
+    // application and resolves to the application shell. A file is known by
+    // its extension, one of those the bundle really holds, and not by a dot
+    // in its name: a page address may hold dots (a proposal's ends in
+    // `<tenant>.<agent id>.<serial>`), and a rule that took any dot for a
+    // file sent such a page to the bucket, which answered 403 for a reload, a
+    // bookmark or a link. This is done at the viewer request, not with custom
     // error responses: an error response would also replace a web ACL block
     // (403) with the shell.
+    //
+    // The code is written when the stack is synthesized, from the bundle
+    // `publish` was given, so the list of file kinds is that bundle's own.
     const spaRewrite = new CloudFrontFunction(this, "SpaRewrite", {
-      comment: `Agent Factory Portal ${props.environment}: route extension-less paths to the application shell`,
+      comment: `Agent Factory Portal ${props.environment}: serve the application shell for every path that is not a file of the bundle`,
       runtime: FunctionRuntime.JS_2_0,
       code: FunctionCode.fromInline(
-        [
-          "function handler(event) {",
-          "  var request = event.request;",
-          "  var last = request.uri.substring(request.uri.lastIndexOf('/') + 1);",
-          "  if (last.indexOf('.') === -1) { request.uri = '/index.html'; }",
-          "  return request;",
-          "}",
-        ].join("\n"),
+        Lazy.string({ produce: () => portalShellRewriteCode(this.staticFileExtensions) }),
       ),
     });
 
@@ -417,12 +589,23 @@ export class PortalWebHosting extends Construct {
   /**
    * Publish the built web application and its runtime `config.json`. The
    * deployment invalidates the distribution so a new build is served at once.
+   *
+   * The bundle is also read for the kinds of file it holds, which is what
+   * the distribution then serves as files; every other address is a page and
+   * is answered with the application shell (see {@link portalShellRewriteCode}).
+   * A file whose name has no extension cannot be told from a page, so its
+   * address is answered with the shell; synthesis says so in a note.
    */
   publish(webDistPath: string, config: Record<string, unknown>): BucketDeployment {
     const sources: ISource[] = [
       Source.asset(webDistPath),
-      Source.jsonData("config.json", config),
+      Source.jsonData(PORTAL_CONFIG_FILE, config),
     ];
+    const bundle = portalStaticFiles(webDistPath);
+    this.staticFileExtensions = bundle.extensions;
+    if (bundle.unaddressable.length > 0) {
+      Annotations.of(this).addInfo(portalUnaddressableFilesNote(bundle.unaddressable));
+    }
     // An explicit log group, so the publisher's logs are removed with the
     // stack instead of being left behind as an auto-created group.
     const publishLogs = new LogGroup(this, "PublishLogs", {

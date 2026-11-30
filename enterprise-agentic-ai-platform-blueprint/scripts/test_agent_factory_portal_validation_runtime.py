@@ -729,6 +729,48 @@ def test_a_probe_tells_live_sessions_from_stopped_ones():
     assert sorted(first) == sorted(data.calls[before + 7 :]) and len(set(first)) == 7
 
 
+class SharedBoots(FakeData):
+    """A data plane whose sessions do not each answer with an id of their own: there are two ids for all of them.
+
+    As measured on Amazon Bedrock AgentCore on 2026-11-30, where the 2,200
+    sessions of one load answered with two `boot` ids between them. A
+    session that is started here, the first time or anew after it was
+    stopped, answers with one of the two.
+    """
+
+    def invoke_agent_runtime(self, agentRuntimeArn, runtimeSessionId, payload, contentType):  # noqa: N803
+        with self.lock:
+            self.calls.append(runtimeSessionId)
+            if self.fail_all:
+                raise ServiceError(self.fail_all)
+            if runtimeSessionId not in self.boots:
+                self.count += 1
+                self.boots[runtimeSessionId] = f"boot-{self.count % 2}"
+            return {"statusCode": 200, "response": Body({"agent": "portal-validation", "boot": self.boots[runtimeSessionId]})}
+
+
+def test_a_boot_id_that_sessions_share_does_not_tell_a_stopped_session_from_one_that_was_kept():
+    data = SharedBoots()
+    document = runtime.manifest(ARN, "ab12cd34", 15, 3600, _load(data, count=30), None)
+    assert document["summary"]["distinct_boots"] == 2
+    assert runtime.boot_ids(document) == {"sessions": 30, "distinct_boots": 2, "one_for_each_session": False}
+    # Every session is stopped, and yet sessions of the sample answer with the id they had before:
+    # the id is the same for half of all sessions, so a session that is started anew can be given it again.
+    for entry in document["sessions"]:
+        data.stop_runtime_session(runtimeSessionId=entry["id"], agentRuntimeArn=ARN)
+    stopped = runtime.probe(data, document, 30)
+    assert stopped["same_boot"] > 0 and stopped["same_boot"] + stopped["different_boot"] == 30 and not stopped["refused"], stopped
+    # Twin: where every session answers with an id of its own, none that was stopped answers with it again.
+    data = FakeData()
+    document = runtime.manifest(ARN, "ab12cd34", 15, 3600, _load(data, count=30), None)
+    assert runtime.boot_ids(document) == {"sessions": 30, "distinct_boots": 30, "one_for_each_session": True}
+    for entry in document["sessions"]:
+        data.stop_runtime_session(runtimeSessionId=entry["id"], agentRuntimeArn=ARN)
+    assert runtime.probe(data, document, 30)["same_boot"] == 0
+    # A manifest that holds no session says nothing about its ids.
+    assert runtime.boot_ids({**document, "sessions": []}) == {"sessions": 0, "distinct_boots": 0, "one_for_each_session": False}
+
+
 def test_the_reclaim_time_is_the_first_delay_at_which_every_session_had_ended():
     clock = Clock()
     data = FakeData()
@@ -964,9 +1006,11 @@ def test_with_execute_a_load_creates_its_sessions_and_writes_the_manifest(accoun
     assert document["runtime_arn"] == ARN and document["idle_seconds"] == 3600 and len(document["sessions"]) == 80
     assert document["summary"]["created"] == 80 and document["pilot"]["created"] == runtime.PILOT_SESSIONS
     assert sorted(account.data.calls) == sorted(entry["id"] for entry in document["sessions"])
-    # The probe reads the same manifest and finds every session where it was.
+    # The probe reads the same manifest and finds every session where it was. It says whether the id tells them apart.
     assert runtime.main(["probe", "--manifest", str(manifest), "--sample", "20", "--execute", *account.common]) == 0
-    assert '"same_boot": 20' in capsys.readouterr().out
+    said = capsys.readouterr().out
+    assert '"same_boot": 20' in said and '"distinct_boots": 80' in said and '"one_for_each_session": true' in said
+    assert "share boot ids" not in said
     # A load that could not create everything says so by its exit code, and still writes what exists.
     account.data.fail_all = "InternalServerException"
     partial = tmp_path / "partial.json"
@@ -1323,6 +1367,21 @@ def _fast(monkeypatch) -> None:
     monkeypatch.setattr(runtime, "RELEASE_RATE", 2000.0)
     monkeypatch.setattr(runtime, "FIRST_RETRY_PAUSE", 0.001)
     monkeypatch.setattr(runtime, "LONGEST_RETRY_PAUSE", 0.001)
+
+
+def test_a_probe_of_sessions_that_share_boot_ids_says_that_its_count_does_not_tell_them_apart(account, tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(runtime, "PILOT_RATE", 1000.0)
+    monkeypatch.setattr(runtime, "MAX_SHARE_OF_CREATION_RATE", 100.0)
+    account.data = SharedBoots()
+    manifest = tmp_path / "live.json"
+    assert runtime.main(["load", "--sessions", "80", "--rate", "1000", "--manifest", str(manifest), "--execute", *account.common]) == 0
+    assert runtime.read_manifest(manifest)["summary"]["distinct_boots"] == 2
+    capsys.readouterr()
+    assert runtime.main(["probe", "--manifest", str(manifest), "--sample", "20", "--execute", *account.common]) == 0
+    said = capsys.readouterr().out
+    assert '"distinct_boots": 2' in said and '"one_for_each_session": false' in said
+    assert "the sessions of this manifest share boot ids: `same_boot` does not tell a session that was kept from one that was stopped" in said
+    assert ACCOUNT not in said
 
 
 def _load_command(manifest: Path, sessions: int, *more: str) -> list[str]:

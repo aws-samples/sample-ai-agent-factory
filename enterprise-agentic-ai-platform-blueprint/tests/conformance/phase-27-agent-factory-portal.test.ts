@@ -16,6 +16,11 @@
  *     closed to a request without the origin secret, the web application
  *     calls it on its own origin, and the web ACL limits API requests per
  *     signed-in person and per source address;
+ *   - an address that is no file of the bundle is a page of the web
+ *     application: the distribution's viewer-request function, run here on a
+ *     table of paths, answers it with the application shell, a proposal's
+ *     address with its dots included, leaves the files of the bundle to the
+ *     bucket and never answers a path of the API with the shell;
  *   - the web ACL stores no bearer token, cookie, origin secret or caller
  *     key: it samples no request and protects those headers in everything
  *     it hands on;
@@ -40,6 +45,7 @@
  */
 import { spawnSync } from "node:child_process";
 import { isDeepStrictEqual } from "node:util";
+import * as vm from "node:vm";
 import * as fs from "fs";
 import * as os from "os";
 import * as path from "path";
@@ -53,6 +59,14 @@ import {
   PORTAL_API_PATH_PATTERN,
   PORTAL_API_PATH_PREFIX,
   PORTAL_API_SOURCE_RATE_LIMIT,
+  PORTAL_CONFIG_FILE,
+  PORTAL_SHELL_PATH,
+  PORTAL_STATIC_FILE_EXTENSION_PATTERN,
+  PORTAL_STATIC_FILE_EXTENSIONS_DEFAULT,
+  portalFileExtension,
+  portalShellRewriteCode,
+  portalStaticFiles,
+  portalUnaddressableFilesNote,
   PORTAL_AUTHORIZER_RESERVED_CONCURRENCY,
   PORTAL_AUTHORIZER_RESULT_TTL_SECONDS,
   PORTAL_AUTHORIZER_TIMEOUT_SECONDS,
@@ -78,6 +92,7 @@ import {
   PORTAL_LOCAL_CLIENT_ID,
   PORTAL_LOCAL_CLIENT_WRITE_ATTRIBUTES,
   PORTAL_SAML_GROUPS_LIMIT_NOTE,
+  PORTAL_SAML_GROUP_VALUES_NOTE,
   PORTAL_WORKFORCE_CLIENT_ID,
   PORTAL_WORKFORCE_CLIENT_WRITE_ATTRIBUTES,
   PORTAL_API_GUARDRAIL_ACTIONS,
@@ -97,6 +112,7 @@ import {
   type AgentFactoryPortalStackProps,
   PORTAL_ALL_TENANTS,
   PORTAL_ALL_TENANTS_ROLES,
+  PORTAL_FEDERATED_SIGN_IN_KEY,
   PORTAL_TENANT_ID_PATTERN,
   assertPortalTenantMap,
 } from "../../apps/platform-account/lib/agent-factory-portal-stack";
@@ -158,6 +174,8 @@ function nagErrors(stack: Stack): string[] {
 
 const TENANT_MAP = { "product-teams": ["shared"] };
 const SAML_METADATA_URL = "https://portal.awsapps.example/saml/metadata/0123456789abcdef";
+/** A group as AWS IAM Identity Center sends one in `${user:groups}`: its id, not its name. */
+const GROUP_ID = "0a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d";
 
 function portalStack(
   identityProvider: "cognito" | "entra" = "cognito",
@@ -1338,8 +1356,16 @@ describe("Phase 27 — reads scoped by tenant", () => {
 
     // The function itself, for a caller that builds the map in code.
     expect(() => assertPortalTenantMap({ g: ["ws1"] }, {})).not.toThrow();
-    expect(() => assertPortalTenantMap({ "": ["ws1"] }, {})).toThrow(/must be a group name that maps to a list/);
-    expect(() => assertPortalTenantMap({ g: "ws1" as unknown as string[] }, {})).toThrow(/must be a group name that maps to a list/);
+    expect(() => assertPortalTenantMap({ "": ["ws1"] }, {})).toThrow(/must be a group that maps to a list of tenant ids/);
+    expect(() => assertPortalTenantMap({ g: "ws1" as unknown as string[] }, {})).toThrow(/must be a group that maps to a list of tenant ids/);
+    // The message says what a group is named by, and does not say "name" for what may be an id.
+    expect(() => assertPortalTenantMap({ g: "ws1" as unknown as string[] }, {})).toThrow(
+      /its name, or its id where the provider sends ids, as AWS IAM Identity Center does/,
+    );
+    // Twin: a group keyed by an id, as AWS IAM Identity Center sends one, is a group like any other.
+    expect(() => assertPortalTenantMap({ [GROUP_ID]: ["ws1"] }, {})).not.toThrow();
+    expect(() => assertPortalTenantMap({ [GROUP_ID]: ["*"] }, { [GROUP_ID]: "readonly" })).not.toThrow();
+    expect(() => assertPortalTenantMap({ [GROUP_ID]: ["*"] }, { [GROUP_ID]: "developer" })).toThrow(/accepted only for a group whose role is/);
     expect(() => assertPortalTenantMap({ g: [7 as unknown as string] }, {})).toThrow(/not a tenant id/);
   });
 
@@ -1674,6 +1700,77 @@ describe("Phase 27 — SAML workforce sign-in", () => {
     // Twins: nothing is said while the pool holds local users, or with Microsoft Entra ID sign-in.
     expect(notes(localStack)).toEqual([]);
     expect(notes(portalStack("entra", { samlMetadataUrl: SAML_METADATA_URL }))).toEqual([]);
+  });
+
+  it("says at synthesis that a federated person's groups are the values the SAML application sends, ids with IAM Identity Center", () => {
+    const notes = (of: Stack): string[] =>
+      Annotations.fromStack(of)
+        .findInfo("*", Match.stringLikeRegexp("Portal identity: with the SAML option on"))
+        .map((entry) => String(entry.entry.data));
+    expect(notes(stack)).toEqual([PORTAL_SAML_GROUP_VALUES_NOTE]);
+    expect(PORTAL_SAML_GROUP_VALUES_NOTE).toContain("AWS IAM Identity Center sends the id of each group in ${user:groups}, not its name");
+    expect(PORTAL_SAML_GROUP_VALUES_NOTE).toContain("maps keyed by group names give nobody a role");
+    // Neither note tells an operator that the SAML application sends group names.
+    for (const note of [PORTAL_SAML_GROUP_VALUES_NOTE, PORTAL_SAML_GROUPS_LIMIT_NOTE]) {
+      expect(note).not.toMatch(/sends? (?:the |a )?(?:user's |person's )?group names/i);
+    }
+    // A note, not a warning: `cdk synth --strict` still passes.
+    expect(Annotations.fromStack(stack).findWarning("*", Match.stringLikeRegexp("Portal identity"))).toEqual([]);
+    // Twins: nothing is said while the pool holds local users, or with Microsoft Entra ID sign-in.
+    expect(notes(localStack)).toEqual([]);
+    expect(notes(portalStack("entra", { samlMetadataUrl: SAML_METADATA_URL }))).toEqual([]);
+  });
+
+  it("maps a group by its id, as AWS IAM Identity Center sends it, to a role and to tenants", () => {
+    // What an operator passes with the SAML option: both maps keyed by the group's id.
+    const byId = portalFromContext({
+      "agenticai/portalSamlMetadataUrl": SAML_METADATA_URL,
+      "agenticai/portalGroupRoleMap": JSON.stringify({ [GROUP_ID]: "security" }),
+      "agenticai/portalGroupTenantMap": JSON.stringify({ ...TENANT_MAP, [GROUP_ID]: ["shared"] }),
+    });
+    const environment = readFunctionEnvironment(byId);
+    expect(JSON.parse(String(environment.PORTAL_GROUP_ROLE_MAP))[GROUP_ID]).toBe("security");
+    expect(JSON.parse(String(environment.PORTAL_GROUP_TENANT_MAP))[GROUP_ID]).toEqual(["shared"]);
+    // The user pool's own persona groups stay beside it, by name.
+    expect(JSON.parse(String(environment.PORTAL_GROUP_ROLE_MAP))).toMatchObject(PORTAL_COGNITO_GROUPS);
+    // Twin: a role the portal does not have is refused for an id as for a name.
+    expect(() =>
+      portalFromContext({
+        "agenticai/portalSamlMetadataUrl": SAML_METADATA_URL,
+        "agenticai/portalGroupRoleMap": JSON.stringify({ [GROUP_ID]: "admin" }),
+        "agenticai/portalGroupTenantMap": JSON.stringify(TENANT_MAP),
+      }),
+    ).toThrow(new RegExp(`'${GROUP_ID}' maps to 'admin', which is not a portal role`));
+  });
+
+  it("tells the web application that people sign in at the organization's identity source, and only when they do", () => {
+    expect(PORTAL_FEDERATED_SIGN_IN_KEY).toBe("federatedSignIn");
+    // The boolean true, at the top of config.json, beside the provider it qualifies.
+    expect(stack.webConfig.federatedSignIn).toBe(true);
+    expect(stack.webConfig.authProvider).toBe("cognito");
+    expect(Object.keys(stack.webConfig)).toEqual(["apiBaseUrl", "environment", "features", "authProvider", "cognito", "federatedSignIn"]);
+    // Twins: the key is absent, not false, wherever the user pool signs people in itself or
+    // sign-in is not the user pool's. Microsoft Entra ID sign-in ignores the SAML settings.
+    expect(PORTAL_FEDERATED_SIGN_IN_KEY in localStack.webConfig).toBe(false);
+    expect(Object.keys(localStack.webConfig)).toEqual(["apiBaseUrl", "environment", "features", "authProvider", "cognito"]);
+    for (const entra of [portalStack("entra"), portalStack("entra", { samlMetadataUrl: SAML_METADATA_URL })]) {
+      expect(PORTAL_FEDERATED_SIGN_IN_KEY in entra.webConfig).toBe(false);
+      expect(entra.webConfig.authProvider).toBe("entra");
+    }
+    // Nothing else of the file changes with the option: the hosted sign-in is addressed as before.
+    const { federatedSignIn: _flag, ...rest } = stack.webConfig;
+    expect(Object.keys(rest)).toEqual(Object.keys(localStack.webConfig));
+    expect(Object.keys(stack.webConfig.cognito as object)).toEqual(Object.keys(localStack.webConfig.cognito as object));
+    // The same from context, which is how an operator turns the option on.
+    const fromContext = (extra: Record<string, unknown>): AgentFactoryPortalStack => {
+      const app = new App({
+        context: { ...PORTAL_CONTEXT, "agenticai/portalGroupTenantMap": JSON.stringify(TENANT_MAP), ...extra },
+      });
+      expect(addAgentFactoryPortalStage(app, "agent-factory-portal", REGION)).toBe(true);
+      return app.node.findChild("AgenticAI-AgentFactoryPortal-nonprod") as AgentFactoryPortalStack;
+    };
+    expect(fromContext({ "agenticai/portalSamlMetadataUrl": SAML_METADATA_URL }).webConfig.federatedSignIn).toBe(true);
+    expect(PORTAL_FEDERATED_SIGN_IN_KEY in fromContext({}).webConfig).toBe(false);
   });
 
   it("publishes what the SAML application is created with, before and after SAML is on", () => {
@@ -2644,4 +2741,474 @@ describe("Phase 27 — the API behind the distribution", () => {
     expect(Object.keys(originSecretIds(Template.fromStack(withSecret)))).toHaveLength(3);
     expect(handedGenerations(Template.fromStack(withSecret))).toEqual([2, 3, 1]);
   });
+});
+
+/** The distribution's viewer-request function, read from a synthesized template. */
+type ShellRule = {
+  code: string;
+  comment: string;
+  /** The file extensions the code takes for a file's. */
+  files: string[];
+  /** The path the function hands on for a path a viewer asked for. */
+  handsOn: (uri: string) => string;
+};
+
+/**
+ * Runs the code of a viewer-request function as CloudFront Functions does: `handler(event)` is
+ * called with the request, and the request it returns is what the distribution goes on with.
+ */
+function runsOn(code: string): (uri: string) => string {
+  const sandbox: { handler?: (event: unknown) => unknown } = {};
+  vm.runInNewContext(code, sandbox);
+  expect(typeof sandbox.handler).toBe("function");
+  return (uri) => {
+    const request = {
+      method: "GET",
+      uri,
+      querystring: { tab: { value: "cost" } },
+      headers: { host: { value: "portal.example" } },
+      cookies: {},
+    };
+    const others = (): string => JSON.stringify({ ...request, uri: "" });
+    const before = others();
+    const handed = sandbox.handler!({
+      version: "1.0",
+      context: { eventType: "viewer-request" },
+      viewer: { ip: "198.51.100.11" },
+      request,
+    });
+    // It hands on the request it was given, with nothing changed but the path.
+    expect(handed).toBe(request);
+    expect(others()).toBe(before);
+    return request.uri;
+  };
+}
+
+function shellRule(template: Template): ShellRule {
+  const functions = resourcesOf(template, "AWS::CloudFront::Function");
+  expect(functions).toHaveLength(1);
+  const code = functions[0].FunctionCode as string;
+  expect(typeof code).toBe("string");
+  const list = /^var FILES = (\[[^\]]*\]);$/m.exec(code);
+  expect(list).not.toBeNull();
+  return {
+    code,
+    comment: (functions[0].FunctionConfig as { Comment: string }).Comment,
+    files: JSON.parse(list![1]) as string[],
+    handsOn: runsOn(code),
+  };
+}
+
+describe("Phase 27 — an address that is no file of the bundle is a page of the web application", () => {
+  const write = (directory: string, names: readonly string[]): string => {
+    for (const name of names) {
+      fs.mkdirSync(path.dirname(path.join(directory, name)), { recursive: true });
+      fs.writeFileSync(path.join(directory, name), "\n");
+    }
+    return directory;
+  };
+  // A bundle as the web application's build makes one: the shell and an icon at the root,
+  // scripts and style sheets under assets/. The suite's other stacks publish the shell alone.
+  const bundle = write(path.join(assets, "web-bundle"), [
+    "index.html",
+    "favicon.svg",
+    "assets/index-BiwO2f1O.js",
+    "assets/index-YY99mBAP.css",
+  ]);
+  const stack = portalStack("cognito", { webDistPath: bundle });
+  const template = Template.fromStack(stack);
+  const rule = shellRule(template);
+
+  // A proposal's id as the API makes one: `<tenant>.<agent id>.<serial>`.
+  const PROPOSAL = "ws1.alpha-agent.20261130T080213Z-7f9358b110df";
+  const AGENT = "agenticai_ws1_travel-Ab12Cd34Ef";
+
+  /** Addresses of pages. None is a file, so each is answered with the application shell. */
+  const PAGES = [
+    "/",
+    "/agents",
+    // An agent's address: its id holds no dot.
+    `/agents/${AGENT}`,
+    "/tool-gateways/agenticai-ws1-gateway-ab12cd34ef",
+    "/registrations/new",
+    "/release-evidence/travel-agent",
+    "/catalog/agents",
+    "/auth/callback",
+    "/proposals",
+    "/proposals/new",
+    // A proposal's address holds two dots, and what follows the last one is its serial.
+    `/proposals/${PROPOSAL}`,
+    // The same address with its dots encoded, as a link may be written.
+    `/proposals/${PROPOSAL.replace(/\./g, "%2E")}`,
+    // A path that ends in a slash, at any depth.
+    "/proposals/",
+    `/proposals/${PROPOSAL}/`,
+    `/agents/${AGENT}/`,
+    "/assets/",
+    // Dots that end no kind of file.
+    "/agents/v1.2",
+    "/agents/travel.agent",
+    "/agents/agent.",
+    "/agents/.hidden",
+    // A dot in a segment that is not the last one.
+    "/proposals/ws1.alpha-agent/history",
+    // Not under the API prefix, whatever they begin with.
+    "/api",
+    "/apis/v1/agents",
+    "/API/v1/agents",
+  ];
+
+  /** Addresses of files, by the kinds the bundle holds. Each is left as it is, for the bucket to answer. */
+  const FILES = [
+    "/index.html",
+    "/config.json",
+    "/favicon.svg",
+    "/assets/x.js",
+    "/assets/index-BiwO2f1O.js",
+    "/assets/index-YY99mBAP.css",
+    // A name whose hash ends in a hyphen, and one with a dot before its extension.
+    "/assets/GovernedActions-BL2DoAL-.js",
+    "/assets/vendor.min.js",
+    // A file that is not there is still a file: the bucket answers 403, and a browser that asks
+    // for a script is not handed a page.
+    "/assets/does-not-exist.js",
+    // The web application's second configuration file, which a deployed site does not have.
+    "/config.local.json",
+  ];
+
+  /** Paths of the API. Its behaviour runs no function; were one to reach this function, it is left alone. */
+  const API_PATHS = [
+    "/api/",
+    "/api/v1/x",
+    "/api/v1/health",
+    "/api/v1/agents",
+    `/api/v1/proposals/${PROPOSAL}`,
+    `/api/v1/agents/${AGENT}/evidence.json`,
+  ];
+
+  /** Addresses that look like a file's and address no file of this bundle. */
+  const NOT_FILES = [
+    // An encoded dot is no dot: the path is read as the viewer sent it.
+    "/assets/index-BiwO2f1O%2Ejs",
+    "/config%2Ejson",
+    // Another spelling is another extension: a file is asked for by its own name.
+    "/assets/index-BiwO2f1O.JS",
+    // Kinds of file this bundle does not hold.
+    "/favicon.ico",
+    "/robots.txt",
+    "/assets/logo.png",
+    "/.env",
+    "/.git/config",
+  ];
+
+  it("answers a proposal's address with the application shell, although it holds dots", () => {
+    // The defect this pins: a rule that took any dot in the last segment for a file left this
+    // address to the bucket, which holds no such object and answers 403. A reload of a
+    // proposal's page, a bookmark and a link sent to the second person all ended there.
+    expect(rule.handsOn(`/proposals/${PROPOSAL}`)).toBe("/index.html");
+    expect(PORTAL_SHELL_PATH).toBe("/index.html");
+    // The web application writes the id into the address as it is: a dot is not encoded.
+    expect(encodeURIComponent(PROPOSAL)).toBe(PROPOSAL);
+    // The shell is a file of the bundle and the distribution's root object.
+    expect(rule.handsOn(PORTAL_SHELL_PATH)).toBe(PORTAL_SHELL_PATH);
+    const [distribution] = resourcesOf(template, "AWS::CloudFront::Distribution");
+    expect(`/${(distribution.DistributionConfig as { DefaultRootObject: string }).DefaultRootObject}`).toBe(PORTAL_SHELL_PATH);
+  });
+
+  const proposals = path.join(PORTAL_APPS, "api", "portal_api", "proposals.py");
+  (fs.existsSync(proposals) ? it : it.skip)("means by a proposal's address what the API makes a proposal's id of", () => {
+    const source = fs.readFileSync(proposals, "utf8");
+    expect(source).toContain('return f"{tenant_id}.{agent_id}.{serial}"');
+    const serial = /^SERIAL_PATTERN = r"([^"]+)"$/m.exec(source);
+    expect(serial).not.toBeNull();
+    const parts = PROPOSAL.split(".");
+    expect(parts).toHaveLength(3);
+    expect(new RegExp(`^${serial![1]}$`).test(parts[2])).toBe(true);
+    // What follows the last dot of an id is its serial, which is no file extension: it holds a
+    // hyphen and is longer than one.
+    expect(serial![1]).toContain("Z-");
+    expect(PORTAL_STATIC_FILE_EXTENSION_PATTERN.test(parts[2])).toBe(false);
+    expect(portalFileExtension(PROPOSAL)).toBeUndefined();
+  });
+
+  it("answers every page address with the application shell", () => {
+    for (const page of PAGES) expect([page, rule.handsOn(page)]).toEqual([page, PORTAL_SHELL_PATH]);
+  });
+
+  it("leaves a file of the bundle, and a file that is not there, to the bucket", () => {
+    for (const file of FILES) expect(rule.handsOn(file)).toBe(file);
+    // Twin: the same names as the last segment of a page address are files too. A page is told
+    // from a file by what its address ends in, and no page of the application ends so.
+    expect(rule.handsOn("/agents/index.html")).toBe("/agents/index.html");
+  });
+
+  it("answers an address that only looks like a file's with the shell: an encoded dot, another spelling, a kind the bundle does not hold", () => {
+    for (const address of NOT_FILES) expect([address, rule.handsOn(address)]).toEqual([address, PORTAL_SHELL_PATH]);
+    // Twins: the same files as they are named.
+    expect(rule.handsOn("/assets/index-BiwO2f1O.js")).toBe("/assets/index-BiwO2f1O.js");
+    expect(rule.handsOn("/config.json")).toBe("/config.json");
+  });
+
+  it("never answers a path of the API with the shell", () => {
+    for (const apiPath of API_PATHS) expect(rule.handsOn(apiPath)).toBe(apiPath);
+    // The prefix is the one the API's behaviour takes, so the two cannot drift apart.
+    expect(rule.code).toContain(`uri.indexOf(${JSON.stringify(PORTAL_API_PATH_PREFIX)}) === 0`);
+    expect(apiBehaviour(template).PathPattern).toBe(`${PORTAL_API_PATH_PREFIX}*`);
+    // Twin: the same path without the prefix is a page.
+    expect(rule.handsOn("/v1/agents")).toBe(PORTAL_SHELL_PATH);
+  });
+
+  it("takes the kinds of file from the bundle it publishes, and the configuration file beside it", () => {
+    expect(rule.files).toEqual(["css", "html", "js", "json", "svg"]);
+    expect(portalStaticFiles(bundle)).toEqual({ extensions: ["css", "html", "js", "json", "svg"], unaddressable: [] });
+    expect(PORTAL_CONFIG_FILE).toBe("config.json");
+    expect(portalFileExtension(PORTAL_CONFIG_FILE)).toBe("json");
+    // A build that starts to ship a font is served it, with no change to the construct.
+    const font = "/assets/inter-latin-Dx4kXJAl.woff2";
+    const withFont = write(path.join(assets, "web-bundle-font"), ["index.html", "assets/index-BiwO2f1O.js", font.slice(1)]);
+    const fontRule = shellRule(Template.fromStack(portalStack("cognito", { webDistPath: withFont })));
+    expect(fontRule.files).toEqual(["html", "js", "json", "woff2"]);
+    expect(fontRule.handsOn(font)).toBe(font);
+    // Twin: a bundle without a font is asked for none, so the same address is a page there.
+    expect(rule.handsOn(font)).toBe(PORTAL_SHELL_PATH);
+    // The suite's other stacks publish the shell alone, and their function knows that.
+    expect(shellRule(Template.fromStack(portalStack())).files).toEqual(["html", "json"]);
+  });
+
+  it("does the same for a portal built from context", () => {
+    const fromContext = shellRule(
+      portalFromContext({
+        "agenticai/portalGroupTenantMap": JSON.stringify(TENANT_MAP),
+        "agenticai/portalWebDistPath": bundle,
+      }),
+    );
+    expect(fromContext.code).toBe(rule.code);
+    expect(fromContext.handsOn(`/proposals/${PROPOSAL}`)).toBe(PORTAL_SHELL_PATH);
+  });
+
+  it("goes by the kinds of file a build can hold while no bundle is published", () => {
+    const hosting = new Stack(new App(), "HostingOnly", { env: { account: PLATFORM, region: REGION } });
+    new PortalWebHosting(hosting, "Web", { environment: "nonprod", webAclArn: WEB_ACL });
+    const unpublished = shellRule(Template.fromStack(hosting));
+    expect(unpublished.files).toEqual([...PORTAL_STATIC_FILE_EXTENSIONS_DEFAULT].sort());
+    expect(unpublished.code).toBe(portalShellRewriteCode(PORTAL_STATIC_FILE_EXTENSIONS_DEFAULT));
+    for (const page of PAGES) expect(unpublished.handsOn(page)).toBe(PORTAL_SHELL_PATH);
+    for (const file of [...FILES, "/favicon.ico", "/assets/logo.png", "/assets/inter-latin-Dx4kXJAl.woff2"]) {
+      expect(unpublished.handsOn(file)).toBe(file);
+    }
+    for (const apiPath of API_PATHS) expect(unpublished.handsOn(apiPath)).toBe(apiPath);
+    // The list names each kind once, each as a file extension, and holds every kind of the bundle above.
+    expect(new Set(PORTAL_STATIC_FILE_EXTENSIONS_DEFAULT).size).toBe(PORTAL_STATIC_FILE_EXTENSIONS_DEFAULT.length);
+    for (const extension of PORTAL_STATIC_FILE_EXTENSIONS_DEFAULT) {
+      expect(PORTAL_STATIC_FILE_EXTENSION_PATTERN.test(extension)).toBe(true);
+    }
+    for (const extension of rule.files) expect(PORTAL_STATIC_FILE_EXTENSIONS_DEFAULT).toContain(extension);
+  });
+
+  /** File names and last segments of paths, each with the extension the distribution knows it by, if any. */
+  const NAMES: Array<[string, string | undefined]> = [
+    ["index.html", "html"],
+    ["index-BiwO2f1O.js", "js"],
+    ["vendor.min.js", "js"],
+    [".eslintrc.json", "json"],
+    ["archive.tar.gz", "gz"],
+    ["photo.JPG", "JPG"],
+    ["site.webmanifest", "webmanifest"],
+    ["v1.2", "2"],
+    // No dot, a name that begins with its only dot, and a dot with nothing after it.
+    ["LICENSE", undefined],
+    [".env", undefined],
+    [".DS_Store", undefined],
+    ["trailing.", undefined],
+    // What follows the last dot is not letters and digits, or is longer than an extension.
+    ["notes.txt~", undefined],
+    ["a.b-c", undefined],
+    ["a.b_c", undefined],
+    ["a.abcdefghijklmnopq", undefined],
+    ["report%2Ejson", undefined],
+    [PROPOSAL, undefined],
+  ];
+
+  it("reads the extension of a file name as the function reads the last segment of a path", () => {
+    for (const [name, extension] of NAMES) {
+      expect([name, portalFileExtension(name)]).toEqual([name, extension]);
+      const suffix = name.slice(name.lastIndexOf(".") + 1);
+      if (extension !== undefined) {
+        // The function that knows the extension takes the name for a file, and one that does not, for a page.
+        expect(runsOn(portalShellRewriteCode([extension]))(`/assets/${name}`)).toBe(`/assets/${name}`);
+        expect(runsOn(portalShellRewriteCode(["zzz"]))(`/assets/${name}`)).toBe(PORTAL_SHELL_PATH);
+      } else if (PORTAL_STATIC_FILE_EXTENSION_PATTERN.test(suffix)) {
+        // Told the suffix, the function still takes the name for a page.
+        expect(runsOn(portalShellRewriteCode([suffix]))(`/assets/${name}`)).toBe(PORTAL_SHELL_PATH);
+      } else {
+        // No function can be told such a suffix.
+        expect(() => portalShellRewriteCode([suffix])).toThrow(/is not a file extension the distribution can know a file by/);
+      }
+    }
+    for (const refused of ["", "j s", "../x", "js\"];FILES=[\"", "a/b"]) {
+      expect(() => portalShellRewriteCode(["js", refused])).toThrow(/is not a file extension/);
+    }
+    // Twin: a list is written once each and in order, whatever order and however often it is given.
+    expect(portalShellRewriteCode(["js", "css", "js"])).toBe(portalShellRewriteCode(["css", "js"]));
+  });
+
+  it("says at synthesis which files of a bundle it cannot tell from a page", () => {
+    const odd = write(path.join(assets, "web-bundle-odd"), [
+      "index.html",
+      "LICENSE",
+      ".well-known/security",
+      "assets/notes.txt~",
+      "assets/index-BiwO2f1O.js",
+    ]);
+    const unaddressable = [".well-known/security", "LICENSE", "assets/notes.txt~"];
+    expect(portalStaticFiles(odd)).toEqual({ extensions: ["html", "js", "json"], unaddressable });
+    const oddStack = portalStack("cognito", { webDistPath: odd });
+    const notes = (of: Stack): string[] =>
+      Annotations.fromStack(of)
+        .findInfo("*", Match.stringLikeRegexp("Portal web hosting: the web bundle holds"))
+        .map((entry) => String(entry.entry.data));
+    expect(notes(oddStack)).toEqual([portalUnaddressableFilesNote(unaddressable)]);
+    expect(portalUnaddressableFilesNote(unaddressable)).toContain("holds 3 files whose name has no file extension");
+    expect(portalUnaddressableFilesNote(unaddressable)).toContain("(.well-known/security, LICENSE, assets/notes.txt~)");
+    expect(portalUnaddressableFilesNote(unaddressable)).toContain("answers the address of such a file with the application shell");
+    // And that is what the function does with them.
+    const oddRule = shellRule(Template.fromStack(oddStack));
+    for (const name of unaddressable) expect(oddRule.handsOn(`/${name}`)).toBe(PORTAL_SHELL_PATH);
+    // A note, not a warning: `cdk synth --strict` still passes.
+    expect(Annotations.fromStack(oddStack).findWarning("*", Match.stringLikeRegexp("Portal web hosting"))).toEqual([]);
+    expect(Annotations.fromStack(oddStack).findError("*", Match.stringLikeRegexp("Portal web hosting"))).toEqual([]);
+    // It names at most five files, and says how many more there are.
+    expect(portalUnaddressableFilesNote(["a", "b", "c", "d", "e", "f", "g"])).toContain("holds 7 files");
+    expect(portalUnaddressableFilesNote(["a", "b", "c", "d", "e", "f", "g"])).toContain("(a, b, c, d, e and 2 more)");
+    expect(portalUnaddressableFilesNote(["LICENSE"])).toContain("holds 1 file whose name");
+    // Twin: nothing is said of a bundle whose files all have an extension.
+    expect(notes(stack)).toEqual([]);
+  });
+
+  it("decides every path by the one rule: under the API prefix, a file by its extension, or a page", () => {
+    // Paths made of the pieces that matter, in an order a fixed sequence chooses: the same
+    // 4,000 paths at every run.
+    const pieces = ["/", "/", ".", ".", "%2E", "api", "assets", "index", "config", "js", "json", "html", "css", "svg", "JS", "a", "7", "-", "_", "~"];
+    const endings = ["js", "json", "html", "css", "svg", "JS", "png", "2", "20261130T080213Z-7f9358b110df"];
+    let state = 20261130;
+    const next = (below: number): number => {
+      state = (Math.imul(state, 1664525) + 1013904223) >>> 0;
+      return Math.floor((state / 4294967296) * below);
+    };
+    const kinds = rule.files;
+    let files = 0;
+    let pages = 0;
+    let api = 0;
+    for (let count = 0; count < 4000; count += 1) {
+      // One path in eight begins as a path of the API does.
+      let uri = next(8) === 0 ? PORTAL_API_PATH_PREFIX : "/";
+      for (let length = 1 + next(8); length > 0; length -= 1) uri += pieces[next(pieces.length)];
+      // And one in four ends as a file name does, in a kind the bundle holds or in another.
+      if (next(4) === 0) uri += `.${endings[next(endings.length)]}`;
+      const extension = portalFileExtension(uri.slice(uri.lastIndexOf("/") + 1));
+      const underApi = uri.startsWith(PORTAL_API_PATH_PREFIX);
+      const file = extension !== undefined && kinds.includes(extension);
+      expect([uri, rule.handsOn(uri)]).toEqual([uri, underApi || file ? uri : PORTAL_SHELL_PATH]);
+      if (underApi) api += 1;
+      else if (file) files += 1;
+      else pages += 1;
+    }
+    // The sequence reaches all three answers, so none of them goes unchecked.
+    expect([files, pages, api]).toEqual([447, 3025, 528]);
+  });
+
+  const PAGE_PATHS = path.join(PORTAL_APPS, "web", "src", "components", "shared", "pagePaths.ts");
+  (fs.existsSync(PAGE_PATHS) ? it : it.skip)("means by a file name what the web application takes for one when it writes an id into an address", () => {
+    // The web application writes an id into the last segment of a page address. Where the id
+    // would end like a file name, it encodes every dot of it, and relies on two things of this
+    // function: what a file name is, and that the path is compared as it was sent.
+    const source = fs.readFileSync(PAGE_PATHS, "utf8");
+    const written = /^const FILE_NAME = \/(.+)\/;$/m.exec(source);
+    expect(written).not.toBeNull();
+    const fileName = new RegExp(written![1]);
+    for (const [name, extension] of NAMES) expect([name, fileName.test(name)]).toEqual([name, extension !== undefined]);
+    // It encodes the dots of such an id, which is what the rest of this test takes as given.
+    expect(source).toContain("%2E");
+    // An id that ends like a file of the bundle, as the web application writes it: a page,
+    // whichever kinds of file the function knows.
+    const everyKind = runsOn(portalShellRewriteCode(PORTAL_STATIC_FILE_EXTENSIONS_DEFAULT));
+    for (const id of ["report.json", "bundle.min.js", "index.html", "a.b.css", "v1.2"]) {
+      const segment = encodeURIComponent(id).replace(/\./g, "%2E");
+      expect(fileName.test(segment)).toBe(false);
+      for (const handsOn of [rule.handsOn, everyKind]) expect(handsOn(`/agents/${segment}`)).toBe(PORTAL_SHELL_PATH);
+    }
+    // Twin: the same ids written with their dots are files to a function that knows the kind,
+    // which is why the web application encodes them.
+    expect(everyKind("/agents/report.json")).toBe("/agents/report.json");
+    expect(rule.handsOn("/agents/index.html")).toBe("/agents/index.html");
+    // A proposal's id is written as it is, and is a page as it is.
+    expect(fileName.test(PROPOSAL)).toBe(false);
+    for (const handsOn of [rule.handsOn, everyKind]) expect(handsOn(`/proposals/${PROPOSAL}`)).toBe(PORTAL_SHELL_PATH);
+  });
+
+  it("reads a link in a bundle as what it leads to, a directory once, and a link that leads nowhere as nothing", () => {
+    const linked = write(path.join(assets, "web-bundle-links"), ["index.html", "assets/index-BiwO2f1O.js", "fonts/inter-latin.woff2"]);
+    // A directory reached a second time, the bundle inside itself, a file under a second name,
+    // and a link to a file that is not there.
+    fs.symlinkSync(path.join(linked, "fonts"), path.join(linked, "assets", "fonts"));
+    fs.symlinkSync(linked, path.join(linked, "assets", "bundle"));
+    fs.symlinkSync(path.join(linked, "fonts", "inter-latin.woff2"), path.join(linked, "inter-latin.ttf"));
+    fs.symlinkSync(path.join(linked, "no-such-file.png"), path.join(linked, "logo.png"));
+    expect(portalStaticFiles(linked)).toEqual({ extensions: ["html", "js", "json", "ttf", "woff2"], unaddressable: [] });
+    // Twin: the same bundle without the links.
+    expect(portalStaticFiles(write(path.join(assets, "web-bundle-plain"), ["index.html", "assets/index-BiwO2f1O.js", "fonts/inter-latin.woff2"]))).toEqual({
+      extensions: ["html", "js", "json", "woff2"],
+      unaddressable: [],
+    });
+  });
+
+  it("keeps to what the CloudFront Functions runtime runs, and to the service's limits", () => {
+    // One function, on the web application's behaviour, at the viewer request.
+    const associations = distributionConfig(template).DefaultCacheBehavior.FunctionAssociations as Record<string, unknown>[];
+    expect(associations).toHaveLength(1);
+    const [functionId] = Object.keys(template.findResources("AWS::CloudFront::Function"));
+    expect(associations[0]).toEqual({ EventType: "viewer-request", FunctionARN: { "Fn::GetAtt": [functionId, "FunctionARN"] } });
+    const [fn] = resourcesOf(template, "AWS::CloudFront::Function");
+    expect((fn.FunctionConfig as { Runtime: string }).Runtime).toBe("cloudfront-js-2.0");
+    expect(fn.AutoPublish).toBe(true);
+    // ECMAScript 5.1 and three string and array methods of it: nothing a version of the runtime lacks.
+    const longest = portalShellRewriteCode(PORTAL_STATIC_FILE_EXTENSIONS_DEFAULT);
+    for (const code of [rule.code, longest]) {
+      expect(code).not.toMatch(/=>|\b(?:const|let|class|async|await|import|require)\b|`|\.\.\./);
+      const methods = [...new Set([...code.matchAll(/\.([A-Za-z]+)\(/g)].map((match) => match[1]))].sort();
+      expect(methods).toEqual(["indexOf", "lastIndexOf", "substring"]);
+      // Documented: the code of a function is at most 10 KB.
+      expect(Buffer.byteLength(code, "utf8")).toBeLessThan(10 * 1024);
+    }
+    // Documented: the comment is at most 128 characters. `nonprod` is the longer of the two names.
+    expect(rule.comment).toBe(
+      "Agent Factory Portal nonprod: serve the application shell for every path that is not a file of the bundle",
+    );
+    expect(rule.comment.length).toBeLessThanOrEqual(128);
+  });
+
+  const BUILT = path.join(PORTAL_APPS, "web", "dist");
+  (fs.existsSync(path.join(BUILT, "index.html")) ? it : it.skip)(
+    "serves every file of the web application's own build, and takes none of the page addresses for one",
+    () => {
+      const built = portalStaticFiles(BUILT);
+      expect(built.unaddressable).toEqual([]);
+      const handsOn = runsOn(portalShellRewriteCode(built.extensions));
+      const files: string[] = [];
+      const walk = (directory: string, prefix: string): void => {
+        for (const entry of fs.readdirSync(directory, { withFileTypes: true })) {
+          if (entry.isDirectory()) walk(path.join(directory, entry.name), `${prefix}${entry.name}/`);
+          else files.push(`${prefix}${entry.name}`);
+        }
+      };
+      walk(BUILT, "/");
+      expect(files).toContain(PORTAL_SHELL_PATH);
+      for (const file of files) expect(handsOn(file)).toBe(file);
+      expect(handsOn(`/${PORTAL_CONFIG_FILE}`)).toBe(`/${PORTAL_CONFIG_FILE}`);
+      for (const page of PAGES) expect([page, handsOn(page)]).toEqual([page, PORTAL_SHELL_PATH]);
+      for (const apiPath of API_PATHS) expect(handsOn(apiPath)).toBe(apiPath);
+      // Every kind the build holds is one the list for an unread bundle names.
+      for (const extension of built.extensions) expect(PORTAL_STATIC_FILE_EXTENSIONS_DEFAULT).toContain(extension);
+    },
+  );
 });

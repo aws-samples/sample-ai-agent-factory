@@ -411,7 +411,16 @@ export const PORTAL_API_REGISTRY_ACTIONS: readonly string[] = [
   "agent-registry:GetRegistryRecord",
 ];
 
-/** Read-only release-evidence actions on the named Workload pipelines. */
+/**
+ * Read-only release-evidence actions on the named Workload pipelines.
+ *
+ * `ListActionExecutions` also returns when each action execution started,
+ * which for a manual approval that waits is the time it began to wait. AWS
+ * CodePipeline authorizes the action against the pipeline (Service
+ * Authorization Reference, read 2026-11-30), so the statement that holds it
+ * for the release evidence covers a read of that time as well, on exactly
+ * the pipelines the cells name, and no further grant is needed for it.
+ */
 export const PORTAL_API_PIPELINE_ACTIONS: readonly string[] = [
   "codepipeline:ListPipelineExecutions",
   "codepipeline:ListActionExecutions",
@@ -420,7 +429,10 @@ export const PORTAL_API_PIPELINE_ACTIONS: readonly string[] = [
 /**
  * The one more read of those pipelines the read API holds while release
  * approval is on: the state of a pipeline's stages, which says whether a
- * production approval waits, for which execution and since when.
+ * production approval waits and for which execution. It does not say since
+ * when: measured live on 2026-11-30, the state holds no time of the last
+ * status change for a manual approval that still waits. The action
+ * executions hold that time (see {@link PORTAL_API_PIPELINE_ACTIONS}).
  *
  * The answer to `GetPipelineState` also holds the token of an approval that
  * waits. The token is not a credential: AWS CodePipeline asks for it together
@@ -550,6 +562,7 @@ export interface PortalApiProps {
   readonly jwtAudience: readonly string[];
   /** Where the issuer publishes its signing keys, when that does not follow from the issuer (Entra). */
   readonly jwksUrl?: string;
+  /** Group to portal role, with a group named as in `groupTenantMap`. */
   readonly groupRoleMap: Readonly<Record<string, PortalRole>>;
   readonly registryId: string;
   readonly registryArn: string;
@@ -610,10 +623,13 @@ export interface PortalApiProps {
    */
   readonly auditTable?: ITable;
   /**
-   * Group or app-role name to tenant ids. The read API scopes what a person
-   * reads by it (see `readScope`), and `/users/me` tells the web application
-   * which tenants the user may register for. The action functions enforce it
-   * themselves.
+   * Group to tenant ids. The read API scopes what a person reads by it (see
+   * `readScope`), and `/users/me` tells the web application which tenants
+   * the user may register for. The action functions enforce it themselves.
+   * A group is named by the value the identity provider puts into the token:
+   * the name of a user pool group, an app role or group object id with
+   * Microsoft Entra ID, and the id of a group, not its name, with AWS IAM
+   * Identity Center over SAML.
    */
   readonly groupTenantMap?: Readonly<Record<string, readonly string[]>>;
   /**

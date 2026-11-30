@@ -748,6 +748,47 @@ describe("Phase 34 — the read API with release approval", () => {
     expect(actionsOf(before)).not.toContain("codepipeline:GetPipelineState");
   });
 
+  it("can read when a waiting approval began: the actions of an execution, on the pipelines the cells name and on no other", () => {
+    // The state of a pipeline holds no time for a manual approval that still waits (measured
+    // live 2026-11-30: status InProgress and no lastStatusChange). The time is the start of
+    // the approval's action execution, which ListActionExecutions returns and which AWS
+    // CodePipeline authorizes against the pipeline (Service Authorization Reference, read
+    // 2026-11-30). The read role holds that action for the release evidence it has always
+    // read, on the same pipelines, so the reading of the time needs no further grant.
+    const action = "codepipeline:ListActionExecutions";
+    const pipelines = [pipelineArn(TRAVEL_PIPELINE), pipelineArn(CLAIMS_PIPELINE)].sort();
+    for (const template of [on, off]) {
+      const holding = roleNamed(template, READ_ROLE).statements.filter((statement) => [statement.Action].flat().includes(action));
+      expect(holding.map((statement) => statement.Sid)).toEqual(["PortalReadReleaseEvidence"]);
+      expect(allows(holding[0])).toEqual({ actions: sorted(PORTAL_API_PIPELINE_ACTIONS), resources: pipelines, condition: null });
+    }
+    expect(PORTAL_API_PIPELINE_ACTIONS).toContain(action);
+    // The pipelines are those whose approval state it reads, and those the release approval
+    // function reads the same action on: one list, by exact ARN.
+    const granted = grantOf(roleNamed(on, READ_ROLE).statements);
+    expect(granted.PortalReadReleaseApprovalState.resources).toEqual(pipelines);
+    const approver = grantOf(roleNamed(on, RELEASE_ROLE).statements).ReadReleasePipelines;
+    expect(approver.actions).toContain(action);
+    expect(approver.resources).toEqual(pipelines);
+    // No pattern, so a pipeline no cell names is not read: another pipeline of the account, a
+    // name that begins like a named one, the same name in another Region or account.
+    for (const arn of pipelines) {
+      expect(arn).not.toMatch(/[*?]/);
+      expect(covers(pipelines, arn)).toBe(true);
+    }
+    for (const other of [
+      pipelineArn("AgenticAI-Platform-Pipeline"),
+      pipelineArn(`${TRAVEL_PIPELINE}-2`),
+      pipelineArn(TRAVEL_PIPELINE, "us-east-1"),
+      pipelineArn(TRAVEL_PIPELINE, REGION, CELL),
+    ]) {
+      expect(covers(pipelines, other)).toBe(false);
+    }
+    // Twin: a portal whose cells name no pipeline holds no action of AWS CodePipeline at all.
+    const unnamed = roleNamed(Template.fromStack(portal([cell(), cell({ tenantId: "ws2", agentId: "claims-agent" })])), READ_ROLE);
+    expect(actionsOf(unnamed.statements).filter((held) => held.startsWith("codepipeline:"))).toEqual([]);
+  });
+
   it("is told that release approval is on, and no other function is told anything new", () => {
     expect(PORTAL_RELEASE_APPROVAL_VARIABLE).toBe("PORTAL_RELEASE_APPROVAL");
     expect(PORTAL_FEATURE_ON).toBe("true");

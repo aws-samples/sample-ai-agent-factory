@@ -15,15 +15,29 @@ Commands (each prints its plan and changes nothing unless --execute is given):
     lifecycle  set the Runtime's idle timeout and maximum session lifetime
     load       create N sessions at a paced rate and write a manifest
     probe      invoke a sample of a manifest's sessions again and report how
-               many still reach the process they reached when they were made
+               many answer with the `boot` id they answered with when they
+               were made, and whether that id tells this load's sessions apart
     release    stop the sessions of a manifest, so that they no longer count
                against the account's active sessions
     down       delete the Runtime, the role, the bucket and the log groups
 
 The agent answers every invocation with `boot` (an id made when its process
-started) and `uptime_s`. A session id that still answers with the `boot` it
-answered with before reaches the same process: the session is alive. After
-its session was stopped, the same id reaches a new process.
+started) and `uptime_s`. A session that is alive answers with the `boot` it
+answered with before. Whether a session that was stopped answers with
+another one when its id is invoked again depends on the service: only where
+every session answers with an id of its own does it. On Amazon Bedrock
+AgentCore it does not: measured on 2026-11-30, the 2,200 sessions of one
+load answered with two ids between them, and 61 of 100 sessions that had
+been stopped answered with the id they had before. So `load` records how
+many ids its sessions answered with (`distinct_boots`), and `probe` says
+whether the id tells the sessions of a manifest apart. Where it does not,
+`same_boot` cannot tell a session that was kept from one that was stopped
+and started anew, and the memory the Runtime's sessions use, which the
+service publishes as a metric, is what shows that sessions were stopped
+(tests/integration/test_agent_factory_portal_scale.py judges by it). The
+agent keeps no count of the invocations of a session id: where sessions
+share what holds the `boot` id, they would share what holds such a count,
+and it would outlive a stopped session as the id does.
 
 The portal finds a Runtime's sessions by the log stream each one writes. So
 `up` and `load` check that a session of this Runtime has one, before
@@ -607,6 +621,19 @@ def sessions_to_release(document: dict[str, Any]) -> list[str]:
     return [entry["id"] for entry in document["sessions"]]
 
 
+def boot_ids(document: dict[str, Any]) -> dict[str, Any]:
+    """How many `boot` ids the sessions of a manifest answered with, and whether that is one for each session.
+
+    Only when it is does the id tell sessions apart: a session that was
+    stopped and is started anew under its id then answers with a new one.
+    Where sessions share ids it can answer with the id it had, and a probe's
+    `same_boot` says nothing about whether it was stopped.
+    """
+    sessions = document["sessions"]
+    distinct = len({entry["boot"] for entry in sessions})
+    return {"sessions": len(sessions), "distinct_boots": distinct, "one_for_each_session": bool(sessions) and distinct == len(sessions)}
+
+
 def read_manifest(path: Path) -> dict[str, Any]:
     document = json.loads(path.read_text())
     if not isinstance(document, dict) or document.get("version") != MANIFEST_VERSION or not isinstance(document.get("sessions"), list):
@@ -839,7 +866,12 @@ def release(
 
 
 def probe(data: Any, document: dict[str, Any], sample: int, seed: int = 0, workers: int = PROBE_WORKERS) -> dict[str, Any]:
-    """Invoke a sample of a manifest's sessions again. Same `boot`: the session still reaches its process."""
+    """Invoke a sample of a manifest's sessions again, and count how many answer with the `boot` id they had.
+
+    A session that is alive answers with it. What a session that was
+    stopped answers with depends on whether the id is one for each session
+    (`boot_ids`).
+    """
     entries = document["sessions"]
     chosen = random.Random(seed).sample(entries, min(sample, len(entries)))
 
@@ -1505,6 +1537,13 @@ def _run(args: Any) -> int:
             report("dry run: nothing was invoked (pass --execute)")
             return 0
         report(json.dumps(probe(data, document, args.sample, args.seed), sort_keys=True))
+        ids = boot_ids(document)
+        report(f"boot ids        {json.dumps(ids, sort_keys=True)}")
+        if not ids["one_for_each_session"]:
+            report(
+                "the sessions of this manifest share boot ids: `same_boot` does not tell a session that was kept from one "
+                "that was stopped and started anew"
+            )
         return 0
 
     # load

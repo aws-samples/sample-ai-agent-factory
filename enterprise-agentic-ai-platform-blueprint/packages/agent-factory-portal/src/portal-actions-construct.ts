@@ -396,7 +396,11 @@ export interface PortalActionsProps {
   /** Where the issuer publishes its signing keys, when it cannot be derived from the issuer. */
   readonly jwksUrl?: string;
   readonly groupRoleMap: Readonly<Record<string, PortalRole>>;
-  /** Group or app-role name to the tenant ids its members may register for. */
+  /**
+   * Group to the tenant ids its members may register for. A group is named
+   * by the value the identity provider puts into the token: with AWS IAM
+   * Identity Center over SAML that is the group's id, not its name.
+   */
   readonly groupTenantMap: Readonly<Record<string, readonly string[]>>;
   readonly allowedOrigins: readonly string[];
   readonly logRetention?: RetentionDays;

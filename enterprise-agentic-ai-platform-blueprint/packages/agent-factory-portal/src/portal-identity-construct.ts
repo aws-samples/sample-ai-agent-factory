@@ -51,6 +51,17 @@ export const PORTAL_SAML_GROUPS_LIMIT_NOTE =
   `Portal identity: Amazon Cognito stores all the groups the SAML application sends for a user in one attribute (${PORTAL_GROUPS_CLAIM}) of at most ` +
   `${PORTAL_GROUPS_ATTRIBUTE_MAX_LENGTH} characters, brackets and commas included. A user whose list is longer cannot sign in; the list is never cut. ` +
   "Have the SAML application send only the groups the portal maps to a role (a filter, or an attribute of its own).";
+/**
+ * Also said at synthesis whenever the SAML option is on: what a federated
+ * person's groups are, and so what the role map and the tenant map are keyed
+ * by. Measured with AWS IAM Identity Center on 2026-11-30: `${user:groups}`
+ * carries the id of each group, never its name, so maps keyed by group names
+ * deploy cleanly and leave every person without a role.
+ */
+export const PORTAL_SAML_GROUP_VALUES_NOTE =
+  "Portal identity: with the SAML option on, a person's groups are the values the SAML application sends in the groups attribute. " +
+  "AWS IAM Identity Center sends the id of each group in ${user:groups}, not its name. " +
+  "Key the portal's role map and tenant map by the values that arrive: with IAM Identity Center, maps keyed by group names give nobody a role, and the portal answers every person 403.";
 
 export interface PortalCognitoIdentityProps {
   readonly environment: PortalEnvironment;
@@ -61,17 +72,26 @@ export interface PortalCognitoIdentityProps {
    * Identity Center application created for the portal. When set, users sign
    * in through it and the user pool holds no passwords of its own.
    *
+   * A person's groups are then the values the application sends, and the role map and the
+   * tenant map are keyed by those values. AWS IAM Identity Center sends the id of each
+   * group in `${user:groups}`, not its name (measured 2026-11-30).
+   *
    * Limit: Amazon Cognito stores every group the application sends for a user in one
    * attribute of at most 2,048 characters (brackets and commas included) and refuses the
-   * sign-in of a user whose list is longer; it does not cut the list. With 36-character
-   * group identifiers that is about 54 groups. Have the application send only the groups
-   * the portal maps to a role. Synthesis repeats this as a note whenever the option is on.
+   * sign-in of a user whose list is longer; it does not cut the list. The stored form was
+   * measured as `[<id>, <id>]`: with group ids of 36 characters that is 38 characters a
+   * group, so 53 groups fit (2,014 characters) and a 54th does not (2,052). Have the
+   * application send only the groups the portal maps to a role. Synthesis repeats the limit
+   * as a note whenever the option is on.
    *
    * Turning the option on or off replaces the app client: the client id changes and every
    * session of the earlier client ends.
    */
   readonly samlMetadataUrl?: string;
-  /** SAML attribute that carries the user's group names. */
+  /**
+   * SAML attribute that carries the user's groups, as the identity source sends them.
+   * Defaults to `groups`. AWS IAM Identity Center sends group ids in it, not group names.
+   */
   readonly samlGroupsAttribute?: string;
   /** Retain the user pool when the stack is deleted. Defaults to true for prod. */
   readonly retainUserPool?: boolean;
@@ -108,8 +128,20 @@ export class PortalCognitoIdentity extends Construct {
   readonly issuer: string;
   /** Hosted sign-in base URL. */
   readonly hostedUiBaseUrl: string;
-  /** Group name (or SAML group value) to portal role. */
+  /**
+   * The user pool's own persona groups, by name, to portal role. A federated
+   * person is in none of them unless an administrator adds the profile to
+   * one: that person's groups are the values the SAML application sends
+   * (group ids with AWS IAM Identity Center), which the deployment maps to
+   * roles beside these.
+   */
   readonly groupRoleMap: Readonly<Record<string, PortalRole>>;
+  /**
+   * True when people sign in through the workforce identity source (the SAML
+   * option is on). The hosted sign-in then goes straight to that source and
+   * the user pool holds no passwords of its own.
+   */
+  readonly federated: boolean;
   /**
    * Assertion consumer service URL a workforce SAML application posts to.
    * Known before the SAML option is on, so the application can be created
@@ -127,6 +159,7 @@ export class PortalCognitoIdentity extends Construct {
     }
     const retain = props.retainUserPool ?? props.environment === "prod";
     const federated = props.samlMetadataUrl !== undefined;
+    this.federated = federated;
 
     this.userPool = new UserPool(this, "UserPool", {
       userPoolName: `agenticai-portal-${props.environment}`,
@@ -240,6 +273,7 @@ export class PortalCognitoIdentity extends Construct {
     if (saml) {
       this.client.node.addDependency(saml);
       Annotations.of(this).addInfo(PORTAL_SAML_GROUPS_LIMIT_NOTE);
+      Annotations.of(this).addInfo(PORTAL_SAML_GROUP_VALUES_NOTE);
     }
 
     this.issuer = `https://cognito-idp.${stack.region}.amazonaws.com/${this.userPool.userPoolId}`;

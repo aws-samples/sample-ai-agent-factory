@@ -130,8 +130,15 @@ export interface AgentFactoryPortalStackProps extends StackProps {
   readonly entra?: PortalEntraIdentityProps;
   /** Optional workforce SAML metadata URL when identityProvider is `cognito`. */
   readonly samlMetadataUrl?: string;
+  /** SAML attribute that carries a person's groups (default `groups`). AWS IAM Identity Center sends group ids in it. */
   readonly samlGroupsAttribute?: string;
-  /** Extra identity-provider group or role names mapped to portal roles. */
+  /**
+   * Further groups of the identity provider mapped to portal roles. A group
+   * is named here by the value the provider puts into the token: the name of
+   * a user pool group, the id of a group with AWS IAM Identity Center over
+   * SAML (it sends ids, not names), an app role or a group object id with
+   * Microsoft Entra ID.
+   */
   readonly extraGroupRoleMap?: Readonly<Record<string, PortalRole>>;
   readonly webAclArn: string;
   readonly cells: readonly PortalCell[];
@@ -161,16 +168,19 @@ export interface AgentFactoryPortalStackProps extends StackProps {
    */
   readonly governedActions?: {
     /**
-     * Group or app-role name to the tenant ids its members may register for.
+     * Group to the tenant ids its members may register for, with a group
+     * named as in `groupTenantMap` of the stack.
      * Kept for callers that pass the map here; `groupTenantMap` of the stack
      * is the same map and is the place to pass it without governed actions.
      */
     readonly groupTenantMap?: Readonly<Record<string, readonly string[]>>;
   };
   /**
-   * Group or app-role name to tenant ids. It decides what a product team
-   * reads (see `readScope`) and, with governed actions, which tenants a
-   * person may act for. Required while `readScope` is `tenant`.
+   * Group to tenant ids. It decides what a product team reads (see
+   * `readScope`) and, with governed actions, which tenants a person may act
+   * for. Required while `readScope` is `tenant`. A group is named by the
+   * value the identity provider puts into the token, as in the role map: a
+   * group id with AWS IAM Identity Center over SAML, not a group name.
    */
   readonly groupTenantMap?: Readonly<Record<string, readonly string[]>>;
   /**
@@ -289,6 +299,17 @@ export const PORTAL_COST_REQUIRED =
 export const PORTAL_TENANT_MAP_REQUIRED =
   "agenticai/portalGroupTenantMap is required while reads are scoped by tenant; pass it, or set agenticai/portalReadScope=fleet";
 
+/**
+ * The key of the runtime `config.json` that says people sign in through the
+ * organization's identity source: the boolean `true`, written only when
+ * sign-in is Amazon Cognito with the SAML option on. The user pool's hosted
+ * sign-in then goes straight to that source, so the web application must not
+ * name the user pool to the person. Absent in every other case: a user pool
+ * with local users, and Microsoft Entra ID sign-in, which `authProvider`
+ * already says.
+ */
+export const PORTAL_FEDERATED_SIGN_IN_KEY = "federatedSignIn";
+
 /** The marker for "every tenant" in the tenant map, and the roles whose group may hold it. */
 export const PORTAL_ALL_TENANTS = "*";
 export const PORTAL_ALL_TENANTS_ROLES: readonly PortalRole[] = ["platform", "readonly"];
@@ -302,7 +323,9 @@ export const PORTAL_TENANT_ID_PATTERN = /^[a-z0-9][a-z0-9-]{0,62}$/;
  * deploys cleanly and leaves a portal nobody can use. The rules are those of
  * `_parse_tenant_map` in the API's `portal_api/config.py`; keep the two alike.
  *
- * - A group is a non-empty name and maps to a list.
+ * - A group is a non-empty key and maps to a list. The key is the value the
+ *   identity provider sends for the group: its name, or its id where the
+ *   provider sends ids, as AWS IAM Identity Center does.
  * - A tenant id is lowercase letters, digits and hyphens, starts with a letter
  *   or digit, and is at most 63 characters long.
  * - `*` (every tenant) is accepted only for a group whose role is `platform`
@@ -315,7 +338,10 @@ export function assertPortalTenantMap(
   const name = "agenticai/portalGroupTenantMap";
   for (const [group, tenants] of Object.entries(tenantMap)) {
     if (group.length === 0 || !Array.isArray(tenants)) {
-      throw new Error(`${name}: '${group}' must be a group name that maps to a list of tenant ids.`);
+      throw new Error(
+        `${name}: '${group}' must be a group that maps to a list of tenant ids. ` +
+          "Name the group by the value the identity provider sends for it: its name, or its id where the provider sends ids, as AWS IAM Identity Center does.",
+      );
     }
     for (const tenant of tenants as readonly unknown[]) {
       if (tenant === PORTAL_ALL_TENANTS) {
@@ -408,6 +434,9 @@ export class AgentFactoryPortalStack extends Stack {
           domain: identity.hostedUiBaseUrl,
           scopes: ["openid", "email", "profile"],
         },
+        // Written only when people sign in through the workforce identity source: an absent key
+        // is how the web application knows that the user pool signs people in itself.
+        ...(identity.federated ? { [PORTAL_FEDERATED_SIGN_IN_KEY]: true } : {}),
       };
       new CfnOutput(this, "PortalUserPoolId", { value: identity.userPool.userPoolId });
       new CfnOutput(this, "PortalUserPoolClientId", { value: identity.client.userPoolClientId });
