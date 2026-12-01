@@ -15,7 +15,10 @@ calls the final build.
 
 Every run below was made on the build of one commit of this repository, and
 every result names that commit. A result is never carried from one build to
-another without saying so.
+another without saying so. Two runs are of no build: the third and the fourth
+measurement of the tenant-tag guard were made of statements from a file. No
+commit holds the statements of the third. The repository holds those of the
+fourth since, and its section says how the repository is held to that file.
 
 | Run | Commit of the build | When (UTC) | What it was |
 | --- | --- | --- | --- |
@@ -24,7 +27,7 @@ another without saying so.
 | Four runs on the build of step 2 | `4b082b8` | 2026-11-30, 01:27 to 04:44 | Workforce sign-in over SAML, first run; the dead-letter path of the sweep queue and both alarms; a Runtime with 2,200 live sessions; a rotation of the origin secret under a probe |
 | Step 3, before its review | `b4ae4c5` | 2026-11-30, 07:50 to 08:25 | Billed cost, release approval and change proposals: the first deployment and the first live run, on the build before its review |
 | The final gate | `dc8da49` | 2026-11-30, 12:32 to 13:45 | The build that is published: step 3 after its review and after the fixes of what the live runs had found. Every module of steps 1 to 3 again, and workforce sign-in over SAML again, on a second environment |
-| The tenant-tag guard, two measurements | The statements of `4b082b8`, then those of `dc8da49` | 2026-11-30, 01:40 to 02:56 and 13:36 to 14:31 | The statements of the guard as the identity policy of probe roles in the account that two tenants share. Each measurement stopped before a service control policy was created, so the guard was never attached |
+| The tenant-tag guard, four measurements | The statements of `4b082b8`, then those of `dc8da49`, then ten statements from a file, then those ten with one action more, which the repository holds since | 2026-11-30, 01:40 to 02:56, 13:36 to 14:31, 17:05 to 18:33 and 21:59 to 23:25 | The statements of the guard as the identity policy of probe roles in the account that two tenants share. No service control policy was created in any of the four, so the guard was never attached |
 
 Workforce sign-in over SAML was then validated on 2026-11-30, 01:27 to 02:32
 UTC, on a second environment that was created from nothing with the build of
@@ -95,11 +98,14 @@ yet", and nothing in that list may be read as proven.
 - **The tenant map of the final gate.** The validation deployment's tenant map
   gives the approvers group one tenant only, so that the answers to a decider
   of another tenant are exercised.
-- **The tenant-tag guard.** Its nine statements were put on probe roles as an
-  identity policy, in the account that two tenants share, and those roles sent
-  the requests to a validation Runtime, to probe Gateways and to probe roles.
-  Operator credentials made and removed the probes. No service control policy
-  was created or attached, and the portal was only read.
+- **The tenant-tag guard.** Its statements were put on probe roles as an
+  identity policy, in the account that two tenants share: the nine of
+  `4b082b8`, the nine of `dc8da49`, ten that no commit holds, and then the ten
+  the repository holds since. Those roles sent the requests to a validation
+  Runtime, to probe Runtimes, Gateways, Runtime endpoints and harnesses and to
+  probe roles. Operator credentials made and removed the probes. No service
+  control policy was created or attached. The portal was only read in the
+  first two runs and was not called in the third and in the fourth.
 
 ## What was deployed
 
@@ -299,7 +305,7 @@ another tenant is not shown.
 - The five feature modules: security posture, data access, effective access
   per tool and the pre-promotion check, the developer views, and shared
   accounts. 22 passed, 3 skipped. The shared account was reported with the
-  guard not found, with none of the nine statements attached.
+  guard not found, with none of the nine statements of that build attached.
 - The alarm wiring. Set to ALARM by hand on the final build, each alarm
   executed its action on the topic. The notification was in the inbox queue
   within a second, and each alarm returned to OK by itself.
@@ -426,11 +432,15 @@ On the build of `4b082b8`. The figures are in the table under "Flooding".
 ## The tenant-tag guard, measured before any attachment
 
 The guard has not been attached to any account at any time, and the portal has
-not been seen reporting an account as verified. Two runs on 2026-11-30 each
-measured the statements first, as the identity policy of probe roles in the
-account that two tenants share, on a live Runtime, live Gateways and roles.
-Each measurement found a defect, and each run stopped before a service control
-policy was created, as its gate required.
+not been seen reporting an account as verified. Four runs on 2026-11-30 each
+measured the statements as the identity policy of probe roles in the account
+that two tenants share, on a live Runtime, live Gateways and roles. The first
+two each found a defect and stopped where their gate required. The third was
+made to find a set of statements that answers every request as intended. The
+fourth was made to measure what the third had left open. It found that the
+statements of the third let a principal of another tenant remove a tenant tag
+in the minutes after it was assigned, and then measured the set that names
+that removal. The statements of the repository are that set.
 
 ### The first measurement, the statements of `4b082b8`
 
@@ -450,14 +460,15 @@ allow.
   a Runtime and a Gateway for a tenant and was refused a Gateway under another
   spelling of the tag. A tenant principal created a Gateway for its own tenant
   and was refused one for another tenant.
-- For about two minutes after a tenant tag is set or removed, some
-  authorizations still answer for the tag as it was.
+- After a tenant tag was set or removed, some authorizations still answered
+  for the tag as it had been. The last such answer of this run came 119
+  seconds after a change. The fourth measurement saw such answers for longer.
 - The portal was only read. It reported the shared account with the guard not
   found, before and after.
 - Every probe was removed afterwards.
 
 The statements were corrected in commit `1781bd7`, and the portal of the final
-build looks for the corrected statements.
+build looks for the statements as that commit left them.
 
 ### The second measurement, the statements of `dc8da49`
 
@@ -492,9 +503,13 @@ Two defects stopped the run:
    Gateway, and for the create of a Gateway. IAM reads the request tag and the
    resource tag from the other spelling when both are present. Another tenant
    that sends the same two tags is refused, so it is no way to take over
-   another tenant's resource. The portal reads the key as it is spelled, and
-   would attribute the mislabelled resource to the other tenant. The create of
-   a Runtime with two spellings is refused by the service itself.
+   another tenant's resource. The portal of the final build reads the key as
+   it is spelled, and would attribute the mislabelled resource to the other
+   tenant. From the commit that holds the statements of the fourth
+   measurement, the portal API takes a Runtime or Tool Gateway whose tags hold
+   the key in more than one spelling for one that names no tenant; that rule
+   rests on unit tests. The create of a Runtime with two spellings is refused
+   by the service itself.
 2. **A Runtime endpoint created on its own.** A principal without a tenant tag
    that creates a Runtime endpoint with the tenant tag was refused. The tag
    request of that create names the endpoints of the Runtime, which the
@@ -503,19 +518,215 @@ Two defects stopped the run:
 
 A candidate statement, which refuses a tag request or a create that holds
 another spelling of the key, was measured as an identity policy on 13
-requests. It is not in the repository.
+requests. It is the fifth of the ten statements the repository holds since.
 
-Neither defect is corrected in the final build. The guard as committed at
-`dc8da49` is not to be attached. What was sent, and what the operator has to
-know, is in the operator guide, "Accounts shared by several tenants".
+Neither defect is corrected in the final build: the portal that was validated
+looks for the nine statements of `dc8da49`. Both are corrected in the ten
+statements the third measurement was made of, and in the statements the
+repository holds since. What was sent, and what the operator has to know, is
+in the operator guide, "Accounts shared by several tenants".
 
-Not proven by either measurement:
+One thing of the first two runs was put right by the third. A Gateway makes a
+workload identity for itself with its creator's permissions after its create
+is answered, and the probe roles of those runs did not hold that permission.
+Every Gateway that a probe role created directly in them was therefore
+answered and then failed. What the two runs say of a Gateway's create is that
+the create and the tag request of its tags were let through, which is what
+the guard decides.
 
-- The guard inside a service control policy, and how long one takes to bind an
-  account.
+### The third measurement, ten statements from a file
+
+17:05 to 18:33 UTC. This run is of no build: it was made of ten statements
+from a file. No commit holds them: the fourth measurement found that they were
+not final, and the repository went from the nine statements of `dc8da49` to
+the set of the fourth. As one policy document the ten statements of this run
+are 3,737 characters with the SHA-256
+`6955f0728bb7c5cfca52753232e75342c888a8844aebb0f5eca0c408916e9bd9`, and their
+file was 6,477 bytes. The conformance suites hold that form to those figures,
+as the form the fourth measurement corrected. Against the nine statements of
+`dc8da49`:
+
+- The first and the third statement name the whole families again
+  (`runtime/*`, `gateway/*`), and each leaves out a tag request whose
+  `tenant-id` is the one the resource carries, which it reads as
+  `${aws:ResourceTag/tenant-id}`. That is the tag request of every create.
+- A fifth statement refuses a tag request on any AgentCore resource, and the
+  create of a Runtime, a harness or a Gateway, that names the tag under another
+  spelling at all, alone or beside `tenant-id`.
+- The other seven statements are as they were.
+
+What the run measured, with the ten statements as the identity policy of
+probe roles:
+
+- What IAM does with `${aws:ResourceTag/<key>}` in a condition value, first
+  and with a tag key of its own: it puts the value of the resource's tag in
+  its place. A request that sends the value the resource carries was let
+  through under `StringNotEquals` and refused under `StringEquals`, and its
+  twin the other way round.
+- The create of a Runtime endpoint with tags is authorized as two tag
+  requests: one on the Runtime's own ARN, which carries the Runtime's tenant
+  tag as the resource's and, where the Runtime carries none, the tag the
+  request asks for; and one on the endpoints of that Runtime taken literally,
+  which carries the tag the request asks for as the resource's own.
+- A refusal of a harness's create names `harness/*`. The service then creates
+  the harness's Runtime with the caller's permissions and the tags of the
+  create.
+- The matrix: 160 steps, of which 104 are cases of the cases file of the
+  conformance suite as it stood. By the last answer of each step 80 were
+  refused, 76 allowed, and 4 not taken by the service, because a role and a
+  session do not take one tag key in two spellings. None differs from what
+  the statements say. Every refusal of an AgentCore or IAM request was an
+  explicit deny in an identity-based policy.
+- A principal without a tenant tag created a Runtime, a Gateway, a Runtime
+  endpoint and a harness for a tenant, and a tenant principal did so for its
+  own tenant. Each became ready.
+- Under an execution role without a tenant tag that held the ten statements,
+  two CloudFormation stacks with the `tenant-id` stack tag created a Runtime,
+  a Gateway and a Runtime endpoint, took one more stack tag, took a change of
+  a property and were deleted. Every stack operation completed, and no
+  request of that role was refused.
+- Two spellings of the tag were refused in every placement that was found,
+  each beside the same principal's request in the one spelling, which passed:
+  on a Runtime, on a Gateway, and in the create of a Gateway, of a Runtime, of
+  a Runtime endpoint and of a harness. All 255 other spellings of `tenant-id`
+  were sent, each beside the key itself, and all 255 were refused.
+- A principal without a tenant tag was refused when it changed or removed a
+  tag that is there, and was allowed to send the same value again.
+- The Gateway requests of the first two runs were sent again on Gateways that
+  became ready, with the same answers.
+- The IAM policy simulator, asked about the ten statements, agreed with 131
+  of the 139 cases that hold no tag key in two spellings. The other eight are
+  a create action on a family taken literally, which the simulator answers
+  with an implicit deny whatever the policy says. It takes no case that holds
+  a tag key in two spellings.
+- The policy validator of IAM Access Analyzer has no finding on the document
+  as a service control policy.
+- The portal was not called.
+- Every probe was removed afterwards.
+
+What the corrected statements give up against those of `dc8da49`, as the
+operator guide states it: a principal without a tenant tag may send again the
+value a Runtime or Gateway already has; a key that only looks like another
+spelling of the tag, such as `Target-Id`, is refused beside the tag; two more
+statements of the size of the largest fit into the policy, where four did;
+and a tag key of letters fits up to 27 characters, where 76 did.
+
+### The fourth measurement, the statements the repository holds now
+
+21:59 to 23:25 UTC. This run is of no build either: it was made of statements
+from two files, the ten of the third measurement and then the same ten with
+one action more. The repository holds the second set since, to the byte: the
+statements as one policy document are 3,773 characters with the SHA-256
+`6239521ee93db1abd5433be638885fa2448173186ae45b3c2fadee644641dcb8`, the
+statements file is 6,538 bytes, and the conformance suites and the unit tests
+of the package pin the policy and the file by length and by SHA-256. Against
+the ten statements of the third measurement, the sixth statement names
+`bedrock-agentcore:UntagResource` beside `bedrock-agentcore:TagResource`, and
+nothing else differs.
+
+The run was made to measure two things the third had left open: an untag
+request by a principal of another tenant in the time in which authorization
+does not yet see a tenant tag, and an update of a harness on which another
+tenant had set its own tenant.
+
+What it measured with the ten statements of the third measurement as the
+identity policy of probe roles:
+
+- A series is one untag request by a principal of another tenant every 1.5
+  seconds for 120 seconds, counted from the answer to the request that set the
+  tag: 81 requests.
+- Right after a create that carried the tag, by a principal without a tenant
+  tag, all 81 were refused, on a Gateway and on a Runtime. The tag was seen at
+  once.
+- After a principal without a tenant tag had assigned the tenant to a Runtime
+  that named none, with one request of the other tenant just before it, 24
+  were refused and 57 let through, and the tag was gone 13.5 seconds after the
+  assignment. On a Gateway, 53 were refused and 28 let through, and the tag
+  was gone after 51.0 seconds.
+- With the other tenant's request running every 1.5 seconds for 60 seconds
+  before the assignment, all 81 were let through on the Runtime and on the
+  Gateway, and the tag was gone with the first of them, 0.08 seconds after the
+  assignment.
+- The tag store was current each time. What the request met is that no
+  statement of the ten names an untag request by a tenant principal where
+  authorization sees no tenant tag on the resource.
+- That tenant could not take the resource over: its own tag request was
+  refused whether the tag was seen or not.
+- After another tenant had set its own tenant on a harness that exists, an
+  update of the harness by that tenant and one by the harness's own tenant
+  each left the tenant tag of the harness's Runtime as it was. Each update, of
+  one environment variable, sent one `UpdateAgentRuntime` without tags, no tag
+  request and no create.
+
+What it measured with the statements the repository holds since:
+
+- The same six series: 486 requests, 486 refused, each with an explicit deny
+  that names the resource's own ARN. The tag was never removed.
+- Beside each request the resource's own tenant set its own value again, which
+  passes only where authorization sees the tag. It did not see the tag at 0
+  and 0 of the 81 moments after a create, at 2 and 4 after an assignment with
+  one request before it, and at 38 and 31 after an assignment with requests
+  running before it.
+- A seventh series, the fifth once more for 420 seconds: 281 of 281 refused,
+  no tag seen at 56 moments, the last 244.5 seconds after the assignment. In
+  the first five minutes after the assignment the tag was not seen at 18, 17,
+  13, 6 and 2 of 40 moments, and in the sixth and the seventh at none.
+- The twins passed: the same principal removed another tag key from the same
+  resource, and the tenant the tag names removed the tag once 20 answers in a
+  row had shown it. The same untag request on a Runtime and on a Gateway that
+  names none, which passed with the ten statements of the third measurement,
+  was refused.
+- 49 steps of the third measurement's matrix were sent again, among them every
+  step that is an untag request or that the sixth statement takes part in: 22
+  refused, 27 allowed, none differs from what the statements say. One answer
+  differs from the third measurement, as intended: a tenant principal that
+  removes the tenant tag of a Runtime that names none is refused.
+- A tag request with the key in three spellings, and with two neither of which
+  is `tenant-id`, was refused, with one value and with two.
+- On a Runtime endpoint that exists, another tenant's tag request and untag
+  request were refused. For a request on an endpoint's own ARN IAM reads the
+  endpoint's own tags, not its Runtime's: the tenant a Runtime names was
+  refused when it gave that tenant to an endpoint of that Runtime that carried
+  no tenant tag.
+- A tenant tag with an empty value is there for IAM: a principal without a
+  tenant tag was refused when it assigned a tenant over it.
+- A session that was made four seconds after the statements on the probe roles
+  were changed did not get twenty answers in a row for the new statements
+  within five minutes. Sessions made three and a half and six minutes after
+  the change were answered for them from their first request.
+- Read back from IAM before the first request and after the last, the
+  statements on the probe roles were those of the file. The policy validator
+  of IAM Access Analyzer has no finding on the document as a service control
+  policy.
+- The IAM policy simulator, asked on 2026-12-01 about the statements the
+  repository holds, agreed with 162 of the 170 cases of the cases file that
+  hold no tag key in more than one spelling. The other eight are a create
+  action on a family taken literally, which it answers with an implicit deny
+  whatever the policy says; asked about the same eight creates on every
+  resource, it answered each as the cases say.
+- No request was answered otherwise than the statements say, with either set.
+- The portal was not called.
+- Every probe was removed afterwards.
+
+What the statements give up against those of the third measurement, as the
+operator guide states it: a tenant principal can no longer remove a tenant tag
+where authorization sees none, alone or among other keys; in the minutes after
+an assignment in which the tag is not yet seen, that includes the resource's
+own tenant; and the policy is 36 characters longer, with room for two more
+statements of the size of the largest, as before.
+
+Not proven by any of the four measurements:
+
+- The guard inside a service control policy: whether AWS Organizations takes
+  the document, and how long one takes to bind an account.
 - The portal reporting an account as verified, and as not found again after a
   detach.
-- A harness, and IAM users.
+- How long at most a change of the tag can go unseen, and what decides it.
+- A tag key other than `tenant-id`, a resource that already carries the tag in
+  two spellings, and the request that sets a tenant tag with an empty value.
+- The create of a harness endpoint, and an update of a harness that changes
+  something else than an environment variable.
+- IAM users as principals, and a session that an OIDC or SAML provider tags.
 
 ## Steps 1 and 2: positive and negative twins
 
@@ -625,7 +836,7 @@ roles was not made.
 | The golden-path catalog lists the blueprint's five golden paths, each with version 1.0.0 supported | |
 | Adoption is counted over the agents each person reads (13 for security, 3 for the developer, 2 for the read-only user) and adds up | All of them declare no golden path, so no other class was counted |
 | "My agents" is a filter over what the caller reads: 3 of 13 for security, 3 for the developer, 2 for the read-only user | It lists nothing for the platform user, whose group holds no tenant by name and owns no agent. No listed agent has a pipeline to read: the rows say "no cell" or "no pipeline configured" |
-| A fleet reader is told of the account that two tenants share, and that the tenant-tag guard was not found on it: none of the nine statements is attached | A developer and a read-only user, who read at most one of its tenants, are told of no shared account. An agent's containment view says of its account what the list says |
+| A fleet reader is told of the account that two tenants share, and that the tenant-tag guard was not found on it: none of the nine statements of that build is attached | A developer and a read-only user, who read at most one of its tenants, are told of no shared account. An agent's containment view says of its account what the list says |
 
 ### Browser (steps 1 and 2)
 
@@ -695,8 +906,12 @@ results that count are under "The final gate".
 
 Defects of the product and of its documents. Each was fixed before the final
 gate, and the final gate or the second SAML run shows the fix, unless the row
-says otherwise. The last two rows are open: they are what the second
+says otherwise. The last three rows are what the second and the fourth
 measurement of the tenant-tag guard found, after the final build was made.
+They are fixed in the statements the repository holds since, not in the final
+build. Each of those fixes, and the one of the first measurement, is shown by
+a measurement of the statements as an identity policy: inside a service
+control policy the guard is not validated.
 
 | Found by | What was found | How it was fixed | Shown live |
 | --- | --- | --- | --- |
@@ -705,11 +920,12 @@ measurement of the tenant-tag guard found, after the final build was made.
 | SAML, first run, `4b082b8` | The API passed Amazon Cognito's own group of federated users through as one of the person's groups. That was harmless unless its name was a key of the role map or of the tenant map | The API leaves every user pool group whose name begins with the user pool's id and an underscore out of a person's groups | On the final build the profile lists exactly the groups that were sent, and the token still carries the other one |
 | SAML, first run, `4b082b8` | The web application showed only that group as the person's groups, and worded the sign-in button for Amazon Cognito although the person signs in at IAM Identity Center | The profile menu lists the groups of the API's profile, and the sign-in page is worded for the organization where the deployment federates | On the final build, in a browser, before and after the switch |
 | Step 3, `b4ae4c5` | The time since when a production approval waits was always empty. The state of a pipeline holds no time for an approval that still waits | The portal takes the time from the start of the approval's own action execution, and says in words when it could not be read | On the final build the approval is shown with the time it began to wait, and the time is the one the pipeline service lists |
-| The pre-measurement of the tenant-tag guard, with the statements of `4b082b8` | With the nine statements as they were, a principal without a tenant tag that creates a Runtime or a Tool Gateway with a `tenant-id` tag was refused by the first and the third statement. That is the stock path of a deployment pipeline. The run stopped before any policy was attached, as its gate required | The first and the third statement name only a Runtime or Gateway that exists (commit `1781bd7`). The operator guide, the statements file and the conformance cases follow | In the second measurement, with the statements of `dc8da49` as the identity policy of probe roles, a principal without a tenant tag created a Runtime and a Gateway for a tenant, directly and through a CloudFormation stack with the `tenant-id` stack tag. Inside a service control policy the guard is not validated |
+| The pre-measurement of the tenant-tag guard, with the statements of `4b082b8` | With the nine statements as they were, a principal without a tenant tag that creates a Runtime or a Tool Gateway with a `tenant-id` tag was refused by the first and the third statement. That is the stock path of a deployment pipeline. The run stopped before any policy was attached, as its gate required | The first and the third statement name only a Runtime or Gateway that exists (commit `1781bd7`). The operator guide, the statements file and the conformance cases follow. Since the correction that followed the second measurement, the two statements name the whole family again and leave out a tag request whose tenant is the one the resource carries | In the second measurement, with the statements of `dc8da49` as the identity policy of probe roles, a principal without a tenant tag created a Runtime and a Gateway for a tenant, directly and through a CloudFormation stack with the `tenant-id` stack tag; and again in the third, with the ten statements |
 | The review of step 3, `b4ae4c5` | The address of a proposal's page holds dots, and the distribution answered it as a missing file | The distribution answers every address that is not a file of the published bundle with the web application | On the final build, after the update and in the second SAML run |
 | SAML, second run, `dc8da49` | Three sentences of the operator guide still described the build before the fixes: Amazon Cognito's own group among a person's groups, the sign-in button naming Amazon Cognito, and the profile menu showing that group | The three sentences were corrected in the guide after the run | A correction of a document |
-| The second measurement of the tenant-tag guard, with the statements of `dc8da49` | A request that holds the tag in two spellings. A tenant principal that sends another tenant under `tenant-id` and its own tenant under `Tenant-Id` was allowed, on its own Runtime, on a Gateway and in the create of a Gateway. The run stopped before any policy was attached, as its gate required | Open. A candidate statement was measured as an identity policy on 13 requests and is not in the repository. The operator guide says that the guard of the final build is not to be attached | Open |
-| The second measurement of the tenant-tag guard, with the statements of `dc8da49` | A principal without a tenant tag is refused the create of a Runtime endpoint that carries the tenant tag. The blueprint's runtime router stack creates such an endpoint | Open. The operator guide states it as a limit | Open |
+| The second measurement of the tenant-tag guard, with the statements of `dc8da49` | A request that holds the tag in two spellings. A tenant principal that sends another tenant under `tenant-id` and its own tenant under `Tenant-Id` was allowed, on its own Runtime, on a Gateway and in the create of a Gateway. The run stopped before any policy was attached, as its gate required | A fifth statement refuses a tag request and a create that name the tag under another spelling at all, alone or beside `tenant-id`. It is in the repository since the correction that followed this measurement, and not in the final build | In the third measurement, with the ten statements as the identity policy of probe roles: two spellings were refused in every placement that was found, each beside the same request in the one spelling, and all 255 other spellings of the key were refused |
+| The second measurement of the tenant-tag guard, with the statements of `dc8da49` | A principal without a tenant tag is refused the create of a Runtime endpoint that carries the tenant tag. The blueprint's runtime router stack creates such an endpoint | The first and the third statement name the whole family again and leave out a tag request whose tenant is the one the resource carries, which is what the tag requests of a create are. In the repository since the same correction, and not in the final build | In the third measurement a principal without a tenant tag created a Runtime endpoint with the tenant its Runtime names, directly and through a CloudFormation stack with the `tenant-id` stack tag |
+| The fourth measurement of the tenant-tag guard, with the ten statements of the third | After a tenant was assigned to a Runtime or Tool Gateway that named none, a principal of another tenant removed the tenant tag with an untag request, in the time in which authorization did not yet see the new tag: 13.5 and 51.0 seconds after the assignment where one request of that tenant had gone before it, and with its first request where its requests had been running before. No statement named that request where no tag is seen. The resource then named no tenant, and that tenant could do the same after every repair. It could not take the resource over | The sixth statement names the removal beside the tag request: a tenant principal neither sets nor removes the tenant tag where authorization sees none. In the repository since the correction that followed this measurement, and not in the final build | In the same measurement, with the corrected statements as the identity policy of probe roles: the same six series were refused, 486 of 486 requests, and 281 of 281 in a seventh series of 420 seconds, while authorization did not see the tag at up to 38 of the 81 moments of a series |
 
 ## Test defects, and results that are not explained
 
@@ -783,7 +999,7 @@ of the burst of item 7 would have been answered was not measured.
 | A principal that may change the sweep queue itself, or invoke the sweeper, is a protected authority of the Platform account | Open, by design | Guide, "Known limits" |
 | The API endpoint is reachable from the internet, and one signed-in user can degrade the read routes and, above about a hundred requests a second, the emergency routes | Closed, with a remainder. The API's own endpoint refuses every request without the origin secret, and a flood is limited per person and per source address. The remainder is the time the web ACL needs to act: 18 to 46 seconds in these runs, during which the route budgets are the bound | Step 2: request path, flooding. Again on the final build |
 | A tenant with many contained Runtimes and very many sessions can delay other tenants' sweeps, which the backlog alarm reports | Open. The backlog alarm and its delivery to a topic are shown live | "The dead-letter path and both alarms" |
-| In a shared account the tenant tag is an authority that the account must guard | Open. The guard is an opt-in service control policy of nine statements, and the portal reports its state. Live so far: the report for an account without the guard, and two measurements of the statements as the identity policy of probe roles. The first found the defect that commit `1781bd7` corrects. The second found two more, which are open, so the guard of the final build is not to be attached | Step 2 and the final gate: shared accounts module. "The tenant-tag guard, measured before any attachment" |
+| In a shared account the tenant tag is an authority that the account must guard | Open until the attachment is validated. The guard is an opt-in service control policy, of ten statements since the correction that followed the second measurement, and the portal reports its state. Live so far: the report for an account without the guard, and four measurements of the statements as the identity policy of probe roles. The first found the defect that commit `1781bd7` corrects. The second found two more, in the nine statements of the final build. The third was made of ten statements that correct them. The fourth found that those ten let a principal of another tenant remove a tenant tag in the minutes after it was assigned, and then measured the ten the repository holds since, which name that removal: every request of it was answered as intended | Step 2 and the final gate: shared accounts module. "The tenant-tag guard, measured before any attachment" |
 | Reads are not scoped by tenant | Closed. Reads are scoped by tenant by default | Step 1: read-scope module, browser. Again on the final build |
 | The two-person rule is as strong as the identity provider's guarantee of one subject per person | Open | |
 | The scoped execution role can read every event source mapping of the account and Region and tag any of them | Open, unchanged | |
@@ -806,10 +1022,10 @@ without roles.
 ## Not validated yet
 
 - The tenant-tag guard attached to a shared account as a service control
-  policy, and the portal reporting that account as verified. The guard has not
-  been attached to any account. Two measurements of its statements each
-  stopped before attaching, and what the second one found is open: the guard
-  of the final build is not to be attached.
+  policy, and the portal reporting that account as verified. Its statements
+  were measured four times as the identity policy of probe roles, and were
+  corrected to the set that was measured last, in the fourth
+  measurement. The attachment has not been validated yet.
 - Microsoft Entra ID sign-in: unit and conformance tests only, by a decision
   of the blueprint's owner.
 - Billed cost with tagged spend: an allocation by tag, and an agent's billed
@@ -826,6 +1042,10 @@ without roles.
 Not run in any of these runs either, and so not proven:
 
 - The read-scope opt-out, `agenticai/portalReadScope=fleet`.
+- What the portal answers for a Runtime or Tool Gateway whose tags hold the
+  `tenant-id` key in more than one spelling. The rule that such a resource
+  names no tenant is in the portal API from the commit that holds the
+  statements of the fourth measurement, and rests on unit tests.
 - A portal of this release against a cell that has not redeployed its
   containment stage, which is the case in which every background sweep fails
   with the hint to redeploy.
@@ -899,6 +1119,11 @@ In general terms. No id of an account or of a resource is recorded here.
   them waits. The proposals that were approved count for 30 days where the
   portal asks who proposed a change of the Workstream; their proposers were
   users of the runs, which no longer exist.
-- Nothing of the two measurements of the tenant-tag guard is left. Their probe
-  roles, Runtimes and Gateways and the probe stack of the second were removed,
-  and no service control policy was created or attached at any time.
+- Nothing of the four measurements of the tenant-tag guard is left. Their
+  probe roles, Runtimes, Gateways, Runtime endpoints and harnesses and the
+  probe stacks of the second and of the third were removed, and no service
+  control policy was created or attached at any time. One thing a search by
+  tag still shows: the tagging API lists six entries for harnesses of the
+  third and of the fourth measurement. The harnesses were deleted and the
+  service does not know those entries as a harness, a Memory or a Runtime, so
+  there is nothing that could be deleted.

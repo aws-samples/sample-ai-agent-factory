@@ -210,7 +210,7 @@ describe('agent factory portal', () => {
     for (const row of portal.portalFacts) expect(row.fact.value, row.label).not.toMatch(/\b(?:on|in|to) this release\b/i);
   });
 
-  it('states the three further opt-ins, what was validated of each, and that the tenant-tag guard is not to be attached', () => {
+  it('states the three further opt-ins, what was validated of each, and that the attachment of the tenant-tag guard is not validated yet', () => {
     const value = (label: string): string => portal.portalFacts.find(row => row.label === label)?.fact.value ?? '';
     expect(value('Status')).toMatch(/billed cost, release approval and change proposals are opt-ins of their own/);
     expect(value('Billed cost (opt-in)')).toMatch(/no request to the portal reaches AWS Cost Explorer/);
@@ -220,9 +220,19 @@ describe('agent factory portal', () => {
     expect(value('Change proposals (opt-in)')).toMatch(/An approval yields a change descriptor and nothing else/);
     expect(value('Change proposals (opt-in)')).toMatch(/for the addition of a tool/);
     expect(value('A change that starts in the portal')).toMatch(/holds no repository credential and opens no pull request/);
-    expect(value('Tenant-tag guard (opt-in)')).toMatch(/not validated live and is not to be attached in this build/);
+    // The guard: not validated live, its statements corrected to the measured set, its attachment not validated
+    // yet. The row no longer tells the reader not to attach it because of the defects of the earlier statements.
+    expect(value('Tenant-tag guard (opt-in)')).toMatch(/measured four times as the identity policy of probe roles/);
+    expect(value('Tenant-tag guard (opt-in)')).toMatch(/corrected to the set of the fourth measurement/);
+    expect(value('Tenant-tag guard (opt-in)')).toMatch(/Its attachment has not been validated yet: it has not been attached to any account/);
+    // The row says so once.
+    expect(value('Tenant-tag guard (opt-in)').match(/not been validated|not validated|not been attached/g)).toEqual(['not been validated', 'not been attached']);
+    expect(value('Tenant-tag guard (opt-in)')).not.toMatch(/not to be attached/);
     expect(portal.portalNotValidated[0].id).toBe('tenant-tag-guard-attached');
-    expect(portal.portalNotValidated[0].text).toMatch(/not to be attached/);
+    expect(portal.portalNotValidated[0].text).toMatch(/the attachment has not been validated yet/);
+    expect(portal.portalNotValidated[0].text).not.toMatch(/not to be attached/);
+    // No text of the section still says so.
+    expect(JSON.stringify([portal.portalFacts, portal.portalNotValidated])).not.toMatch(/not to be attached|Do not attach/);
   });
 
   it('rules and not-validated items have unique ids and a quoted source each', () => {

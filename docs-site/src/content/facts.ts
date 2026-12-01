@@ -548,7 +548,8 @@ export const BLUEPRINT_SCP_DIR = 'enterprise-agentic-ai-platform-blueprint/packa
 
 /**
  * What a reader must know about a policy before using it. Both policies below
- * are opt-in. SCP-14 must not be attached in this build: the README says why.
+ * are opt-in. The attachment of SCP-14 has not been validated yet: the README
+ * says what was measured of its statements and what was not.
  */
 const SCP_NOTES: Readonly<Record<string, BlueprintScp['note']>> = {
   'SCP-13': {
@@ -566,12 +567,17 @@ const SCP_NOTES: Readonly<Record<string, BlueprintScp['note']>> = {
     ],
   },
   'SCP-14': {
-    text: 'Opt-in, for accounts that several tenants share. It is not validated live and is not to be attached in this build.',
+    text: 'Opt-in, for accounts that several tenants share. It is not validated live: its statements were measured as an identity policy, and its attachment has not been validated yet.',
     sources: [
       {
         file: BLUEPRINT_README,
         heading: 'Outside the current envelope',
-        quote: 'The opt-in tenant-tag guard (SCP-14) is not validated live and is not to be attached in this build',
+        quote: 'The opt-in tenant-tag guard (SCP-14) is not validated live: it has not been attached to any account',
+      },
+      {
+        file: BLUEPRINT_README,
+        heading: 'Outside the current envelope',
+        quote: 'A run with the guard attached follows, and its result will be recorded here.',
       },
     ],
   },

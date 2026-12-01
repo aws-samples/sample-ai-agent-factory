@@ -241,8 +241,15 @@ describe('content sources', () => {
     const boundary = facts.blueprintScps.filter(scp => scp.note === undefined);
     expect(policy).toContain(`${boundary.length} SCPs for model, Region, Guardrail, Registry, Gateway and deployment boundaries`);
     expect(boundary.map(scp => scp.id)).toEqual(facts.blueprintScps.slice(0, boundary.length).map(scp => scp.id));
-    // A policy that must not be used as shipped says so, with the repository text behind it.
-    expect(facts.blueprintScps.find(scp => scp.id === 'SCP-14')?.note?.text).toMatch(/not to be attached in this build/);
+    // A policy whose attachment has not been validated says so, with the repository text behind it. It no longer
+    // tells the reader not to attach it: its statements were corrected to the set that was measured.
+    const guardNote = facts.blueprintScps.find(scp => scp.id === 'SCP-14')?.note;
+    expect(guardNote?.text).toMatch(/It is not validated live/);
+    expect(guardNote?.text).toMatch(/its attachment has not been validated yet/);
+    expect(guardNote?.text).not.toMatch(/not to be attached/);
+    expect(guardNote?.sources.map(source => source.quote)).toContain(
+      'A run with the guard attached follows, and its result will be recorded here.',
+    );
     for (const scp of facts.blueprintScps) {
       for (const source of scp.note?.sources ?? []) expect(source.quote, scp.id).toBeTruthy();
     }

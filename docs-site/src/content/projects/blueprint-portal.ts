@@ -338,11 +338,11 @@ export const portalFacts: PortalFact[] = [
     label: 'Tenant-tag guard (opt-in)',
     fact: {
       value:
-        'A service control policy for accounts that several tenants share. It is not validated live and is not to be attached in this build: it has not been attached to any account, and two measurements of its statements, each made before any attachment, found defects of which two are not corrected.',
+        'A service control policy for accounts that several tenants share. Its statements were measured four times as the identity policy of probe roles and corrected to the set of the fourth measurement, in which every request was answered as intended. Its attachment has not been validated yet: it has not been attached to any account.',
       source: {
         file: PORTAL_GUIDE,
         heading: 'Accounts shared by several tenants',
-        quote: '**Do not attach the guard of this build.** Its statements were measured twice on 2026-11-30',
+        quote: '**The statements of the guard are the set that was measured, and its attachment has not been validated yet.**',
       },
       evidence: [
         {
@@ -352,7 +352,13 @@ export const portalFacts: PortalFact[] = [
         },
         {
           file: PORTAL_EVIDENCE_OPEN_ITEMS,
-          quote: 'Neither defect is corrected in the final build. The guard as committed at',
+          heading: 'The fourth measurement, the statements the repository holds now',
+          quote: '21:59 to 23:25 UTC. This run is of no build either: it was made of statements',
+        },
+        {
+          file: PORTAL_EVIDENCE_OPEN_ITEMS,
+          heading: 'Not validated yet',
+          quote: 'measurement. The attachment has not been validated yet.',
         },
       ],
     },
@@ -563,7 +569,7 @@ const NOT_VALIDATED: Source = { file: PORTAL_EVIDENCE_OPEN_ITEMS, heading: PORTA
 export const portalNotValidated: PortalStatement[] = [
   {
     id: 'tenant-tag-guard-attached',
-    text: 'The tenant-tag guard attached to a shared account as a service control policy, and the portal reporting that account as verified. The guard has not been attached to any account, and the guard of this build is not to be attached.',
+    text: 'The tenant-tag guard attached to a shared account as a service control policy, and the portal reporting that account as verified. Its statements were measured four times as the identity policy of probe roles and corrected to the set of the fourth measurement, and the attachment has not been validated yet.',
     sources: [{ ...NOT_VALIDATED, quote: '- The tenant-tag guard attached to a shared account as a service control' }],
   },
   {
