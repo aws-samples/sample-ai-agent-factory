@@ -790,13 +790,16 @@ nothing about the caller from the invocation event.
 **An agent in an account several tenants share.** `shared_account` is true
 when cells of more than one tenant run in the Runtime's account and Region,
 and `tenant_tag_guard` then says how the guard of the `tenant-id` tag stands
-there:
+there. For such an agent the web application shows one line: "Several
+tenants share this agent's account, so the tenant-id tag on its Runtime
+decides which tenant it belongs to, and with that who may contain and
+release it.", and after it the sentence of the state:
 
 | `tenant_tag_guard` | Meaning | What to show |
 | --- | --- | --- |
-| `verified` | Every statement of the guard was found in a service control policy on the account or on one of its parents, in the form that binds this account. It says that the guard is attached, not that nothing can get past it (API README, "Accounts that several tenants share") | "The tenant tag of this account is guarded." |
-| `not_found` | The policies were read and at least one statement of the guard is not among them, or the guard cannot have an effect on this account: it is the management account of its organization, which no service control policy binds, or the statements name resources of another partition | "Several tenants share this account and the guard of the tenant tag was not found. Whoever can tag a Runtime here can change which tenant it belongs to." |
-| `unknown` | The policies could not be read, or the portal's package holds no usable copy of the guard's statements | "Whether the tenant tag of this account is guarded could not be checked." Never the sentence for `not_found` |
+| `verified` | Every statement of the guard was found in a service control policy on the account or on one of its parents, in the form that binds this account. It says that the guard is attached, not that nothing can get past it (API README, "Accounts that several tenants share") | "The tenant-tag guard was found on this account." |
+| `not_found` | The policies were read and at least one statement of the guard is not among them, or the guard cannot have an effect on this account: it is the management account of its organization, which no service control policy binds, or the statements name resources of another partition | "The tenant-tag guard was not found in a form that binds this account, so the portal saw nothing that keeps a principal of another tenant from changing that tag." |
+| `unknown` | The policies could not be read, or the portal's package holds no usable copy of the guard's statements | "Whether a tenant-tag guard protects that tag on this account could not be checked." Never the sentence for `not_found` |
 | `null` | `shared_account` is false | Nothing |
 
 - **Both fields are sent to every mapped role**, with the same values: they
@@ -947,7 +950,10 @@ the Runtime's account. Under an attached guard its spelling statement
 refuses a removal of the other spelling alone to everybody the policy binds.
 There, a principal of the tenant that the other spelling names removes both
 keys in one request, and a principal without a tenant tag assigns the tenant
-again once that removal is seen; or the guard is detached for the repair.
+again once that removal is seen; or the guard is detached for the repair. On
+a Runtime that carries both spellings that removal follows from the
+statements and from which spelling IAM was measured to read; it was not
+sent.
 
 **A long history.** A contain looks at the newest 200 events of each range
 of the Runtime's history, one request each, to see whether it was contained

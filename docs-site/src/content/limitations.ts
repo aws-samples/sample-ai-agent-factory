@@ -357,11 +357,11 @@ export const limitations: Record<ProjectId, Limitation[]> = {
     {
       id: 'blueprint-portal-shared-accounts',
       title: 'Portal in an account shared by several tenants',
-      text: "Agent Factory Portal in an account that several tenants share. The `tenant-id` tag decides there who reads a Runtime or a Tool Gateway and who may contain a Runtime, so the tag is an authority. The opt-in tenant-tag guard (SCP-14) is not validated live: it has not been attached to any account, and the portal has not been seen reporting an account as verified. Its statements were measured four times, as the identity policy of probe roles. The first measurement found that they refused a create that carries the tag by a principal without a tenant tag. The second, of the statements of commit `dc8da49`, found that a request with the tag in two spellings lets a tenant principal put another tenant's `tenant-id` on its own Runtime or Tool Gateway, and on a Tool Gateway it creates, and that a principal without a tenant tag is refused the create of a Runtime endpoint that carries the tag. The third, of ten statements that correct both, found every request answered as intended. The fourth found that those ten let a principal of another tenant remove a tenant tag in the minutes after it was assigned, while authorization does not yet see it. It then measured the ten statements the repository holds now, which name that removal, and found every request answered as intended. A change of the tag can go unseen for longer than two minutes: the last answer that did not see a new tag came 244.5 seconds after it was assigned. A run with the guard attached follows, and its result will be recorded here. The portal that was validated, the build of commit `dc8da49`, looks for the statements of that commit: it reports an account that carries the corrected ones as not found until its API is built and deployed again.",
+      text: "Agent Factory Portal in an account that several tenants share, beyond the one attachment of the tenant-tag guard that was run. The `tenant-id` tag decides there who reads a Runtime or a Tool Gateway and who may contain a Runtime, so the tag is an authority, and the opt-in tenant-tag guard (SCP-14) holds it. The guard was attached as a service control policy once, for 37 minutes 6 seconds, to one shared account in `eu-west-1`, from a stack of the validation that held its ten statements and not through the `management` stage: the portal envelope above has the line. Not proven: any other Region; how soon a new session is bound after an attachment, because none was made in the first 219 seconds; an attachment that stays, in an account with real tenant deployments; an attachment through the `management` stage itself; and a harness and IAM users beyond the cases that were sent. The portal looks for the statements of its own build: the build of commit `dc8da49`, on which the final gate ran, looks for the nine statements of that commit, and the build of commit `a946825` looks for the ten.",
       source: {
         file: BLUEPRINT_README,
         heading: BLUEPRINT_OUTSIDE,
-        quote: 'Agent Factory Portal in an account that several tenants share.',
+        quote: 'Agent Factory Portal in an account that several tenants share, beyond the one attachment',
       },
     },
     {
@@ -427,7 +427,7 @@ export const limitations: Record<ProjectId, Limitation[]> = {
     {
       id: 'blueprint-portal-browser-decisions',
       title: 'Portal decisions made in a browser',
-      text: 'Agent Factory Portal release decisions and change proposals made by a click in a browser. The browser run on the build of commit `dc8da49` looked at those screens; the decisions and the proposals of the live checks were sent to the API.',
+      text: 'Agent Factory Portal release decisions and change proposals made by a click in a browser. The browser runs on the builds of commits `dc8da49` and `a946825` looked at those screens; the decisions and the proposals of the live checks were sent to the API.',
       source: {
         file: BLUEPRINT_README,
         heading: BLUEPRINT_OUTSIDE,

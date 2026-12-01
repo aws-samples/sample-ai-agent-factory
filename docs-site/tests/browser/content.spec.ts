@@ -128,12 +128,14 @@ test.describe('agent factory portal section', () => {
     expect(text).toMatch(/The build made from commit [0-9a-f]{7}\b/);
     expect(text).toMatch(/Four runs were made on the build of commit [0-9a-f]{7} and not repeated on [0-9a-f]{7}/);
     expect(text).not.toMatch(/validated (?:live )?(?:on|in|for) this release/i);
-    // The three further opt-ins, each with what was validated of it, and the guard whose attachment is not validated yet.
+    // The three further opt-ins, each with what was validated of it, and the guard, which was validated attached once.
     expect(text).toMatch(/against a fixture pipeline that deploys nothing, and not on a Workload pipeline/);
     expect(text).toMatch(/An allocation by tag is not validated/);
     expect(text).toMatch(/An approval yields a change descriptor and nothing else/);
-    expect(text).toMatch(/Its attachment has not been validated yet/);
-    expect(text).not.toMatch(/not to be attached/);
+    expect(text).toMatch(/validated attached as a service control policy, once, for 37 minutes 6 seconds, to one shared account in eu-west-1/);
+    expect(text).toMatch(/The tenant-tag guard beyond the one attachment that was run/);
+    expect(text).toMatch(/leave five minutes/);
+    expect(text).not.toMatch(/not to be attached|attachment has not been validated|held before anything was attached/);
 
     // The guide and the evidence records are pages of this site, linked from the section.
     for (const route of PORTAL_DOC_ROUTES) {
@@ -154,11 +156,14 @@ test.describe('agent factory portal section', () => {
       expect(item, `entry ${index + 1} is the policy of that number`).toContain(`SCP-${String(index + 1).padStart(2, '0')}`);
       expect(await items.nth(index).locator('a[href^="https://github.com/"]').count(), `entry ${index + 1} links its file`).toBeGreaterThan(0);
     }
-    // The tenant-tag guard is listed with its note: a reader of the list is told that its attachment is not validated yet.
+    // The tenant-tag guard is listed with its note: a reader of the list is told that it was validated attached once,
+    // and what is still not proven.
     const guard = items.filter({ hasText: 'SCP-14' });
     await expect(guard).toHaveCount(1);
-    await expect(guard).toContainText('its attachment has not been validated yet');
+    await expect(guard).toContainText('validated attached as a service control policy once, for 37 minutes 6 seconds, to one shared account');
+    await expect(guard).toContainText('are not proven');
     await expect(guard).not.toContainText('not to be attached');
+    await expect(guard).not.toContainText('has not been validated');
   });
 
   test('/reference/support-envelope/ says that the portal envelope is separate and links the section', async ({ page }) => {

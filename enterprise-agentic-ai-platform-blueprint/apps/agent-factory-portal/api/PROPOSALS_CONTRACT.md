@@ -722,16 +722,43 @@ with a withdrawal and a decision at the same moment in every order, two
 decisions at the same moment, writes that are sent twice, and outcomes that
 are not known.
 
+Measured on a deployed portal (30 November 2026 on the build of commit
+`dc8da49`, and again on 1 December 2026 on the build of commit `a946825`),
+through the distribution and with real identities
+(`tests/integration/test_agent_factory_portal_proposals.py`), for a change
+of tool subscriptions that adds one approved tool to a Workstream:
+
+- The flow: a proposal, the proposer's own approval and rejection refused
+  with `PRO-03-N`, a second person's approval with the descriptor and its
+  hash, a rejection, a withdrawal, an id that names nothing, and that every
+  reader is sent the same descriptor. A decider of another tenant is
+  answered 404 on the read and on the decision, and a row of the list holds
+  no descriptor and no check.
+- The file `GET /proposals/{proposal_id}/descriptor` serves through the
+  distribution is the proposal's descriptor, byte for byte the same for
+  every reader: the descriptor as indented JSON with a final newline, its
+  fields in the order the approval handed them out in. The `sha256` it
+  holds is the hash of the document without that field. A person who does
+  not read the tenant is answered as for a proposal that was never made.
+- The proposer of an approved proposal is refused the approval of the
+  release (`REL-03-N`) and another approver is not
+  (`tests/integration/test_agent_factory_portal_release.py`).
+- As IAM evaluates the roles of the two deployed functions
+  (`SimulatePrincipalPolicy`, which evaluates a role's policies and calls
+  nothing with the role): each may write (`dynamodb:PutItem`) and read its
+  own partition of that Workstream's proposals and read the other's, and
+  neither may write the other's. The proposer's own partition is
+  `PROPOSAL-REQUESTS#<tenant>/<agent id>`, the change approver's is
+  `PROPOSALS#<tenant>/<agent id>`. Neither may write or read that
+  Workstream's release decisions (`RELEASE#<tenant>/<agent id>`), or change
+  or remove an item of its own partition.
+
 To be measured on a deployed portal:
 
-- That the proposer's role is refused a write under `PROPOSALS#*` and the
-  change approver's role a write under `PROPOSAL-REQUESTS#*`, by IAM.
-- The flow with real identities
-  (`tests/integration/test_agent_factory_portal_proposals.py`): a proposal,
-  the proposer's own approval and rejection refused with `PRO-03-N`, a
-  second person's approval with the descriptor and its hash, a rejection, a
-  withdrawal, an id that names nothing, and that every reader is sent the
-  same descriptor.
+- That a write under `PROPOSALS#*` sent with the proposer's role, and one
+  under `PROPOSAL-REQUESTS#*` sent with the change approver's role, are
+  refused by IAM. No such write was sent: IAM was asked to evaluate the two
+  roles (above).
 - A withdrawal and an approval of the same proposal sent at the same moment,
   many times over: the proposal is never both, and each answer agrees with
   the status that is read afterwards.
@@ -742,11 +769,9 @@ To be measured on a deployed portal:
   that did not: the 409, and that no request reaches that account.
 - How long a proposal that reads a cell takes, against the time limit of the
   function and of the API.
-- That the proposer of an approved proposal is refused the approval of the
-  release (`REL-03-N`) and another approver is not.
-- That the file `GET /proposals/{proposal_id}/descriptor` serves through the
-  distribution is the proposal's descriptor, byte for byte the file the page
-  writes, and that its hash is the one the proposal shows.
+- That the file a page writes from the proposal in a browser is byte for
+  byte the file the API serves, and that the hash the proposal's page shows
+  is the one the file holds.
 - The length of the address the front end builds for a real descriptor and a
   real repository, and that the repository host's new-file page opens with
   the path and the content filled in.

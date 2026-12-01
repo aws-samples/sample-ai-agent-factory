@@ -154,8 +154,9 @@ describe('agent factory portal', () => {
       'Release approval (opt-in)',
       'Change proposals (opt-in)',
       'Tenant-tag guard (opt-in)',
+      'Tenant-tag guard: before it is attached or detached',
       'Live checks',
-      'Runs not repeated on that build',
+      'Runs not repeated on the published build',
       'Completion conditions',
     ]) {
       expect(labels, label).toContain(label);
@@ -182,16 +183,25 @@ describe('agent factory portal', () => {
   it('names the build each validation was made on, as the README, the guide and the latest record name it', () => {
     const value = (label: string): string => portal.portalFacts.find(row => row.label === label)?.fact.value ?? '';
     const published = portal.PORTAL_PUBLISHED_BUILD;
+    const finalGate = portal.PORTAL_FINAL_GATE_BUILD;
     const earlier = portal.PORTAL_EARLIER_BUILD;
-    // The three documents name the same commit as the build that is published.
-    expect(readRepoFile(blueprint.BLUEPRINT_README_PATH)).toContain(
-      `The build this branch publishes is the one made from commit \`${published}\``,
-    );
-    expect(readRepoFile(portal.PORTAL_GUIDE)).toContain(
-      `The build this guide describes is the one made from commit \`${published}\``,
-    );
-    expect(readRepoFile(portal.PORTAL_EVIDENCE_OPEN_ITEMS)).toContain(`the build of commit \`${published}\`, which this record`);
-    // Every row that says something was validated, or passed, says on which build.
+    expect(new Set([published, finalGate, earlier]).size).toBe(3);
+    // The three documents name the same commit as the build that is published, and the same commit as the
+    // build the final gate ran on. The two are no longer one build: the published build adds to the other.
+    const readme = readRepoFile(blueprint.BLUEPRINT_README_PATH);
+    const guide = readRepoFile(portal.PORTAL_GUIDE);
+    const record = readRepoFile(portal.PORTAL_EVIDENCE_OPEN_ITEMS);
+    expect(readme).toContain(`The build this branch publishes is the one made from commit \`${published}\``);
+    expect(guide).toContain(`The build this guide describes is the one made from commit \`${published}\``);
+    expect(record).toContain(`the build of commit \`${published}\`, which this record`);
+    for (const document of [readme, guide, record]) {
+      expect(document).toContain(`The final gate ran on the build of commit \`${finalGate}\``);
+    }
+    // The record has a section of its own for the regression on the published build.
+    expect(portal.PORTAL_REGRESSION_HEADING).toContain(`\`${published}\``);
+    expect(record).toContain(`\n## ${portal.PORTAL_REGRESSION_HEADING}\n`);
+    // Every row that says something was validated, or passed, names both builds: the one of the final gate,
+    // and the published one, on which the run was repeated or was not.
     for (const label of [
       'Build validated',
       'Sign-in validated live',
@@ -199,18 +209,29 @@ describe('agent factory portal', () => {
       'Release approval (opt-in)',
       'Change proposals (opt-in)',
       'Live checks',
-      'Runs not repeated on that build',
+      'Runs not repeated on the published build',
     ]) {
+      expect(value(label), label).toContain(finalGate);
       expect(value(label), label).toContain(published);
     }
-    expect(value('Sign-in validated live')).toContain(`commits ${earlier} and ${published}`);
-    // A run on the earlier build that was not repeated is named as such.
-    expect(value('Runs not repeated on that build')).toContain(`commit ${earlier} and not repeated on ${published}`);
+    expect(value('Build validated')).toContain(`The build made from commit ${published}.`);
+    expect(value('Build validated')).toContain(`The final gate ran on the build of commit ${finalGate}`);
+    expect(value('Build validated')).toMatch(/the regression was repeated on it/);
+    expect(value('Build validated')).toMatch(/only as far as the code that run exercises did not change/);
+    // A run of the final gate is not said of the published build, and the regression is said of it.
+    expect(value('Live checks')).toContain(`On the build of commit ${finalGate}: `);
+    expect(value('Live checks')).toContain(`On the build of commit ${published} the same modules ran again`);
+    // A run that was not repeated on the published build is named as such.
+    expect(value('Sign-in validated live')).toContain(`commits ${earlier} and ${finalGate}; that run was not repeated on ${published}`);
+    expect(value('Runs not repeated on the published build')).toContain(
+      `commit ${earlier} and not repeated on ${finalGate} or on ${published}`,
+    );
+    expect(value('Runs not repeated on the published build')).toContain(`One run of ${finalGate} was not repeated on ${published}`);
     // No row attributes a run to a release in words.
     for (const row of portal.portalFacts) expect(row.fact.value, row.label).not.toMatch(/\b(?:on|in|to) this release\b/i);
   });
 
-  it('states the three further opt-ins, what was validated of each, and that the attachment of the tenant-tag guard is not validated yet', () => {
+  it('states the three further opt-ins, what was validated of each, and that the tenant-tag guard was validated attached once', () => {
     const value = (label: string): string => portal.portalFacts.find(row => row.label === label)?.fact.value ?? '';
     expect(value('Status')).toMatch(/billed cost, release approval and change proposals are opt-ins of their own/);
     expect(value('Billed cost (opt-in)')).toMatch(/no request to the portal reaches AWS Cost Explorer/);
@@ -220,19 +241,65 @@ describe('agent factory portal', () => {
     expect(value('Change proposals (opt-in)')).toMatch(/An approval yields a change descriptor and nothing else/);
     expect(value('Change proposals (opt-in)')).toMatch(/for the addition of a tool/);
     expect(value('A change that starts in the portal')).toMatch(/holds no repository credential and opens no pull request/);
-    // The guard: not validated live, its statements corrected to the measured set, its attachment not validated
-    // yet. The row no longer tells the reader not to attach it because of the defects of the earlier statements.
-    expect(value('Tenant-tag guard (opt-in)')).toMatch(/measured four times as the identity policy of probe roles/);
-    expect(value('Tenant-tag guard (opt-in)')).toMatch(/corrected to the set of the fourth measurement/);
-    expect(value('Tenant-tag guard (opt-in)')).toMatch(/Its attachment has not been validated yet: it has not been attached to any account/);
-    // The row says so once.
-    expect(value('Tenant-tag guard (opt-in)').match(/not been validated|not validated|not been attached/g)).toEqual(['not been validated', 'not been attached']);
-    expect(value('Tenant-tag guard (opt-in)')).not.toMatch(/not to be attached/);
-    expect(portal.portalNotValidated[0].id).toBe('tenant-tag-guard-attached');
-    expect(portal.portalNotValidated[0].text).toMatch(/the attachment has not been validated yet/);
-    expect(portal.portalNotValidated[0].text).not.toMatch(/not to be attached/);
-    // No text of the section still says so.
-    expect(JSON.stringify([portal.portalFacts, portal.portalNotValidated])).not.toMatch(/not to be attached|Do not attach/);
+    // The guard: its statements corrected to the measured set, and validated attached as a service control policy,
+    // once, with the figures of that run and the commit of the statements and of the portal. The row says so once.
+    const guard = value('Tenant-tag guard (opt-in)');
+    const published = portal.PORTAL_PUBLISHED_BUILD;
+    expect(guard).toMatch(/measured four times as the identity policy of probe roles/);
+    expect(guard).toMatch(/corrected to the set of the fourth measurement: ten statements, 3,773 characters as one policy/);
+    expect(guard).toContain(
+      `With the statements of commit ${published} the guard was then validated attached as a service control policy, once, for 37 minutes 6 seconds, to one shared account in eu-west-1`,
+    );
+    expect(guard.match(/validated attached|not been validated|not validated|not been attached/g)).toEqual(['validated attached']);
+    for (const figure of [
+      /none of 175 steps of the matrix differed/,
+      /203 of the 205 cases/,
+      /each of the 93 refusals named the policy/,
+      /all 255 other spellings of the tag key were refused/,
+      /767 untag requests by another tenant after a create or an assignment were refused/,
+      /a deployment through AWS CloudFormation under an execution role without a tenant tag passed/,
+      /the limit of a session tag is as the guide states it/,
+      /sent 202 untag requests for its own tag: 83 were refused while authorization did not yet see the tag, and 119 passed once it did/,
+      /verified at its read 14 minutes 14 seconds after the attachment and as not found at its read 30 seconds after the detachment/,
+      /its shared accounts module passed 4 of 4 with each expectation/,
+    ]) {
+      expect(guard).toMatch(figure);
+    }
+    expect(guard).toContain(`The portal of the build of commit ${published} reported`);
+    // What to know before the guard is attached or detached: three measured things, the two figures of the tag's lag
+    // where the row lists measurements, and five minutes where it says what to do.
+    const before = value('Tenant-tag guard: before it is attached or detached');
+    expect(before).toMatch(/keeps its earlier answer from Amazon Bedrock AgentCore for 300 seconds from its first request/);
+    expect(before).toMatch(/while a new session has the new answer within seconds/);
+    expect(before).toMatch(/up to 292\.6 seconds after it in that run and 244\.5 seconds in the fourth measurement/);
+    expect(before).toMatch(/: leave five minutes\./);
+    expect(before).toMatch(/refused as AccessDenied with no message, so a watch for refusals by the guard must not look for the policy's name/);
+    // What is still not proven is the first item of the list, and it no longer says that the attachment is. Nor does
+    // it list the removal of a tag by the resource's own tenant, which the attachment run measured.
+    const open = portal.portalNotValidated[0];
+    expect(open.id).toBe('tenant-tag-guard-beyond-one-attachment');
+    expect(open.text).toMatch(/^The tenant-tag guard beyond the one attachment that was run: /);
+    for (const item of [
+      /any Region other than eu-west-1/,
+      /how soon a new session is bound after an attachment/,
+      /an attachment that stays in an account with real tenant deployments/,
+      /a harness and IAM users beyond the cases that were sent/,
+      /an attachment through the management stage itself/,
+    ]) {
+      expect(open.text).toMatch(item);
+    }
+    expect(open.text).not.toMatch(/the resource's own tenant/);
+    expect(open.text).toMatch(/attached once, to one shared account, for 37 minutes 6 seconds/);
+    // No text of the section still says that the guard is not to be attached, that its attachment is not validated,
+    // that a run was held, or that one follows.
+    const section = JSON.stringify([portal.portalFacts, portal.portalNotValidated]);
+    expect(section).not.toMatch(/not to be attached|Do not attach/);
+    expect(section).not.toMatch(/attachment has not been validated|has not been attached to any account/);
+    expect(section).not.toMatch(/held before anything was attached|attached follows|attaches (?:it|the guard) follows/);
+    // In what the section says, 244.5 is given once and beside 292.6, as the earlier of two measurements.
+    const said = [...portal.portalFacts.map(row => row.fact.value), ...portal.portalNotValidated.map(item => item.text)].join(' ');
+    expect(said.match(/244\.5/g)).toHaveLength(1);
+    expect(said.match(/292\.6/g)).toHaveLength(1);
   });
 
   it('rules and not-validated items have unique ids and a quoted source each', () => {

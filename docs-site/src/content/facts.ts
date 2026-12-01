@@ -548,8 +548,8 @@ export const BLUEPRINT_SCP_DIR = 'enterprise-agentic-ai-platform-blueprint/packa
 
 /**
  * What a reader must know about a policy before using it. Both policies below
- * are opt-in. The attachment of SCP-14 has not been validated yet: the README
- * says what was measured of its statements and what was not.
+ * are opt-in. SCP-14 was validated attached once, to one shared account: the
+ * README has the line of that run, and says what is still not proven.
  */
 const SCP_NOTES: Readonly<Record<string, BlueprintScp['note']>> = {
   'SCP-13': {
@@ -567,17 +567,17 @@ const SCP_NOTES: Readonly<Record<string, BlueprintScp['note']>> = {
     ],
   },
   'SCP-14': {
-    text: 'Opt-in, for accounts that several tenants share. It is not validated live: its statements were measured as an identity policy, and its attachment has not been validated yet.',
+    text: 'Opt-in, for accounts that several tenants share. Its statements were measured as an identity policy, and it was then validated attached as a service control policy once, for 37 minutes 6 seconds, to one shared account. Another Region, and an attachment that stays in an account with real tenant deployments, are not proven.',
     sources: [
       {
         file: BLUEPRINT_README,
-        heading: 'Outside the current envelope',
-        quote: 'The opt-in tenant-tag guard (SCP-14) is not validated live: it has not been attached to any account',
+        heading: 'Agent Factory Portal envelope (opt-in)',
+        quote: 'the guard was attached once, for 37 minutes 6 seconds, to one shared account in `eu-west-1`',
       },
       {
         file: BLUEPRINT_README,
         heading: 'Outside the current envelope',
-        quote: 'A run with the guard attached follows, and its result will be recorded here.',
+        quote: 'Not proven: any other Region; how soon a new session is bound after an attachment',
       },
     ],
   },

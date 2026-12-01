@@ -653,16 +653,44 @@ holds one manual approval in a stage named `Prod`:
   `waiting_since: null` for every approval. The time is now the start of
   the approval's action execution.
 
+Measured on a deployed portal, with a fixture pipeline that holds a source
+and one manual approval in a stage named `Prod`
+(`tests/integration/test_agent_factory_portal_release.py`, 30 November
+2026, on the build of commit `dc8da49`; the module passed again, 11 of 11,
+on 1 December 2026 on the build of commit `a946825`):
+
+- `waiting_since` of an approval that waits is a time, and the time the
+  approval began to wait: the `startTime` of its action execution, as the
+  service lists it.
+- The state of the pipeline and the list of action executions gave the
+  approval's action execution the same `actionExecutionId`: the run the
+  time was read from is the one the state names. The read finds the
+  approval by that id where the list holds it, and otherwise by being the
+  one run of the action that is in progress, so the time does not rest on
+  the two being equal.
+- The approval that waits is the one shown. An approval through the portal
+  ended the action as `Succeeded` and a rejection ended it as `Failed`. The
+  execution of the fixture, in which nothing follows the approval, ended
+  the same way.
+- Afterwards `summary` of the approval action is the summary the portal
+  answered with, and `lastUpdatedBy` names the function's role. After the
+  approval through the portal, the state of the pipeline showed the action
+  as answered, with that summary, within a second of the portal's answer
+  (the read that follows a decision relies on it). That time was not taken
+  for the rejection.
+- `deployed_before` is `[]` for the fixture, which holds no action that
+  deploys: the portal says that nothing was deployed before the approval,
+  and does not answer `null`.
+- As IAM evaluates the function's deployed role (`SimulatePrincipalPolicy`,
+  which evaluates the role's policies and calls nothing with the role): it
+  may answer the fixture's approval and read the fixture's state. It may
+  not answer `RegistryRoles/GatewayPermissionReady` under that pipeline's
+  ARN, an approval of another name in the stage `Prod`, or the same
+  approval in a pipeline no cell names, and it may not start or stop an
+  execution, retry a stage, or change or delete the pipeline.
+
 To be measured on a deployed portal, with a fixture pipeline:
 
-- That `waiting_since` of an approval that waits is a time, and the time the
-  approval began to wait: the `startTime` of its action execution is read
-  from documentation, not yet from the service.
-- Whether the state of the pipeline and the list of action executions give
-  the approval's action execution the same `actionExecutionId`. The read
-  finds the approval by that id where the list holds it, and otherwise by
-  being the one run of the action that is in progress, so the time does not
-  rest on the answer.
 - With a Workload pipeline of a Workstream with a Tool Gateway, and the
   Workstream's production cell configured: that `deployed_before` names the
   `Deploy` action of the production roles stack, which rests on the action
@@ -670,15 +698,12 @@ To be measured on a deployed portal, with a fixture pipeline:
   name in its settings as CDK Pipelines sets them: for a stack of another
   account, the deployment role of that account. Until then the three forms
   of the answer are proven on a stand-in that answers as the API reference
-  and the pinned SDK's model describe the list.
-- That the approval that waits is the one shown, and that an approval and a
-  rejection through the portal end the action as `Succeeded` and `Failed`.
-- What `lastUpdatedBy` and `summary` of the approval action show afterwards,
-  and whether the CloudTrail event carries the summary.
-- How soon after `PutApprovalResult` the state of the pipeline shows the
-  approval as answered (the read that follows a decision relies on it).
+  and the pinned SDK's model describe the list, and of the three only `[]`
+  was measured, on the fixture (above).
+- Whether the CloudTrail event `PutApprovalResult` carries the summary.
 - What `GetPipelineState` returns for an approval of a pipeline in
   `PARALLEL` mode, which decides whether `not_decidable` is ever shown for
   one or the state says `none`.
-- That the function's role is refused `PutApprovalResult` on
-  `GatewayPermissionReady` by IAM.
+- That a `PutApprovalResult` on `GatewayPermissionReady` sent with the
+  function's role is refused by IAM. The fixture holds no such action and
+  no such request was sent: IAM was asked to evaluate the role (above).

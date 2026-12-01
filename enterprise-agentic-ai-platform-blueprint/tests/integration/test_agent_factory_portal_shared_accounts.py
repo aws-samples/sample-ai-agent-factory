@@ -48,9 +48,11 @@ list, an agent's containment view) and with what is expected, and none of
 those follows a tag. A live check that does ask the guard, with a tag
 request to a Runtime or Tool Gateway whose tenant tag it has just changed,
 must leave five minutes after the change and then ask until the answers
-agree, before it calls an answer a difference. Measured on 2026-11-30: a
-tag request was still decided on the tag as it had been up to 244.5 seconds
-after a change, while ListTagsForResource showed the new tag at once.
+agree, before it calls an answer a difference. Measured on 2026-11-30, with
+the guard's statements as an identity policy: a tag request was still
+decided on the tag as it had been up to 244.5 seconds after a change, while
+ListTagsForResource showed the new tag at once. Measured on 2026-12-01, with
+the guard attached as a service control policy: up to 292.6 seconds.
 
 Configuration: the variables of test_agent_factory_portal.py, plus
 

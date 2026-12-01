@@ -291,9 +291,14 @@ that carries no such tag:
 - the billed cost under its tags is shown only to a caller who holds every
   tenant of its account ([The billed cost of one agent](#the-billed-cost-of-one-agent)).
 
-In a place of one tenant nothing changes: the place says whose the
-resource is, and its tags are not asked. The key in another spelling alone
-(`Tenant-Id` and no `tenant-id`) named no tenant before and names none.
+In a place of one tenant, who reads the resource and who contains and
+releases it do not change: the place says whose it is. The rest of the
+list holds there too, because it follows the tags: `tenant_id` is `null`,
+the tags link it to no cell and to no Tool Gateway, it is no Workstream's
+Tool Gateway, and where another tenant holds the account in another
+Region its cost is shown only to a caller who holds every tenant of the
+account. The key in another spelling alone (`Tenant-Id` and no
+`tenant-id`) named no tenant before and names none.
 
 Why: AWS IAM reads a tag key in a condition key without regard to case
 (IAM User Guide, "IAM JSON policy elements: Condition"). Measured on
@@ -315,7 +320,9 @@ statement refuses a removal of the other spelling alone to everybody the
 policy binds. There, a principal of the tenant that the other spelling
 names removes both keys in one request, and a principal without a tenant
 tag assigns the tenant again once that removal is seen; or the guard is
-detached for the repair.
+detached for the repair. On a resource that carries both spellings that
+removal follows from the statements and from which spelling IAM was
+measured to read; it was not sent.
 
 **An agent answers under its Runtime's id too.** An agent's id is its
 registration's record id, or its Runtime's id while it has no registration.
@@ -2057,34 +2064,46 @@ AWS IAM then reads the tenant of the request and of the resource from the
 spelling that is not `tenant-id`. The rule that such a resource names no
 tenant rests on that.
 
+Measured on 2026-12-01 with the guard attached to that account as a
+service control policy, once, for 37 minutes (the build of commit
+`a946825`, one Region): the portal reported the account as `verified` at
+its read 14 minutes 14 seconds after the attachment, and as `not_found`
+again at its read 30 seconds after the detachment. The portal's account is
+a delegated administrator of an AWS service in that organization and not
+its management account, so the three reads worked under the read
+function's own role there: a refusal of any of them is reported as
+`unknown`. Read the same day under credentials of that account: the ARN of
+a policy in the answer of `ListPoliciesForTarget` names the management
+account, as the reader takes it to. That the reader finds the statements
+of the build in a policy's text is also held by
+`tests/test_tenant_guard.py`. An attachment that stays, and one made by
+the management stage itself, have not been measured.
+
+Measured on a deployed portal on 2026-11-30 (the build of commit
+`dc8da49`) and on 2026-12-01 (the build of commit `a946825`), for a
+Runtime of a cell that granted the posture reads: AWS Security Hub CSPM
+held a control finding on the Runtime, found by the Runtime's ARN in
+`Resources[].Id`, and AWS Config held the result of a rule that evaluated
+it, found by its Runtime id (`evaluated` was 1 for both sources).
+
 Not documented, and to be measured in an account before the wording is
 relied on:
 
-- The portal reporting `verified` for the guard in an attached service
-  control policy, and `not_found` again once it is detached. Nothing has
-  been attached yet: what is held is that the reader finds the statements
-  of the build in a policy's text (`tests/test_tenant_guard.py`).
 - What is evaluated of a policy whose text holds a name twice in one
   object, and whether AWS Organizations takes such a text at all. The
   reader counts it as a policy that could not be parsed.
 - What the portal shows of a Runtime or Tool Gateway that carries the tag
   in two spellings in a deployed account. The rule is held by the tests,
   on the shapes that were measured.
-- That a Security Hub CSPM control finding about a Runtime names it by its
-  ARN in `Resources[].Id`. If it names it another way, the source reads
-  "No control has evaluated this Runtime." for every Runtime.
 - That GuardDuty lists finding ids most severe first when asked to, and
   that the account's count from `GetFindingsStatistics` is the number
   `ListFindings` returns for the same criteria.
 - That the id of what Amazon Inspector lists as covered holds the image's
   digest, which is how an image named by a digest is found.
-- That AWS Config names a Runtime by its Runtime id.
 - What `GetMemory` needs for a Memory that is encrypted with a customer
   managed key, and that `view=without_decryption` returns its settings.
 - That every action is accepted under the deployed reader role with the
-  resources of [IAM_ACTIONS.md](IAM_ACTIONS.md), and that the three
-  Organizations reads work under the read function's role in a delegated
-  administrator account.
+  resources of [IAM_ACTIONS.md](IAM_ACTIONS.md).
 - That IAM Access Analyzer raises no external-access finding for a role
   whose trust policy names the AgentCore service principal alone, which is
   what every Runtime's role does. If it does, `ROLE_EXTERNAL_ACCESS` would
@@ -2100,9 +2119,6 @@ relied on:
 - One read of a tagged knowledge base under the deployed reader role: that
   the Agents for Amazon Bedrock endpoint returns its tags, under the
   `bedrock:ListTagsForResource` statement the cell already grants.
-- That the ARN of a policy in the answer of `ListPoliciesForTarget` names
-  the management account when the caller is a delegated administrator, as
-  it does for the management account itself.
 - That Amazon Inspector accepts the two account filters under the
   deployed reader role, in an account that is and in one that is not a
   delegated administrator.
@@ -2562,6 +2578,15 @@ account is refused `ListCostAllocationTags`; an inactive tag and an active
 tag with no tagged cost come back alike; the five tags were activated in
 the payer account on 2026-11-29 at 00:15 UTC; no budget exists.
 
+Measured in the cell account that deployed a cost reader, on 2026-11-30
+(the live run on the build of commit `dc8da49`) and on 2026-12-01 (the
+one on the build of commit `a946825`): a request for the account's totals
+with the collector's filter and the same request without the
+linked-account part of that filter came back alike, to the cent. On
+2026-11-30 that was so for the previous month and for the month to date.
+On 2026-12-01 it was so for the previous month: the month had just begun,
+and both answers held nothing for it.
+
 Held by the tests against the pinned SDK, with no request sent: a client
 made with `ONE_ATTEMPT_CONFIG` sends a request that is answered with a
 server error once, and a client made with the configuration every other
@@ -2579,8 +2604,10 @@ Not documented, and to be measured before relying on it:
 - What `GetCostAndUsage` answers in an account for which AWS Cost Explorer
   was never enabled. The portal reports any `AccessDeniedException` as
   `cost_explorer_denied` and names the three causes.
-- That a member account's request with a `LINKED_ACCOUNT` filter on itself
-  answers as the same request without it.
+- That a member account's grouped reading answers the same with a
+  `LINKED_ACCOUNT` filter on itself as without it. The two requests that
+  were compared (above) asked for the totals of one account, with no
+  grouping.
 - That `DescribeBudget` is authorized against the named budget's ARN under
   a statement scoped by name, and whether it returns the tag filter of a
   budget created with `CostFilters` in `CostFilters`, in `FilterExpression`

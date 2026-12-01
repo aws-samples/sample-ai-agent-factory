@@ -644,7 +644,8 @@ How the inventory fields are displayed:
   tags name. It is null where they name no tenant: no `tenant-id` tag, and also that key in
   more than one spelling (`tenant-id` beside `Tenant-Id`), whatever the values are. The front
   end shows both as "None", on the lists and on the two pages, as it does for a resource
-  with no tag. A registered agent carries the tenant its registration names, whatever the
+  with no tag. Below 1280 px the agents list writes no line for the tenant of an agent that
+  has none. A registered agent carries the tenant its registration names, whatever the
   tags of its Runtime hold. **The API sends no reason on the agent or on the gateway**, so
   the Overview of neither page says why the tenant is "None". It says the reason in two
   sentences, and the front end shows each as sent, whole, with no wording of its own for
@@ -2348,7 +2349,8 @@ interface AgentCost {
   do not say that the cost is of tenants the caller holds: a figure is of the whole
   account, so the API sends none and its sentence says why. It has two sentences for the
   one state, and the page tells them apart by nothing but the sentence, which it shows as
-  sent: where the `tenant-id` tag names a tenant the caller does not hold, "... The
+  sent: where the `tenant-id` tag names no tenant of the account that the caller holds, or
+  the Runtime carries no such tag, "... The
   tenant-id tag of the Runtime names no tenant of that account that you hold, so the cost
   under its tags could be another tenant's. It is not shown to you."; and where the
   Runtime's own tags are why, "... The tags of the Runtime hold the tenant-id key in more

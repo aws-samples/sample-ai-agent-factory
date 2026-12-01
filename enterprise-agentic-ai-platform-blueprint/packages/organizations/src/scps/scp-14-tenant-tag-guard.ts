@@ -149,7 +149,9 @@
  *     those of `dc8da49`, and the third of ten statements that differ from
  *     the ones this module renders now in one action: the claim statement
  *     named `TagResource` alone. The fourth was of those ten first and then
- *     of the statements this module renders now.
+ *     of the statements this module renders now. A fifth run, on
+ *     2026-12-01, had the statements this module renders now attached to
+ *     one such account: see "the attachment run" below.
  *   - Measured, a create (a Runtime and a Gateway, in each of the first
  *     three runs): it is authorized against the family taken literally,
  *     `.../runtime/*` or `.../gateway/*`. Not against `*`, and not against
@@ -315,14 +317,62 @@
  *     that holds a tag key in two spellings, and it answers a create action
  *     on a family taken literally with an implicit deny whatever the policy
  *     says: those actions name no resource type.
- *   - Not measured: the statements inside an SCP. Whether AWS Organizations
- *     takes this document (a policy variable on a resource tag and
- *     `ForAnyValue:StringLike`), that the refusal then comes from a service
- *     control policy, and how long attaching and detaching take to bind.
+ *   - Measured inside an SCP, once, on 2026-12-01 (the attachment run). The
+ *     ten statements this module renders stood as one service control
+ *     policy on one account that two tenants share, in `eu-west-1`, for 37
+ *     minutes 6 seconds, and were then detached. The policy came from a
+ *     CloudFormation stack of that run in the management account, which
+ *     held one policy with these ten statements. What the run showed:
+ *       - AWS Organizations takes this document (a policy variable on a
+ *         resource tag and `ForAnyValue:StringLike`) as a service control
+ *         policy. Of the 175 steps of the matrix, 93 were refused, 78
+ *         allowed and 4 not taken by the service, and none differs from
+ *         what the statements say. 203 of the 205 cases of the cases file
+ *         were sent; the other two need a Runtime in another account and
+ *         Region.
+ *       - The refusal comes from the policy: each of the 93 refusals names
+ *         the service control policy with its ARN, the one by AWS STS
+ *         included.
+ *       - All 255 other spellings of the key were refused. 767 untag
+ *         requests by another tenant, after a create or an assignment, were
+ *         refused, and the tag was never removed.
+ *       - The tenant a resource was just assigned to sent 202 untag requests
+ *         for its own tag, in two series: 83 were refused while IAM did not
+ *         yet see the tag, and 119 passed once it did.
+ *       - The stock path: under a CloudFormation execution role without a
+ *         tenant tag, a create, an update of a stack tag, an update of a
+ *         property and a delete passed. A twin stack whose tag spelled the
+ *         key `Tenant-Id` was refused, and the refusal named the policy.
+ *       - A caller from an account the policy does not bind, with a session
+ *         tag, acted as the tenant the tag names (see "What it does not
+ *         close").
+ *       - How long attaching and detaching take to bind: a session that was
+ *         already in use kept its earlier answer from AgentCore for 300
+ *         seconds from its first request, after the attachment and after
+ *         the detachment alike. A new session, and IAM, had the new answer
+ *         within seconds.
+ *       - The late change: a tag request was decided on the earlier tags up
+ *         to 292.6 seconds after a change of the tenant tag.
+ *       - A tag request on an endpoint that exists is authorized on the
+ *         endpoint's own ARN and also on its Runtime's ARN.
+ *       - CloudTrail records a request to AgentCore that the policy refused
+ *         as `AccessDenied` with no message: the policy's name is not in
+ *         such an event.
+ *       - The Agent Factory Portal of a build that holds these statements
+ *         reported the account as verified at its read 14 minutes 14
+ *         seconds after the attachment, and as not found at its read 30
+ *         seconds after the detachment.
  *     The policy validator of IAM Access Analyzer has no finding on the
  *     document as a service control policy; that is its grammar, not its
  *     attachment.
- *   - Not measured either: a tag key other than `tenant-id`, and with it
+ *   - Not measured with the guard attached: how soon a new session is bound
+ *     after an attachment (none was made in the first 219 seconds); a
+ *     Region other than `eu-west-1`; an attachment that stays, in an account
+ *     with real tenant deployments; an attachment by `OrganizationConstruct`
+ *     itself, as the `management` stage makes it, which attaches the same
+ *     ten statements and also sets a description on the policy; and a
+ *     harness and IAM users beyond the cases that were sent.
+ *   - Not measured in any run: a tag key other than `tenant-id`, and with it
  *     the patterns for a key that has upper-case letters or none; a Runtime
  *     in another account or Region; a create with no tag at all; how long
  *     at most a change of the tag can go unseen, and what decides it; the
@@ -388,7 +438,9 @@
  *     happened where the resource had been asked about shortly before the
  *     change; right after a create that carried the tag it did not. In the
  *     second and the third run the first answer after each wait of 120
- *     seconds showed the new tag. What follows from it:
+ *     seconds showed the new tag. In the attachment run a tag request was
+ *     decided on the earlier tags up to 292.6 seconds after a change of the
+ *     tag, which is no bound either. What follows from it:
  *       - After a tenant is assigned to a Runtime or Gateway that named
  *         none, a principal of another tenant that sends an untag request
  *         is refused by the first statement where the tag is seen, and by
@@ -403,9 +455,11 @@
  *         keys of which `tenant-id` is one is refused as a whole (read from
  *         the statements, not sent). While a tag that was just assigned is
  *         not yet seen, the resource's own tenant is refused as well: its
- *         own value sent again was refused at those moments (measured), and
- *         the same statement refuses its removal there (not sent at such a
- *         moment; once the tag was seen, the removal passed).
+ *         own value sent again was refused at those moments (measured in
+ *         the fourth run), and the same statement refuses its removal there
+ *         (measured in the attachment run: of 202 untag requests by that
+ *         tenant, 83 were refused while no tag was seen, and 119 passed
+ *         once it was).
  *       - After a removal the earlier tag can still be seen (first run).
  *         For that long the tenant that removed its tag can put it back,
  *         and a principal without a tenant tag is refused on that resource
@@ -414,10 +468,15 @@
  *     No way to take a resource over through it was found: while the
  *     earlier tag is seen, only that tenant writes, and only its own value;
  *     while none is seen, no tenant principal sets or removes the tag.
+ *     After a change of the tag, leave five minutes and then ask until the
+ *     answers agree.
  *   - A change of the policy is seen late as well (see "a policy change"
- *     above). When the guard is attached or changed, a check that passes
- *     for one session does not show that the policy binds another: check
- *     with the sessions that matter, or make them some minutes later.
+ *     and "the attachment run" above). When the guard is attached, detached
+ *     or changed, a check that passes for one session does not show that
+ *     the policy binds another: in the attachment run a session that was
+ *     already in use kept its earlier answer from AgentCore for 300 seconds
+ *     from its first request. Check with the sessions that matter, or make
+ *     them five minutes later.
  *   - A resource's own tenant can remove the tag from it. It then names no
  *     tenant, and once the change is seen that tenant cannot put the tag
  *     back.

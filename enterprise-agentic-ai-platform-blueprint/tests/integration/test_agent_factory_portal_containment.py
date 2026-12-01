@@ -95,8 +95,11 @@ Configuration: the variables of test_agent_factory_portal.py, plus
                                        listing it, which shows a change at
                                        once, so the check need not wait after
                                        a change (a tag request that the guard
-                                       decides would have to: about two
-                                       minutes, measured on 2026-11-30)
+                                       decides would have to: five minutes,
+                                       and then until the answers agree; up
+                                       to 244.5 seconds were measured on
+                                       2026-11-30 and up to 292.6 seconds on
+                                       2026-12-01)
   PORTAL_CONTAINMENT_SHARED_OTHER_TENANT  optional, with the one above: a
                                        second tenant with a cell there that
                                        the `security-and-risk` group also

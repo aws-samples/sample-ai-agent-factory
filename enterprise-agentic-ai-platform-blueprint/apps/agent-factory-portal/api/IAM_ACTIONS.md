@@ -127,7 +127,10 @@ is reported and changes no authority.
   the organization and to a member account that is a delegated administrator
   for an AWS service, and to no other account whatever the role holds
   (documented for each operation). A portal whose account is neither reports
-  every shared account as `unknown`, with that reason.
+  every shared account as `unknown`, with that reason. Measured on a
+  deployed portal (2026-12-01, the build of commit `a946825`) whose account
+  is a delegated administrator for an AWS service and not the management
+  account: all three reads worked under the read function's role.
 - An AWS managed policy (`FullAWSAccess`) has no organization in its ARN and
   is not covered by the pattern above. The reader skips every policy the
   list marks as AWS managed, so it never asks for one.

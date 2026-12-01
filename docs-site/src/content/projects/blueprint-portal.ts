@@ -12,9 +12,11 @@
  *
  * A value that says something was validated names the commit whose build the
  * run was made on, as the README and the records do. The build the branch
- * publishes is the one made from commit dc8da49; a run on the earlier commit
- * 4b082b8 that was not repeated is named as such (projects.test.ts holds the
- * rows that state a validation to that).
+ * publishes is the one made from commit a946825. The final gate ran on the
+ * build of commit dc8da49, and the regression was repeated on a946825. A run
+ * on dc8da49, or on the earlier commit 4b082b8, that was not repeated on the
+ * published build is named as such (projects.test.ts holds the rows that
+ * state a validation to that).
  */
 import type { Fact, Source } from '../facts';
 import { BLUEPRINT, BLUEPRINT_README_PATH } from './blueprint-golden-paths';
@@ -37,9 +39,15 @@ export const PORTAL_ENVELOPE_ANCHOR = 'agent-factory-portal-envelope-opt-in';
 /** Heading of the record's own list of what is not validated. */
 export const PORTAL_NOT_VALIDATED_HEADING = 'Not validated yet';
 /** The commit whose build the branch publishes, as the README, the guide and the latest record name it. */
-export const PORTAL_PUBLISHED_BUILD = 'dc8da49';
-/** The earlier commit on whose build four runs were made that were not repeated on the published build. */
+export const PORTAL_PUBLISHED_BUILD = 'a946825';
+/** The commit on whose build the final gate ran. The published build adds three things to it, and the regression was repeated on the published build. */
+export const PORTAL_FINAL_GATE_BUILD = 'dc8da49';
+/** The earlier commit on whose build four runs were made that were repeated on neither of the two builds above. */
 export const PORTAL_EARLIER_BUILD = '4b082b8';
+/** Heading of the record's section on the regression that was repeated on the published build. */
+export const PORTAL_REGRESSION_HEADING = 'The regression on the build of commit `a946825`';
+/** Heading of the record's section on the run that attached the tenant-tag guard as a service control policy. */
+export const PORTAL_GUARD_ATTACHED_HEADING = 'The tenant-tag guard, attached as a service control policy';
 
 /** Doc index ids (src/content/docs.ts) of the pages rendered from the portal's documents. */
 export const PORTAL_GUIDE_DOC_ID = 'blueprint/docs/agent-factory-portal';
@@ -92,15 +100,24 @@ export const portalFacts: PortalFact[] = [
   {
     label: 'Build validated',
     fact: {
-      value: `The build made from commit ${PORTAL_PUBLISHED_BUILD}. Both application bundles were built from a clean checkout of that commit, and the deployed portal was updated to it. Every line of the validated list in the README names the commit whose build its run was made on, or says that its record names none.`,
+      value: `The build made from commit ${PORTAL_PUBLISHED_BUILD}. Its validation has two parts, on two builds. The final gate ran on the build of commit ${PORTAL_FINAL_GATE_BUILD}: both application bundles were built from a clean checkout of that commit, and the deployed portal was updated to it. The build of ${PORTAL_PUBLISHED_BUILD} adds the corrected statements of the tenant-tag guard, the rule of the portal API that a Runtime or Tool Gateway whose tags hold the tenant key in more than one spelling names no tenant, and the reworded note of the fleet page on shared accounts. It was deployed over the build of ${PORTAL_FINAL_GATE_BUILD}, and the regression was repeated on it. A run that was not repeated on ${PORTAL_PUBLISHED_BUILD} stands for it only as far as the code that run exercises did not change between the two commits. Every line of the validated list in the README names the commit whose build its run was made on, or says that its record names none.`,
       source: {
         ...ENVELOPE,
-        quote: 'The build this branch publishes is the one made from commit `dc8da49` of this repository',
+        quote: 'The build this branch publishes is the one made from commit `a946825` of this repository',
       },
       evidence: [
         {
           file: PORTAL_EVIDENCE_OPEN_ITEMS,
-          quote: 'build this branch publishes: the build of commit `dc8da49`, which this record',
+          quote: 'build this branch publishes: the build of commit `a946825`, which this record',
+        },
+        {
+          ...ENVELOPE,
+          quote: 'The final gate ran on the build of commit `dc8da49`',
+        },
+        {
+          file: PORTAL_EVIDENCE_OPEN_ITEMS,
+          heading: PORTAL_REGRESSION_HEADING,
+          quote: '2026-12-01. The published build was deployed over the final build at 01:29',
         },
       ],
     },
@@ -109,7 +126,7 @@ export const portalFacts: PortalFact[] = [
     label: 'Validated in',
     fact: {
       value:
-        'One nonproduction environment in eu-west-1, with the edge stage in us-east-1. Recorded from 2026-11-27 to 2026-11-30 in three evidence records.',
+        'One nonproduction environment in eu-west-1, with the edge stage in us-east-1. Recorded from 2026-11-27 to 2026-12-01 in three evidence records.',
       source: {
         ...ENVELOPE,
         quote: '**One nonproduction environment.** `eu-west-1`, with the edge stage in `us-east-1`',
@@ -121,7 +138,7 @@ export const portalFacts: PortalFact[] = [
         },
         {
           file: PORTAL_EVIDENCE_OPEN_ITEMS,
-          quote: 'Recorded 2026-11-29 and 2026-11-30. Region `eu-west-1` (edge stage in',
+          quote: 'Recorded from 2026-11-29 to 2026-12-01. Region `eu-west-1` (edge stage in',
         },
       ],
     },
@@ -147,7 +164,7 @@ export const portalFacts: PortalFact[] = [
   {
     label: 'Sign-in validated live',
     fact: {
-      value: `Amazon Cognito user pool with local users and TOTP. Workforce sign-in over SAML through AWS IAM Identity Center, on a second environment, on the builds of commits ${PORTAL_EARLIER_BUILD} and ${PORTAL_PUBLISHED_BUILD}. Microsoft Entra ID is covered by unit and conformance tests and is not validated live.`,
+      value: `Amazon Cognito user pool with local users and TOTP. Workforce sign-in over SAML through AWS IAM Identity Center, on a second environment, on the builds of commits ${PORTAL_EARLIER_BUILD} and ${PORTAL_FINAL_GATE_BUILD}; that run was not repeated on ${PORTAL_PUBLISHED_BUILD}. Microsoft Entra ID is covered by unit and conformance tests and is not validated live.`,
       source: {
         file: PORTAL_GUIDE,
         heading: 'Sign-in options',
@@ -269,7 +286,7 @@ export const portalFacts: PortalFact[] = [
   {
     label: 'Billed cost (opt-in)',
     fact: {
-      value: `The pages read a snapshot that a scheduled collector stores, so no request to the portal reaches AWS Cost Explorer. On the build of commit ${PORTAL_PUBLISHED_BUILD} the totals of an account equaled what AWS Cost Explorer answers when it is asked directly. An allocation by tag is not validated: the cost allocation tags were activated on 2026-11-29, and no cost carried a tag value at the final run.`,
+      value: `The pages read a snapshot that a scheduled collector stores, so no request to the portal reaches AWS Cost Explorer. On the build of commit ${PORTAL_FINAL_GATE_BUILD} the totals of an account equaled what AWS Cost Explorer answers when it is asked directly, and on the build of commit ${PORTAL_PUBLISHED_BUILD} the cost module passed 8 of 8 again. An allocation by tag is not validated: the cost allocation tags were activated on 2026-11-29, and no cost carried a tag value at the final gate.`,
       source: {
         file: PORTAL_GUIDE,
         heading: 'Billed cost (opt-in)',
@@ -283,6 +300,11 @@ export const portalFacts: PortalFact[] = [
         },
         {
           file: PORTAL_EVIDENCE_OPEN_ITEMS,
+          heading: PORTAL_REGRESSION_HEADING,
+          quote: 'The cost module passed 8 of 8 on the published build',
+        },
+        {
+          file: PORTAL_EVIDENCE_OPEN_ITEMS,
           heading: PORTAL_NOT_VALIDATED_HEADING,
           quote: 'figure. The cost allocation tags were activated on 2026-11-29, and no cost',
         },
@@ -292,7 +314,7 @@ export const portalFacts: PortalFact[] = [
   {
     label: 'Release approval (opt-in)',
     fact: {
-      value: `A person who may decide it answers the production approval of the Workload pipeline of a cell in the portal, with the evidence of the release beside it. The pipeline deploys; the portal hands over the decision and records who took it. Validated on the build of commit ${PORTAL_PUBLISHED_BUILD} against a fixture pipeline that deploys nothing, and not on a Workload pipeline of the Blueprint.`,
+      value: `A person who may decide it answers the production approval of the Workload pipeline of a cell in the portal, with the evidence of the release beside it. The pipeline deploys; the portal hands over the decision and records who took it. Validated on the build of commit ${PORTAL_FINAL_GATE_BUILD} against a fixture pipeline that deploys nothing, and not on a Workload pipeline of the Blueprint. On the build of commit ${PORTAL_PUBLISHED_BUILD} the release approval module passed 11 of 11 again.`,
       source: {
         file: PORTAL_GUIDE,
         quote: 'The pipeline deploys; the portal hands over the decision and records who took it.',
@@ -305,6 +327,11 @@ export const portalFacts: PortalFact[] = [
         },
         {
           file: PORTAL_EVIDENCE_OPEN_ITEMS,
+          heading: PORTAL_REGRESSION_HEADING,
+          quote: 'The release approval module passed 11 of 11 on the published build',
+        },
+        {
+          file: PORTAL_EVIDENCE_OPEN_ITEMS,
           heading: PORTAL_NOT_VALIDATED_HEADING,
           quote: '- Release approval on a Workload pipeline of the blueprint. The release check',
         },
@@ -314,7 +341,7 @@ export const portalFacts: PortalFact[] = [
   {
     label: 'Change proposals (opt-in)',
     fact: {
-      value: `One person proposes a change to the policy mode of the Tool Gateways of a Workstream or to the tools it subscribes to, and a second person decides it. An approval yields a change descriptor and nothing else. Validated on the build of commit ${PORTAL_PUBLISHED_BUILD} for the addition of a tool.`,
+      value: `One person proposes a change to the policy mode of the Tool Gateways of a Workstream or to the tools it subscribes to, and a second person decides it. An approval yields a change descriptor and nothing else. Validated on the build of commit ${PORTAL_FINAL_GATE_BUILD} for the addition of a tool. On the build of commit ${PORTAL_PUBLISHED_BUILD} the change proposals module passed 8 checks again, and 1 was skipped.`,
       source: {
         file: PORTAL_GUIDE,
         heading: 'Change proposals (opt-in)',
@@ -328,6 +355,11 @@ export const portalFacts: PortalFact[] = [
         },
         {
           file: PORTAL_EVIDENCE_OPEN_ITEMS,
+          heading: PORTAL_REGRESSION_HEADING,
+          quote: 'The change proposals module passed 8 checks on the published build, and 1 was skipped',
+        },
+        {
+          file: PORTAL_EVIDENCE_OPEN_ITEMS,
           heading: PORTAL_NOT_VALIDATED_HEADING,
           quote: '- Change proposals for the policy mode with their promotion check, and the',
         },
@@ -337,18 +369,17 @@ export const portalFacts: PortalFact[] = [
   {
     label: 'Tenant-tag guard (opt-in)',
     fact: {
-      value:
-        'A service control policy for accounts that several tenants share. Its statements were measured four times as the identity policy of probe roles and corrected to the set of the fourth measurement, in which every request was answered as intended. Its attachment has not been validated yet: it has not been attached to any account.',
+      value: `A service control policy for accounts that several tenants share. Its statements were measured four times as the identity policy of probe roles and corrected to the set of the fourth measurement: ten statements, 3,773 characters as one policy. With the statements of commit ${PORTAL_PUBLISHED_BUILD} the guard was then validated attached as a service control policy, once, for 37 minutes 6 seconds, to one shared account in eu-west-1. Inside the policy none of 175 steps of the matrix differed from the statements, 203 of the 205 cases of the cases file were sent, each of the 93 refusals named the policy, all 255 other spellings of the tag key were refused, 767 untag requests by another tenant after a create or an assignment were refused, a deployment through AWS CloudFormation under an execution role without a tenant tag passed, and the limit of a session tag is as the guide states it. The tenant a resource was just assigned to sent 202 untag requests for its own tag: 83 were refused while authorization did not yet see the tag, and 119 passed once it did. The portal of the build of commit ${PORTAL_PUBLISHED_BUILD} reported the account as verified at its read 14 minutes 14 seconds after the attachment and as not found at its read 30 seconds after the detachment, and its shared accounts module passed 4 of 4 with each expectation.`,
       source: {
         file: PORTAL_GUIDE,
         heading: 'Accounts shared by several tenants',
-        quote: '**The statements of the guard are the set that was measured, and its attachment has not been validated yet.**',
+        quote: 'the set that was measured, and the guard was validated attached as a service control policy, once.**',
       },
       evidence: [
         {
           file: PORTAL_EVIDENCE_OPEN_ITEMS,
           heading: 'The tenant-tag guard, measured before any attachment',
-          quote: 'The guard has not been attached to any account at any time, and the portal has',
+          quote: 'Four runs on 2026-11-30 each measured the statements as the identity policy of',
         },
         {
           file: PORTAL_EVIDENCE_OPEN_ITEMS,
@@ -357,8 +388,52 @@ export const portalFacts: PortalFact[] = [
         },
         {
           file: PORTAL_EVIDENCE_OPEN_ITEMS,
-          heading: 'Not validated yet',
-          quote: 'measurement. The attachment has not been validated yet.',
+          heading: PORTAL_GUARD_ATTACHED_HEADING,
+          quote: '2026-12-01. The guard was attached as a service control policy, once, for 37',
+        },
+        {
+          file: PORTAL_EVIDENCE_OPEN_ITEMS,
+          heading: 'Inside the policy',
+          quote: '203 of the 205 cases were sent inside the policy',
+        },
+        {
+          file: PORTAL_EVIDENCE_OPEN_ITEMS,
+          heading: 'Inside the policy',
+          quote: '202 requests in two series. 83 were refused while authorization did not yet see the tag',
+        },
+        {
+          file: PORTAL_EVIDENCE_OPEN_ITEMS,
+          heading: 'The portal, with the guard attached and after the detachment',
+          quote: '- The portal reported the shared account as verified at its read 14 minutes 14',
+        },
+      ],
+    },
+  },
+  {
+    label: 'Tenant-tag guard: before it is attached or detached',
+    fact: {
+      value:
+        "Three things that the attachment run measured. A session that is already in use keeps its earlier answer from Amazon Bedrock AgentCore for 300 seconds from its first request, after an attachment and after a detachment alike, while a new session has the new answer within seconds. A tag request can be decided on the earlier tags after a tag change, up to 292.6 seconds after it in that run and 244.5 seconds in the fourth measurement of the statements as an identity policy: leave five minutes. AWS CloudTrail records a request to Amazon Bedrock AgentCore that the policy refused as AccessDenied with no message, so a watch for refusals by the guard must not look for the policy's name.",
+      source: {
+        file: PORTAL_GUIDE,
+        heading: 'Accounts shared by several tenants',
+        quote: 'What to know before a guard is attached or detached, each measured in that run:',
+      },
+      evidence: [
+        {
+          file: PORTAL_EVIDENCE_OPEN_ITEMS,
+          heading: 'What the run measured on the way',
+          quote: '- A session that is already in use keeps its earlier answer from Amazon',
+        },
+        {
+          file: PORTAL_EVIDENCE_OPEN_ITEMS,
+          heading: 'What the run measured on the way',
+          quote: '- A tag request was decided on the earlier tags up to 292.6 seconds after a',
+        },
+        {
+          file: PORTAL_EVIDENCE_OPEN_ITEMS,
+          heading: 'What the run measured on the way',
+          quote: '- AWS CloudTrail records a request to Amazon Bedrock AgentCore that the policy',
         },
       ],
     },
@@ -383,13 +458,33 @@ export const portalFacts: PortalFact[] = [
   {
     label: 'Live checks',
     fact: {
-      value: `On the build of commit ${PORTAL_PUBLISHED_BUILD}: the six earlier live modules passed again through the distribution with the caller key, 88 passed and 2 opt-in checks skipped; the five feature modules passed 22 checks and 3 were skipped; the cost module passed 8 of 8, the release approval module 11 of 11, and the change proposals module 8 with 1 skipped. The edge module passed 9 of its 10 checks, and the tenth failed on a defect of the check.`,
+      value: `On the build of commit ${PORTAL_FINAL_GATE_BUILD}: the six earlier live modules passed again through the distribution with the caller key, 88 passed and 2 opt-in checks skipped; the five feature modules passed 22 checks and 3 were skipped; the cost module passed 8 of 8, the release approval module 11 of 11, and the change proposals module 8 with 1 skipped. The edge module passed 9 of its 10 checks, and the tenth failed on a defect of the check. On the build of commit ${PORTAL_PUBLISHED_BUILD} the same modules ran again: the six passed 88 checks and 2 were skipped; the five feature modules passed 22 checks and 3 were skipped; the cost module passed 8 of 8, the release approval module 11 of 11, and the change proposals module 8 with 1 skipped. The edge module passed 10 of 10, with its tenth check corrected. The wiring of the two sweep alarms was checked on both builds.`,
       source: {
         file: PORTAL_EVIDENCE_OPEN_ITEMS,
         heading: 'Checks',
         quote: 'On the final build the six modules passed 88 checks again, and the same 2 opt-in checks were skipped',
       },
       evidence: [
+        {
+          file: PORTAL_EVIDENCE_OPEN_ITEMS,
+          heading: PORTAL_REGRESSION_HEADING,
+          quote: 'On the published build the six modules passed 88 checks, and 2 were skipped',
+        },
+        {
+          file: PORTAL_EVIDENCE_OPEN_ITEMS,
+          heading: PORTAL_REGRESSION_HEADING,
+          quote: 'The five feature modules passed 22 checks on the published build, and 3 were skipped',
+        },
+        {
+          file: PORTAL_EVIDENCE_OPEN_ITEMS,
+          heading: PORTAL_REGRESSION_HEADING,
+          quote: 'On the published build the edge module passed 10 of 10',
+        },
+        {
+          file: PORTAL_EVIDENCE_OPEN_ITEMS,
+          heading: 'The alarm wiring, on the published build',
+          quote: 'build, each alarm executed its action on the topic. The notification was in',
+        },
         {
           file: PORTAL_EVIDENCE_OPEN_ITEMS,
           heading: 'Checks',
@@ -409,9 +504,9 @@ export const portalFacts: PortalFact[] = [
     },
   },
   {
-    label: 'Runs not repeated on that build',
+    label: 'Runs not repeated on the published build',
     fact: {
-      value: `Four runs were made on the build of commit ${PORTAL_EARLIER_BUILD} and not repeated on ${PORTAL_PUBLISHED_BUILD}: the dead-letter path of the sweep queue with the backlog alarm, a Runtime with 2,200 live sessions, a rotation of the origin secret, and the flood at 50 requests a second. Between the two commits the sweeper, the sweep rules, the containment flow and rules, the sweep queue code, the cell roles, the gateway authorizer module, the token verification, the origin secret construct and the edge web ACL construct did not change.`,
+      value: `Four runs were made on the build of commit ${PORTAL_EARLIER_BUILD} and not repeated on ${PORTAL_FINAL_GATE_BUILD} or on ${PORTAL_PUBLISHED_BUILD}: the dead-letter path of the sweep queue with the backlog alarm, a Runtime with 2,200 live sessions, a rotation of the origin secret, and the flood at 50 requests a second. One run of ${PORTAL_FINAL_GATE_BUILD} was not repeated on ${PORTAL_PUBLISHED_BUILD}: workforce sign-in over SAML, with its second environment. Between ${PORTAL_EARLIER_BUILD} and ${PORTAL_FINAL_GATE_BUILD} the sweeper, the sweep rules, the containment flow and rules, the sweep queue code, the cell roles, the gateway authorizer module, the token verification, the origin secret construct and the edge web ACL construct did not change. Between ${PORTAL_FINAL_GATE_BUILD} and ${PORTAL_PUBLISHED_BUILD} two things changed that those runs went through, the read path of the API and the containment flow with its rules, each in how it takes a tenant from the tags of a resource. Both ran again in the regression on ${PORTAL_PUBLISHED_BUILD}; a contain with thousands of sessions, and a contain whose sweep fails, did not.`,
       source: {
         file: PORTAL_EVIDENCE_OPEN_ITEMS,
         heading: 'Runs on the build of commit `4b082b8`',
@@ -422,6 +517,11 @@ export const portalFacts: PortalFact[] = [
           file: PORTAL_EVIDENCE_OPEN_ITEMS,
           heading: 'Runs on the build of commit `4b082b8`',
           quote: 'edge web ACL construct did not change. `git diff --stat 4b082b8 dc8da49` on',
+        },
+        {
+          file: PORTAL_EVIDENCE_OPEN_ITEMS,
+          heading: 'What the regression did not repeat, and how far those runs stand',
+          quote: 'Each of those runs stands for the published build only as far as the code it',
         },
       ],
     },
@@ -568,9 +668,16 @@ const NOT_VALIDATED: Source = { file: PORTAL_EVIDENCE_OPEN_ITEMS, heading: PORTA
  */
 export const portalNotValidated: PortalStatement[] = [
   {
-    id: 'tenant-tag-guard-attached',
-    text: 'The tenant-tag guard attached to a shared account as a service control policy, and the portal reporting that account as verified. Its statements were measured four times as the identity policy of probe roles and corrected to the set of the fourth measurement, and the attachment has not been validated yet.',
-    sources: [{ ...NOT_VALIDATED, quote: '- The tenant-tag guard attached to a shared account as a service control' }],
+    id: 'tenant-tag-guard-beyond-one-attachment',
+    text: "The tenant-tag guard beyond the one attachment that was run: any Region other than eu-west-1, how soon a new session is bound after an attachment, an attachment that stays in an account with real tenant deployments, a harness and IAM users beyond the cases that were sent, and an attachment through the management stage itself. The guard was attached once, to one shared account, for 37 minutes 6 seconds.",
+    sources: [
+      { ...NOT_VALIDATED, quote: '- The tenant-tag guard beyond the one attachment that was run: any Region' },
+      {
+        file: PORTAL_EVIDENCE_OPEN_ITEMS,
+        heading: 'What the attachment run does not show',
+        quote: '- How soon a new session is bound after an attachment. None was made in the',
+      },
+    ],
   },
   {
     id: 'entra-sign-in',
@@ -579,7 +686,7 @@ export const portalNotValidated: PortalStatement[] = [
   },
   {
     id: 'billed-cost-tagged-spend',
-    text: 'Billed cost with tagged spend: an allocation by tag, and the billed figure of an agent. The cost allocation tags were activated on 2026-11-29, and no cost carried a tag value at the final run.',
+    text: 'Billed cost with tagged spend: an allocation by tag, and the billed figure of an agent. The cost allocation tags were activated on 2026-11-29, and no cost carried a tag value at the final gate.',
     sources: [{ ...NOT_VALIDATED, quote: "- Billed cost with tagged spend: an allocation by tag, and an agent's billed" }],
   },
   {

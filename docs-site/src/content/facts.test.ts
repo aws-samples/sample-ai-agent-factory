@@ -241,15 +241,17 @@ describe('content sources', () => {
     const boundary = facts.blueprintScps.filter(scp => scp.note === undefined);
     expect(policy).toContain(`${boundary.length} SCPs for model, Region, Guardrail, Registry, Gateway and deployment boundaries`);
     expect(boundary.map(scp => scp.id)).toEqual(facts.blueprintScps.slice(0, boundary.length).map(scp => scp.id));
-    // A policy whose attachment has not been validated says so, with the repository text behind it. It no longer
-    // tells the reader not to attach it: its statements were corrected to the set that was measured.
+    // A policy that was validated attached once says so, with the README's line of that run behind it, and says
+    // what is still not proven, with the README's bullet behind that. It no longer says that the attachment is
+    // not validated, that the policy is not to be attached, or that a run was held or follows.
     const guardNote = facts.blueprintScps.find(scp => scp.id === 'SCP-14')?.note;
-    expect(guardNote?.text).toMatch(/It is not validated live/);
-    expect(guardNote?.text).toMatch(/its attachment has not been validated yet/);
-    expect(guardNote?.text).not.toMatch(/not to be attached/);
-    expect(guardNote?.sources.map(source => source.quote)).toContain(
-      'A run with the guard attached follows, and its result will be recorded here.',
-    );
+    expect(guardNote?.text).toMatch(/validated attached as a service control policy once, for 37 minutes 6 seconds, to one shared account/);
+    expect(guardNote?.text).toMatch(/Another Region, and an attachment that stays in an account with real tenant deployments, are not proven/);
+    expect(guardNote?.text).not.toMatch(/not validated live|attachment has not been validated|not to be attached|held before|follows/);
+    expect(guardNote?.sources.map(source => [source.heading, source.quote])).toEqual([
+      ['Agent Factory Portal envelope (opt-in)', 'the guard was attached once, for 37 minutes 6 seconds, to one shared account in `eu-west-1`'],
+      ['Outside the current envelope', 'Not proven: any other Region; how soon a new session is bound after an attachment'],
+    ]);
     for (const scp of facts.blueprintScps) {
       for (const source of scp.note?.sources ?? []) expect(source.quote, scp.id).toBeTruthy();
     }

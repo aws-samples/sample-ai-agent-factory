@@ -769,8 +769,8 @@ type GuardCase = {
   readonly refusedBy: readonly string[];
   /**
    * The step of the live measurement that sent the request, on the cases that were added with one: the third
-   * measurement for the 50 cases after the first 120, the fourth for the cases after those. A case that was added
-   * with the fourth and was not sent names none.
+   * measurement for the 50 cases after the first 120, the fourth for the cases after those. Four cases that were
+   * added with the fourth were first sent in the attachment run of 2026-12-01, and name that run and its step.
    */
   readonly measured?: string;
 };
@@ -1103,13 +1103,14 @@ describe("SCP-14 tenant-tag guard: who may change a tenant tag", () => {
     // step that sent the request.
     expect(cases.slice(0, 120).filter((item) => item.measured !== undefined)).toEqual([]);
     for (const item of cases.slice(120, 170)) expect(`${item.name}: ${item.measured}`).toMatch(/: [A-Z]{1,2}\d{1,2}(, [A-Z]{1,2}\d{1,2})*$/);
-    // The 35 that were added with the fourth name its step: the series that sent the request (seven series of untag
-    // requests: 1 and 2 after a create, 3 to 7 after an assignment), or a step of the rest of that measurement (CS: three
-    // spellings, and two neither of which is the policy's; CE: an endpoint that exists; CV: a tag with an empty value).
+    // The 35 that were added with the fourth name a step. For 31 it is that measurement's: the series that sent the
+    // request (seven series of untag requests: 1 and 2 after a create, 3 to 7 after an assignment), or a step of the rest
+    // of that measurement (CS: three spellings, and two neither of which is the policy's; CE: an endpoint that exists;
+    // CV: a tag with an empty value). For four it is the attachment run's, which sent them first.
     const fourth = cases.slice(170);
     expect(fourth).toHaveLength(35);
-    for (const item of fourth.filter((candidate) => candidate.measured !== undefined)) {
-      expect(`${item.name}: ${item.measured}`).toMatch(/: (series [1-7](, [1-7])*|C[SEV][1-6])$/);
+    for (const item of fourth) {
+      expect(`${item.name}: ${item.measured}`).toMatch(/: (series [1-7](, [1-7])*|C[SEV][1-6]|attachment run: (series own|C10|CE7))$/);
     }
     expect(fourth.filter((item) => item.measured?.startsWith("series ")).map((item) => item.measured)).toEqual([
       ...["2", "2", "2", ...Array<string>(6).fill("3, 5, 7")].map((series) => `series ${series}`),
@@ -1118,17 +1119,19 @@ describe("SCP-14 tenant-tag guard: who may change a tenant tag", () => {
     expect(fourth.filter((item) => /^C[SEV]/.test(item.measured ?? "")).map((item) => item.measured)).toEqual([
       "CS1", "CS2", "CS3", "CS4", "CE1", "CE2", "CE3", "CE4", "CE5", "CE6", "CV1", "CV2",
     ]);
-    // Four of them were not sent to the service, and name no step. Their answers are what the statements say, and
+    // Four of them were sent in no measurement of 2026-11-30. The attachment run of 2026-12-01 sent them inside the
+    // service control policy, each was answered as the statements say, and each names that run. Their answers are also
     // what the IAM policy simulator answered for these statements. The first two are the removal by a resource's own
-    // tenant while a tag that was just assigned is not yet seen: what was sent at such moments is that tenant's own
-    // value, which was refused, and its removal passed once the tag was seen. The third is the removal the claim
+    // tenant while a tag that was just assigned is not yet seen: the fourth measurement sent that tenant's own value at
+    // such moments, which was refused, and the attachment run sent the removal itself in two series of its own (202
+    // requests: 83 refused while the tag was not seen, 119 passed once it was). The third is the removal the claim
     // statement leaves to a principal without a tenant tag. The fourth is the twin that passes beside the two refused
     // removals on an endpoint.
-    expect(fourth.filter((item) => item.measured === undefined).map((item) => item.name)).toEqual([
-      "the tenant a Runtime was just assigned to removes the tag, while authorization does not yet see it",
-      "the tenant a Gateway was just assigned to removes the tag, while authorization does not yet see it",
-      "a principal without a tenant removes the tenant tag of a Runtime that names none",
-      "the tenant of a Runtime endpoint removes its own tenant tag",
+    expect(fourth.filter((item) => item.measured?.startsWith("attachment run: ")).map((item) => [item.name, item.measured])).toEqual([
+      ["the tenant a Runtime was just assigned to removes the tag, while authorization does not yet see it", "attachment run: series own"],
+      ["the tenant a Gateway was just assigned to removes the tag, while authorization does not yet see it", "attachment run: series own"],
+      ["a principal without a tenant removes the tenant tag of a Runtime that names none", "attachment run: C10"],
+      ["the tenant of a Runtime endpoint removes its own tenant tag", "attachment run: CE7"],
     ]);
     // 35 cases hold a tag key in more than one spelling: every placement of two that was measured, each of the eight
     // patterns, and the four requests of the fourth measurement with three spellings or with two neither of which is
@@ -1849,11 +1852,15 @@ describe("SCP-14 tenant-tag guard: who may change a tenant tag", () => {
     // So an endpoint that exists is answered as its Runtime is, request for request, by its own tags.
     const onRuntime = cases.filter((item) => item.on === "runtime" && [TAG, UNTAG].includes(item.action));
     for (const item of onRuntime) expect(refusedBy(guard, { ...requestOf(item), resource: ENDPOINT })).toEqual(item.refusedBy);
-    // Only a principal without a tenant tag gives an endpoint that names none a tenant. Not sent on an endpoint.
+    // Only a principal without a tenant tag gives an endpoint that names none a tenant: on the endpoint's own tags
+    // that passes. It was sent once, inside the service control policy, on an endpoint whose Runtime named another
+    // tenant (step CE8 of the attachment run), and was refused there on the Runtime's ARN, where the same request is
+    // authorized as well. On an endpoint whose Runtime names none it was not sent.
     expect(refusedBy(guard, setsTenant(TAG, ENDPOINT, A))).toEqual([]);
-    // The twin beside the two refused removals was not sent either: the endpoint's own tenant removes its tag.
+    // The twin beside the two refused removals, the endpoint's own tenant removing its tag, was not sent in the fourth
+    // measurement. The attachment run sent it inside the service control policy, and it passed.
     const twin = cases.find((item) => item.name === "the tenant of a Runtime endpoint removes its own tenant tag")!;
-    expect(twin.measured).toBeUndefined();
+    expect(twin.measured).toBe("attachment run: CE7");
     expect(requestOf(twin)).toEqual(removesTenant(ENDPOINT, { principal: A, carries: A }));
     expect(twin.refusedBy).toEqual([]);
     // The seven cases on an endpoint that exists are tag requests and untag requests, and none is a create's.
@@ -2466,8 +2473,10 @@ describe("SCP-14 tenant-tag guard: who may change a tenant tag", () => {
     expect(notClosed).toContain("may send again the value a Runtime or Gateway already has");
     // What the fourth measurement found is said there too: the late change, for longer than two minutes; why the
     // claim statement names the removal, and what that costs; and that a change of the policy is seen late as well.
+    // Beside the fourth measurement's longest late answer stands the attachment run's.
     expect(notClosed).toContain("A change of the tag is seen late, and for longer than two minutes.");
     expect(notClosed).toContain("244.5 seconds after an assignment in the fourth");
+    expect(notClosed).toContain("up to 292.6 seconds after a change of the tag");
     expect(notClosed).toContain("That is why the claim statement names the removal");
     expect(notClosed).toContain("A tenant principal no longer removes a tenant tag where IAM sees none.");
     expect(notClosed).toContain("the resource's own tenant is refused as well");
@@ -2477,10 +2486,14 @@ describe("SCP-14 tenant-tag guard: who may change a tenant tag", () => {
     // about which spelling IAM reads.
     const header = source.slice(0, source.indexOf(" * Copyright")).replace(/\s*\n \*\s*/g, " ");
     expect(header).not.toContain("neither documented nor measured");
-    // It says once that the statements are not measured inside a service control policy. When a run with the guard
-    // attached is on record, this sentence changes with the ones of the documents.
-    expect(header).toContain("Not measured: the statements inside an SCP");
+    // It says once that the statements were measured inside a service control policy, in one run, and no longer that
+    // they were not. When another attachment is on record, this sentence changes with the ones of the documents.
+    expect(header).toContain("Measured inside an SCP, once, on 2026-12-01");
+    expect(header).not.toContain("Not measured: the statements");
     expect(header.match(/inside an SCP|without an SCP|Nothing was attached|has not been attached|not been validated/g)).toEqual(["inside an SCP"]);
+    // What that run showed stands with it, and so does what it left open.
+    expect(header).toContain("Of the 175 steps of the matrix, 93 were refused, 78 allowed and 4 not taken by the service, and none differs from what the statements say");
+    expect(header).toContain("Not measured with the guard attached: how soon a new session is bound after an attachment");
     // The four measurements, each by its statements, and the figures of the fourth.
     expect(header).toContain("Measured four times on 2026-11-30");
     expect(header).toContain("the third of ten statements that differ from the ones this module renders now in one action: the claim statement named `TagResource` alone");
@@ -2694,20 +2707,23 @@ describe("SCP-14 tenant-tag guard: the policy and the operator guide", () => {
     expect(guide.includes("3,737")).toBe(false);
   });
 
-  it("says what was measured of these statements, what they give up and what is not validated yet", () => {
+  it("says what was measured of these statements, what they give up, what the one attachment showed and what it left open", () => {
     const guide = fs.readFileSync(GUIDE, "utf8");
     const start = guide.indexOf(HEADING);
     const rest = guide.slice(start + HEADING.length);
     const next = rest.search(/\n#{1,4} /);
     const section = next === -1 ? rest : rest.slice(0, next);
-    // The statements are the measured set, and the attachment is not validated yet. The section says so once, in this
-    // sentence. What the attachment has to show stands after it, and the other places of the section point there.
-    // When a run with the guard attached is on record, this sentence and the ones like it change together (the guide,
-    // the evidence record, README section 15 and the docs-site copies).
-    expect(section.includes("**The statements of the guard are the set that was measured, and its attachment has not been validated yet.**")).toBe(true);
-    expect(section.match(/has not been validated|is not validated|has not been attached|not inside a service control policy|No service control policy was created/g)).toEqual([
-      "has not been validated",
-    ]);
+    // The statements are the measured set, and the guard was validated attached as a service control policy, once. The
+    // section says so once, in this sentence, and in none of the wordings that were true before the attachment run.
+    // What the attachment has to show stands after it, with what that run showed, and the other places of the section
+    // point there. When another attachment is on record, this sentence and the ones like it change together (the
+    // guide, the evidence record, README section 15 and the docs-site copies).
+    expect(
+      section.includes("**The statements of the guard are the set that was measured, and the guard was validated attached as a service control policy, once.**"),
+    ).toBe(true);
+    expect(
+      section.match(/was validated attached|has not been validated|is not validated|has not been attached|not inside a service control policy|No service control policy was created/g),
+    ).toEqual(["was validated attached"]);
     expect(
       section.includes(
         "What the attachment has to show: that AWS Organizations takes this document, which holds a policy variable on a resource tag and `ForAnyValue:StringLike`, as a service control policy",
@@ -2788,7 +2804,7 @@ describe("SCP-14 tenant-tag guard: the policy and the operator guide", () => {
     expect(/about two minutes|Wait two minutes/.test(guide)).toBe(false);
     // The portal's rule for a tag in two spellings is said with the build that holds it, and is listed as resting on
     // unit tests.
-    expect(section.includes("That rule is in the portal API from the commit that holds the statements shown here. A portal built from commit `dc8da49` reads the key as it is spelled")).toBe(true);
+    expect(section.includes("That rule is in the portal API from commit `bee271a`, one commit after the one that first holds the statements shown here. A portal built from commit `dc8da49` reads the key as it is spelled")).toBe(true);
     const notValidatedLive = guide.slice(guide.indexOf("\n### Not validated live\n"), guide.indexOf("\n### What became of the items earlier releases left open\n"));
     expect(notValidatedLive.includes("- What the portal answers for a Runtime or Tool Gateway whose tags hold the `tenant-id` key in more than one spelling")).toBe(true);
     expect(notValidatedLive.includes("it rests on unit tests")).toBe(true);
