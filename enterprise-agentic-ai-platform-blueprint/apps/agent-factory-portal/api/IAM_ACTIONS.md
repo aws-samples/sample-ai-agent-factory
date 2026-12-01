@@ -929,6 +929,13 @@ the read role's query and the approver role's write.
   thing that changes in effect is in section 2: in an account several
   tenants share, the cell reader's `ListTagsForResource` now also decides
   who reads.
+- **A tag in more than one spelling.** A Runtime or Tool Gateway whose tags
+  hold the `tenant-id` key in more than one spelling names no tenant
+  (README, "Read scope"). That adds no AWS operation, no role and no
+  resource either: the rule is applied to the tags that
+  `bedrock-agentcore:ListTagsForResource` already returns to the cell
+  reader (sections 2 and 2c) and to the cell's containment role
+  (section 6).
 
 ## 10. Notes on the action set
 

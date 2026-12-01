@@ -247,7 +247,7 @@ the map does not name: nothing is silently wide.
 
 | Item | Belongs to | Read by |
 | --- | --- | --- |
-| Agent with a Runtime in a place that has cells | The tenant of the place: the tenant of the cells configured for the Runtime's account and Region, and in an account several tenants share, the Runtime's own `tenant-id` tag when it names one of them. This is `authorities.tenant_for`, the rule that also decides who may contain the agent. When the tag does not say (no tag, a tenant the place does not host, a Runtime that was not read), every tenant hosted there. Together with the tenant its registration claims, when it is registered | A caller who holds every one of them |
+| Agent with a Runtime in a place that has cells | The tenant of the place: the tenant of the cells configured for the Runtime's account and Region, and in an account several tenants share, the Runtime's own `tenant-id` tag when it names one of them. This is `authorities.tenant_for`, the rule that also decides who may contain the agent. When the tag does not say (no tag, the key in more than one spelling, a tenant the place does not host, a Runtime that was not read), every tenant hosted there. Together with the tenant its registration claims, when it is registered | A caller who holds every one of them |
 | Agent with no Runtime, or a Runtime ARN in an account with no cell where nothing detected a Runtime | The tenant its registration claims | A caller who holds it |
 | Runtime that was detected in an account with no cell (by the organization registry), registered or not | No tenant | Fleet readers alone. When a registration names it, the tenant that registration claims reads the registration as an agent with nothing of the Runtime: `inventory_state` `registered_only`, no detection source, no authorizer. That is the answer a registration gets whose Runtime nobody detected, so it does not say whether a Runtime exists at that ARN |
 | Tool Gateway | The tenant of its place, by the same rule and its own tag. None in an account with no cell | A caller who holds it; fleet readers alone when it has none |
@@ -268,6 +268,54 @@ is read as an agent only by someone who holds both, and an untagged Runtime
 in a shared account only by someone who holds every tenant there. The
 registration itself stays readable to tenant A under `/registrations`: it is
 A's record, and it holds only what A wrote.
+
+**A tag in more than one spelling names no tenant.** The portal takes the
+tenant of a Runtime or of a Tool Gateway from its own tags in one place
+(`tenant_tag` in `portal_api/authorities.py`): the value of the key
+`tenant-id`, in that spelling and in no other. A resource whose tags hold
+the key in more than one spelling, compared without regard to case
+(`tenant-id` beside `Tenant-Id`, say), names no tenant, whatever the values
+are and also when they are equal. It is then treated exactly as a resource
+that carries no such tag:
+
+- in a place several tenants share it is read by the fleet readers and by
+  a caller who holds every tenant of the place, and by nobody who holds one
+  of them. It answers "Agent not found" to everybody else and is not
+  announced, as an untagged Runtime is not;
+- it is shown under no tenant (`tenant_id` is `null` on a Runtime that has
+  no registration and on a Tool Gateway), and is linked to no cell and to
+  no Tool Gateway by its tags;
+- only the `platform` role contains and releases it, and the refusal says
+  why ([Containment](#containment));
+- it is no Workstream's Tool Gateway for a change proposal;
+- the billed cost under its tags is shown only to a caller who holds every
+  tenant of its account ([The billed cost of one agent](#the-billed-cost-of-one-agent)).
+
+In a place of one tenant nothing changes: the place says whose the
+resource is, and its tags are not asked. The key in another spelling alone
+(`Tenant-Id` and no `tenant-id`) named no tenant before and names none.
+
+Why: AWS IAM reads a tag key in a condition key without regard to case
+(IAM User Guide, "IAM JSON policy elements: Condition"). Measured on
+2026-11-30, with the statements of the tenant-tag guard as an identity
+policy: where a request or a resource holds `tenant-id` and another
+spelling of it, IAM read the tenant from the other spelling. The portal
+read the key as it is spelled, so one resource named two tenants, one for
+IAM and one for the portal. The statements of the guard refuse a tag
+request, and the create of a Runtime, a harness or a Tool Gateway, that
+names the tag under another spelling, so that a request the guard binds
+makes no such resource (what was measured of them is said where the guard
+is defined, `packages/organizations/src/scps/scp-14-tenant-tag-guard.ts`).
+This rule is the second line behind them, and the only one for a resource
+that carries a second spelling from before the guard was attached, or in
+an account without it. Remove the other spelling from such a resource:
+until then only `platform` acts on it. Do that before the guard is
+attached to the resource's account. Under an attached guard its spelling
+statement refuses a removal of the other spelling alone to everybody the
+policy binds. There, a principal of the tenant that the other spelling
+names removes both keys in one request, and a principal without a tenant
+tag assigns the tenant again once that removal is seen; or the guard is
+detached for the repair.
 
 **An agent answers under its Runtime's id too.** An agent's id is its
 registration's record id, or its Runtime's id while it has no registration.
@@ -297,8 +345,9 @@ It tells the caller nothing new: the account hosts a tenant the caller
 holds, so its failure is already among the unreachable accounts of the
 caller's summary, and the registration is the caller's own. `/agents` is a
 bare list and carries no warning; the summary does. An agent that is left
-out because of what its tag says while the account is read (no tag, or
-another tenant's) is not announced, and answers "Agent not found". A reader
+out because of what its tag says while the account is read (no tag, the
+key in more than one spelling, or another tenant's) is not announced, and
+answers "Agent not found". A reader
 role that cannot read tags at all leaves every Runtime of a shared account
 untagged for good; that is a permission to fix, and it is not announced
 either.
@@ -409,6 +458,8 @@ Things to know:
   Protect the tag as "Containment" says. Whether the blueprint's guard of
   the tag is attached to such an account is reported
   ([Accounts that several tenants share](#accounts-that-several-tenants-share)).
+  A Runtime or Tool Gateway that carries the key in more than one spelling
+  names no tenant, as said above.
 - **A by-id read of an agent outside the scope still asks the audit trail**
   when the id has the shape of a record id, as it does for an id that does
   not exist ("How fresh a read is"). Nothing of it is returned.
@@ -1417,7 +1468,8 @@ So a list that several agents share is never the last word:
 - **Amazon Inspector.** The bound on images is kept for the Runtimes of one
   tenant: a Runtime is its account's tenant's, and in an account several
   tenants share it is the tenant's that its own `tenant-id` tag names;
-  Runtimes whose tenant nothing says share one bound of their own. An
+  Runtimes whose tenant nothing says (no tag, or the key in more than one
+  spelling) share one bound of their own. An
   image beyond the 20 of its tenant is `not_readable`, with "This image is
   beyond the container images that are read in one pass for one tenant, so
   it was not read.", which says nothing about what else runs in the
@@ -1842,8 +1894,9 @@ interface SharedAccount {
   array. A file that holds any other object (a second group of
   statements, say), a statement that is not a `Deny`, or two equal
   statements is refused, and so is one written for another tag key than
-  `tenant-id`: the state is then `unknown` for every account. The portal
-  never reports `verified` from a file it does not wholly understand.
+  `tenant-id`, and one that holds a name twice in one object: the state is
+  then `unknown` for every account. The portal never reports `verified`
+  from a file it does not wholly understand.
 - **A statement counts only when it is equal to the guard's:** the same
   effect, actions, resources and conditions. Its name (`Sid`) is not
   compared, action names are compared in any case, a value given once or
@@ -1853,6 +1906,42 @@ interface SharedAccount {
   none is left out of what is required. A statement that carries the
   guard's name and differs (an exemption that was added, another tag key,
   one resource of two) is not the guard's, and `detail` says so.
+- **What is compared is the content, as it is written.** The order of a
+  statement's elements, of the operators and keys of its condition and of
+  the values of a list says nothing, and neither does white space or how
+  a character is escaped in the policy's text. Everything else is
+  compared character for character: a resource (`runtime/??*` is not
+  `runtime/*`), a condition operator, a condition key, and every value.
+  The reader reads nothing into a value. A policy variable
+  (`${aws:ResourceTag/tenant-id}`) is the guard's only as that text, under
+  the key and the operator the guard has it under: the variable of
+  another tag, the same text without its braces and the two variables of
+  a statement under each other's key each make another statement. A list
+  of patterns (`T?????-??`) is the guard's only when it holds exactly the
+  guard's patterns, each in its own case: one pattern fewer, one more and
+  one in another case each make another statement. Action names are
+  compared in any case only in the letters A to Z, as IAM names them: a
+  name written with a letter outside ASCII that looks like one of them is
+  another name. A value written as a JSON boolean or number stands for
+  its text.
+- **One statement fewer is not the guard.** With one statement missing
+  the state is `not_found` and `detail` names it, whichever statement it
+  is and wherever the policy is attached. For a statements file of ten:
+  "9 of the guard's 10 statements were found in the 1 service control
+  policy that was read. Not found: " and the name of the missing one. How
+  many statements there are and what they are called is the file's to
+  say: the API fixes neither.
+- **A policy text that holds a name twice** in one object (`Condition`
+  twice in a statement, say) has no one reading: the reader here would
+  keep the last, and which one is evaluated is not documented. Such a
+  policy is counted among those that could not be parsed, and nothing of
+  it is the guard's: `detail` ends "1 of the policies could not be
+  parsed." The guard in another policy beside it is still found.
+- **The policy's `Version` is not read.** A variable in a condition value
+  is read as a variable only in a policy of the version `2012-10-17`, and
+  every service control policy carries that version (IAM User Guide,
+  "Troubleshoot IAM policies"; AWS Organizations User Guide, "SCP
+  syntax").
 - **The partition of the account.** The statements are rendered for the
   `aws` partition: `arn:aws:bedrock-agentcore:*:*:runtime/*` names no
   Runtime whose ARN begins `arn:aws-us-gov:`. For an account of another
@@ -1920,6 +2009,14 @@ pinned SDK's own models in the tests:
 - IAM: that a wildcard may stand in the partition segment of a resource
   ARN, and that `*` at the end of a segment reaches beyond it (User Guide,
   "IAM JSON policy elements: Resource").
+- IAM: that the name of a context key is not case-sensitive, and neither
+  is the tag key in `aws:ResourceTag/<key>` and `aws:RequestTag/<key>`
+  (User Guide, "IAM JSON policy elements: Condition"). A resource that
+  carries the tag in two spellings therefore has two readings. That a
+  variable in a condition value is read as one only in a policy of the
+  version `2012-10-17` (User Guide, "Troubleshoot IAM policies"), and that
+  every service control policy carries that version (AWS Organizations
+  User Guide, "SCP syntax").
 - Amazon Bedrock: that there are two sets of tagging operations and that a
   resource made with the Agents for Amazon Bedrock API, as a knowledge
   base is, is served by that API's `ListTagsForResource` (User Guide,
@@ -1951,9 +2048,28 @@ pinned SDK's own models in the tests:
   [IAM_ACTIONS.md](IAM_ACTIONS.md), whether the reference names a resource
   type for it.
 
+Measured on 2026-11-30 in an account several tenants share, with the
+statements of the tenant-tag guard as an identity policy of probe roles
+and no service control policy attached: Amazon Bedrock AgentCore keeps a
+tag key in two spellings on a Runtime and on a Tool Gateway (through
+`TagResource` and `CreateGateway`; `CreateAgentRuntime` refuses them), and
+AWS IAM then reads the tenant of the request and of the resource from the
+spelling that is not `tenant-id`. The rule that such a resource names no
+tenant rests on that.
+
 Not documented, and to be measured in an account before the wording is
 relied on:
 
+- The portal reporting `verified` for the guard in an attached service
+  control policy, and `not_found` again once it is detached. Nothing has
+  been attached yet: what is held is that the reader finds the statements
+  of the build in a policy's text (`tests/test_tenant_guard.py`).
+- What is evaluated of a policy whose text holds a name twice in one
+  object, and whether AWS Organizations takes such a text at all. The
+  reader counts it as a policy that could not be parsed.
+- What the portal shows of a Runtime or Tool Gateway that carries the tag
+  in two spellings in a deployed account. The rule is held by the tests,
+  on the shapes that were measured.
 - That a Security Hub CSPM control finding about a Runtime names it by its
   ARN in `Resources[].Id`. If it names it another way, the source reads
   "No control has evaluated this Runtime." for every Runtime.
@@ -2347,7 +2463,7 @@ interface AgentCost {
 | `no_cost_reader` | The account of the agent's Runtime has no cost reader role |
 | `account_unreadable` | The account has one and gave no figures: the sentence is the account's own. Also when the account's reading by agent was cut at its page limit (no group of it is a figure, whether the agent's was read or not), and when the account has more groups than are kept and the agent's is not among them: neither is "no spend" |
 | `untagged` | The Runtime carries no `agent-id` tag |
-| `not_attributable` | The account of the Runtime holds cells of more than one tenant, in any Region, and the Runtime's `tenant-id` tag does not say that the cost under its tags is of tenants the caller holds. No figure, and no word about whether a row exists |
+| `not_attributable` | The account of the Runtime holds cells of more than one tenant, in any Region, and the Runtime's `tenant-id` tag does not say that the cost under its tags is of tenants the caller holds. No figure, and no word about whether a row exists. `detail` has two forms: one for a Runtime whose tag names no tenant of the account that the caller holds, and one for a Runtime whose tags hold the key in more than one spelling ("The tags of the Runtime hold the tenant-id key in more than one spelling, so they name no tenant, ...") |
 | `tag_not_active` | `agent-id`, or `tenant-id` when the Runtime carries one, is `inactive` or `not_seen` in the payer account |
 | `tag_status_unknown` | The status of one of them is `unknown` |
 | `no_spend` | The tags are active and no cost carries them in the two months |
@@ -2381,9 +2497,18 @@ runs in that account and carries exactly the row's two tag values: the same
   several, the tenant the Runtime's own `tenant-id` tag names when it is
   one of them, else every one of them. Otherwise the answer is
   `not_attributable`, with no figure. That answer does say that the account
-  holds another tenant. In an account of one tenant nothing is withheld,
-  and a caller who reads the fleet is shown every row. What another tenant
-  bills in an account changes nothing a caller of one tenant is sent
+  holds another tenant. The tenant is the one the Runtime's tags name
+  (`tenant_tag` in `portal_api/authorities.py`), which is none for a
+  Runtime that carries the key in more than one spelling: the cost under
+  its tags is then shown only to a caller who holds every tenant of the
+  account, and `detail` says that the spellings are why. Which row is
+  looked up is another matter: it is the row with the value under the
+  exact key `tenant-id`, the key the collector asks AWS Cost Explorer to
+  group by. How AWS Cost Explorer groups the cost of a resource that
+  carries the key in two spellings was not measured. In an account of one
+  tenant nothing is withheld, and a caller who reads the fleet is shown
+  every row. What another tenant bills in an account changes nothing a
+  caller of one tenant is sent
   (`tests/test_cost_routes.py` for tenants in one Region,
   `tests/test_review_wave5_cost.py` for tenants in two).
 - The figure is of the tag pair. When several Runtimes carry the same pair
@@ -2465,6 +2590,10 @@ Not documented, and to be measured before relying on it:
   the record types look like in an account with Savings Plans or
   reservations (their discount lines are not among the three that are left
   out).
+- How AWS Cost Explorer groups the cost of a resource that carries a tag
+  key in two spellings (`tenant-id` beside `Tenant-Id`). The portal looks
+  up the row with the value under the exact key, and shows it only to a
+  caller who holds every tenant of the account.
 
 ## Release approval
 
@@ -2641,6 +2770,8 @@ exist.
   asked nothing, and the request is refused with a sentence that names the
   switch. A gateway is a Workstream's when it runs in the account and Region
   of one of its cells and its own `tenant-id` and `agent-id` tags name it.
+  One whose tags hold the `tenant-id` key in more than one spelling names
+  no tenant, so it is no Workstream's.
   A read that fails decides nothing and records nothing (502).
 - **The reads** (`GET /proposals`, `GET /proposals/{proposal_id}` and
   `GET /proposals/{proposal_id}/descriptor`). They read the audit table when
@@ -2885,6 +3016,20 @@ Specified for the front end in [CONTAINMENT_CONTRACT.md](CONTAINMENT_CONTRACT.md
   or a tag that cannot be read: the tenant cannot be determined and only
   `platform` may act. A registration that names another tenant's Runtime
   therefore gives nobody authority over it.
+- **A tag in more than one spelling.** A Runtime whose tags hold the
+  `tenant-id` key in more than one spelling, compared without regard to
+  case (`tenant-id` beside `Tenant-Id`), names no tenant, whatever the
+  values are (`tenant_tag` in `portal_api/authorities.py`; "Read scope"
+  says why). Its tenant cannot be determined, so only `platform` contains
+  and releases it, as for a Runtime with no tag, and the refusal says the
+  cause before the rule: "the Runtime's tags hold the tenant-id key in
+  more than one spelling, so they name no tenant; an agent whose tenant
+  cannot be determined can be acted on only by the platform role
+  (CON-05-N)". The same sentence is in the function's log with the request
+  id. A Runtime that was contained under a tenant and gets a second
+  spelling afterwards is released by `platform` only, until the other
+  spelling is removed. In an account of one tenant the tags are not read,
+  and nothing changes.
 - **The guard of that tag is reported, and decides nothing.** For an agent
   in an account several tenants share, the containment view says so
   (`shared_account`) and says whether the tenant-tag guard was found on the
@@ -4193,7 +4338,26 @@ the portal needs of that file whatever statements it holds, each way a
 policy can differ, an account of another partition, the management
 account, the walk up an organization and every way it can fail, and what
 the build does with the file. Its rules are tested against a guard of the
-test file's own, so a change of the policy changes no test.
+test file's own, so a change of the policy changes no test. A second
+guard of the file's own has the forms the guard took when its statements
+were measured (a policy variable on the resource's own tag in a condition
+value, a list of patterns, resources that name only what exists): each is
+found only as it is written. Three properties run over both and over the
+blueprint's file: the same content written another way is the guard,
+every change of one thing a statement says makes it another statement
+(each value, key, operator, resource, action and the effect, with the
+statement named in the answer), and the guard is verified on the account,
+on its unit and on the root and is not found with one statement fewer,
+whichever it is. The tests that read the blueprint's file are the ones to
+run again after that file changes: those marked `needs_the_blueprint`,
+and the cases named "the blueprint's guard". `tests/test_tenant_tag_spellings.py`
+holds the rule that a Runtime or Tool Gateway whose tags hold the
+`tenant-id` key in more than one spelling names no tenant, in every place
+that takes a tenant from tags (containment, the read scope, the cell and
+the links, the posture bound, the Tool Gateways of a Workstream, billed
+cost), with the shapes that were measured and each beside its twin: the
+key alone, and another spelling alone. One of its tests reads the source
+and fails when a module takes a tenant from tags by the key itself.
 `tests/test_posture_api.py`: the four routes on the three-tenant fleet:
 who is sent what, an agent about which nothing can be read, a cell that
 granted nothing and is asked nothing, what a source that fails does to the

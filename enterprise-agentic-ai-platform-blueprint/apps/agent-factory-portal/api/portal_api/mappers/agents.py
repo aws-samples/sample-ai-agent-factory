@@ -7,6 +7,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field, replace
 from typing import Any
 
+from portal_api import authorities
 from portal_api.config import Cell
 from portal_api.mappers import registry as registry_mapper
 from portal_api.mappers.common import EPOCH_ISO, arn_parts, arn_resource_id, iso, now_iso, text
@@ -39,7 +40,8 @@ REGISTERED_AND_DETECTED = "registered_and_detected"
 REGISTERED_ONLY = "registered_only"
 DETECTED_ONLY = "detected_only"
 
-TAG_TENANT = "tenant-id"
+# The tenant is never read from the tags by this key directly: ``authorities.tenant_tag`` reads it.
+TAG_TENANT = authorities.TENANT_TAG
 TAG_AGENT = "agent-id"
 TAG_APPLICATION = "application-id"
 TAG_ENVIRONMENT = "environment"
@@ -266,7 +268,8 @@ def discovered_agent(runtime: Runtime, cell: Cell | None = None) -> AgentEntry:
         lifecycle_state="discovered",
         agent_arn=runtime.arn,
         agent_arns={environment: runtime.arn},
-        tenant_id=tags.get(TAG_TENANT),
+        # The tenant its own tags name. None for a Runtime that carries the key in more than one spelling.
+        tenant_id=authorities.tenant_tag(tags),
         created_at=runtime.created_at or updated,
         updated_at=updated,
         registration="discovered",

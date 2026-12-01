@@ -327,8 +327,14 @@ class Inventory:
 
 
 def _cell_for_tags(cells: list[Cell], tags: dict[str, str]) -> Cell | None:
+    """The configured cell a resource's own tags name: its tenant, agent and environment. ``None`` when they name none.
+
+    The tenant is the one ``authorities.tenant_tag`` reads. Tags that hold
+    the ``tenant-id`` key in more than one spelling name no tenant, so they
+    name no cell either, exactly as the tags of a resource without the key.
+    """
     identity = (
-        tags.get(agent_mapper.TAG_TENANT),
+        authorities.tenant_tag(tags),
         tags.get(agent_mapper.TAG_AGENT),
         tags.get(agent_mapper.TAG_ENVIRONMENT),
     )
@@ -627,7 +633,7 @@ class PortalService:
         }
 
         def tenant_of(runtime: Runtime) -> str | None:
-            return authorities.tenant_for(hosted, runtime.tags.get(agent_mapper.TAG_TENANT))
+            return authorities.tenant_for(hosted, authorities.tenant_tag(runtime.tags))
 
         asked = tuple(sorted((r.arn, r.role_arn or "", r.container_uri or "", tenant_of(r) or "") for r in runtimes))
 
@@ -3175,7 +3181,11 @@ class PortalService:
         reads the agent is shown the cost under its Runtime's tags only when
         that cost is of tenants the caller holds, judged on every tenant of
         the account (``read_scope.cost_tenants``); otherwise the answer says
-        that it is not shown, with no figure.
+        that it is not shown, with no figure. That is judged by the tenant
+        the Runtime's tags name (``authorities.tenant_tag``), never by the
+        value its cost is billed under: a Runtime whose tags hold the
+        ``tenant-id`` key in more than one spelling names no tenant, and its
+        cost is shown only to a caller who holds every tenant of the account.
 
         Nothing here asks AWS Cost Explorer or AWS Budgets anything.
         """
@@ -3207,15 +3217,22 @@ class PortalService:
             budget_cell=entry.cell,
             shared_with=shared,
             withheld=runtime is not None
-            and not scope.holds_all(
-                read_scope.cost_tenants(self.settings.cells, runtime.account_id, runtime.tenant_tag)
-            ),
+            and not scope.holds_all(read_scope.cost_tenants(self.settings.cells, runtime.account_id, runtime.tenant)),
+            several_spellings=runtime is not None and runtime.several_spellings,
         )
         return cost_view.agent_cost(self._cost_source(), self.settings.cells, facts, _now())
 
     @staticmethod
     def _runtime_facts(entry: AgentEntry) -> cost_view.RuntimeFacts | None:
-        """An agent's Runtime as the cost rules need it: its account and two tags. ``None`` unless a reader read it."""
+        """An agent's Runtime as the cost rules need it: its account and two tags. ``None`` unless a reader read it.
+
+        Two things are read of the ``tenant-id`` tag, and they are not the
+        same thing. ``tenant_tag`` is the value under that exact key, the
+        key the collector asks AWS Cost Explorer to group by: it says which
+        row of cost is looked up. ``tenant`` is the tenant the tags name
+        (``authorities.tenant_tag``), which decides who is shown that row:
+        none where the tags hold the key in more than one spelling.
+        """
         runtime = entry.runtime
         if runtime is None or runtime.cell is None:
             return None
@@ -3225,6 +3242,8 @@ class PortalService:
             account_id=runtime.account_id,
             agent_tag=runtime.tags.get(agent_mapper.TAG_AGENT) or None,
             tenant_tag=runtime.tags.get(agent_mapper.TAG_TENANT) or None,
+            tenant=authorities.tenant_tag(runtime.tags),
+            several_spellings=authorities.has_several_tenant_tag_spellings(runtime.tags),
         )
 
     def _cost_source(self) -> cost_view.Source:

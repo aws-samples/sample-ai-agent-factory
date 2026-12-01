@@ -10,6 +10,10 @@ authorization core).
 from __future__ import annotations
 
 from collections.abc import Iterable, Mapping
+from typing import Any
+
+# The tag a cell's pipeline puts on a Runtime and on a Tool Gateway to say which tenant it belongs to.
+TENANT_TAG = "tenant-id"
 
 REGISTRAR_ROLES = frozenset({"platform", "developer"})
 APPROVER_ROLES = frozenset({"platform", "approver", "security"})
@@ -74,6 +78,51 @@ def tenants_of(groups: Iterable[str], tenant_map: Mapping[str, tuple[str, ...]])
     return tuple(held)
 
 
+def tenant_tag_spellings(tags: Any) -> tuple[str, ...]:
+    """The keys among a resource's tags that are the tenant tag when case is disregarded, in order.
+
+    ``("tenant-id",)`` for a resource that carries the tag as the blueprint
+    writes it and in no other way, and nothing for one that does not carry
+    it. More than one, or one in another case, says that the tags were not
+    all written by the cell's pipeline.
+    """
+    if not isinstance(tags, Mapping):
+        return ()
+    return tuple(sorted(key for key in tags if isinstance(key, str) and key.casefold() == TENANT_TAG))
+
+
+def tenant_tag(tags: Any) -> str | None:
+    """The tenant a resource's own tags name, or ``None`` when they name none.
+
+    The one place where the portal takes a tenant from the tags of a Runtime
+    or of a Tool Gateway: what it returns is what ``tenant_for`` is given.
+
+    - The key ``tenant-id``, in that spelling and in no other, with a value:
+      that value.
+    - The key in another spelling alone (``Tenant-Id``): none. The portal
+      reads the key as the blueprint writes it.
+    - **The key in more than one spelling: none, whatever the values are.**
+      AWS IAM reads a tag key without regard to case, and where a resource
+      carries two spellings it reads the tenant from the one that is not
+      ``tenant-id`` (measured, with the tenant-tag guard's statements as an
+      identity policy). So the guard and this key would name two different
+      tenants for one resource, and neither is taken: such a resource is
+      treated exactly as one that carries no tag.
+
+    ``tags`` is what the service listed for the resource. Anything that is
+    not a mapping, and a value that is not a text or is empty, names none.
+    """
+    if tenant_tag_spellings(tags) != (TENANT_TAG,):
+        return None
+    value = tags[TENANT_TAG]
+    return value if isinstance(value, str) and value else None
+
+
+def has_several_tenant_tag_spellings(tags: Any) -> bool:
+    """Whether a resource's tags hold the tenant tag in more than one spelling: why they then name no tenant."""
+    return len(tenant_tag_spellings(tags)) > 1
+
+
 def tenant_for(cell_tenants: Iterable[str], runtime_tenant_tag: str | None = None) -> str | None:
     """The tenant that decides who may act on a Runtime and who may read it, or ``None`` when it cannot be determined.
 
@@ -83,12 +132,17 @@ def tenant_for(cell_tenants: Iterable[str], runtime_tenant_tag: str | None = Non
     governs, approved or not, and cannot move a Runtime into their tenant.
 
     - One tenant there: that tenant.
-    - Several (a shared account): the value of the Runtime's own ``tenant-id``
-      tag, when it is one of those tenants. Only the cell's pipeline changes a
-      Runtime, so the tag is set by the cell, not by a registration.
+    - Several (a shared account): the tenant the Runtime's own tags name
+      (``tenant_tag``: the value of its ``tenant-id`` tag), when it is one of
+      those tenants. Only the cell's pipeline changes a Runtime, so the tag
+      is set by the cell, not by a registration.
     - Otherwise unknown, which only the ``platform`` role may act on. That
-      includes a Runtime with no such tag, a tag that names a tenant the
-      account does not host, and a tag that could not be read.
+      includes a Runtime with no such tag, one whose tags hold the key in
+      more than one spelling, a tag that names a tenant the account does not
+      host, and a tag that could not be read.
+
+    ``runtime_tenant_tag`` is what ``tenant_tag`` made of the Runtime's tags,
+    never a value read from the tags another way.
 
     One rule for containment (``actions/containment_rules.py``) and for the
     read scope (``read_scope.py``), so who may contain and who may read are

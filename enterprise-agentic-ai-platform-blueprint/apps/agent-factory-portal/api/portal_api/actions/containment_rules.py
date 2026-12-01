@@ -11,7 +11,9 @@
 - The tenant is decided by where the Runtime runs (the cells configured for its
   account and Region) and, in an account that several tenants share, by the
   Runtime's own ``tenant-id`` tag. It is never decided by what a registration
-  claims (``authorities.tenant_for``).
+  claims (``authorities.tenant_for``). A Runtime whose tags hold that key in
+  more than one spelling names no tenant (``authorities.tenant_tag``): its
+  tenant cannot be determined, and the refusal says that this is why.
 - A release needs the Runtime's tenant to be the one it was contained under
   (CON-06-N). In a shared account the tenant comes from a tag, and whoever
   can change the tag could otherwise move a contained Runtime into their own
@@ -37,7 +39,17 @@ from portal_api.authorities import CONTAIN_ROLES, RELEASE_ROLES, tenant_for
 # Only the role that holds every tenant may act when the tenant cannot be determined.
 TENANTLESS_ROLES = frozenset({"platform"})
 ACTIONS = ("contain", "release")
-__all__ = ["ACTIONS", "TENANTLESS_ROLES", "ContainmentDecision", "access_refusal", "evaluate", "tenant_for"]
+# Why the tenant cannot be determined, said before the rule where the Runtime's own tags are the cause.
+SEVERAL_SPELLINGS = "the Runtime's tags hold the tenant-id key in more than one spelling, so they name no tenant"
+__all__ = [
+    "ACTIONS",
+    "SEVERAL_SPELLINGS",
+    "TENANTLESS_ROLES",
+    "ContainmentDecision",
+    "access_refusal",
+    "evaluate",
+    "tenant_for",
+]
 
 
 @dataclass(frozen=True)
@@ -58,11 +70,16 @@ def access_refusal(
     agent_tenant: str | None,
     held_tenants: tuple[str, ...],
     holds_all_tenants: bool,
+    no_tenant_because: str | None = None,
 ) -> ContainmentDecision | None:
     """The refusal for a caller who has no part in this Runtime, or ``None`` for one who has.
 
     A caller has a part in a Runtime when the role may take the action and
     the caller holds the Runtime's tenant. Fails closed on anything unexpected.
+
+    ``no_tenant_because`` is why the tenant cannot be determined, where the
+    Runtime's own tags are the cause (``SEVERAL_SPELLINGS``). It is said in
+    the refusal of ``CON-05-N`` and changes no decision.
     """
     if action not in ACTIONS:
         return _deny(f"unknown action '{action}' - fail closed")
@@ -74,8 +91,10 @@ def access_refusal(
         return _deny(f"release requires the security or platform role; principal holds '{role}' (CON-02-N)")
     if agent_tenant is None:
         if role not in TENANTLESS_ROLES:
+            cause = f"{no_tenant_because}; " if no_tenant_because else ""
             return _deny(
-                "an agent whose tenant cannot be determined can be acted on only by the platform role (CON-05-N)"
+                f"{cause}an agent whose tenant cannot be determined can be acted on only by the platform role "
+                "(CON-05-N)"
             )
     elif not holds_all_tenants and agent_tenant not in held_tenants:
         return _deny("the agent belongs to a tenant the principal does not hold (CON-04-N)")

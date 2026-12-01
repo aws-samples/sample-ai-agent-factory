@@ -8,10 +8,11 @@ import re
 from dataclasses import dataclass
 from typing import Any
 
+from portal_api import authorities
 from portal_api.aws.agentcore import policy_statement
 from portal_api.config import Cell
 from portal_api.mappers import registry as registry_mapper
-from portal_api.mappers.agents import TAG_AGENT, TAG_ENVIRONMENT, TAG_TENANT
+from portal_api.mappers.agents import TAG_AGENT, TAG_ENVIRONMENT
 from portal_api.mappers.common import EPOCH_ISO, arn_parts, arn_resource_id, iso, text
 from portal_api.models.wire import CedarPolicyRow, CedarPolicySet, McpServer, McpTool
 
@@ -180,7 +181,8 @@ def gateway_entry(bundle: dict[str, Any], cell: Cell, tool_index: dict[str, dict
         gateway_url=text(gateway.get("gatewayUrl")),
         # A gateway is created only by its cell's pipeline; READY means it is released.
         lifecycle_state="approved" if status == "READY" else "proposed",
-        tenant_id=tags.get(TAG_TENANT),
+        # The tenant its own tags name. None for a gateway that carries the key in more than one spelling.
+        tenant_id=authorities.tenant_tag(tags),
         created_at=created,
         updated_at=iso(gateway.get("updatedAt")) or created,
         gateway_status=status,

@@ -85,7 +85,9 @@ client does not offer a proposal for every Workstream it can list:
   only when the Workstream's tenant is among them.
 - **The Workstream's Tool Gateways.** PRO-04 (a tool to remove), PRO-05 and
   PRO-08 are decided on the gateways of the Workstream, not on those of its
-  tenant: the gateways whose `tenant-id` and `agent-id` tags name it. A row
+  tenant: the gateways whose `tenant-id` and `agent-id` tags name it. A
+  gateway whose tags hold the `tenant-id` key in more than one spelling
+  names no tenant, here and in the read API alike. A row
   of `GET /mcp-servers` carries both as `tenant_id` and `agent_id`. A client
   that shows the policy mode, the promotion check or the removable tools
   beside a Workstream filters by both; by the tenant alone it shows the
@@ -153,7 +155,11 @@ Three reads, each made only for a change that needs it
   Region of one of the Workstream's cells and whose own `tenant-id` and
   `agent-id` tags name the Workstream, as the blueprint's Workstream gateway
   stack tags them. In an account several tenants share, nothing else says
-  whose a gateway is; one whose tags name nobody is not looked at.
+  whose a gateway is; one whose tags name nobody is not looked at. A gateway
+  whose tags hold the `tenant-id` key in more than one spelling, compared
+  without regard to case (`tenant-id` beside `Tenant-Id`), names no tenant,
+  whatever the values are: it is nobody's, as the read scope and
+  containment have it (`tenant_tag` in `portal_api/authorities.py`).
 - **A cell is asked only where its account lets the two functions in.** The
   cell's account deploys its fleet reader with
   `agenticai/portalProposalChecks=true`, and the portal is told so

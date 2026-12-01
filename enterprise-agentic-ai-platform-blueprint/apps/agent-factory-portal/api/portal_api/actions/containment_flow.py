@@ -277,28 +277,37 @@ class ContainmentService:
         cell = next(c for c in cells if c.containment_role_arn)
         return _Resolved(arns.canonical_runtime_arn(cell, agent_id), cells, cell)
 
-    def _tenant(self, resolved: _Resolved) -> str | None:
-        """The tenant that decides who may act on this Runtime (``containment_rules.tenant_for``).
+    def _tenant(self, resolved: _Resolved) -> tuple[str | None, str | None]:
+        """The tenant that decides who may act on this Runtime (``containment_rules.tenant_for``), and why it has none.
 
         With one tenant among the cells of the Runtime's account and Region
         nothing is read. In an account that several tenants share, the
-        Runtime's own ``tenant-id`` tag is read with the cell's containment
-        role, under the ARN the portal built. If it cannot be read, the
-        tenant is undetermined. This runs only after the caller's role has
-        passed (``run``).
+        Runtime's own tags are read with the cell's containment role, under
+        the ARN the portal built, and its ``tenant-id`` tag names the tenant
+        (``authorities.tenant_tag``). If they cannot be read, the tenant is
+        undetermined. This runs only after the caller's role has passed
+        (``run``).
+
+        The second value is set only where the tags themselves are why no
+        tenant is named: they hold the key in more than one spelling. AWS
+        IAM then reads the tenant from another spelling than the portal
+        would, so neither value is taken (``rules.SEVERAL_SPELLINGS``).
         """
         tenants = {c.tenant_id for c in resolved.cells}
         if len(tenants) <= 1:
-            return rules.tenant_for(tenants)
+            return rules.tenant_for(tenants), None
         if resolved.cell is None:
-            return None
+            return None, None
         try:
             control = self._client(resolved.cell, "bedrock-agentcore-control")
-            tag = containment.get_tenant_tag(control, resolved.runtime_arn)
+            tags = containment.get_tags(control, resolved.runtime_arn)
         except Exception as exc:  # noqa: BLE001 - undetermined, which only the platform role may act on
             logger.warning("The Runtime's tenant tag could not be read: %s", error_code(exc))
-            return None
-        return rules.tenant_for(tenants, tag)
+            return None, None
+        if authorities.has_several_tenant_tag_spellings(tags):
+            logger.warning("The Runtime's tags hold the tenant tag in more than one spelling: no tenant is taken")
+            return None, rules.SEVERAL_SPELLINGS
+        return rules.tenant_for(tenants, authorities.tenant_tag(tags)), None
 
     # --- audit ---------------------------------------------------------------------
 
@@ -495,8 +504,8 @@ class ContainmentService:
             raise self._refuse(403, action, agent_id, None, blind.reason if blind else "refused - fail closed")
 
         resolved = self.resolve(agent_id, body)
-        tenant = self._tenant(resolved)
-        refusal = rules.access_refusal(**caller, agent_tenant=tenant)
+        tenant, no_tenant_because = self._tenant(resolved)
+        refusal = rules.access_refusal(**caller, agent_tenant=tenant, no_tenant_because=no_tenant_because)
         if refusal is not None:
             # The caller does not hold the Runtime's tenant, so has no part in it. Nothing has been
             # read of its history, and nothing is written into it.

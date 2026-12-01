@@ -23,6 +23,7 @@ from typing import Any
 
 from botocore.exceptions import ClientError
 
+from portal_api import authorities
 from portal_api.aws import logs
 from portal_api.aws.parallel import pmap
 from portal_api.aws.session import error_code
@@ -49,14 +50,23 @@ def get_record(client: Any, registry_id: str, record_id: str) -> dict[str, Any]:
 
 
 # The tag the cell's pipeline puts on a Runtime to say which tenant it belongs to.
-TENANT_TAG = "tenant-id"
+TENANT_TAG = authorities.TENANT_TAG
+
+
+def get_tags(client: Any, runtime_arn: str) -> dict[str, Any]:
+    """The Runtime's own tags as the service lists them. Read with the cell's containment role."""
+    tags = client.list_tags_for_resource(resourceArn=runtime_arn).get("tags")
+    return dict(tags) if isinstance(tags, dict) else {}
 
 
 def get_tenant_tag(client: Any, runtime_arn: str) -> str | None:
-    """The Runtime's own ``tenant-id`` tag, or ``None`` when it has none. Read with the cell's containment role."""
-    tags = client.list_tags_for_resource(resourceArn=runtime_arn).get("tags") or {}
-    value = tags.get(TENANT_TAG)
-    return value if isinstance(value, str) and value else None
+    """The tenant the Runtime's own tags name, or ``None`` when they name none. Read with the cell's containment role.
+
+    The value of its ``tenant-id`` tag. None for a Runtime without the tag,
+    and for one whose tags hold the key in more than one spelling
+    (``authorities.tenant_tag``).
+    """
+    return authorities.tenant_tag(get_tags(client, runtime_arn))
 
 
 def get_policy(client: Any, runtime_arn: str) -> str | None:

@@ -875,12 +875,11 @@ def test_the_posture_sources_of_each_account_the_caller_reads(world):
     assert [(a["account_alias"], a["findings_attributed"], a["findings_not_attributed"]) for a in both["accounts"]] == [
         ("place-one", 2, None)
     ]
-    # A caller who is shown no account gets an empty answer, not a refusal.
-    assert world.get("/fleet/posture", w.READER0) == (
-        200,
-        {"generated_at": world.get("/fleet/posture", w.READER0)[1]["generated_at"], "accounts": []}
-        | {"read_scope": {"mode": "tenants", "tenants": []}},
-    )
+    # A caller who is shown no account gets an empty answer, not a refusal. One answer is looked at: the
+    # time of two answers made one after the other differs whenever a second begins between them.
+    status, nothing = world.get("/fleet/posture", w.READER0)
+    assert status == 200 and nothing.pop("generated_at")
+    assert nothing == {"accounts": [], "read_scope": {"mode": "tenants", "tenants": []}}
 
 
 def test_a_cell_whose_reader_does_not_hold_the_reads_is_told_apart_from_one_that_granted_them(world):

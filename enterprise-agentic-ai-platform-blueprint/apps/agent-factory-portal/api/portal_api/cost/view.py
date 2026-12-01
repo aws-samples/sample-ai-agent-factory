@@ -47,6 +47,16 @@ is ``not_attributable`` and carries no figure, which also says that the
 account holds another tenant. In an account of one tenant, and for a caller
 who reads the fleet, nothing changes.
 
+**Two readings of one tag.** Which row is an agent's is told by the value
+under the exact key ``tenant-id``, the key the collector asks AWS Cost
+Explorer to group by. Who is shown the row is told by the tenant the
+Runtime's tags name (``authorities.tenant_tag``). The two differ for a
+Runtime whose tags hold the key in more than one spelling: it names no
+tenant, so the cost under its tags is shown only to a caller who holds
+every tenant of the account, and the sentence of ``not_attributable`` then
+says that this is why. How AWS Cost Explorer groups the cost of a resource
+that carries the key in two spellings was not measured.
+
 The cost of an agent is what is billed in the account of its Runtime.
 What the agent uses in another account is not in the figure.
 """
@@ -277,6 +287,12 @@ NOT_ATTRIBUTABLE_DETAIL = (
     "account, in every Region. The tenant-id tag of the Runtime names no tenant of that account that you hold, "
     "so the cost under its tags could be another tenant's. It is not shown to you."
 )
+# The same state, for a Runtime whose own tags are why it names no tenant.
+SEVERAL_SPELLINGS_DETAIL = (
+    "The account of this agent's Runtime holds cells of more than one tenant, and a figure is of the whole "
+    "account, in every Region. The tags of the Runtime hold the tenant-id key in more than one spelling, so "
+    "they name no tenant, and the cost under its tags could be another tenant's. It is not shown to you."
+)
 TAG_NOT_ACTIVE_DETAIL = (
     "{key} is not an active cost allocation tag in the payer account, so no cost carries a value of it and "
     "none can be attributed to this agent. {what_to_do}"
@@ -320,7 +336,13 @@ class RuntimeFacts:
     runtime_arn: str
     account_id: str
     agent_tag: str | None
+    # The value under the exact key ``tenant-id``, the key the collector groups billed cost by:
+    # which row of cost is looked up.
     tenant_tag: str | None
+    # The tenant its tags name (``authorities.tenant_tag``), which decides who is shown that row.
+    # None where they name none: no such tag, or the key in more than one spelling.
+    tenant: str | None = None
+    several_spellings: bool = False  # its tags hold the ``tenant-id`` key in more than one spelling
 
 
 @dataclass(frozen=True)
@@ -339,6 +361,9 @@ class AgentFacts:
     # True when the cost under the Runtime's tags, in its account, is not of tenants the caller holds
     # alone (``read_scope.cost_tenants``): no figure and no word about a row is then given.
     withheld: bool = False
+    # The tags of its Runtime hold the ``tenant-id`` key in more than one spelling, so they name no
+    # tenant. Said where the cost is withheld, as the reason.
+    several_spellings: bool = False
 
 
 # --- small rules -----------------------------------------------------------------------------------------
@@ -832,7 +857,7 @@ def agent_cost(source: Source, cells: tuple[Cell, ...], facts: AgentFacts, now: 
     if facts.withheld:
         # Before the rows are looked at: neither a figure nor "no spend" is said of a row that
         # could be another tenant's.
-        return said(NOT_ATTRIBUTABLE, NOT_ATTRIBUTABLE_DETAIL)
+        return said(NOT_ATTRIBUTABLE, SEVERAL_SPELLINGS_DETAIL if facts.several_spellings else NOT_ATTRIBUTABLE_DETAIL)
     # The tags the figure is attributed by: agent-id, and tenant-id when the Runtime carries one.
     needed = [snap.TAG_AGENT, *([snap.TAG_TENANT] if facts.tenant_tag else [])]
     for key in needed:

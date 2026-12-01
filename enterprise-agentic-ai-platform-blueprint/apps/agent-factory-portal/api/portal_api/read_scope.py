@@ -46,7 +46,7 @@ from typing import TYPE_CHECKING, Any
 
 from portal_api import authorities
 from portal_api.config import Cell, Settings
-from portal_api.mappers.agents import TAG_TENANT, AgentEntry
+from portal_api.mappers.agents import AgentEntry
 from portal_api.mappers.common import arn_parts
 from portal_api.mappers.mcp import REFERENCE_NOTE, GatewayEntry
 from portal_api.models.portal import ReadScopeInfo
@@ -120,7 +120,11 @@ def hosted(cells: Iterable[Cell], arn: str | None) -> frozenset[str]:
 
 
 def _place_tenants(place: frozenset[str], tag: str | None) -> frozenset[str]:
-    """The tenant a resource in ``place`` belongs to, or every tenant hosted there when the tag does not say."""
+    """The tenant a resource in ``place`` belongs to, or every tenant hosted there when the tag does not say.
+
+    ``tag`` is the tenant the resource's own tags name (``authorities.tenant_tag``): none for a
+    resource without the tag, and none for one whose tags hold the key in more than one spelling.
+    """
     tenant = authorities.tenant_for(place, tag)
     return frozenset({tenant}) if tenant else place
 
@@ -136,6 +140,10 @@ def cost_tenants(cells: Iterable[Cell], account_id: str, tenant_tag: str | None)
     cost under such tags can be any of theirs. The same rule as for who
     reads a Runtime in a shared place (``authorities.tenant_for``), applied
     to the account. Empty for an account with no cell: only a fleet reader.
+
+    ``tenant_tag`` is the tenant the Runtime's tags name
+    (``authorities.tenant_tag``), not the value billed cost carries: a
+    Runtime whose tags hold the key in more than one spelling names none.
     """
     hosts = frozenset(cell.tenant_id for cell in cells if cell.account_id == account_id)
     return _place_tenants(hosts, tenant_tag)
@@ -151,7 +159,9 @@ def agent_tenants(entry: AgentEntry, cells: Iterable[Cell]) -> frozenset[str]:
     - A Runtime in a place with cells, where the place (with the Runtime's own
       tag, in a shared place) names one tenant: that tenant, and the claimed one.
     - A Runtime in a shared place whose tag names none of its tenants, or was
-      not read: every tenant hosted there, and the claimed one.
+      not read: every tenant hosted there, and the claimed one. So is one
+      whose tags hold the ``tenant-id`` key in more than one spelling: it
+      names no tenant, whatever the values are (``authorities.tenant_tag``).
 
     So a registration that claims tenant A for a Runtime in B's cell is read
     only by someone who holds both, and an untagged Runtime in a shared
@@ -163,16 +173,21 @@ def agent_tenants(entry: AgentEntry, cells: Iterable[Cell]) -> frozenset[str]:
     place = hosted(cells, entry.runtime_arn)
     if not place:
         return frozenset() if entry.runtime is not None else tenants
-    tag = entry.runtime.tags.get(TAG_TENANT) if entry.runtime is not None else None
+    tag = authorities.tenant_tag(entry.runtime.tags) if entry.runtime is not None else None
     return _place_tenants(place, tag) | tenants
 
 
 def gateway_tenants(gateway: GatewayEntry, cells: Iterable[Cell]) -> frozenset[str]:
-    """The tenants a caller must hold to read this Tool Gateway in full. Empty: only a fleet reader does."""
+    """The tenants a caller must hold to read this Tool Gateway in full. Empty: only a fleet reader does.
+
+    In a shared place, the tenant its own tags name, and every tenant hosted
+    there for a gateway whose tags name none: no tag, a tenant the place
+    does not host, or the key in more than one spelling.
+    """
     place = hosted(cells, gateway.arn)
     if not place:
         return frozenset()
-    return _place_tenants(place, gateway.tags.get(TAG_TENANT))
+    return _place_tenants(place, authorities.tenant_tag(gateway.tags))
 
 
 def as_reference(gateway: GatewayEntry, tool_ids: Iterable[str]) -> GatewayEntry:

@@ -32,7 +32,9 @@ of one of the Workstream's cells and whose own ``tenant-id`` and ``agent-id``
 tags name the Workstream, as the blueprint's Workstream gateway stack tags
 them. That agrees with how the read scope and containment decide whose a
 resource is in an account several tenants share: by its own tag. A gateway
-there whose tags name nobody is nobody's, and is not looked at.
+there whose tags name nobody is nobody's, and is not looked at. That includes
+a gateway whose tags hold the ``tenant-id`` key in more than one spelling: it
+names no tenant, whatever the values are (``authorities.tenant_tag``).
 """
 
 from __future__ import annotations
@@ -41,7 +43,7 @@ import datetime as dt
 import logging
 from typing import Any
 
-from portal_api import proposals
+from portal_api import authorities, proposals
 from portal_api.aws import agentcore, cloudwatch, registry
 from portal_api.aws.parallel import pmap
 from portal_api.aws.session import AwsClients, error_code
@@ -49,7 +51,7 @@ from portal_api.config import ActionSettings, Cell
 from portal_api.mappers import mcp as mcp_mapper
 from portal_api.mappers import promotion as promotion_mapper
 from portal_api.mappers import registry as registry_mapper
-from portal_api.mappers.agents import TAG_AGENT, TAG_ENVIRONMENT, TAG_TENANT
+from portal_api.mappers.agents import TAG_AGENT, TAG_ENVIRONMENT
 from portal_api.mappers.common import arn_parts
 from portal_api.mappers.mcp import GatewayEntry
 from portal_api.models.portal import PromotionCheck
@@ -135,7 +137,8 @@ class Reader:
                 # The place is a cell of the Workstream, so it hosts the Workstream's tenant. The
                 # gateway's own tags must name the Workstream: in a place several tenants share
                 # nothing else says whose a gateway is.
-                if (tags.get(TAG_TENANT), tags.get(TAG_AGENT)) != (workstream.tenant_id, workstream.agent_id):
+                named = (authorities.tenant_tag(tags), tags.get(TAG_AGENT))
+                if named != (workstream.tenant_id, workstream.agent_id):
                     continue
                 cell = next((c for c in cells if c.environment == tags.get(TAG_ENVIRONMENT)), cells[0])
                 found.append(mcp_mapper.gateway_entry(bundle, cell, tool_index))

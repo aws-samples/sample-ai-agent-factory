@@ -11,7 +11,8 @@ from __future__ import annotations
 
 from dataclasses import replace
 
-from portal_api.mappers.agents import TAG_AGENT, TAG_ENVIRONMENT, TAG_TENANT, AgentEntry, GatewayLink
+from portal_api import authorities
+from portal_api.mappers.agents import TAG_AGENT, TAG_ENVIRONMENT, AgentEntry, GatewayLink
 from portal_api.mappers.mcp import GatewayEntry
 from portal_api.models.wire import (
     AgentMcpGrant,
@@ -22,7 +23,14 @@ from portal_api.models.wire import (
     PrincipalDetail,
 )
 
-_IDENTITY_TAGS = (TAG_TENANT, TAG_AGENT, TAG_ENVIRONMENT)
+
+def _identity(tags: dict[str, str]) -> tuple[str | None, str | None, str | None]:
+    """The tenant, agent and environment a resource's own tags name.
+
+    The tenant is the one ``authorities.tenant_tag`` reads: none for tags
+    that hold the key in more than one spelling.
+    """
+    return authorities.tenant_tag(tags), tags.get(TAG_AGENT), tags.get(TAG_ENVIRONMENT)
 
 
 def derive_links(entry: AgentEntry, gateways: list[GatewayEntry]) -> list[GatewayLink]:
@@ -30,7 +38,9 @@ def derive_links(entry: AgentEntry, gateways: list[GatewayEntry]) -> list[Gatewa
 
     In order: the Tool Gateway URL the runtime was configured with; otherwise
     gateways in the same account and Region whose tenant, agent and environment
-    tags all equal the runtime's. Nothing derivable means no links.
+    tags all equal the runtime's. Nothing derivable means no links. A Runtime
+    or a gateway whose tags name no tenant (no tag, or the key in more than
+    one spelling) is linked by its tags to nothing.
     """
     runtime = entry.runtime
     if runtime is None or runtime.cell is None:
@@ -42,14 +52,10 @@ def derive_links(entry: AgentEntry, gateways: list[GatewayEntry]) -> list[Gatewa
         by_url = [g for g in same_scope if g.url and g.url.rstrip("/") == wanted]
         if by_url:
             return [GatewayLink(g.server.id, g.arn, "runtime_env") for g in by_url]
-    identity = tuple(runtime.tags.get(tag) for tag in _IDENTITY_TAGS)
+    identity = _identity(runtime.tags)
     if not all(identity):
         return []
-    return [
-        GatewayLink(g.server.id, g.arn, "tags")
-        for g in same_scope
-        if tuple(g.tags.get(tag) for tag in _IDENTITY_TAGS) == identity
-    ]
+    return [GatewayLink(g.server.id, g.arn, "tags") for g in same_scope if _identity(g.tags) == identity]
 
 
 def unmistakable(link: GatewayLink, gateways: dict[str, GatewayEntry]) -> GatewayLink:

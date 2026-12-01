@@ -44,6 +44,16 @@ it as they decide any request
   cannot be read has no determined tenant, and only `platform` can act on it
   (`CON-05-N`). So a registration that names another tenant's Runtime gives
   nobody any authority over that Runtime.
+- **A tag in more than one spelling names no tenant.** A Runtime whose tags
+  hold the `tenant-id` key in more than one spelling, compared without
+  regard to case (`tenant-id` beside `Tenant-Id`), names no tenant, whatever
+  the values are and also when they are equal. AWS IAM reads a tag key
+  without regard to case and, where a resource carries two spellings, was
+  measured to read the tenant from the one that is not `tenant-id`: the
+  portal would name one tenant and IAM another. So neither is taken, and
+  only `platform` can act on such a Runtime (`CON-05-N`), exactly as on one
+  with no tag. The refusal names the cause, see "Rule identifiers". In an
+  account with one tenant the tags are not read and nothing changes.
 - **A tenant that changed.** A release needs the Runtime's tenant to be the
   one it was contained under (`CON-06-N`). In a shared account the tenant
   comes from the Runtime's tag, and whoever can change that tag could
@@ -843,7 +853,7 @@ is not needed.
 | --- | --- | --- |
 | 200 | Done, or already in that state | (a `ContainmentResult`) |
 | 401 | No bearer token, or one the function does not accept. The function verifies the token itself | `"Not authenticated"` |
-| 403 | No mapped group; or the role, tenant or two-person rule refused it | The rule's reason, for example `"contain requires the security, platform or sre role; principal holds 'developer' (CON-01-N)"` or `"the person who contained the agent cannot release it - two-person rule (CON-03-N)"` |
+| 403 | No mapped group; or the role, tenant or two-person rule refused it | The rule's reason, for example `"contain requires the security, platform or sre role; principal holds 'developer' (CON-01-N)"` or `"the person who contained the agent cannot release it - two-person rule (CON-03-N)"`. Show it as it is: a reason can say a cause before the rule |
 | 404 | No such agent; also any path or method this function does not serve | `"Agent not found"` or `"Not found"` |
 | 409 | Containment is not enabled for the agent's cell; the registration names no Runtime, or names it by another spelling of its ARN; the existing policy cannot be parsed; on a release, who contained the Runtime could not be established (its history holds more than 2000 events since its last contain or release) | A sentence to show the user |
 | 422 | The body or the id is invalid; `runtime_arn` is missing, is another Runtime's, or is not this Runtime's ARN as the portal writes it (its partition, Region and account must be those of the Runtime's cell) | A list of `{ loc, msg, type }` |
@@ -919,6 +929,25 @@ for release), `CON-03-N` (two-person rule), `CON-04-N` (tenant not held),
 `CON-05-N` (the agent's tenant cannot be determined; `platform` only),
 `CON-06-N` (release: the Runtime's tenant changed since it was contained, or
 was not known then; `platform` only).
+
+`CON-05-N` has two sentences. Find the rule by its identifier, never by the
+whole sentence:
+
+| When | `detail` |
+| --- | --- |
+| The Runtime's tags hold the `tenant-id` key in more than one spelling | `"the Runtime's tags hold the tenant-id key in more than one spelling, so they name no tenant; an agent whose tenant cannot be determined can be acted on only by the platform role (CON-05-N)"` |
+| Every other case: no tag, a tag that names a tenant the account does not host, a tag that could not be read, the key in another spelling alone | `"an agent whose tenant cannot be determined can be acted on only by the platform role (CON-05-N)"` |
+
+Everybody who can be sent `CON-05-N` holds a role that reads the fleet
+(`security` or `sre`), so the first sentence tells its reader nothing about
+a Runtime that the reader is not shown anyway. To put such a Runtime right,
+remove the other spelling of the tag from it: until then the `platform` role
+contains and releases it. Do that before the tenant-tag guard is attached to
+the Runtime's account. Under an attached guard its spelling statement
+refuses a removal of the other spelling alone to everybody the policy binds.
+There, a principal of the tenant that the other spelling names removes both
+keys in one request, and a principal without a tenant tag assigns the tenant
+again once that removal is seen; or the guard is detached for the repair.
 
 **A long history.** A contain looks at the newest 200 events of each range
 of the Runtime's history, one request each, to see whether it was contained

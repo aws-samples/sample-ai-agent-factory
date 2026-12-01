@@ -36,6 +36,22 @@ answer.
   (``portal_api/aws/organizations.py``), or this package holds no usable
   copy of the guard's statements.
 
+**What equal means.** The content is compared, not the text: the order of
+the elements, of the operators and keys of a condition and of the values of
+a list says nothing, and neither does white space. Everything that says
+something is compared as it is written, character for character: a
+resource, a condition operator, a condition key, and every value. So a
+policy variable in a value (a text of the form ``${...}``) is the guard's
+only as that text, under the key and the operator the guard has it under,
+and a list of patterns (texts with ``?`` or ``*`` in them) only when it
+holds exactly the guard's patterns, each in its own case. Nothing is read
+into a value: this module does not know what a variable or a pattern stands
+for. Action names are the one thing compared in any case, as AWS IAM
+compares them, and only in the letters A to Z. A value written as a JSON
+boolean or number stands for its text. A text that holds a name twice in
+one object has no one reading, and is never read as the guard's: neither
+the file of the statements nor an attached policy.
+
 **Where the statements come from.** Not from this module: it holds no copy
 of them. They are one file, written from the TypeScript that renders the
 policy (``tenantTagGuardStatements()`` in ``packages/organizations``) by the
@@ -111,12 +127,23 @@ _ELEMENTS = frozenset(
 Normalised = tuple[str, str, tuple[str, ...], str, tuple[str, ...], str, str]
 
 
+def _in_one_case(name: str) -> str:
+    """An action name in lower case, when it is written in ASCII. Any other name is left as it is written.
+
+    AWS IAM compares action names without regard to case, and they are
+    ASCII. ``str.lower`` also folds letters outside ASCII onto ASCII ones
+    (the Kelvin sign onto ``k``), which would make a name that IAM does not
+    take for the action equal to the action.
+    """
+    return name.lower() if name.isascii() else name
+
+
 def _values(value: Any, lower: bool = False) -> tuple[str, ...] | None:
     """A string or a list of strings as a sorted tuple, each once. ``None`` for anything else, and for nothing."""
     items = [value] if isinstance(value, str) else value
     if not isinstance(items, list) or not items or not all(isinstance(item, str) for item in items):
         return None
-    return tuple(sorted({item.lower() if lower else item for item in items}))
+    return tuple(sorted({_in_one_case(item) if lower else item for item in items}))
 
 
 def _scalar(value: Any) -> str:
@@ -125,8 +152,32 @@ def _scalar(value: Any) -> str:
     return value if isinstance(value, str) else json.dumps(value)
 
 
+class _NameTwice(ValueError):
+    """A JSON object holds a name twice. Such a text has no one reading, so it is not read at all."""
+
+
+def _each_name_once(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    """A JSON object as it was written, for ``json.loads``. Raises for one that holds a name twice.
+
+    ``json.loads`` keeps the last of two members with one name, and says
+    nothing. What the service that evaluates a policy keeps is not
+    documented, so a statement that holds ``Condition`` twice could be read
+    here as the guard's and be evaluated as something else.
+    """
+    found: dict[str, Any] = {}
+    for name, value in pairs:
+        if name in found:
+            raise _NameTwice(name)
+        found[name] = value
+    return found
+
+
 def _condition(condition: Any) -> str | None:
-    """A condition block in one spelling: each value a sorted list of strings, the keys in order."""
+    """A condition block in one spelling: each value a sorted list of strings, the keys in order.
+
+    Operators, keys and values are kept as they are written. A value that
+    holds a policy variable or a pattern is a text like any other.
+    """
     if not isinstance(condition, dict):
         return None
     canonical: dict[str, dict[str, list[str]]] = {}
@@ -158,8 +209,10 @@ def normalise(statement: Any) -> Normalised | None:
     case, as IAM compares them. An action or a resource given once or as a
     list of one is the same, and so is the order of a list. A condition
     that is absent and one that is empty are the same. Everything else is
-    compared as it is written: a resource, a condition key and a value in
-    another spelling make another statement.
+    compared as it is written: a resource, a condition operator, a
+    condition key and a value in another spelling make another statement.
+    That holds for a value that is a policy variable and for each pattern
+    of a list of patterns as for any other value.
     """
     if not isinstance(statement, dict) or not set(statement) <= _ELEMENTS:
         return None
@@ -270,7 +323,9 @@ def load_file(path: str | Path) -> Guard:
     if len(raw) > MAX_FILE_BYTES:
         raise GuardFileError(f"it is larger than {MAX_FILE_BYTES} bytes")
     try:
-        document = json.loads(raw.decode("utf-8"))
+        document = json.loads(raw.decode("utf-8"), object_pairs_hook=_each_name_once)
+    except _NameTwice as exc:
+        raise GuardFileError("it holds a name twice in one object") from exc
     except (ValueError, RecursionError) as exc:
         raise GuardFileError("it is not valid JSON") from exc
     return parse_guard(document)
@@ -409,8 +464,14 @@ def not_bound(checked_at: str) -> Status:
 
 
 def _statements(content: str) -> list[Any] | None:
+    """The statements of a policy's text. ``None`` for a text that cannot be read as one policy.
+
+    That is a text that is not JSON, and one that holds a name twice in one
+    object: it is counted among the policies that could not be parsed, and
+    nothing of it is the guard's.
+    """
     try:
-        document = json.loads(content)
+        document = json.loads(content, object_pairs_hook=_each_name_once)
     except ValueError:
         return None
     found = document.get("Statement") if isinstance(document, dict) else None

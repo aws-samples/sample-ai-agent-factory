@@ -10,9 +10,17 @@ that the infrastructure package writes from the TypeScript that renders the
 policy, and that its conformance suite holds equal to that TypeScript. So
 there are two kinds of test here. The rules are tested against a guard of
 this file's own (``SAMPLE``), whose statements have every form a statement
-can take. The blueprint's file is tested for what the portal needs of it,
-whatever statements it holds: no test here names one of its statements or
-counts them, so a change of the policy changes no test.
+can take, and against a second one (``FORMS``) in the forms the guard took
+when its statements were measured live: a policy variable on the
+resource's own tag in a condition value, and a list of patterns. The
+blueprint's file is tested for what the portal needs of it, whatever
+statements it holds: no test here names one of its statements or counts
+them, so a change of the policy changes no test.
+
+The tests that read the blueprint's file (``REAL``) say what the reader
+does with the statements this checkout holds. They are the ones to run
+again after that file changes: every test marked ``needs_the_blueprint``,
+and the cases named "the blueprint's guard" of the tests over ``GUARDS``.
 """
 
 from __future__ import annotations
@@ -258,6 +266,39 @@ def test_the_build_packages_the_statements_the_blueprint_holds_and_the_packaged_
 
 
 @needs_bash
+@needs_the_blueprint
+def test_the_build_packages_the_blueprints_own_file_byte_for_byte_and_the_packaged_reader_verifies_it(tmp_path):
+    """What is shipped is the file the infrastructure package wrote, not a rendering of it."""
+    source = tenant_guard.guard_file()
+    assert source is not None and REAL is not None
+    build = build_in(tmp_path)
+    build.guard.unlink()
+    exported = build.blueprint.joinpath(*tenant_guard.SOURCE_FILES[0])
+    exported.parent.mkdir(parents=True)
+    shutil.copy(source, exported)
+    result = build.run()
+    assert result.returncode == 0, result.stderr
+    assert f"Tenant-tag guard: {len(REAL.statements)} statement(s)" in result.stdout
+    packaged = build.dist / "guard" / "tenant-tag-guard.json"
+    assert packaged.read_bytes() == source.read_bytes()
+    # The packaged reader, on its own, finds a policy that holds those statements, and misses one that lacks the last.
+    program = (
+        "import json\n"
+        "from portal_api import tenant_guard as g\n"
+        "guard = g.load_guard()\n"
+        "def state(statements):\n"
+        "    text = json.dumps({'Version': '2012-10-17', 'Statement': list(statements)})\n"
+        "    return g.evaluate([g.AttachedPolicy('P', 'ou', text)], 't').state\n"
+        "print(json.dumps([list(guard.sids), state(guard.statements), state(guard.statements[:-1])]))\n"
+    )
+    found = subprocess.run(  # noqa: S603 - the packaged module, in a temporary copy
+        [sys.executable, "-B", "-c", program], cwd=build.dist, capture_output=True, text=True, timeout=60, check=False
+    )
+    assert found.returncode == 0, found.stderr
+    assert json.loads(found.stdout) == [list(REAL.sids), VERIFIED, NOT_FOUND]
+
+
+@needs_bash
 def test_the_build_stops_without_the_statements_and_refuses_a_file_the_reader_does_not_understand(tmp_path):
     build = build_in(tmp_path)
     build.guard.unlink()
@@ -472,6 +513,496 @@ def test_a_statement_with_no_condition_or_with_notaction_is_looked_for_like_any_
     assert evaluate([on("account", guard(*narrowed))]).state == NOT_FOUND
     # Twin: the whole guard.
     assert evaluate([on("account", guard())]).state == VERIFIED
+
+
+# --- the forms that were measured: a variable on the resource's own tag, and a list of patterns -------------
+
+RESOURCE_TENANT = "${aws:ResourceTag/tenant-id}"
+EXISTING_RUNTIMES = "arn:aws:bedrock-agentcore:*:*:runtime/??*"
+EXISTING_GATEWAYS = "arn:aws:bedrock-agentcore:*:*:gateway/??*"
+# One pattern for each letter of the key: the key up to that letter, the letter in upper case, ``?`` after it.
+PATTERNS = ["T?????-??", "tE????-??", "teN???-??", "tenA??-??", "tenaN?-??", "tenanT-??", "tenant-I?", "tenant-iD"]
+# A second guard of this file's own, in the forms the guard took when its statements were measured as an
+# identity policy: a policy variable on the resource's own tag in a condition value, beside one on the
+# principal's tag and under a key of its own; a list of patterns under one set operator beside another set
+# operator on the same key; and resources that name only what exists. The reader does not know what a
+# variable or a pattern stands for. It has to find exactly these texts, whatever the blueprint's file holds.
+FORM_STATEMENTS: list[dict[str, Any]] = [
+    {
+        "Sid": "TheTagIsNotChangedByAnother",
+        "Effect": "Deny",
+        "Action": ["bedrock-agentcore:TagResource", "bedrock-agentcore:UntagResource"],
+        "Resource": [RUNTIMES, GATEWAYS],
+        "Condition": {
+            "ForAnyValue:StringEquals": {"aws:TagKeys": ["tenant-id"]},
+            "Null": {"aws:ResourceTag/tenant-id": "false"},
+            "StringNotEquals": {
+                "aws:ResourceTag/tenant-id": OWN_TENANT,
+                "aws:RequestTag/tenant-id": RESOURCE_TENANT,
+            },
+        },
+    },
+    {
+        "Sid": "TheTagIsNamedInOneSpelling",
+        "Effect": "Deny",
+        "Action": [
+            "bedrock-agentcore:TagResource",
+            "bedrock-agentcore:CreateAgentRuntime",
+            "bedrock-agentcore:CreateHarness",
+            "bedrock-agentcore:CreateGateway",
+        ],
+        "Resource": "*",
+        "Condition": {
+            "ForAnyValue:StringEqualsIgnoreCase": {"aws:TagKeys": ["tenant-id"]},
+            "ForAnyValue:StringLike": {"aws:TagKeys": PATTERNS},
+        },
+    },
+    {
+        "Sid": "WhatNamesNoTenantIsNotClaimed",
+        "Effect": "Deny",
+        "Action": "bedrock-agentcore:TagResource",
+        "Resource": [EXISTING_RUNTIMES, EXISTING_GATEWAYS],
+        "Condition": {
+            "ForAnyValue:StringEquals": {"aws:TagKeys": ["tenant-id"]},
+            "Null": {"aws:PrincipalTag/tenant-id": "false", "aws:ResourceTag/tenant-id": "true"},
+        },
+    },
+]
+FORMS = tenant_guard.parse_guard(FORM_STATEMENTS)
+FORM_SIDS = [statement["Sid"] for statement in FORM_STATEMENTS]
+
+# The guards the comparison is tested over: this file's two, and the one this checkout holds.
+GUARDS = {"this file's sample": SAMPLE, "the measured forms": FORMS}
+if REAL is not None:
+    GUARDS["the blueprint's guard"] = REAL
+
+
+def form(index: int, **fields: Any) -> list[dict[str, Any]]:
+    """The statements of ``FORMS`` with one of them changed."""
+    statements = copy.deepcopy(FORM_STATEMENTS)
+    statements[index] = {k: v for k, v in {**statements[index], **fields}.items() if v is not ...}
+    return statements
+
+
+def condition_of(index: int, operator: str, **keys: Any) -> dict[str, Any]:
+    """The condition of one statement of ``FORMS`` with the keys of one of its operators changed."""
+    condition = copy.deepcopy(FORM_STATEMENTS[index]["Condition"])
+    condition[operator] = {k: v for k, v in {**condition.get(operator, {}), **keys}.items() if v is not ...}
+    return condition
+
+
+def differs(statements: list[dict[str, Any]], sid: str) -> None:
+    """A policy that holds these statements is not ``FORMS``, and the answer names the statement that differs."""
+    status = evaluate([on("account", guard(*statements))], guard=FORMS)
+    assert (status.state, status.policy_name, status.attached_to) == (NOT_FOUND, None, None)
+    assert status.detail == (
+        f"{len(FORM_STATEMENTS) - 1} of the guard's {len(FORM_STATEMENTS)} statements were found in the 1 service "
+        f"control policy that was read. Found under the guard's name but not equal to the guard's statement: {sid}. "
+        "A statement that was changed is not counted."
+    )
+
+
+def test_a_guard_in_the_measured_forms_is_read_and_found_like_any_other():
+    assert FORMS.sids == tuple(FORM_SIDS) and tenant_guard.parse_guard(vector(statements=FORM_STATEMENTS)) == (
+        tenant_guard.Guard(tuple(FORM_STATEMENTS), tuple(FORM_SIDS), "tenant-id", POLICY_NAME)
+    )
+    status = evaluate([on("account", guard(*FORM_STATEMENTS))], guard=FORMS)
+    assert status == tenant_guard.Status(VERIFIED, AT, POLICY_NAME, "account", None)
+    # One statement fewer is not the guard, whichever it is, and the answer names the one that is missing.
+    for index, sid in enumerate(FORM_SIDS):
+        rest = [statement for position, statement in enumerate(FORM_STATEMENTS) if position != index]
+        missing = evaluate([on("account", guard(*rest))], guard=FORMS)
+        assert (missing.state, missing.detail) == (
+            NOT_FOUND,
+            "2 of the guard's 3 statements were found in the 1 service control policy that was read. "
+            f"Not found: {sid}.",
+        )
+
+
+@pytest.mark.parametrize(
+    ("what", "condition"),
+    [
+        # The variable itself.
+        ("the principal's tag", {"aws:RequestTag/tenant-id": OWN_TENANT}),
+        ("the tag in another case", {"aws:RequestTag/tenant-id": "${aws:ResourceTag/Tenant-Id}"}),
+        ("the key in another case", {"aws:RequestTag/tenant-id": "${aws:resourcetag/tenant-id}"}),
+        ("another tag", {"aws:RequestTag/tenant-id": "${aws:ResourceTag/tenant}"}),
+        ("the text without the variable's braces", {"aws:RequestTag/tenant-id": "aws:ResourceTag/tenant-id"}),
+        ("no dollar sign", {"aws:RequestTag/tenant-id": "{aws:ResourceTag/tenant-id}"}),
+        ("a space inside", {"aws:RequestTag/tenant-id": "${ aws:ResourceTag/tenant-id }"}),
+        ("a space after", {"aws:RequestTag/tenant-id": "${aws:ResourceTag/tenant-id} "}),
+        ("a default value", {"aws:RequestTag/tenant-id": "${aws:ResourceTag/tenant-id, 'none'}"}),
+        ("a literal tenant", {"aws:RequestTag/tenant-id": "ws1"}),
+        ("any value", {"aws:RequestTag/tenant-id": "*"}),
+        ("a second value beside it", {"aws:RequestTag/tenant-id": [RESOURCE_TENANT, "ws1"]}),
+        ("both variables under the key", {"aws:RequestTag/tenant-id": [RESOURCE_TENANT, OWN_TENANT]}),
+        # Where it stands.
+        ("the key left out", {"aws:RequestTag/tenant-id": ...}),
+        (
+            "under the key in another case",
+            {"aws:RequestTag/tenant-id": ..., "aws:requesttag/tenant-id": RESOURCE_TENANT},
+        ),
+        ("under another tag's key", {"aws:RequestTag/tenant-id": ..., "aws:RequestTag/Tenant-Id": RESOURCE_TENANT}),
+        (
+            "the two variables under each other's key",
+            {"aws:ResourceTag/tenant-id": RESOURCE_TENANT, "aws:RequestTag/tenant-id": OWN_TENANT},
+        ),
+    ],
+)
+def test_a_policy_variable_in_a_condition_value_is_the_guards_only_as_it_is_written(what, condition):
+    changed_condition = condition_of(0, "StringNotEquals", **condition)
+    assert changed_condition != FORM_STATEMENTS[0]["Condition"]
+    other = form(0, Condition=changed_condition)
+    assert tenant_guard.normalise(other[0]) not in (None, tenant_guard.normalise(FORM_STATEMENTS[0])), what
+    differs(other, FORM_SIDS[0])
+
+
+def test_a_policy_variable_is_the_guards_under_another_operator_only_when_the_guard_has_it_there():
+    variable = {"aws:RequestTag/tenant-id": RESOURCE_TENANT}
+    condition = FORM_STATEMENTS[0]["Condition"]
+    for operator in ("StringEquals", "StringNotEqualsIgnoreCase", "StringNotEqualsIfExists", "StringNotLike"):
+        moved = {
+            **condition,
+            "StringNotEquals": {"aws:ResourceTag/tenant-id": OWN_TENANT},
+            operator: variable,
+        }
+        differs(form(0, Condition=moved), FORM_SIDS[0])
+    # Twin: the same two keys under the operator the guard has them under, written in the other order.
+    same = {**condition, "StringNotEquals": {**variable, "aws:ResourceTag/tenant-id": [OWN_TENANT]}}
+    assert evaluate([on("account", guard(*form(0, Condition=same)))], guard=FORMS).state == VERIFIED
+
+
+@pytest.mark.parametrize(
+    ("what", "patterns"),
+    [
+        *[(f"without {pattern}", [other for other in PATTERNS if other != pattern]) for pattern in PATTERNS],
+        ("with the key itself", [*PATTERNS, "tenant-id"]),
+        ("with one that matches everything", [*PATTERNS, "*"]),
+        ("the first in lower case", ["t?????-??", *PATTERNS[1:]]),
+        ("the last in lower case", [*PATTERNS[:-1], "tenant-id"]),
+        ("all in upper case", [pattern.upper() for pattern in PATTERNS]),
+        ("a star for a question mark", ["T*-??", *PATTERNS[1:]]),
+        ("one question mark fewer", ["T????-??", *PATTERNS[1:]]),
+        ("an underscore for the hyphen", ["T?????_??", *PATTERNS[1:]]),
+        ("a space after one", [f"{PATTERNS[0]} ", *PATTERNS[1:]]),
+        ("all in one text", [",".join(PATTERNS)]),
+        ("the first alone", PATTERNS[:1]),
+        ("none", []),
+    ],
+)
+def test_a_list_of_patterns_is_the_guards_only_with_exactly_its_patterns(what, patterns):
+    other = form(1, Condition=condition_of(1, "ForAnyValue:StringLike", **{"aws:TagKeys": patterns}))
+    assert tenant_guard.normalise(other[1]) != tenant_guard.normalise(FORM_STATEMENTS[1]), what
+    differs(other, FORM_SIDS[1])
+
+
+def test_a_list_of_patterns_is_the_guards_in_any_order_and_under_its_own_operator_only():
+    condition = FORM_STATEMENTS[1]["Condition"]
+    names_the_tag = condition["ForAnyValue:StringEqualsIgnoreCase"]
+    for patterns in (list(reversed(PATTERNS)), sorted(PATTERNS, key=str.lower), [*PATTERNS, *PATTERNS[:3]]):
+        written = {
+            "ForAnyValue:StringLike": {"aws:TagKeys": patterns},
+            "ForAnyValue:StringEqualsIgnoreCase": names_the_tag,
+        }
+        assert evaluate([on("root", guard(*form(1, Condition=written)))], guard=FORMS).state == VERIFIED, patterns
+    held = {"aws:TagKeys": PATTERNS}
+    for other in (
+        # Another operator, another set operator, no set operator, and the key in another case.
+        {"ForAnyValue:StringEqualsIgnoreCase": names_the_tag, "ForAnyValue:StringEquals": held},
+        {"ForAnyValue:StringEqualsIgnoreCase": names_the_tag, "ForAllValues:StringLike": held},
+        {"ForAnyValue:StringEqualsIgnoreCase": names_the_tag, "StringLike": held},
+        {"ForAnyValue:StringEqualsIgnoreCase": names_the_tag, "ForAnyValue:StringNotLike": held},
+        {"ForAnyValue:StringEqualsIgnoreCase": names_the_tag, "ForAnyValue:StringLike": {"aws:tagkeys": PATTERNS}},
+        # The two lists under each other's operator, and the patterns without the condition beside them.
+        {"ForAnyValue:StringEqualsIgnoreCase": held, "ForAnyValue:StringLike": names_the_tag},
+        {"ForAnyValue:StringLike": held},
+        {"ForAnyValue:StringEqualsIgnoreCase": names_the_tag},
+        {"ForAnyValue:StringLike": {"aws:TagKeys": [*PATTERNS, "tenant-id"]}},
+    ):
+        differs(form(1, Condition=other), FORM_SIDS[1])
+
+
+def test_a_resource_that_names_what_exists_is_not_the_whole_family_and_the_reverse():
+    whole = form(2, Resource=[RUNTIMES, GATEWAYS])
+    differs(whole, FORM_SIDS[2])
+    differs(form(0, Resource=[EXISTING_RUNTIMES, EXISTING_GATEWAYS]), FORM_SIDS[0])
+    differs(form(2, Resource=[EXISTING_RUNTIMES, "arn:aws:bedrock-agentcore:*:*:gateway/?*"]), FORM_SIDS[2])
+    # A portal that looks for one form reports an account that carries the other as not found, both ways.
+    earlier = tenant_guard.parse_guard(whole)
+    assert evaluate([on("account", guard(*FORM_STATEMENTS))], guard=earlier).state == NOT_FOUND
+    assert evaluate([on("account", guard(*whole))], guard=earlier).state == VERIFIED
+
+
+def as_list(value: Any) -> list[Any]:
+    return list(value) if isinstance(value, list) else [value]
+
+
+def written_another_way(statement: dict[str, Any]) -> dict[str, Any]:
+    """The same statement as another author writes it.
+
+    Its elements, the operators and keys of its condition and the values of
+    every list in the reverse order, a single value as a list of one and a
+    list of one as a single value, its actions in upper case, and another
+    name.
+    """
+
+    def flipped(value: Any) -> Any:
+        values = as_list(value)
+        return values[0] if isinstance(value, list) and len(values) == 1 else list(reversed(values))
+
+    other: dict[str, Any] = {}
+    for element in reversed(list(statement)):
+        value = statement[element]
+        if element == "Sid":
+            value = f"Renamed{value}"
+        elif element in ("Action", "NotAction"):
+            value = flipped([action.upper() for action in as_list(value)] if isinstance(value, list) else value.upper())
+        elif element in ("Resource", "NotResource"):
+            value = flipped(value)
+        elif element == "Condition":
+            value = {
+                operator: {key: flipped(held) for key, held in reversed(list(keys.items()))}
+                for operator, keys in reversed(list(value.items()))
+            }
+        other[element] = value
+    return other
+
+
+@pytest.mark.parametrize("name", sorted(GUARDS))
+def test_the_same_content_written_another_way_is_the_guard(name):
+    looked_for = GUARDS[name]
+    rewritten = [written_another_way(statement) for statement in looked_for.statements]
+    assert rewritten != list(looked_for.statements)
+    for statement, other in zip(looked_for.statements, rewritten, strict=True):
+        assert tenant_guard.normalise(other) == tenant_guard.normalise(statement)
+    document = {"Statement": list(reversed(rewritten)), "Version": "2012-10-17"}
+    # As a text: on one line, on many, and with the characters of a variable and of a pattern escaped.
+    compact = json.dumps(document, separators=(",", ":"))
+    spread = json.dumps(document, indent=7)
+    escaped = spread.replace("$", "\\u0024").replace("?", "\\u003f").replace("*", "\\u002a").replace("{a", "\\u007ba")
+    assert len({compact, spread, escaped}) == 3 and json.loads(escaped) == document
+    for text in (compact, spread, escaped):
+        for level in ("account", "ou", "root"):
+            status = tenant_guard.evaluate([on(level, text)], AT, guard=looked_for)
+            assert status == tenant_guard.Status(VERIFIED, AT, POLICY_NAME, level, None)
+
+
+def single_changes(statement: dict[str, Any]) -> list[tuple[str, dict[str, Any]]]:
+    """Every change of one thing a statement says: what was changed, and the statement with that change."""
+    found: list[tuple[str, dict[str, Any]]] = []
+
+    def put(what: str, **fields: Any) -> None:
+        other = {key: value for key, value in {**copy.deepcopy(statement), **fields}.items() if value is not ...}
+        found.append((what, other))
+
+    put("the effect", Effect="Allow")
+    for plain, more in (("Action", "sts:GetCallerIdentity"), ("Resource", "arn:aws:bedrock-agentcore:*:*:memory/*")):
+        element = plain if plain in statement else f"Not{plain}"
+        values = as_list(statement[element])
+        # The element as its negation: a statement that refuses everything but these is another statement.
+        put(f"{element} as its negation", **{element: ..., (f"Not{plain}" if element == plain else plain): values})
+        put(f"one more {element}", **{element: [*values, more]})
+        for index, value in enumerate(values):
+            rest = values[:index] + values[index + 1 :]
+            put(f"{element} {value} with one character more", **{element: [*rest, f"{value}x"]})
+            if rest:
+                put(f"{element} {value} left out", **{element: rest})
+            if plain == "Resource" and value.swapcase() != value:
+                # Only an action is the same in any case. A resource in another case names something else.
+                put(f"{element} {value} in another case", **{element: [*rest, value.swapcase()]})
+    condition: dict[str, dict[str, Any]] = statement.get("Condition") or {}
+    put("an exemption", Condition={**condition, "StringNotEqualsIfExists": {"aws:PrincipalTag/exempt": "true"}})
+    if condition:
+        put("no condition", Condition=...)
+    for operator, keys in condition.items():
+        others = {name: block for name, block in condition.items() if name != operator}
+        if others:
+            put(f"{operator} left out", Condition=others)
+        if operator.startswith("ForAnyValue:"):
+            renamed = operator.replace("ForAnyValue:", "ForAllValues:")
+        elif operator.startswith("ForAllValues:"):
+            renamed = operator.replace("ForAllValues:", "ForAnyValue:")
+        else:
+            renamed = f"{operator}IfExists"
+        if renamed not in condition:
+            put(f"{operator} as {renamed}", Condition={**others, renamed: keys})
+        put(f"{operator} in another case", Condition={**others, operator.swapcase(): keys})
+        for key, value in keys.items():
+            values = as_list(value)
+            beside = {name: held for name, held in keys.items() if name != key}
+
+            def held_as(changed_keys: dict[str, Any], others: dict[str, Any] = others, operator: str = operator) -> Any:
+                return {**others, operator: changed_keys}
+
+            if beside:
+                put(f"{operator} {key} left out", Condition=held_as(beside))
+            put(f"{operator} {key} in another case", Condition=held_as({**beside, key.swapcase(): value}))
+            put(f"{operator} {key} with one more value", Condition=held_as({**beside, key: [*values, "another"]}))
+            for index, item in enumerate(values):
+                rest = values[:index] + values[index + 1 :]
+                put(f"{operator} {key} {item} with a space", Condition=held_as({**beside, key: [*rest, f"{item} "]}))
+                if item.swapcase() != item:
+                    put(
+                        f"{operator} {key} {item} in another case",
+                        Condition=held_as({**beside, key: [*rest, item.swapcase()]}),
+                    )
+                if rest:
+                    put(f"{operator} {key} {item} left out", Condition=held_as({**beside, key: rest}))
+    return found
+
+
+@pytest.mark.parametrize("name", sorted(GUARDS))
+def test_every_change_of_one_thing_a_statement_says_makes_it_another_statement(name):
+    """Nothing is compared loosely: not a value, a key, an operator, a resource, an action or the effect."""
+    looked_for = GUARDS[name]
+    total, tried = len(looked_for.statements), 0
+    for index, (sid, statement) in enumerate(zip(looked_for.sids, looked_for.statements, strict=True)):
+        was = tenant_guard.normalise(statement)
+        for what, other in single_changes(statement):
+            assert tenant_guard.normalise(other) not in (None, was), (sid, what)
+            statements = [*looked_for.statements[:index], other, *looked_for.statements[index + 1 :]]
+            status = tenant_guard.evaluate([on("account", guard(*statements))], AT, guard=looked_for)
+            assert (status.state, status.policy_name, status.attached_to) == (NOT_FOUND, None, None), (sid, what)
+            assert status.detail == (
+                f"{total - 1} of the guard's {total} statements were found in the 1 service control policy that was "
+                f"read. Found under the guard's name but not equal to the guard's statement: {sid}. "
+                "A statement that was changed is not counted."
+            ), (sid, what)
+            tried += 1
+    # Not an empty loop: each statement was changed in several ways, each condition value among them.
+    values = sum(
+        len(as_list(held))
+        for statement in looked_for.statements
+        for keys in (statement.get("Condition") or {}).values()
+        for held in keys.values()
+    )
+    assert tried >= 5 * total + 2 * values
+    # Twin: the statements as they are.
+    whole = tenant_guard.evaluate([on("account", guard(*looked_for.statements))], AT, guard=looked_for)
+    assert whole.state == VERIFIED
+
+
+@pytest.mark.parametrize("name", sorted(GUARDS))
+def test_verified_is_every_statement_on_the_account_or_above_it_and_one_fewer_is_not(name, monkeypatch):
+    """Through the reads of AWS Organizations: on the account, on its unit, on the root, and spread over them."""
+    looked_for = GUARDS[name]
+    monkeypatch.setattr(tenant_guard, "load_guard", lambda: looked_for)
+    statements, total = list(looked_for.statements), len(looked_for.statements)
+    for target, level in ((CELL_ACCOUNT, "account"), ("ou-ab12-workloads", "ou"), ("r-ab12", "root")):
+        organization = FakeOrganization(CELL_ACCOUNT)
+        organization.attach(target, "p-guard0001", POLICY_NAME, guard(*statements))
+        status = organizations.guard_status(organization, CELL_ACCOUNT, AT)
+        assert status == tenant_guard.Status(VERIFIED, AT, POLICY_NAME, level, None)
+        # One statement fewer, whichever it is: not found, and the one that is missing is named.
+        for index, sid in enumerate(looked_for.sids):
+            fewer = FakeOrganization(CELL_ACCOUNT)
+            fewer.attach(target, "p-guard0001", POLICY_NAME, guard(*statements[:index], *statements[index + 1 :]))
+            status = organizations.guard_status(fewer, CELL_ACCOUNT, AT)
+            assert (status.state, status.policy_name, status.attached_to) == (NOT_FOUND, None, None)
+            assert status.detail == (
+                f"{total - 1} of the guard's {total} statements were found in the 1 service control policy that "
+                f"was read. Not found: {sid}."
+            )
+    # Spread over the account and the root, the last statement alone above: every statement is still there.
+    spread = FakeOrganization(CELL_ACCOUNT)
+    spread.attach(CELL_ACCOUNT, "p-most000001", "Most", guard(*statements[:-1]))
+    spread.attach("r-ab12", "p-last000001", "Last", guard(statements[-1]))
+    status = organizations.guard_status(spread, CELL_ACCOUNT, AT)
+    assert (status.state, status.policy_name, status.attached_to) == (VERIFIED, "Most", "account")
+    assert status.detail == "The guard's statements are spread over 2 policies."
+    # The statement that is missing on the account is not made up for by one that only carries its name.
+    renamed = {**statements[0], "Sid": looked_for.sids[-1]}
+    spread.attached["r-ab12"] = []
+    spread.attach("r-ab12", "p-last000001", "Last", guard(renamed))
+    assert organizations.guard_status(spread, CELL_ACCOUNT, AT).state == NOT_FOUND
+
+
+def test_an_action_written_in_letters_outside_ascii_is_not_the_guards_action():
+    """``str.lower`` folds the Kelvin sign onto ``k``. AWS IAM does not: such a name is no action of the service."""
+    kelvin = "\u212a"  # the Kelvin sign, which looks like the letter K
+    assert kelvin != "K" and kelvin.lower() == "k"
+    for looked_for in GUARDS.values():
+        for index, (sid, statement) in enumerate(zip(looked_for.sids, looked_for.statements, strict=True)):
+            actions = as_list(statement.get("Action") or statement.get("NotAction"))
+            if not any("k" in action for action in actions):
+                continue
+            element = "Action" if "Action" in statement else "NotAction"
+            other = {**statement, element: [action.replace("k", kelvin) for action in actions]}
+            assert tenant_guard.normalise(other) not in (None, tenant_guard.normalise(statement)), sid
+            statements = [*looked_for.statements[:index], other, *looked_for.statements[index + 1 :]]
+            status = tenant_guard.evaluate([on("account", guard(*statements))], AT, guard=looked_for)
+            assert status.state == NOT_FOUND and f"not equal to the guard's statement: {sid}." in status.detail
+            # Twin: the same actions in upper and in mixed case are the guard's, as IAM reads them.
+            for cased in (str.upper, str.lower, str.swapcase):
+                same = {**statement, element: [cased(action) for action in actions]}
+                assert tenant_guard.normalise(same) == tenant_guard.normalise(statement), sid
+    assert any("k" in json.dumps(statement.get("Action")) for statement in FORM_STATEMENTS)
+    # A name that is not ASCII is left as it is written, and is still equal to itself.
+    odd = {**FORM_STATEMENTS[2], "Action": f"bedroc{kelvin}-agentcore:TagResource"}
+    assert tenant_guard.normalise(odd) == tenant_guard.normalise(copy.deepcopy(odd))
+
+
+def twice(text: str, member: str, first: str) -> str:
+    """A policy's text with one more member in front of one it holds: the same name twice in one object."""
+    assert text.count(member) >= 1
+    return text.replace(member, f"{first}, {member}", 1)
+
+
+@pytest.mark.parametrize(
+    ("member", "first"),
+    [
+        # What comes first is what a reader that keeps the first member would evaluate.
+        ('"Effect": "Deny"', '"Effect": "Allow"'),
+        ('"Resource": "*"', '"Resource": "arn:aws:bedrock-agentcore:*:*:memory/none"'),
+        ('"Condition": {', '"Condition": {"StringEquals": {"aws:PrincipalTag/exempt": "true"}}'),
+        ('"ForAnyValue:StringLike": {', '"ForAnyValue:StringLike": {"aws:TagKeys": ["nothing"]}'),
+        ('"aws:TagKeys": [', '"aws:TagKeys": ["nothing"]'),
+        ('"Statement": [', '"Statement": []'),
+        ('"Version": "2012-10-17"', '"Version": "2008-10-17"'),
+    ],
+)
+def test_a_policy_text_that_holds_a_name_twice_is_never_read_as_the_guard(member, first):
+    """``json.loads`` keeps the last of two members with one name. What evaluates the policy may keep the first."""
+    text = guard(*FORM_STATEMENTS)
+    doubled = twice(text, member, first)
+    assert json.loads(doubled) == json.loads(text)  # read without the check, the two are one policy
+    status = evaluate([on("account", doubled)], guard=FORMS)
+    assert (status.state, status.policy_name, status.attached_to) == (NOT_FOUND, None, None)
+    assert status.detail == (
+        "0 of the guard's 3 statements were found in the 1 service control policy that was read. Not found: "
+        + ", ".join(FORM_SIDS)
+        + ". 1 of the policies could not be parsed."
+    )
+    # A policy beside it that holds the guard is still found: the other one is counted as not parsed.
+    beside = evaluate([on("account", doubled, "Doubled"), on("ou", text)], guard=FORMS)
+    assert (beside.state, beside.policy_name, beside.attached_to) == (VERIFIED, POLICY_NAME, "ou")
+    # Twin: the same text with each name once.
+    assert evaluate([on("account", text)], guard=FORMS).state == VERIFIED
+    # And through the reads of AWS Organizations.
+    organization = FakeOrganization(CELL_ACCOUNT)
+    organization.attach(CELL_ACCOUNT, "p-guard0001", POLICY_NAME, doubled)
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(tenant_guard, "load_guard", lambda: FORMS)
+        assert organizations.guard_status(organization, CELL_ACCOUNT, AT).state == NOT_FOUND
+
+
+def test_a_file_that_holds_a_name_twice_is_refused(tmp_path):
+    text = json.dumps(vector(statements=FORM_STATEMENTS))
+    for member, first in (
+        ('"statements": [', '"statements": []'),
+        ('"Effect": "Deny"', '"Effect": "Allow"'),
+        ('"tagKey": "tenant-id"', '"tagKey": "tenant"'),
+        ('"aws:TagKeys": [', '"aws:TagKeys": ["nothing"]'),
+    ):
+        file = tmp_path / "doubled.json"
+        file.write_text(twice(text, member, first), encoding="utf-8")
+        assert json.loads(file.read_text(encoding="utf-8")) == json.loads(text)
+        with pytest.raises(GuardFileError, match="it holds a name twice in one object"):
+            tenant_guard.load_file(file)
+    # Twin: the same file with each name once is the guard.
+    file = tmp_path / "once.json"
+    file.write_text(text, encoding="utf-8")
+    assert tenant_guard.load_file(file).statements == FORMS.statements
 
 
 # --- which accounts are shared ------------------------------------------------------------------------
