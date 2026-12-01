@@ -408,6 +408,13 @@ The same command lists nothing under `packages/agent-factory-portal`,
 `apps/platform-account`, `apps/workload-account` and `pipelines/bootstrap`: no
 stack, no role and no execution document changed.
 
+After `a946825`, commit `62b3fe2` changed documents, comments and the texts of
+tests, and no line of code. Under the paths of the portal's sources it changed
+six documents beside the API and beside the web application, and the header
+comment of the module that renders the tenant-tag guard. The API bundle and
+the web bundle were built from a clean checkout of that commit and are byte
+for byte the ones built from `a946825`, which are the ones deployed.
+
 ### The live modules, on the published build
 
 | Modules | The final gate, `dc8da49` | The regression, `a946825` |
