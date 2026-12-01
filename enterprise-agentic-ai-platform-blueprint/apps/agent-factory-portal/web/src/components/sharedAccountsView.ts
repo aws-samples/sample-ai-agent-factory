@@ -40,12 +40,21 @@ const ATTACHED_TO: Record<string, string> = {
  * statement is missing or was changed, the account is the management account of its
  * organization (which no service control policy binds), or the statements are attached in a
  * form that matches nothing in the account's partition. The API's sentence says which. So the
- * first sentence claims no more than all three have in common, and the one about what to
- * attach is said for the case it fits.
+ * first sentence claims no more than all three have in common.
+ *
+ * What follows the API's sentence says what the state means and what the guard is. It tells
+ * nobody to attach anything, for any of the three: the guard is an opt-in, and when and how it
+ * is attached is for the blueprint's operator guide to say (`docs/AGENT_FACTORY_PORTAL.md`).
+ * The page advises nothing that the guide does not, so it names the guide's section by its
+ * title and repeats none of its steps.
  */
 export const GUARD_NOT_FOUND_NOTE = 'The tenant-tag guard was not found in a form that binds this account.';
-export const GUARD_DEPLOY_NOTE =
-  'Where statements are missing or were changed, attach the blueprint’s tenant-tag guard to this account from the management account of the organization.';
+/** What the state means: what holds in a shared account that the guard does not bind. */
+export const GUARD_WITHOUT_NOTE = 'Without the guard, whoever may tag a Runtime or a Tool Gateway in this account decides its tenant.';
+/** The title of the operator guide's section on shared accounts, as the guide writes it. */
+export const GUARD_GUIDE_SECTION = 'Accounts shared by several tenants';
+/** What the guard is, and where the operator guide says when and how it is attached. It is no instruction. */
+export const GUARD_OPT_IN_NOTE = `The guard is an opt-in that the organization’s administrators attach from the blueprint’s management stage. The portal’s operator guide says when and how, under “${GUARD_GUIDE_SECTION}”.`;
 export const GUARD_UNKNOWN_NOTE = 'Whether the tenant-tag guard is attached to this account could not be checked.';
 export const GUARD_UNKNOWN_FALLBACK = 'The API did not say why.';
 
@@ -64,8 +73,9 @@ export interface GuardView {
 
 /**
  * The guard of one account. `verified` names the policy and where it is attached; `not_found`
- * gives the API's reason and what to attach where statements are missing; `unknown` says why
- * it could not be checked. A guard the API did not send at all is unknown.
+ * gives the API's reason, then what the state means, that the guard is an opt-in and where the
+ * operator guide says when and how; `unknown` says why it could not be checked. A guard the
+ * API did not send at all is unknown.
  */
 export function guardView(guard: TenantTagGuard | null | undefined): GuardView {
   const state = guardState(guard?.state);
@@ -80,7 +90,7 @@ export function guardView(guard: TenantTagGuard | null | undefined): GuardView {
   } else if (state === 'not_found') {
     lines.push(GUARD_NOT_FOUND_NOTE);
     if (detail) lines.push(detail);
-    lines.push(GUARD_DEPLOY_NOTE);
+    lines.push(GUARD_WITHOUT_NOTE, GUARD_OPT_IN_NOTE);
   } else {
     lines.push(GUARD_UNKNOWN_NOTE, detail || GUARD_UNKNOWN_FALLBACK);
   }

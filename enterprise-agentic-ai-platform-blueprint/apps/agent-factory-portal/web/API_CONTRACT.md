@@ -481,7 +481,7 @@ interface Agent {
   agent_arns?: Record<string, string> | null; // environment -> runtime ARN; keys feed the environment selector
   runtime_handle?: string | null;     // shown when agent_arn is absent
   runtime_kind?: string | null;       // not displayed
-  tenant_id?: string | null;
+  tenant_id?: string | null;          // null is shown as "None"; see "A tenant the tags do not name"
   registration?: string | null;       // 'registered' | 'discovered'; decides whether a contain names the runtime
   inventory_state?: string | null;    // 'registered_and_detected' | 'detected_only' | 'registered_only'
   detection_sources?: string[] | null; // 'cell_reader' "Cell reader", 'organization_registry' "Organization registry"; others as recorded
@@ -639,6 +639,19 @@ How the inventory fields are displayed:
 - **Columns** of the agents list: Agent, State, Risk, Flags, Tenant, Account (with the Region
   under it), Lifecycle. Below 1280 px the tenant is written under the account and the lifecycle
   under the state.
+- **A tenant the tags do not name.** For an agent with no registration, `tenant_id` is what
+  the tags of its Runtime name, and for a Tool Gateway (endpoints 10 and 11) what its own
+  tags name. It is null where they name no tenant: no `tenant-id` tag, and also that key in
+  more than one spelling (`tenant-id` beside `Tenant-Id`), whatever the values are. The front
+  end shows both as "None", on the lists and on the two pages, as it does for a resource
+  with no tag. A registered agent carries the tenant its registration names, whatever the
+  tags of its Runtime hold. **The API sends no reason on the agent or on the gateway**, so
+  the Overview of neither page says why the tenant is "None". It says the reason in two
+  sentences, and the front end shows each as sent, whole, with no wording of its own for
+  it: the refusal of a contain or a release (`CON-05-N`, under "Who is offered what" of the
+  containment section) and the `detail` of an agent's cost that is not shown
+  (`not_attributable`, endpoint 51). An API that sends the sentences without that cause is
+  shown the same way.
 
 ARNs are displayed with the account id masked to its last four digits; the copy button copies
 the full value. If the full account id should not reach the browser, mask it in the API.
@@ -889,7 +902,7 @@ interface McpServer {
   runtime_arn?: string | null;
   identity_status: IdentityStatus;
   lifecycle_state: LifecycleState;
-  tenant_id?: string | null;
+  tenant_id?: string | null;               // null is shown as "None"; see "A tenant the tags do not name" under endpoint 3
   shared?: boolean;                        // true is displayed as "Shared with all tenants"
   created_at: string;                      // the epoch is shown as "Not recorded", never as a date
   updated_at: string;
@@ -2060,15 +2073,20 @@ interface TenantTagGuard {
   organizational unit above this account", `root`: "attached to the root of the
   organization"; a part that was not sent is left out; `detail`, when sent, follows).
   `not_found` "Not found" with "The tenant-tag guard was not found in a form that binds this
-  account.", then `detail`, then "Where statements are missing or were changed, attach the
-  blueprint's tenant-tag guard to this account from the management account of the
-  organization." The API answers `not_found` for three reasons, and `detail` says which: a
-  statement is missing or was changed; the account is the management account of its
-  organization, which no service control policy binds; the statements are attached in a form
-  that matches nothing in the account's partition. The two sentences of the front end hold
-  for all three: neither says that nothing is attached, and what to attach is said for the
-  case it fits. `unknown` "Not checked" with "Whether the tenant-tag guard is attached to
-  this account could not be checked." and `detail`, or "The API did not say why."
+  account.", then `detail`, then "Without the guard, whoever may tag a Runtime or a Tool
+  Gateway in this account decides its tenant.", then "The guard is an opt-in that the
+  organization's administrators attach from the blueprint's management stage. The portal's
+  operator guide says when and how, under “Accounts shared by several tenants”." The API
+  answers `not_found` for three reasons, and `detail` says which: a statement is missing or
+  was changed; the account is the management account of its organization, which no service
+  control policy binds; the statements are attached in a form that matches nothing in the
+  account's partition. The three sentences of the front end are the same for all three, and
+  none says that nothing is attached. None tells the reader to attach the guard either: they
+  say what the state means and what the guard is, and name the section of the operator
+  guide (`docs/AGENT_FACTORY_PORTAL.md`) by its title. When and how the guard is attached
+  is said there and nowhere in the page. `unknown` "Not checked" with "Whether the
+  tenant-tag guard is attached to this account could not be checked." and `detail`, or "The
+  API did not say why."
 - **Only the word `verified` reads as verified.** A missing guard, a missing state and any
   other word read "Not checked".
 - **A failed read** (403, 5xx, no response) shows "Couldn't load the shared accounts" with
@@ -2328,7 +2346,15 @@ interface AgentCost {
   said in words, with `basis` under it, and not drawn as `$0.00`. `not_attributable` is the
   answer in an account that tenants hold in different Regions when the tags of the Runtime
   do not say that the cost is of tenants the caller holds: a figure is of the whole
-  account, so the API sends none and its sentence says why.
+  account, so the API sends none and its sentence says why. It has two sentences for the
+  one state, and the page tells them apart by nothing but the sentence, which it shows as
+  sent: where the `tenant-id` tag names a tenant the caller does not hold, "... The
+  tenant-id tag of the Runtime names no tenant of that account that you hold, so the cost
+  under its tags could be another tenant's. It is not shown to you."; and where the
+  Runtime's own tags are why, "... The tags of the Runtime hold the tenant-id key in more
+  than one spelling, so they name no tenant, and the cost under its tags could be another
+  tenant's. It is not shown to you." The line about the tags (below) follows either
+  sentence, with the value the API sends under the key `tenant-id`.
 - **The tags.** When neither `detail` nor `basis` names them, the card adds "Its Runtime
   carries agent-id=<value> and tenant-id=<value>.", with the values as they were sent. An
   account id inside a sentence of the API is masked, and so is any other number of twelve
@@ -2628,7 +2654,13 @@ interface ContainmentResult {
   the state is unknown. Each case that is not offered says why. The tenant rule is not
   anticipated (the tenant is decided by where the runtime runs): a caller who holds the role
   but not the agent's tenant is offered the action and shown the server's refusal (`CON-04-N`,
-  `CON-05-N`).
+  `CON-05-N`). The refusal is shown as sent, whole, under "You do not hold the authority for
+  this action". `CON-05-N` can say a cause before the rule: for a Runtime whose tags hold
+  the `tenant-id` key in more than one spelling it reads "the Runtime's tags hold the
+  tenant-id key in more than one spelling, so they name no tenant; an agent whose tenant
+  cannot be determined can be acted on only by the platform role (CON-05-N)". The front end
+  reads no rule out of the sentence and has no wording of its own for the rule or the cause,
+  so the sentence without a cause, and one with another cause, are shown the same way.
 - **Shared account.** When `shared_account` is `true` (only the boolean counts), one line
   under the state card says, to every role: "Several tenants share this agent's account, so
   the tenant-id tag on its Runtime decides which tenant it belongs to, and with that who may

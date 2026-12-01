@@ -345,14 +345,27 @@ anything, and none of their screens holds a control other than Retry and a copy 
   the grant.
 - **Shared accounts**, the next section (`GET /fleet/shared-accounts`): each account several
   tenants share, its tenants, and whether the tenant-tag guard was found on it: verified
-  (with the policy and where it is attached), not found (with the API's reason, and what to
-  attach where statements are missing) or not checked (with the reason). "Not found" covers
-  an account that no service control policy binds, such as the management account of an
-  organization, so its wording does not say that nothing is attached. In such an account
-  the `tenant-id` tag on a Runtime decides the tenant, so the Containment tab of an agent
-  there carries one line that says so, with the state of the guard. The state is reported
-  only and changes nothing about who may act. Only the word `verified` is ever shown as
-  verified (`src/components/sharedAccountsView.ts`).
+  (with the policy and where it is attached), not found (with the API's reason, what the
+  state means, and that the guard is an opt-in) or not checked (with the reason). "Not
+  found" covers an account that no service control policy binds, such as the management
+  account of an organization, so its wording does not say that nothing is attached. Nor does
+  it tell the reader to attach the guard: it says that the organization's administrators
+  attach it from the blueprint's management stage, and names the section of the operator
+  guide that says when and how ("Accounts shared by several tenants" in
+  `docs/AGENT_FACTORY_PORTAL.md`). The page advises nothing that the guide does not. In
+  such an account the `tenant-id` tag on a Runtime decides the tenant, so the Containment
+  tab of an agent there carries one line that says so, with the state of the guard. The
+  state is reported only and changes nothing about who may act. Only the word `verified` is
+  ever shown as verified (`src/components/sharedAccountsView.ts`).
+- **A Runtime or Tool Gateway whose tags name no tenant.** The API takes a tenant from the
+  key `tenant-id` in that spelling alone, and from tags that hold the key in more than one
+  spelling it takes none. An agent with no registration whose Runtime carries such tags,
+  and such a gateway, are sent with no tenant and shown as "None", as one with no tag is.
+  A registered agent keeps the tenant its registration names. The API says why in two
+  sentences, and the front end shows both as sent, with no wording of its own: the refusal
+  of a contain or a release on the Containment tab, and the reason on the Cost tab of an
+  agent whose billed cost is not shown. The API sends no reason on the agent or on the
+  gateway, so the Overview of neither page says why the tenant is "None".
 
 Against an API that does not serve one of these reads (it answers 404) the two tabs say
 that the view is not available here, the two fleet sections are absent, and the Overview and

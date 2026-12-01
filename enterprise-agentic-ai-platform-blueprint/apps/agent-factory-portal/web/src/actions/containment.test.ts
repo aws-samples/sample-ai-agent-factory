@@ -1,8 +1,9 @@
 // Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 // SPDX-License-Identifier: MIT-0
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import client from '../api/client';
+import client, { ApiRequestError } from '../api/client';
 import { withCause } from '../components/shared/sentence';
+import panelSrc from './ActionFailurePanel.tsx?raw';
 import tabSrc from './ContainmentTab.tsx?raw';
 import { containmentApi, type ContainmentResult, type ContainmentView } from './containmentClient';
 import viewSrc from './containmentView.ts?raw';
@@ -66,11 +67,15 @@ import {
   waitLeftSeconds,
   type VerifiedAction,
 } from './containmentView';
-import type { AuditEvent } from './registrationsClient';
+import { FORBIDDEN_TITLE, classifyFailure, type AuditEvent } from './registrationsClient';
 import { HISTORY_TRUNCATED_NOTE, historyRows, outcomeView } from './registrationView';
 
 // A placeholder account id: one repeated digit.
 const RUNTIME_ARN = `arn:aws:bedrock-agentcore:eu-west-1:${'1'.repeat(12)}:runtime/found-1`;
+
+// The API's own containment rules, when its source is in the tree beside the front end.
+const apiRuleSources = import.meta.glob('../../../api/portal_api/actions/containment_rules.py', { query: '?raw', import: 'default', eager: true }) as Record<string, string>;
+const apiRulesSrc = Object.values(apiRuleSources)[0] ?? '';
 
 describe('containmentApi', () => {
   afterEach(() => vi.restoreAllMocks());
@@ -1584,5 +1589,48 @@ describe('an agent in an account several tenants share', () => {
     const unguarded: ContainmentView = { ...contained, shared_account: true, tenant_tag_guard: 'not_found' };
     expect(offeredContainment(unguarded, who)).toEqual(offeredContainment(contained, who));
     expect(offeredContainment(unguarded, who).release).toBe(true);
+  });
+});
+
+describe('a Runtime whose tags name no tenant', () => {
+  // What the API answers a responder who is not of the platform role: the rule, and before it the
+  // cause where the Runtime's own tags are the cause. Both are the API's sentences, as it sends them.
+  const RULE = 'an agent whose tenant cannot be determined can be acted on only by the platform role (CON-05-N)';
+  const SEVERAL = "the Runtime's tags hold the tenant-id key in more than one spelling, so they name no tenant";
+  const refused = (detail: string) => new ApiRequestError(detail, 403, detail, { detail, action: 'contain', request_id: 'req-5' });
+
+  it('shows the API’s refusal whole when it says why the tenant cannot be determined: the cause, then the rule', () => {
+    const said = `${SEVERAL}; ${RULE}`;
+    const failure = classifyFailure(refused(said), 'The agent could not be contained');
+    expect(failure).toMatchObject({ kind: 'forbidden', title: FORBIDDEN_TITLE, message: said, requestId: 'req-5' });
+    // The tab words a failed action by that rule, and the panel draws the sentence as it was sent:
+    // nothing is cut from it, and the page says nothing in its place.
+    expect(tabSrc).toContain("setFailure(classifyFailure(err, action === 'contain' ? 'The agent could not be contained' : 'The agent could not be released'));");
+    expect(tabSrc).toContain('<ActionFailurePanel failure={failure} onRefresh={refresh} />');
+    expect(panelSrc).toContain('{failure.message && <p className="text-sm text-red-800 mt-1 break-words">{failure.message}</p>}');
+    // The page has no wording of its own for the rule or for the cause: an API that names another cause is shown the same way.
+    expect(`${tabSrc}${viewSrc}${panelSrc}`).not.toMatch(/CON-05|more than one spelling|cannot be determined/);
+  });
+
+  it('twin: shows the refusal of an API that names no cause as it is, and the cause on a release as on a contain', () => {
+    expect(classifyFailure(refused(RULE), 'The agent could not be contained')).toMatchObject({ kind: 'forbidden', title: FORBIDDEN_TITLE, message: RULE });
+    expect(classifyFailure(refused(`${SEVERAL}; ${RULE}`), 'The agent could not be released').message).toBe(`${SEVERAL}; ${RULE}`);
+  });
+
+  it('does not anticipate the rule: the same actions are offered, and the server’s refusal is what says it', () => {
+    // The view carries nothing about the tags, so nothing about them can change an offer.
+    const who = { canContain: true, canRelease: true };
+    const view: ContainmentView = { agent_id: 'a-1', state: 'not_contained', enabled: true, shared_account: true, tenant_tag_guard: 'not_found' };
+    expect(offeredContainment(view, who).contain).toBe(true);
+    expect(offeredContainment({ ...view, state: 'contained' }, who).release).toBe(true);
+  });
+
+  it.skipIf(apiRulesSrc === '')('quotes the cause and the rule as the API’s source writes them', () => {
+    expect(/^SEVERAL_SPELLINGS = "([^"]+)"$/m.exec(apiRulesSrc)?.[1]).toBe(SEVERAL);
+    // A sentence the source writes over several lines, read as the one text it is.
+    const joined = apiRulesSrc.replace(/"\s*\n\s*f?"/g, '');
+    // The cause stands before the rule, with a semicolon between them.
+    expect(joined).toContain('cause = f"{no_tenant_because}; " if no_tenant_because else ""');
+    expect(joined).toContain(`f"{cause}${RULE}"`);
   });
 });

@@ -77,6 +77,26 @@ const ACCOUNT = '3'.repeat(12);
 /** The sentence the API sends about the lag (`LAG_NOTE` of its cost view). */
 const API_LAG_NOTE = 'AWS Cost Explorer data can be up to 24 hours behind, and the figures of the current month are an estimate.';
 
+// The API's own cost view, when its source is in the tree beside the front end: the sentences it sends.
+const apiViewSources = import.meta.glob('../../../../api/portal_api/cost/view.py', { query: '?raw', import: 'default', eager: true }) as Record<string, string>;
+const apiViewSrc = Object.values(apiViewSources)[0] ?? '';
+
+/** A sentence the API's source assigns to a name over several lines, as the one text it is. Null when it assigns none so. */
+function apiSentence(name: string): string | null {
+  const found = new RegExp(`^${name} = \\(\\n((?:\\s+"[^"\\n]*"\\n)+)\\)`, 'm').exec(apiViewSrc);
+  return found ? [...found[1].matchAll(/"([^"\n]*)"/g)].map((piece) => piece[1]).join('') : null;
+}
+
+/**
+ * What the API says of a cost it does not show because the Runtime's own tags name no tenant
+ * (`SEVERAL_SPELLINGS_DETAIL` of its cost view), and what it says where the tag names a tenant
+ * the caller does not hold (`NOT_ATTRIBUTABLE_DETAIL`). Both as the API writes them.
+ */
+const API_SEVERAL_SPELLINGS =
+  "The account of this agent's Runtime holds cells of more than one tenant, and a figure is of the whole account, in every Region. The tags of the Runtime hold the tenant-id key in more than one spelling, so they name no tenant, and the cost under its tags could be another tenant's. It is not shown to you.";
+const API_NOT_ATTRIBUTABLE =
+  "The account of this agent's Runtime holds cells of more than one tenant, and a figure is of the whole account, in every Region. The tenant-id tag of the Runtime names no tenant of that account that you hold, so the cost under its tags could be another tenant's. It is not shown to you.";
+
 const BUDGET: CostBudget = {
   name: 'agenticai-nonprod-retail',
   account_alias: 'workstream-one',
@@ -1172,6 +1192,43 @@ describe('the billed cost of one agent', () => {
     expect(textOf(drawnAgent({ ...COST, state: 'not_attributable', detail: said, budget: null }))).not.toContain('$');
     // Twin: the same answer with the state `ok` shows its figures.
     expect(agentCostView(COST)).toMatchObject({ figures: true, monthToDate: '$600.25' });
+  });
+
+  it('shows the API’s sentence whole where the Runtime’s own tags are why its cost is not shown: it names no tenant', () => {
+    // The API answers so for a Runtime whose tags hold the tenant-id key in more than one spelling.
+    const view = agentCostView({ ...COST, state: 'not_attributable', detail: API_SEVERAL_SPELLINGS });
+    expect(view).toMatchObject({
+      state: 'not_attributable',
+      figures: false,
+      heading: 'This agent’s billed cost is not shown to you',
+      detail: API_SEVERAL_SPELLINGS,
+      monthToDate: NOT_AVAILABLE,
+      previousMonth: NOT_AVAILABLE,
+    });
+    // Drawn: the sentence as sent, under the same heading, and no amount.
+    const card = textOf(drawnAgent({ ...COST, state: 'not_attributable', detail: API_SEVERAL_SPELLINGS, budget: null }));
+    expect(card).toContain('This agent’s billed cost is not shown to you');
+    expect(card).toContain(API_SEVERAL_SPELLINGS);
+    expect(card).not.toContain('$');
+    // The page has no sentence of its own about spellings: an API that names another cause is shown the same way.
+    expect(`${cardSrc}${tabSrc}`).not.toMatch(/more than one spelling/);
+    // Its line about the tags follows as after any sentence that does not name them, with the
+    // value the API sends under the key itself. The API's sentence before it says that this is not all the tags hold.
+    expect(view.tagLine).toBe(`Its Runtime carries ${PAIR}.`);
+    // Twin: the sentence of an API that names no such cause is shown as it is, and an API that sends none gets the page's own.
+    expect(agentCostView({ ...COST, state: 'not_attributable', detail: API_NOT_ATTRIBUTABLE }).detail).toBe(API_NOT_ATTRIBUTABLE);
+    expect(agentCostView({ ...COST, state: 'not_attributable', detail: null }).detail).toBe(
+      'The account of this agent’s Runtime holds cells of more than one tenant, and a figure is of the whole account. The cost under the tags of this Runtime could be another tenant’s, so it is not shown to you.',
+    );
+  });
+
+  it.skipIf(apiViewSrc === '')('quotes the two sentences of a cost that is not shown as the API’s source writes them', () => {
+    expect(apiSentence('SEVERAL_SPELLINGS_DETAIL')).toBe(API_SEVERAL_SPELLINGS);
+    expect(apiSentence('NOT_ATTRIBUTABLE_DETAIL')).toBe(API_NOT_ATTRIBUTABLE);
+    // Both are sent under the one state, so the page tells them apart by nothing but the sentence.
+    expect(apiViewSrc).toMatch(/said\(\s*NOT_ATTRIBUTABLE,\s*SEVERAL_SPELLINGS_DETAIL if facts\.several_spellings else NOT_ATTRIBUTABLE_DETAIL,?\s*\)/);
+    // Twin: a name the source does not assign finds nothing.
+    expect(apiSentence('NO_SUCH_DETAIL')).toBeNull();
   });
 
   it('names another tag key when the API attributes by one', () => {
