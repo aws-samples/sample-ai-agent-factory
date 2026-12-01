@@ -66,7 +66,9 @@ import { buildProtectedAuthorityPolicies } from "./protected-authority-policies"
  */
 export const TENANT_TAG_GUARD_EFFECT =
   "In those accounts a principal that carries a tenant-id tag creates and tags an AgentCore Runtime or Tool Gateway only for its own tenant, and gives no tenant to one that names none. " +
+  "It removes no tenant-id tag from one on which none is seen either: for some minutes after a tenant is assigned to a Runtime or Tool Gateway, that includes the resource's own tenant. " +
   "A principal without the tag (an administrator, a pipeline that deploys for several tenants) creates for any tenant and gives a tenant to one that names none, and can no longer change or remove a tenant-id tag that is there. " +
+  "Nobody sets the tag under another spelling, such as Tenant-Id, on an AgentCore resource there, alone or beside tenant-id. " +
   "Whoever deploys for one tenant only must carry that tenant's tenant-id. " +
   "The guard binds requests of the account's own principals: a role that a tenant lets a principal outside the account assume can be assumed with another tenant's tenant-id as a session tag, and no service control policy refuses that. " +
   'See docs/AGENT_FACTORY_PORTAL.md, "Accounts shared by several tenants".';

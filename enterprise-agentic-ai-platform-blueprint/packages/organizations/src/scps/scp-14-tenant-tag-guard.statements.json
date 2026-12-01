@@ -12,8 +12,8 @@
         "bedrock-agentcore:UntagResource"
       ],
       "Resource": [
-        "arn:aws:bedrock-agentcore:*:*:runtime/??*",
-        "arn:aws:bedrock-agentcore:*:*:gateway/??*"
+        "arn:aws:bedrock-agentcore:*:*:runtime/*",
+        "arn:aws:bedrock-agentcore:*:*:gateway/*"
       ],
       "Condition": {
         "ForAnyValue:StringEquals": {
@@ -25,7 +25,8 @@
           "aws:ResourceTag/tenant-id": "false"
         },
         "StringNotEquals": {
-          "aws:ResourceTag/tenant-id": "${aws:PrincipalTag/tenant-id}"
+          "aws:ResourceTag/tenant-id": "${aws:PrincipalTag/tenant-id}",
+          "aws:RequestTag/tenant-id": "${aws:ResourceTag/tenant-id}"
         }
       }
     },
@@ -55,8 +56,8 @@
         "bedrock-agentcore:UntagResource"
       ],
       "Resource": [
-        "arn:aws:bedrock-agentcore:*:*:runtime/??*",
-        "arn:aws:bedrock-agentcore:*:*:gateway/??*"
+        "arn:aws:bedrock-agentcore:*:*:runtime/*",
+        "arn:aws:bedrock-agentcore:*:*:gateway/*"
       ],
       "Condition": {
         "ForAnyValue:StringEquals": {
@@ -67,6 +68,9 @@
         "Null": {
           "aws:PrincipalTag/tenant-id": "true",
           "aws:ResourceTag/tenant-id": "false"
+        },
+        "StringNotEquals": {
+          "aws:RequestTag/tenant-id": "${aws:ResourceTag/tenant-id}"
         }
       }
     },
@@ -95,9 +99,42 @@
       }
     },
     {
+      "Sid": "TheTenantTagIsSetInOneSpellingOnly",
+      "Effect": "Deny",
+      "Action": [
+        "bedrock-agentcore:TagResource",
+        "bedrock-agentcore:CreateAgentRuntime",
+        "bedrock-agentcore:CreateHarness",
+        "bedrock-agentcore:CreateGateway"
+      ],
+      "Resource": "*",
+      "Condition": {
+        "ForAnyValue:StringEqualsIgnoreCase": {
+          "aws:TagKeys": [
+            "tenant-id"
+          ]
+        },
+        "ForAnyValue:StringLike": {
+          "aws:TagKeys": [
+            "T?????-??",
+            "tE????-??",
+            "teN???-??",
+            "tenA??-??",
+            "tenaN?-??",
+            "tenanT-??",
+            "tenant-I?",
+            "tenant-iD"
+          ]
+        }
+      }
+    },
+    {
       "Sid": "NoTenantPrincipalClaimsWhatNamesNoTenant",
       "Effect": "Deny",
-      "Action": "bedrock-agentcore:TagResource",
+      "Action": [
+        "bedrock-agentcore:TagResource",
+        "bedrock-agentcore:UntagResource"
+      ],
       "Resource": [
         "arn:aws:bedrock-agentcore:*:*:runtime/??*",
         "arn:aws:bedrock-agentcore:*:*:gateway/??*"

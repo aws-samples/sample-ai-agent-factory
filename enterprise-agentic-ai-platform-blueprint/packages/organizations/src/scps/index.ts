@@ -53,6 +53,7 @@ export {
   TENANT_TAG_GUARD_RESOURCE_SIDS,
   scp14TenantTagGuard,
   tenantTagGuardStatements,
+  tenantTagOtherSpellingPatterns,
   type Scp14Options,
   type TenantTagGuardStatement,
 } from "./scp-14-tenant-tag-guard";

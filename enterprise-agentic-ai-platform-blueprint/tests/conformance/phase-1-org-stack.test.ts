@@ -582,6 +582,18 @@ describe('Phase 1 — management stage entrypoint (bin/agentic-ai-platform.ts)',
     // Exactly the named accounts, as literal ids: no OU, no root.
     expect(guard.Properties.TargetIds).toEqual(["333333333333", "444444444444"]);
     expect(guard.Properties.Content).toEqual(scp14TenantTagGuard().body);
+    // What the stage would hand to AWS Organizations is the policy that was measured live as an identity policy, key
+    // for key in the order of the module: 3,773 characters as one document. (Its SHA-256 is pinned in the unit tests
+    // of packages/organizations.)
+    expect(JSON.stringify(guard.Properties.Content)).toBe(scp14TenantTagGuard().bodyJson);
+    expect(JSON.stringify(guard.Properties.Content).length).toBe(3773);
+    // The claim statement of that policy names the removal beside the tag request, which is what the fourth live
+    // measurement called for.
+    expect(
+      (guard.Properties.Content as { Statement: { Sid: string; Action: unknown }[] }).Statement.find(
+        (statement) => statement.Sid === "NoTenantPrincipalClaimsWhatNamesNoTenant",
+      )?.Action,
+    ).toEqual(["bedrock-agentcore:TagResource", "bedrock-agentcore:UntagResource"]);
     // Nothing else changed: the same OU policies as without the guard.
     const names = (template: { Resources: Record<string, Resource> }) =>
       ofType(template, "AWS::Organizations::Policy")
@@ -595,7 +607,9 @@ describe('Phase 1 — management stage entrypoint (bin/agentic-ai-platform.ts)',
     const sids = (policy: Resource): string[] =>
       (policy.Properties.Content as { Statement: { Sid: string }[] }).Statement.map((statement) => statement.Sid);
     expect(sids(guard)).toEqual([...TENANT_TAG_GUARD_RESOURCE_SIDS, ...TENANT_TAG_GUARD_PRINCIPAL_SIDS]);
-    expect(sids(guard)).toHaveLength(9);
+    expect(sids(guard)).toHaveLength(10);
+    // The statement the second live measurement called for is among them, after the spelling statement.
+    expect(sids(guard).indexOf("TheTenantTagIsSetInOneSpellingOnly")).toBe(sids(guard).indexOf("TheTenantTagHasOneSpelling") + 1);
     const resourceOnly = synthEntrypoint({
       "agenticai/tenantTagGuardAccountIds": '["333333333333"]',
       "agenticai/tenantTagGuardProtectPrincipalTag": "false",
@@ -603,8 +617,9 @@ describe('Phase 1 — management stage entrypoint (bin/agentic-ai-platform.ts)',
     if (resourceOnly.status !== 0) {
       throw new Error(`Management synthesis without the principal tag statements failed:\n${resourceOnly.stderr}`);
     }
-    // The six statements about the tag of a Runtime or Gateway, the create among them, stay.
+    // The seven statements about the tag of a Runtime or Gateway, the create among them, stay.
     expect(sids(guardOf(resourceOnly.template!)[0])).toEqual([...TENANT_TAG_GUARD_RESOURCE_SIDS]);
+    expect(sids(guardOf(resourceOnly.template!)[0])).toHaveLength(7);
     expect(guardOf(resourceOnly.template!)[0].Properties.TargetIds).toEqual(["333333333333"]);
   }, 330_000);
 
@@ -833,10 +848,17 @@ describe("Phase 1 — SCP-14 tenant-tag guard (opt-in, attached to named account
     expect(note).toContain(TENANT_TAG_GUARD_EFFECT);
     expect(TENANT_TAG_GUARD_EFFECT).toContain("creates and tags an AgentCore Runtime or Tool Gateway only for its own tenant");
     expect(TENANT_TAG_GUARD_EFFECT).toContain("gives no tenant to one that names none");
+    // What the claim statement refuses since it names the removal: a script that removes the tag without looking
+    // first, and for some minutes after an assignment the resource's own tenant, learn it here.
+    expect(TENANT_TAG_GUARD_EFFECT).toContain(
+      "It removes no tenant-id tag from one on which none is seen either: for some minutes after a tenant is assigned to a Runtime or Tool Gateway, that includes the resource's own tenant.",
+    );
     expect(TENANT_TAG_GUARD_EFFECT).toContain(
       "A principal without the tag (an administrator, a pipeline that deploys for several tenants) creates for any tenant and gives a tenant to one that names none",
     );
     expect(TENANT_TAG_GUARD_EFFECT).toContain("can no longer change or remove a tenant-id tag that is there");
+    // What the fifth statement refuses to everybody: a pipeline that tags `Tenant-Id` learns it here.
+    expect(TENANT_TAG_GUARD_EFFECT).toContain("Nobody sets the tag under another spelling, such as Tenant-Id, on an AgentCore resource there, alone or beside tenant-id.");
     // "Attached" is not "no tenant can act as another": the session tag passed from outside the account.
     expect(TENANT_TAG_GUARD_EFFECT).toContain("binds requests of the account's own principals");
     expect(TENANT_TAG_GUARD_EFFECT).toContain("as a session tag, and no service control policy refuses that");

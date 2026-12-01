@@ -24,13 +24,17 @@
  * share) is covered at the end: a refusal for every way a principal could
  * move a Runtime, a Tool Gateway or itself to another tenant, or create one
  * for another tenant, each beside the request that must still pass; what
- * each kind of principal may do, with a create held the way Amazon Bedrock
- * AgentCore was measured to authorize it; and the statements of the
- * operator guide kept equal to the code, every one of them.
+ * each kind of principal may do, with the create of a Runtime, a Gateway, a
+ * Runtime endpoint and a harness held the way Amazon Bedrock AgentCore was
+ * measured to authorize it; the three earlier forms of the statements, each
+ * with what its live measurement found and the request that shows it
+ * closed; and the statements of the operator guide kept equal to the code,
+ * every one of them, to the byte.
  *
  * Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
  * SPDX-License-Identifier: MIT-0
  */
+import { createHash } from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
 
@@ -45,6 +49,7 @@ import {
   TENANT_TAG_GUARD_RESOURCES,
   TENANT_TAG_GUARD_RESOURCE_SIDS,
   tenantTagGuardStatements,
+  tenantTagOtherSpellingPatterns,
 } from "../../packages/organizations/src/scps/index";
 import {
   allowedModelArns,
@@ -495,36 +500,63 @@ describe("SCP bypass regression — SCP-10 (Tool-invoke allow-list)", () => {
  *   - `StringNotEquals` holds for a key that is absent, and against a policy
  *     variable that has no value ("Policy variables with no value");
  *   - `Null` tests whether the key is present;
- *   - `ForAnyValue:StringEquals` and `ForAnyValue:StringEqualsIgnoreCase`
- *     hold when one value of the key is listed, and never for an absent key;
+ *   - `ForAnyValue:StringEquals`, `ForAnyValue:StringEqualsIgnoreCase` and
+ *     `ForAnyValue:StringLike` hold when one value of the key matches, and
+ *     never for an absent key. `StringLike` is case sensitive: `*` is any
+ *     run of characters and `?` exactly one;
  *   - `ForAllValues:StringNotEquals` holds when no value of the key is
  *     listed, and for an absent key.
+ * A policy variable in a condition value stands for the value of the context
+ * key it names: `${aws:PrincipalTag/tenant-id}` for the principal's tag, and
+ * `${aws:ResourceTag/tenant-id}` for the tag the resource carries. The second
+ * was measured (2026-11-30, with a tag key of its own): a request that sends
+ * the value the resource carries is let through under `StringNotEquals` and
+ * refused under `StringEquals`, and its twin the other way round.
  * The name of a context key is read in any spelling: `aws:RequestTag/tenant-id`
  * is the request tag `Tenant-Id` too ("AWS global condition context keys").
  * The values of `aws:TagKeys` are compared as they are written.
  * A request that holds one tag in two spellings gives IAM two values for one
  * key. The same guide says that the condition matches one spelling or the
  * other, "but not both", and not which. With one value in both there is
- * nothing to choose. With two values the model answers as far as it was
- * measured and no further (2026-11-30, a tag request by a Runtime's own
- * tenant): a request that held its own tenant under the policy's spelling
- * and another tenant under `Tenant-Id` was refused, so IAM did not read the
- * policy's spelling alone. It read the other one, or both. Where those two
- * readings give one answer the model gives it. Where they differ, and for
- * any key that is not a request tag, it has no answer and throws.
+ * nothing to choose. With two values it was measured (2026-11-30): IAM reads
+ * the spelling that is not the policy's, for the tag of a request (a tag
+ * request on a Runtime and on a Gateway, the create of a Gateway) and for the
+ * tag of a resource that carries both. The model reads it that way. Three
+ * spellings, and two of which neither is the policy's, were sent in the
+ * fourth measurement and refused, with one value and with two. A live answer
+ * names no statement, so which value IAM reads there is still not known.
+ * There the model reads the request once for each value it could be, and
+ * answers with the statements that refuse it whichever is read
+ * (`refusedBy`), or with those that refuse it under some reading
+ * (`refusedUnderSomeReading`). Asked for the one value of such a key,
+ * `contextValue` still throws.
  * A statement applies when one of its resources covers the request's: `*` is
  * any run of characters and `?` exactly one. A family taken literally
  * (`.../runtime/*`) is a resource like any other string: a pattern that ends
  * in `*` covers it, a pattern that asks for two characters does not, and `*`
  * alone covers everything.
  * It says what the statements mean. It does not say which keys a service
- * puts into a request, nor which resource it names. For a create that was
- * measured (2026-11-30, a Runtime and a Gateway): the create action and, for
- * its tags, a tag request, both on the family taken literally, the tag
- * request with the request's tags as the resource's own. `createOf` builds a
- * create that way, and the case table holds it that way. The IAM policy
- * simulator answers the single requests of the table (tests/bootstrap, on
- * request).
+ * puts into a request, nor which resource it names. That was measured
+ * (2026-11-30), and three builders hold it:
+ *   - `createOf`, the create of a Runtime or of a Gateway: the create action
+ *     and, for its tags, a tag request, both on the family taken literally,
+ *     the tag request with the request's tags as the resource's own;
+ *   - `endpointCreateOf`, the create of a Runtime endpoint with tags: two
+ *     tag requests, one on the Runtime's own ARN and one on the endpoints of
+ *     that Runtime taken literally;
+ *   - `harnessCreateOf`, the create of a harness: the create action on
+ *     `harness/*` and the create of the Runtime the harness manages, which
+ *     the service makes with the caller's permissions and the request's tags.
+ * What a request holds as the resource's tag is what authorization sees, and
+ * that can lag behind the tag store (measured, 2026-11-30): for some minutes
+ * after a tenant is assigned to a Runtime or Gateway that named none, a
+ * request can still be answered for a resource without the tag. The model
+ * says what the statements answer in each of the two states. The cases of
+ * the fourth measurement's series hold both.
+ * The case table holds the single requests. The IAM policy simulator answers
+ * most of them (tests/bootstrap, on request): it takes no request that holds
+ * a tag key in two spellings, and it matches no create action against a
+ * family.
  */
 type GuardRequest = {
   readonly action: string;
@@ -539,26 +571,41 @@ type GuardStatement = {
   readonly Condition?: Readonly<Record<string, Readonly<Record<string, string | readonly string[]>>>>;
 };
 
-/** Which value is read for a key that the request holds in two spellings with two values. */
-type Spelling = "the policy's" | "the other";
+/**
+ * Which value is read for a key that the request holds in two spellings with two values. Measured: the value under
+ * the spelling that is not the policy's. The other reading is kept so that a test can say what it would answer.
+ */
+type Spelling = "the other" | "the policy's";
+
+/**
+ * For a key whose reading was not measured (three spellings, or two of which neither is the policy's, with more than
+ * one value): the value it is read as, by the name of the key in lower case.
+ */
+type Chosen = ReadonlyMap<string, string | readonly string[]>;
 
 /**
  * The value of a context key, whose name IAM reads in any spelling. Undefined when the request does not hold it. For a
- * key held in two spellings: the one value they share, or else the value under the spelling that is asked for.
+ * key held in two spellings: the one value they share, or else the value under the spelling that is asked for. For a
+ * key whose reading was not measured: the value that was chosen for it, and an error when none was.
  */
 function contextValue(
   context: GuardRequest["context"],
   key: string,
-  spelling: Spelling = "the policy's",
+  spelling: Spelling = "the other",
+  chosen?: Chosen,
 ): string | readonly string[] | undefined {
   const held = Object.entries(context).filter(([name]) => name.toLowerCase() === key.toLowerCase());
   if (held.length <= 1) return held[0]?.[1];
   if (new Set(held.map(([, value]) => JSON.stringify(value))).size === 1) return held[0][1];
   const asThePolicySpells = held.filter(([name]) => name === key);
   if (held.length !== 2 || asThePolicySpells.length !== 1) {
-    throw new Error(
-      `The request holds ${key} in ${held.length} spellings, of which ${asThePolicySpells.length} is the policy's; which value IAM reads there was not measured.`,
-    );
+    const value = chosen?.get(key.toLowerCase());
+    if (value === undefined) {
+      throw new Error(
+        `The request holds ${key} in ${held.length} spellings, of which ${asThePolicySpells.length} is the policy's; which value IAM reads there was not measured.`,
+      );
+    }
+    return value;
   }
   return spelling === "the policy's" ? asThePolicySpells[0][1] : held.find(([name]) => name !== key)![1];
 }
@@ -573,11 +620,29 @@ function heldInTwoSpellings(context: GuardRequest["context"]): string[] {
   return [...values].filter(([, held]) => held.size > 1).map(([key]) => key);
 }
 
+/**
+ * Every way to read the keys that a request holds in more than one spelling with more than one value: one of its
+ * values for each such key, in every combination. One entry that chooses nothing for a request that holds no such
+ * key. A choice is looked at only where the reading was not measured, so for a key in two spellings of which one is
+ * the policy's every entry reads the same.
+ */
+function readingsOf(context: GuardRequest["context"]): Chosen[] {
+  let readings: Map<string, string | readonly string[]>[] = [new Map()];
+  for (const key of heldInTwoSpellings(context)) {
+    const values = Object.entries(context)
+      .filter(([name]) => name.toLowerCase() === key)
+      .map(([, value]) => value)
+      .filter((value, index, all) => all.findIndex((other) => JSON.stringify(other) === JSON.stringify(value)) === index);
+    readings = readings.flatMap((reading) => values.map((value) => new Map(reading).set(key, value)));
+  }
+  return readings;
+}
+
 /** A policy value with its variables resolved, or undefined when one of them has no value. */
-function resolvedValue(value: string, context: GuardRequest["context"], spelling: Spelling = "the policy's"): string | undefined {
+function resolvedValue(value: string, context: GuardRequest["context"], spelling: Spelling = "the other", chosen?: Chosen): string | undefined {
   let missing = false;
   const text = value.replace(/\$\{([^}]+)\}/g, (_match, key: string) => {
-    const actual = contextValue(context, key, spelling);
+    const actual = contextValue(context, key, spelling, chosen);
     if (typeof actual !== "string") {
       missing = true;
       return "";
@@ -592,10 +657,11 @@ function conditionHolds(
   key: string,
   raw: string | readonly string[],
   context: GuardRequest["context"],
-  spelling: Spelling = "the policy's",
+  spelling: Spelling = "the other",
+  chosen?: Chosen,
 ): boolean {
-  const actual = contextValue(context, key, spelling);
-  const expected = [raw].flat().map((value) => resolvedValue(value, context, spelling));
+  const actual = contextValue(context, key, spelling, chosen);
+  const expected = [raw].flat().map((value) => resolvedValue(value, context, spelling, chosen));
   const anySpelling = expected.map((value) => value?.toLowerCase());
   switch (operator) {
     case "StringEquals":
@@ -608,6 +674,12 @@ function conditionHolds(
       return actual !== undefined && [actual].flat().some((value) => expected.includes(value));
     case "ForAnyValue:StringEqualsIgnoreCase":
       return actual !== undefined && [actual].flat().some((value) => anySpelling.includes(value.toLowerCase()));
+    case "ForAnyValue:StringLike":
+      // Case sensitive, with IAM's two wildcards: the matching of a resource pattern.
+      return (
+        actual !== undefined &&
+        [actual].flat().some((value) => expected.some((pattern) => pattern !== undefined && arnLikeMatch(pattern, value)))
+      );
     case "ForAllValues:StringNotEquals":
       return actual === undefined || [actual].flat().every((value) => !expected.includes(value));
     default:
@@ -615,8 +687,11 @@ function conditionHolds(
   }
 }
 
-/** The Sids of the Deny statements that refuse the request when a key in two spellings is read under one of them. */
-function refusedByReading(statements: readonly GuardStatement[], request: GuardRequest, spelling: Spelling): string[] {
+/**
+ * The Sids of the Deny statements that refuse the request when a key in two spellings is read under one of them, and a
+ * key whose reading was not measured as it was chosen.
+ */
+function refusedByReading(statements: readonly GuardStatement[], request: GuardRequest, spelling: Spelling, chosen?: Chosen): string[] {
   return statements
     .filter(
       (statement) =>
@@ -624,37 +699,35 @@ function refusedByReading(statements: readonly GuardStatement[], request: GuardR
         [statement.Action].flat().some((action) => arnLikeMatch(action, request.action)) &&
         [statement.Resource].flat().some((resource) => arnLikeMatch(resource, request.resource)) &&
         Object.entries(statement.Condition ?? {}).every(([operator, keys]) =>
-          Object.entries(keys).every(([key, raw]) => conditionHolds(operator, key, raw, request.context, spelling)),
+          Object.entries(keys).every(([key, raw]) => conditionHolds(operator, key, raw, request.context, spelling, chosen)),
         ),
     )
     .map((statement) => statement.Sid);
 }
 
+/** What the statements answer under each way to read a key whose reading was not measured: one answer for most requests. */
+function answersOf(statements: readonly GuardStatement[], request: GuardRequest): string[][] {
+  return readingsOf(request.context).map((chosen) => refusedByReading(statements, request, "the other", chosen));
+}
+
 /**
- * The Sids of the Deny statements that refuse the request. Empty: the guard lets it pass.
- *
- * A request tag held in two spellings with two values: IAM was measured not to read the policy's spelling alone, so it
- * read the other spelling, or both. If it reads both, a statement refuses when it refuses under either. The two
- * readings give one answer when the policy's spelling refuses nothing that the other does not; then that is the answer.
- * Otherwise there is none: the request was not measured.
+ * The Sids of the Deny statements that refuse the request, in the order of the policy. Empty: the guard lets it pass.
+ * A tag held in two spellings with two values is read as it was measured: from the spelling that is not the policy's.
+ * Where the reading was not measured, these are the statements that refuse the request whichever value is read.
  */
 function refusedBy(statements: readonly GuardStatement[], request: GuardRequest): string[] {
-  const asThePolicySpells = refusedByReading(statements, request, "the policy's");
-  const twice = heldInTwoSpellings(request.context);
-  if (twice.length === 0) return asThePolicySpells;
-  if (twice.some((key) => !key.startsWith("aws:requesttag/"))) {
-    throw new Error(
-      `The request holds ${twice.join(", ")} in two spellings with two values; which one IAM reads was measured for a request tag only.`,
-    );
-  }
-  const asTheOther = refusedByReading(statements, request, "the other");
-  const onlyAsThePolicySpells = asThePolicySpells.filter((sid) => !asTheOther.includes(sid));
-  if (onlyAsThePolicySpells.length > 0) {
-    throw new Error(
-      `The request holds ${twice.join(", ")} in two spellings, and only the value under the policy's spelling is refused (${onlyAsThePolicySpells.join(", ")}); whether IAM reads it there was not measured.`,
-    );
-  }
-  return asTheOther;
+  const answers = answersOf(statements, request);
+  if (answers.length === 1) return answers[0];
+  return answers[0].filter((sid) => answers.every((answer) => answer.includes(sid)));
+}
+
+/**
+ * The Sids of the Deny statements that refuse the request under some reading of a key whose reading was not measured,
+ * in the order of the policy. For every other request it is what `refusedBy` answers.
+ */
+function refusedUnderSomeReading(statements: readonly GuardStatement[], request: GuardRequest): string[] {
+  const answers = answersOf(statements, request);
+  return statements.map((statement) => statement.Sid).filter((sid) => answers.some((answer) => answer.includes(sid)));
 }
 
 /**
@@ -662,8 +735,9 @@ function refusedBy(statements: readonly GuardStatement[], request: GuardRequest)
  * and, on request, by the IAM policy simulator
  * (tests/bootstrap/test_tenant_tag_guard_simulation.py), so the model and IAM
  * answer the same questions. A case is one request as IAM authorizes it. A
- * create is two of them, both on the family taken literally: the create
- * action, and a tag request for its tags.
+ * create of a Runtime or a Gateway is two of them, both on the family taken
+ * literally: the create action, and a tag request for its tags. The create
+ * of a Runtime endpoint with tags is two tag requests.
  */
 type GuardCase = {
   readonly name: string;
@@ -673,30 +747,53 @@ type GuardCase = {
   /** The tenant tag of whoever sends the request; null for a principal without one. */
   readonly principal: string | null;
   /**
-   * The tenant tag the resource carries; null when it carries none. For the tag request of a create, the tenant the
-   * request names: the service sends the request's tags as the resource's own.
+   * The tenant tag the resource carries; null when it carries none, and the empty text when the tag is there with an
+   * empty value. For the tag request of a create, the tenant the request names: the service sends the request's tags
+   * as the resource's own. In a case of the fourth measurement's series it is the tag as authorization sees it: null
+   * while a tag that was just assigned is not yet seen.
    */
   readonly resource: string | null;
+  /**
+   * The tenant tags the resource carries as they are spelled, where one value does not say it: the tag request of a
+   * create in two spellings carries both as the resource's own. It stands in the place of `resource`.
+   */
+  readonly carries?: Readonly<Record<string, string>>;
   /** The tags of a tag or create request. */
   readonly tags?: Readonly<Record<string, string>>;
   /** The tag keys of an untag request. */
   readonly keys?: readonly string[];
-  /** The Sids that deny the request, in the order of the policy. */
+  /**
+   * The Sids that deny the request, in the order of the policy. Where the request holds the tag in spellings whose
+   * reading was not measured: the Sids that deny it whichever value is read.
+   */
   readonly refusedBy: readonly string[];
+  /**
+   * The step of the live measurement that sent the request, on the cases that were added with one: the third
+   * measurement for the 50 cases after the first 120, the fourth for the cases after those. A case that was added
+   * with the fourth and was not sent names none.
+   */
+  readonly measured?: string;
 };
 const GUARD_CASES = JSON.parse(
   fs.readFileSync(path.join(__dirname, "fixtures", "tenant-tag-guard-cases.json"), "utf8"),
-) as { readonly tagKey: string; readonly resources: Readonly<Record<string, string>>; readonly cases: readonly GuardCase[] };
+) as {
+  readonly schema: string;
+  readonly description: string;
+  readonly tagKey: string;
+  readonly resources: Readonly<Record<string, string>>;
+  readonly cases: readonly GuardCase[];
+};
 
 /** What IAM would hold for a case: the keys that are present, and no others. */
 function requestOf(item: GuardCase): GuardRequest {
   const keys = item.keys ?? Object.keys(item.tags ?? {});
+  const carried = item.carries ?? (item.resource === null ? {} : { [GUARD_CASES.tagKey]: item.resource });
   return {
     action: item.action,
     resource: GUARD_CASES.resources[item.on],
     context: {
       ...(item.principal === null ? {} : { [`aws:PrincipalTag/${GUARD_CASES.tagKey}`]: item.principal }),
-      ...(item.resource === null ? {} : { [`aws:ResourceTag/${GUARD_CASES.tagKey}`]: item.resource }),
+      ...Object.fromEntries(Object.entries(carried).map(([key, value]) => [`aws:ResourceTag/${key}`, value])),
       ...(keys.length > 0 ? { "aws:TagKeys": keys } : {}),
       ...Object.fromEntries(Object.entries(item.tags ?? {}).map(([key, value]) => [`aws:RequestTag/${key}`, value])),
     },
@@ -741,6 +838,30 @@ function removesTenant(resource: string, who: { principal?: string; carries?: st
   };
 }
 
+/** The context keys of a request's tags, as tags of the request or of the resource. */
+function tagsAs(kind: "RequestTag" | "ResourceTag", tags: Readonly<Record<string, string>> | undefined): Record<string, string> {
+  return Object.fromEntries(Object.entries(tags ?? {}).map(([key, value]) => [`aws:${kind}/${key}`, value]));
+}
+
+/** A tag request: by a principal, on a resource that carries some tags, with the tags and keys of a request. */
+function tagRequest(
+  resource: string,
+  carried: Readonly<Record<string, string>> | undefined,
+  tags: Readonly<Record<string, string>>,
+  principal?: string,
+): GuardRequest {
+  return {
+    action: TAG,
+    resource,
+    context: {
+      ...(principal === undefined ? {} : { [PRINCIPAL_TAG]: principal }),
+      ...tagsAs("ResourceTag", carried),
+      "aws:TagKeys": Object.keys(tags),
+      ...tagsAs("RequestTag", tags),
+    },
+  };
+}
+
 /**
  * A create as Amazon Bedrock AgentCore was measured to authorize it (2026-11-30, a Runtime and a Gateway): the create
  * action on the family taken literally and, when the request carries tags, a tag request on the same string that
@@ -750,11 +871,59 @@ function createOf(action: string, family: string, tags?: Readonly<Record<string,
   const who: Record<string, string> = principal === undefined ? {} : { [PRINCIPAL_TAG]: principal };
   const keys = Object.keys(tags ?? {});
   const named: Record<string, readonly string[]> = keys.length > 0 ? { "aws:TagKeys": keys } : {};
-  const tagsAs = (kind: string): Record<string, string> =>
-    Object.fromEntries(Object.entries(tags ?? {}).map(([key, value]) => [`aws:${kind}/${key}`, value]));
-  const create: GuardRequest = { action, resource: family, context: { ...who, ...named, ...tagsAs("RequestTag") } };
+  const create: GuardRequest = { action, resource: family, context: { ...who, ...named, ...tagsAs("RequestTag", tags) } };
   if (keys.length === 0) return [create];
-  return [create, { action: TAG, resource: family, context: { ...who, ...tagsAs("ResourceTag"), ...named, ...tagsAs("RequestTag") } }];
+  return [create, tagRequest(family, tags, tags!, principal)];
+}
+
+/**
+ * The create of a Runtime endpoint with tags, as it was measured (2026-11-30): two tag requests, both with the
+ * request's tags and keys.
+ *   - One on the Runtime's own ARN. As the resource's tenant tag it carries the tag the Runtime carries and, where the
+ *     Runtime carries none, the tag the request asks for.
+ *   - One on the endpoints of that Runtime taken literally (`<the Runtime's ARN>/runtime-endpoint/*`), which carries
+ *     the request's tags as the resource's own, and not the Runtime's.
+ * The live call is refused when one of the two is. The create action itself is named by no statement of the guard.
+ * `carries` is the Runtime's tenant tag; a Runtime that names none was measured with the tag in one spelling.
+ */
+function endpointCreateOf(
+  runtime: string,
+  carries: string | undefined,
+  tags: Readonly<Record<string, string>>,
+  principal?: string,
+): GuardRequest[] {
+  const asked = Object.fromEntries(Object.entries(tags).filter(([key]) => key.toLowerCase() === "tenant-id"));
+  return [
+    tagRequest(runtime, carries === undefined ? asked : { "tenant-id": carries }, tags, principal),
+    tagRequest(`${runtime}/runtime-endpoint/*`, tags, tags, principal),
+  ];
+}
+
+/**
+ * The create of a harness, as it was measured (2026-11-30): the create action on `harness/*` taken literally (a
+ * refusal names it) and, once it is answered, the create of the Runtime the harness manages, which the service makes
+ * with the caller's permissions and the tags of the request. The live call is refused, or the harness fails, when one
+ * of them is.
+ */
+function harnessCreateOf(
+  harnessFamily: string,
+  runtimeFamily: string,
+  tags?: Readonly<Record<string, string>>,
+  principal?: string,
+): GuardRequest[] {
+  const keys = Object.keys(tags ?? {});
+  return [
+    {
+      action: "bedrock-agentcore:CreateHarness",
+      resource: harnessFamily,
+      context: {
+        ...(principal === undefined ? {} : { [PRINCIPAL_TAG]: principal }),
+        ...(keys.length > 0 ? { "aws:TagKeys": keys } : {}),
+        ...tagsAs("RequestTag", tags),
+      },
+    },
+    ...createOf("bedrock-agentcore:CreateAgentRuntime", runtimeFamily, tags, principal),
+  ];
 }
 
 /** The Sids that refuse one of the requests a live call consists of, in the order of the policy. */
@@ -763,32 +932,87 @@ function refusedByAny(statements: readonly GuardStatement[], requests: readonly 
   return statements.map((statement) => statement.Sid).filter((sid) => refused.has(sid));
 }
 
+/** Every spelling of a key: each of its letters in lower and in upper case. */
+function spellingsOf(key: string): string[] {
+  return [...key].reduce<string[]>(
+    (spelled, character) =>
+      /[A-Za-z]/.test(character)
+        ? spelled.flatMap((start) => [start + character.toLowerCase(), start + character.toUpperCase()])
+        : spelled.map((start) => start + character),
+    [""],
+  );
+}
+
+/** A list of statements as the policy document AWS Organizations counts: no white space. */
+function asPolicy(statements: readonly GuardStatement[]): string {
+  return JSON.stringify({ Version: "2012-10-17", Statement: statements });
+}
+
+const sha256 = (text: string): string => createHash("sha256").update(text).digest("hex");
+
 describe("SCP-14 tenant-tag guard: who may change a tenant tag", () => {
   const guard = tenantTagGuardStatements() as unknown as GuardStatement[];
   const sids = guard.map((statement) => statement.Sid);
   const cases = GUARD_CASES.cases;
-  const [STAYS, OWN_VALUE, TENANT_PRINCIPAL_ONLY, ONE_SPELLING, NO_CLAIM, CREATES_OWN] = TENANT_TAG_GUARD_RESOURCE_SIDS;
+  const [STAYS, OWN_VALUE, TENANT_PRINCIPAL_ONLY, ONE_SPELLING, SET_IN_ONE_SPELLING, NO_CLAIM, CREATES_OWN] = TENANT_TAG_GUARD_RESOURCE_SIDS;
   const [NAMES_OWN, KEEPS_TAG] = TENANT_TAG_GUARD_PRINCIPAL_SIDS;
   const [CREATE_RUNTIME, CREATE_HARNESS, CREATE_GATEWAY] = TENANT_TAG_GUARD_CREATE_ACTIONS;
+  const A = "tenant-a";
+  const B = "tenant-b";
   const RUNTIME = GUARD_CASES.resources.runtime;
   const GATEWAY = GUARD_CASES.resources.gateway;
   const RUNTIME_FAMILY = GUARD_CASES.resources["runtime-family"];
   const GATEWAY_FAMILY = GUARD_CASES.resources["gateway-family"];
+  const ENDPOINT_FAMILY = GUARD_CASES.resources["runtime-endpoint-family"];
+  /** A Runtime endpoint that exists, by its own ARN. */
+  const ENDPOINT = GUARD_CASES.resources["runtime-endpoint"];
+  const HARNESS_FAMILY = GUARD_CASES.resources["harness-family"];
   /**
    * Where a create was measured to be authorized: on the family taken literally, by the name the case table gives it.
-   * A harness's create was not measured, and is asked about on every resource only.
+   * A harness's create is asked about on every resource in the table; its refusal was measured to name `harness/*`.
    */
   const FAMILY_OF: Readonly<Record<string, string>> = { [CREATE_RUNTIME]: "runtime-family", [CREATE_GATEWAY]: "gateway-family" };
   const MEASURED_CREATES: readonly (readonly [string, string])[] = [
     [CREATE_RUNTIME, RUNTIME_FAMILY],
     [CREATE_GATEWAY, GATEWAY_FAMILY],
   ];
-  const onAFamily = (item: GuardCase): boolean => item.on.endsWith("-family");
+  /** A case on the family that the create of a Runtime or of a Gateway names: the create action, or the tag request of its tags. */
+  const onACreateFamily = (item: GuardCase): boolean => Object.values(FAMILY_OF).includes(item.on);
+  /** The tenant tags of a case's request as they are spelled: one entry, or two when it holds two spellings. */
+  const tenantTagsOf = (item: GuardCase): [string, string][] =>
+    Object.entries(item.tags ?? {}).filter(([key]) => key.toLowerCase() === GUARD_CASES.tagKey);
   /** The guard without some of its statements: what a request would meet if they were not there. */
   const without = (...left: string[]): GuardStatement[] => guard.filter((statement) => !left.includes(statement.Sid));
-  /** The guard as it stood while the first and the third statement named the whole family, the string taken literally included. */
-  const onTheWholeFamily: GuardStatement[] = guard.map((statement) =>
-    [STAYS, TENANT_PRINCIPAL_ONLY].includes(statement.Sid) ? { ...statement, Resource: [...TENANT_TAG_GUARD_RESOURCES] } : statement,
+  /** A statement without the condition that leaves out a tag request whose tenant is the one the resource carries. */
+  const withoutTheExemption = (statement: GuardStatement): GuardStatement => {
+    const condition = JSON.parse(JSON.stringify(statement.Condition)) as Record<string, Record<string, string | string[]>>;
+    if (condition.StringNotEquals !== undefined) {
+      delete condition.StringNotEquals[REQUEST_TAG];
+      if (Object.keys(condition.StringNotEquals).length === 0) delete condition.StringNotEquals;
+    }
+    return { ...statement, Condition: condition };
+  };
+  /**
+   * The guard as it was measured the third time: the ten statements, with the claim statement on the tag request
+   * alone. Where authorization sees no tenant tag on a Runtime or Gateway, no statement of this form names an untag
+   * request by a tenant principal. The fourth measurement saw a principal of another tenant remove a tag that had just
+   * been assigned that way, and then measured the guard as it is, with the removal named in the claim statement.
+   */
+  const THIRD_MEASURED: GuardStatement[] = guard.map((statement) => (statement.Sid === NO_CLAIM ? { ...statement, Action: TAG } : statement));
+  /**
+   * The guard as it was measured first (commit 4b082b8): nine statements, the first and the third on the whole family
+   * and without that condition. They refused the tagged create of every principal without a tenant tag.
+   */
+  const FIRST_MEASURED: GuardStatement[] = THIRD_MEASURED.filter((statement) => statement.Sid !== SET_IN_ONE_SPELLING).map((statement) =>
+    [STAYS, TENANT_PRINCIPAL_ONLY].includes(statement.Sid) ? withoutTheExemption(statement) : statement,
+  );
+  /**
+   * The guard as it was measured the second time (commits 1781bd7 to dc8da49): the same nine, the first and the third
+   * on ids of two characters or more. They refused a Runtime endpoint with the tag for a principal without a tenant
+   * tag, and no statement saw a request that holds the tag in two spellings.
+   */
+  const SECOND_MEASURED: GuardStatement[] = FIRST_MEASURED.map((statement) =>
+    [STAYS, TENANT_PRINCIPAL_ONLY].includes(statement.Sid) ? { ...statement, Resource: [...TENANT_TAG_GUARD_CLAIMABLE_RESOURCES] } : statement,
   );
 
   it.each(cases.map((item) => [item.name, item] as const))("%s", (_name, item) => {
@@ -798,6 +1022,8 @@ describe("SCP-14 tenant-tag guard: who may change a tenant tag", () => {
 
   it("holds a refusal for every statement and, beside every refusal, a request that passes", () => {
     expect(GUARD_CASES.tagKey).toBe("tenant-id");
+    expect(GUARD_CASES.schema).toBe("agenticai.tenant-tag-guard-cases/1.3");
+    expect(cases).toHaveLength(205);
     expect(new Set(cases.map((item) => item.name)).size).toBe(cases.length);
     for (const sid of sids) {
       expect(cases.some((item) => item.refusedBy.includes(sid))).toBe(true);
@@ -816,75 +1042,190 @@ describe("SCP-14 tenant-tag guard: who may change a tenant tag", () => {
     const named = new Set(guard.flatMap((statement) => [statement.Action].flat()));
     for (const action of named) expect(cases.some((item) => item.action === action)).toBe(true);
     expect(cases.filter((item) => !named.has(item.action)).length).toBeGreaterThanOrEqual(4);
-    // A create is asked about in two places: on every resource, where the create statement stands, and on the family
-    // taken literally, where a Runtime's and a Gateway's create were measured to be authorized. A harness's create was
-    // not measured and is asked about on every resource only. Nothing but a create is asked about on every resource.
+    // A create is asked about in two places: on every resource, where the create statement and the statement about
+    // the spelling of a tag that is set stand, and on the family taken literally, where a Runtime's and a Gateway's
+    // create were measured to be authorized. A harness's create is asked about on every resource only. Nothing but a
+    // create is asked about on every resource.
     expect(GUARD_CASES.resources.any).toBe("*");
     expect(RUNTIME_FAMILY).toMatch(/:runtime\/\*$/);
     expect(GATEWAY_FAMILY).toMatch(/:gateway\/\*$/);
+    expect(HARNESS_FAMILY).toMatch(/:harness\/\*$/);
+    // The endpoints of the table's Runtime, taken literally, and one of them that exists, by its own ARN.
+    expect(ENDPOINT_FAMILY).toBe(`${RUNTIME}/runtime-endpoint/*`);
+    expect(ENDPOINT).toMatch(/\/runtime-endpoint\/[A-Za-z][A-Za-z0-9_]*$/);
+    expect(ENDPOINT.startsWith(`${RUNTIME}/runtime-endpoint/`)).toBe(true);
     for (const item of cases) {
       const create = TENANT_TAG_GUARD_CREATE_ACTIONS.includes(item.action);
       if (item.on === "any") expect(`${item.name}: ${create}`).toBe(`${item.name}: true`);
       if (create) expect(["any", FAMILY_OF[item.action]]).toContain(item.on);
     }
-    expect(cases.filter((item) => item.action === CREATE_HARNESS).map((item) => item.on)).toEqual(["any", "any", "any", "any"]);
+    expect(cases.filter((item) => item.action === CREATE_HARNESS).map((item) => item.on)).toEqual(["any", "any", "any", "any", "any"]);
     // Each half of a create is asked about on each family: the create action, which carries no resource tag, and the
-    // tag request, which carries the tenant it asks for as the resource's own (null when it names no tenant).
+    // tag request, which carries the tenant it asks for as the resource's own (null when it names no tenant). A tag
+    // request that names the tag in two spellings carries both, as they are spelled.
     for (const [action, family] of Object.entries(FAMILY_OF)) {
       const halves = cases.filter((item) => item.on === family);
       expect(new Set(halves.map((item) => item.action))).toEqual(new Set([action, TAG]));
-      for (const item of halves.filter((half) => half.action === action)) expect(item.resource).toBeNull();
+      for (const item of halves.filter((half) => half.action === action)) {
+        expect(item.resource).toBeNull();
+        expect(item.carries).toBeUndefined();
+      }
       for (const item of halves.filter((half) => half.action === TAG)) {
-        const asked = Object.entries(item.tags ?? {}).find(([key]) => key.toLowerCase() === GUARD_CASES.tagKey)?.[1] ?? null;
-        expect(`${item.name}: ${item.resource}`).toBe(`${item.name}: ${asked}`);
+        const asked = tenantTagsOf(item);
+        if (asked.length > 1) {
+          expect(item.carries).toEqual(Object.fromEntries(asked));
+          expect(item.resource).toBeNull();
+        } else {
+          expect(item.carries).toBeUndefined();
+          expect(`${item.name}: ${item.resource}`).toBe(`${item.name}: ${asked[0]?.[1] ?? null}`);
+        }
       }
       // Both kinds of principal send each half.
       for (const half of [action, TAG]) {
         expect(new Set(halves.filter((item) => item.action === half).map((item) => item.principal === null))).toEqual(new Set([true, false]));
       }
     }
+    // Only such a tag request says what the resource carries tag by tag.
+    expect(cases.filter((item) => item.carries !== undefined).map((item) => `${item.action} on ${item.on}`)).toEqual([
+      `${TAG} on gateway-family`,
+      `${TAG} on gateway-family`,
+    ]);
+    // The endpoints of a Runtime, taken literally, are asked about as the tag request an endpoint's create makes
+    // there, which carries the tenant the request names as the resource's own.
+    const endpoints = cases.filter((item) => item.on === "runtime-endpoint-family");
+    expect(endpoints).toHaveLength(5);
+    for (const item of endpoints) {
+      expect(item.action).toBe(TAG);
+      expect(`${item.name}: ${item.resource}`).toBe(`${item.name}: ${tenantTagsOf(item)[0]?.[1] ?? null}`);
+    }
+    expect(new Set(endpoints.map((item) => item.refusedBy.length > 0))).toEqual(new Set([true, false]));
+    // The 120 cases the file held first name no step. The 50 that were added with the third live measurement name the
+    // step that sent the request.
+    expect(cases.slice(0, 120).filter((item) => item.measured !== undefined)).toEqual([]);
+    for (const item of cases.slice(120, 170)) expect(`${item.name}: ${item.measured}`).toMatch(/: [A-Z]{1,2}\d{1,2}(, [A-Z]{1,2}\d{1,2})*$/);
+    // The 35 that were added with the fourth name its step: the series that sent the request (seven series of untag
+    // requests: 1 and 2 after a create, 3 to 7 after an assignment), or a step of the rest of that measurement (CS: three
+    // spellings, and two neither of which is the policy's; CE: an endpoint that exists; CV: a tag with an empty value).
+    const fourth = cases.slice(170);
+    expect(fourth).toHaveLength(35);
+    for (const item of fourth.filter((candidate) => candidate.measured !== undefined)) {
+      expect(`${item.name}: ${item.measured}`).toMatch(/: (series [1-7](, [1-7])*|C[SEV][1-6])$/);
+    }
+    expect(fourth.filter((item) => item.measured?.startsWith("series ")).map((item) => item.measured)).toEqual([
+      ...["2", "2", "2", ...Array<string>(6).fill("3, 5, 7")].map((series) => `series ${series}`),
+      ...["1", "1", "1", ...Array<string>(7).fill("4, 6")].map((series) => `series ${series}`),
+    ]);
+    expect(fourth.filter((item) => /^C[SEV]/.test(item.measured ?? "")).map((item) => item.measured)).toEqual([
+      "CS1", "CS2", "CS3", "CS4", "CE1", "CE2", "CE3", "CE4", "CE5", "CE6", "CV1", "CV2",
+    ]);
+    // Four of them were not sent to the service, and name no step. Their answers are what the statements say, and
+    // what the IAM policy simulator answered for these statements. The first two are the removal by a resource's own
+    // tenant while a tag that was just assigned is not yet seen: what was sent at such moments is that tenant's own
+    // value, which was refused, and its removal passed once the tag was seen. The third is the removal the claim
+    // statement leaves to a principal without a tenant tag. The fourth is the twin that passes beside the two refused
+    // removals on an endpoint.
+    expect(fourth.filter((item) => item.measured === undefined).map((item) => item.name)).toEqual([
+      "the tenant a Runtime was just assigned to removes the tag, while authorization does not yet see it",
+      "the tenant a Gateway was just assigned to removes the tag, while authorization does not yet see it",
+      "a principal without a tenant removes the tenant tag of a Runtime that names none",
+      "the tenant of a Runtime endpoint removes its own tenant tag",
+    ]);
+    // 35 cases hold a tag key in more than one spelling: every placement of two that was measured, each of the eight
+    // patterns, and the four requests of the fourth measurement with three spellings or with two neither of which is
+    // the policy's.
+    expect(cases.filter((item) => tenantTagsOf(item).length > 1)).toHaveLength(35);
+    expect(cases.filter((item) => tenantTagsOf(item).length > 1 && item.measured?.startsWith("CS"))).toHaveLength(4);
+    // A tag that is there with an empty value is said with the empty text, and only the two cases that were sent say it.
+    expect(cases.filter((item) => item.resource === "").map((item) => item.measured)).toEqual(["CV1", "CV2"]);
+  });
+
+  it("holds the statements of the three earlier measurements as they stood, each as the policy that was measured", () => {
+    // The tests below say what a request met in an earlier form of the guard. Those forms are built from the guard, and
+    // each is the policy that was measured, to the byte, by its length and its SHA-256 as one policy document without
+    // white space (see the unit tests of the package for how such a figure is made). For the first two that is the
+    // statements of `git show <commit>:packages/organizations/src/scps/scp-14-tenant-tag-guard.statements.json`. The
+    // third was measured from a file before a commit held it.
+    //
+    // The guard as it is: what the fourth measurement measured, once it had found what the third form lets through.
+    expect(asPolicy(guard)).toBe(scp14TenantTagGuard().bodyJson);
+    expect(asPolicy(guard).length).toBe(3773);
+    expect(sha256(asPolicy(guard))).toBe("6239521ee93db1abd5433be638885fa2448173186ae45b3c2fadee644641dcb8");
+    // The first measurement: commit 4b082b8.
+    expect(FIRST_MEASURED.map((statement) => statement.Sid)).toEqual(sids.filter((sid) => sid !== SET_IN_ONE_SPELLING));
+    expect(asPolicy(FIRST_MEASURED).length).toBe(3155);
+    expect(sha256(asPolicy(FIRST_MEASURED))).toBe("eb9c76e4593348311b2766fcf7ed22f4488158e97514b3fa9af05b2c2f92e741");
+    // The second measurement: commit dc8da49, the form of commit 1781bd7.
+    expect(SECOND_MEASURED.map((statement) => statement.Sid)).toEqual(sids.filter((sid) => sid !== SET_IN_ONE_SPELLING));
+    expect(asPolicy(SECOND_MEASURED).length).toBe(3163);
+    expect(sha256(asPolicy(SECOND_MEASURED))).toBe("cf7a2a5dd65959fd406541e3551761f8754eb6fbc183c53098f2fed10a9916e5");
+    // The third measurement: the ten statements, with the claim statement on the tag request alone.
+    expect(THIRD_MEASURED.map((statement) => statement.Sid)).toEqual(sids);
+    expect(asPolicy(THIRD_MEASURED).length).toBe(3737);
+    expect(sha256(asPolicy(THIRD_MEASURED))).toBe("6955f0728bb7c5cfca52753232e75342c888a8844aebb0f5eca0c408916e9bd9");
+    // The third form and the guard differ in one action of the claim statement, and in nothing else.
+    expect(guard.filter((statement, index) => JSON.stringify(statement) !== JSON.stringify(THIRD_MEASURED[index])).map((statement) => statement.Sid)).toEqual([NO_CLAIM]);
+    const [claimedThen, claimsNow] = [THIRD_MEASURED, guard].map((form) => form.find((statement) => statement.Sid === NO_CLAIM)!);
+    expect(claimedThen.Action).toBe(TAG);
+    expect(claimsNow.Action).toEqual([TAG, UNTAG]);
+    expect({ ...claimsNow, Action: TAG }).toEqual(claimedThen);
+    expect(asPolicy(guard).length - asPolicy(THIRD_MEASURED).length).toBe(36);
+    // The claim statement is the same in the first three forms.
+    for (const form of [FIRST_MEASURED, SECOND_MEASURED]) expect(form.find((statement) => statement.Sid === NO_CLAIM)).toEqual(claimedThen);
+    // The first three forms differ in the first and the third statement, and in the fifth, which the earlier two do
+    // not hold. Every other statement is the same in all three.
+    for (const sid of sids.filter((name) => ![STAYS, TENANT_PRINCIPAL_ONLY, SET_IN_ONE_SPELLING].includes(name))) {
+      const third = THIRD_MEASURED.find((statement) => statement.Sid === sid);
+      expect(FIRST_MEASURED.find((statement) => statement.Sid === sid)).toEqual(third);
+      expect(SECOND_MEASURED.find((statement) => statement.Sid === sid)).toEqual(third);
+    }
+    for (const sid of [STAYS, TENANT_PRINCIPAL_ONLY]) {
+      const [first, second, third, now] = [FIRST_MEASURED, SECOND_MEASURED, THIRD_MEASURED, guard].map((form) => form.find((statement) => statement.Sid === sid)!);
+      expect(first.Resource).toEqual([...TENANT_TAG_GUARD_RESOURCES]);
+      expect(second.Resource).toEqual([...TENANT_TAG_GUARD_CLAIMABLE_RESOURCES]);
+      expect(third.Resource).toEqual([...TENANT_TAG_GUARD_RESOURCES]);
+      expect(first.Condition).toEqual(second.Condition);
+      expect(JSON.stringify(first.Condition)).not.toContain("${aws:ResourceTag/");
+      expect(third.Condition!.StringNotEquals[REQUEST_TAG]).toBe("${aws:ResourceTag/tenant-id}");
+      expect(now).toEqual(third);
+    }
   });
 
   it("answers by kind of principal as the module says", () => {
     // The table of the module's header and of the operator guide, one row to a live call: a tag
-    // request, or a create with the two requests it was measured to consist of. Each cell is the
+    // request, or a create with the requests it was measured to consist of. Each cell is the
     // answer for a tenant principal (it carries tenant-a) and for a principal without a tenant
     // tag that the SCP binds. `null`: that principal cannot send the request (it has no tenant
     // of its own to name).
-    const A = "tenant-a";
-    const B = "tenant-b";
-    // What a live call consists of: one request, or the two requests of a create.
+    // What a live call consists of: one request, or the requests of a create.
     type Row = readonly [string, (principal?: string) => GuardRequest[], boolean | null, boolean | null];
+    const who = (principal?: string): Record<string, string> => (principal === undefined ? {} : { [PRINCIPAL_TAG]: principal });
     const on = (resource: string): Row[] => [
       ["set its own tenant again on one that names it", () => [setsTenant(TAG, resource, A, { principal: A, carries: A })], true, null],
       ["hand one that names its tenant to another tenant", () => [setsTenant(TAG, resource, B, { principal: A, carries: A })], false, null],
-      ["set the tag of one that names another tenant", (principal) => [setsTenant(TAG, resource, principal ?? B, { principal, carries: B })], false, false],
-      ["write the value that one of another tenant already has", (principal) => [setsTenant(TAG, resource, B, { principal, carries: B })], false, false],
+      ["change the tag of one that names another tenant", (principal) => [setsTenant(TAG, resource, A, { principal, carries: B })], false, false],
+      ["send again the value that one of another tenant already has", (principal) => [setsTenant(TAG, resource, B, { principal, carries: B })], false, true],
       ["remove the tag of one that names its tenant", () => [removesTenant(resource, { principal: A, carries: A })], true, null],
       ["remove the tag of one that names another tenant", (principal) => [removesTenant(resource, { principal, carries: B })], false, false],
       ["give its own tenant to one that names none", () => [setsTenant(TAG, resource, A, { principal: A })], false, null],
       ["give another tenant to one that names none", (principal) => [setsTenant(TAG, resource, B, { principal })], false, true],
+      // The removal the claim statement names since the fourth measurement. "Names none" is what authorization sees:
+      // a resource without the tag, or one whose tag was just assigned and is not yet seen.
+      ["remove the tag of one that names none", (principal) => [removesTenant(resource, { principal })], false, true],
       [
         "set other tags, whatever it names",
-        (principal) => [
-          {
-            action: TAG,
-            resource,
-            context: { ...(principal ? { [PRINCIPAL_TAG]: principal } : {}), [RESOURCE_TAG]: B, "aws:TagKeys": ["team"], "aws:RequestTag/team": "travel" },
-          },
-        ],
+        (principal) => [{ action: TAG, resource, context: { ...who(principal), [RESOURCE_TAG]: B, "aws:TagKeys": ["team"], "aws:RequestTag/team": "travel" } }],
         true,
         true,
       ],
       [
-        "name the tag under another spelling",
-        (principal) => [
-          {
-            action: TAG,
-            resource,
-            context: { ...(principal ? { [PRINCIPAL_TAG]: principal } : {}), "aws:TagKeys": ["Tenant-Id"], "aws:RequestTag/Tenant-Id": principal ?? A },
-          },
-        ],
+        "name the tag under another spelling alone",
+        (principal) => [{ action: TAG, resource, context: { ...who(principal), "aws:TagKeys": ["Tenant-Id"], "aws:RequestTag/Tenant-Id": principal ?? A } }],
+        false,
+        false,
+      ],
+      [
+        "name the tag under another spelling beside the tag",
+        (principal) => [tagRequest(resource, { "tenant-id": A }, { "tenant-id": A, "Tenant-Id": A }, principal)],
         false,
         false,
       ],
@@ -896,25 +1237,41 @@ describe("SCP-14 tenant-tag guard: who may change a tenant tag", () => {
       ["create with other tags only", (principal) => createOf(action, family, { team: "travel" }, principal), true, true],
       ["create without tags", (principal) => createOf(action, family, undefined, principal), true, true],
       ["create with the tag only under another spelling", (principal) => createOf(action, family, { "Tenant-Id": principal ?? A }, principal), false, false],
-    ];
-    // A harness's create was not measured. What is documented is the create action, which names no resource type.
-    const harness: Row[] = [
-      ["create with its own tenant", () => [setsTenant(CREATE_HARNESS, "*", A, { principal: A })], true, null],
-      ["create with another tenant", (principal) => [setsTenant(CREATE_HARNESS, "*", B, { principal })], false, true],
       [
-        "create without tags",
-        (principal) => [{ action: CREATE_HARNESS, resource: "*", context: { ...(principal ? { [PRINCIPAL_TAG]: principal } : {}) } }],
+        "create with the tag under another spelling beside the tag",
+        (principal) => createOf(action, family, { "tenant-id": principal ?? A, "Tenant-Id": principal ?? A }, principal),
+        false,
+        false,
+      ],
+    ];
+    // A harness's create, as measured: the create action on `harness/*`, and the create of the Runtime it manages.
+    const harness: Row[] = [
+      ["create a harness with its own tenant", () => harnessCreateOf(HARNESS_FAMILY, RUNTIME_FAMILY, { "tenant-id": A }, A), true, null],
+      ["create a harness with another tenant", (principal) => harnessCreateOf(HARNESS_FAMILY, RUNTIME_FAMILY, { "tenant-id": B }, principal), false, true],
+      ["create a harness without tags", (principal) => harnessCreateOf(HARNESS_FAMILY, RUNTIME_FAMILY, undefined, principal), true, true],
+    ];
+    // An endpoint's create with tags, as measured: a tag request on its Runtime and one on the Runtime's endpoints.
+    const endpoint: Row[] = [
+      ["create an endpoint with its own tenant on a Runtime that names it", () => endpointCreateOf(RUNTIME, A, { "tenant-id": A }, A), true, null],
+      ["create an endpoint with the tenant its Runtime names", (principal) => endpointCreateOf(RUNTIME, B, { "tenant-id": B }, principal), false, true],
+      ["create an endpoint with another tenant than its Runtime names", (principal) => endpointCreateOf(RUNTIME, B, { "tenant-id": A }, principal), false, false],
+      [
+        "create an endpoint with a tenant on a Runtime that names none",
+        (principal) => endpointCreateOf(RUNTIME, undefined, { "tenant-id": principal ?? B }, principal),
         true,
         true,
       ],
+      ["create an endpoint with another tenant on a Runtime that names none", () => endpointCreateOf(RUNTIME, undefined, { "tenant-id": B }, A), false, null],
+      ["create an endpoint without the tenant tag", (principal) => endpointCreateOf(RUNTIME, B, { team: "travel" }, principal), true, true],
     ];
     const rows = [
       ...MEASURED_CREATES.flatMap(([action, family]) => creates(action, family)),
       ...harness,
+      ...endpoint,
       ...on(RUNTIME),
       ...on(GATEWAY),
     ];
-    expect(rows).toHaveLength(2 * 5 + 3 + 2 * 10);
+    expect(rows).toHaveLength(2 * 6 + 3 + 6 + 2 * 12);
     for (const [what, requests, tenantPrincipal, withoutTenant] of rows) {
       if (tenantPrincipal !== null) {
         expect(`${what}: ${refusedByAny(guard, requests(A)).length === 0}`).toBe(`${what}: ${tenantPrincipal}`);
@@ -924,14 +1281,33 @@ describe("SCP-14 tenant-tag guard: who may change a tenant tag", () => {
       }
     }
     // Where the two kinds differ: a principal without a tenant tag names any tenant on what is
-    // new or names none. It is how tenants are assigned.
+    // new or names none, which is how tenants are assigned, and it may send again the value a
+    // resource already has, which changes nothing. The claim statement does not bind it, so it
+    // is not refused a removal where no tenant is named either.
     expect(rows.filter(([, , tenantPrincipal, withoutTenant]) => tenantPrincipal === false && withoutTenant === true).map(([what]) => what)).toEqual([
       "create with another tenant",
       "create with another tenant",
-      "create with another tenant",
+      "create a harness with another tenant",
+      "create an endpoint with the tenant its Runtime names",
+      "send again the value that one of another tenant already has",
       "give another tenant to one that names none",
+      "remove the tag of one that names none",
+      "send again the value that one of another tenant already has",
       "give another tenant to one that names none",
+      "remove the tag of one that names none",
     ]);
+    // The one row the form of the third measurement answered otherwise: there a tenant principal's removal met no
+    // statement where none was named.
+    for (const [what, requests, tenantPrincipal] of rows) {
+      if (tenantPrincipal === null) continue;
+      const before = refusedByAny(THIRD_MEASURED, requests(A)).length === 0;
+      expect(`${what}: ${before}`).toBe(`${what}: ${what === "remove the tag of one that names none" ? true : tenantPrincipal}`);
+    }
+    for (const [what, requests, , withoutTenant] of rows) {
+      if (withoutTenant !== null) expect(`${what}: ${refusedByAny(THIRD_MEASURED, requests(undefined)).length === 0}`).toBe(`${what}: ${withoutTenant}`);
+    }
+    // No row is allowed to a tenant principal and refused to a principal without a tenant.
+    expect(rows.filter(([, , tenantPrincipal, withoutTenant]) => tenantPrincipal === true && withoutTenant === false)).toEqual([]);
   });
 
   it("refuses a tenant principal that creates a Runtime, a harness or a Gateway for another tenant", () => {
@@ -942,18 +1318,20 @@ describe("SCP-14 tenant-tag guard: who may change a tenant tag", () => {
     ]);
     for (const action of TENANT_TAG_GUARD_CREATE_ACTIONS) {
       const mislabelled = setsTenant(action, "*", "tenant-b", { principal: "tenant-a" });
-      // The create statement is the one statement that names a create action. Without it nothing refuses the action
-      // itself, on whatever resource the service authorizes it, and for a harness nothing else is known to see the tag
-      // a resource is born with: the portal would give the new resource to the tenant it names.
+      // The create statement is the one statement that holds the value of a create action. Without it nothing refuses
+      // the action itself, on whatever resource the service authorizes it: the portal would give the new resource to
+      // the tenant it names.
       expect(refusedBy(without(CREATES_OWN), mislabelled)).toEqual([]);
       expect(refusedBy(guard, mislabelled)).toEqual([CREATES_OWN]);
-      // The key of a request tag is read in any spelling, so the value is held under every spelling.
+      // The key of a request tag is read in any spelling, so the value is held under every spelling. Such a create
+      // is refused by the fifth statement as well: it names the tag under another spelling.
       const spelled: GuardRequest = {
         action,
         resource: "*",
         context: { [PRINCIPAL_TAG]: "tenant-a", "aws:TagKeys": ["Tenant-Id"], "aws:RequestTag/Tenant-Id": "tenant-b" },
       };
-      expect(refusedBy(guard, spelled)).toEqual([CREATES_OWN]);
+      expect(refusedBy(guard, spelled)).toEqual([SET_IN_ONE_SPELLING, CREATES_OWN]);
+      expect(refusedBy(without(SET_IN_ONE_SPELLING), spelled)).toEqual([CREATES_OWN]);
       // Twins: its own tenant, no tenant tag, and no tag at all. The last is also what an update of
       // a harness or a Gateway is checked with under these action names, and it must pass.
       expect(refusedBy(guard, setsTenant(action, "*", "tenant-a", { principal: "tenant-a" }))).toEqual([]);
@@ -976,7 +1354,16 @@ describe("SCP-14 tenant-tag guard: who may change a tenant tag", () => {
       expect(refusedByAny(guard, createOf(action, family, { "tenant-id": "tenant-a" }, "tenant-a"))).toEqual([]);
       expect(refusedByAny(guard, createOf(action, family, { team: "travel" }, "tenant-a"))).toEqual([]);
     }
-    // The statement stands on every resource, which covers the family, and names only the three actions.
+    // A harness's create as measured: the create action on `harness/*`, and the create of the Runtime it manages
+    // with the same tags. The mislabelled one is held at the first, and would be held twice more at the second.
+    const harness = harnessCreateOf(HARNESS_FAMILY, RUNTIME_FAMILY, { "tenant-id": "tenant-b" }, "tenant-a");
+    expect(harness.map((request) => [request.action, request.resource])).toEqual([
+      [CREATE_HARNESS, HARNESS_FAMILY],
+      [CREATE_RUNTIME, RUNTIME_FAMILY],
+      [TAG, RUNTIME_FAMILY],
+    ]);
+    expect(harness.map((request) => refusedBy(guard, request))).toEqual([[CREATES_OWN], [CREATES_OWN], [OWN_VALUE]]);
+    // The statement stands on every resource, which covers the families, and names only the three actions.
     const creation = guard.find((statement) => statement.Sid === CREATES_OWN)!;
     expect(creation.Resource).toBe("*");
     expect(creation.Action).toEqual([...TENANT_TAG_GUARD_CREATE_ACTIONS]);
@@ -986,7 +1373,7 @@ describe("SCP-14 tenant-tag guard: who may change a tenant tag", () => {
     ).toContain(CREATES_OWN);
   });
 
-  it("lets a principal without a tenant tag create with the tag, which the first and the third statement refused on the whole family", () => {
+  it("lets a principal without a tenant tag create with the tag, which the first and the third statement refused in the form that was measured first", () => {
     // The stock deployment pipeline: a CloudFormation execution role without a tenant tag creates a Runtime or a
     // Gateway that carries the `tenant-id` stack tag. Measured on 2026-11-30: the tag request of that create names the
     // family taken literally and carries the tag it asks for as the resource's own.
@@ -1007,40 +1394,51 @@ describe("SCP-14 tenant-tag guard: who may change a tenant tag", () => {
         },
       ]);
       expect(refusedByAny(guard, live)).toEqual([]);
-      // The defect that was measured. While the first and the third statement named the whole family, each of them
-      // refused that tag request: for IAM the tag "is there" on a resource that is only being created.
-      expect(refusedByAny(onTheWholeFamily, live)).toEqual([STAYS, TENANT_PRINCIPAL_ONLY]);
+      // The defect of the first measurement. The first and the third statement named the whole family, as they do
+      // now, and each of them refused that tag request: for IAM the tag "is there" on a resource that is only being
+      // created.
+      expect(refusedByAny(FIRST_MEASURED, live)).toEqual([STAYS, TENANT_PRINCIPAL_ONLY]);
       for (const sid of [STAYS, TENANT_PRINCIPAL_ONLY]) {
-        const alone = onTheWholeFamily.filter((statement) => statement.Sid === sid);
+        const alone = FIRST_MEASURED.filter((statement) => statement.Sid === sid);
         expect(refusedBy(alone, live[1])).toEqual([sid]);
         // Twin: the same statement lets the create action itself pass, and a create that names no tenant.
         expect(refusedBy(alone, live[0])).toEqual([]);
         expect(refusedByAny(alone, createOf(action, family, { team: "travel" }))).toEqual([]);
+        // The statement as it is now names the same resources and lets the tag request pass. What tells a create from
+        // a change is its condition on the request's tag: the tenant asked for is the one the resource "carries".
+        const now = guard.filter((statement) => statement.Sid === sid);
+        expect(now[0].Resource).toEqual(alone[0].Resource);
+        expect([now[0].Resource].flat().some((pattern) => arnLikeMatch(pattern, family))).toBe(true);
+        expect(refusedBy(now, live[1])).toEqual([]);
+        expect(refusedBy([withoutTheExemption(now[0])], live[1])).toEqual([sid]);
       }
       // What hid it: a tag request on the family that carries no resource tag, which is not what the service sends.
-      expect(refusedBy(onTheWholeFamily, setsTenant(TAG, family, "tenant-a"))).toEqual([]);
+      expect(refusedBy(FIRST_MEASURED, setsTenant(TAG, family, "tenant-a"))).toEqual([]);
+      // The form of the second measurement let the create pass by not naming the family at all.
+      expect(refusedByAny(SECOND_MEASURED, live)).toEqual([]);
+      for (const statement of SECOND_MEASURED.filter((candidate) => [STAYS, TENANT_PRINCIPAL_ONLY].includes(candidate.Sid))) {
+        expect([statement.Resource].flat().some((pattern) => arnLikeMatch(pattern, family))).toBe(false);
+      }
     }
-    // The cases of the table that hold it: refused by the two statements as they stood, let through now.
+    // The cases of the table that hold it: refused by the two statements as they stood first, let through now.
     const pipelineCreates = cases.filter(
-      (item) => item.action === TAG && onAFamily(item) && item.principal === null && item.tags?.[GUARD_CASES.tagKey] !== undefined,
+      (item) => item.action === TAG && onACreateFamily(item) && item.principal === null && item.resource !== null && item.tags?.[GUARD_CASES.tagKey] !== undefined,
     );
     expect(pipelineCreates.map((item) => item.on).sort()).toEqual(["gateway-family", "runtime-family"]);
     for (const item of pipelineCreates) {
       expect(item.resource).toBe(item.tags![GUARD_CASES.tagKey]);
       expect(item.refusedBy).toEqual([]);
-      expect(refusedBy(onTheWholeFamily, requestOf(item))).toEqual([STAYS, TENANT_PRINCIPAL_ONLY]);
+      expect(refusedBy(FIRST_MEASURED, requestOf(item))).toEqual([STAYS, TENANT_PRINCIPAL_ONLY]);
     }
     // The statements as they stood one step earlier still: the first without its condition on a tag that is there, the
     // second binding every principal, the third without its condition on the resource. They refused the same request.
-    const earlier = guard
-      .filter((statement) => [STAYS, OWN_VALUE, TENANT_PRINCIPAL_ONLY].includes(statement.Sid))
-      .map((statement) => {
-        const condition = JSON.parse(JSON.stringify(statement.Condition)) as Record<string, Record<string, string | string[]>>;
-        if (statement.Sid === STAYS) delete condition.Null;
-        if (statement.Sid === OWN_VALUE) delete condition.Null[PRINCIPAL_TAG];
-        if (statement.Sid === TENANT_PRINCIPAL_ONLY) delete condition.Null[RESOURCE_TAG];
-        return { ...statement, Resource: [...TENANT_TAG_GUARD_RESOURCES], Condition: condition };
-      });
+    const earlier = FIRST_MEASURED.filter((statement) => [STAYS, OWN_VALUE, TENANT_PRINCIPAL_ONLY].includes(statement.Sid)).map((statement) => {
+      const condition = JSON.parse(JSON.stringify(statement.Condition)) as Record<string, Record<string, string | string[]>>;
+      if (statement.Sid === STAYS) delete condition.Null;
+      if (statement.Sid === OWN_VALUE) delete condition.Null[PRINCIPAL_TAG];
+      if (statement.Sid === TENANT_PRINCIPAL_ONLY) delete condition.Null[RESOURCE_TAG];
+      return { ...statement, Resource: [...TENANT_TAG_GUARD_RESOURCES], Condition: condition };
+    });
     for (const item of pipelineCreates) {
       expect(refusedBy(earlier, requestOf(item))).toEqual([STAYS, OWN_VALUE, TENANT_PRINCIPAL_ONLY]);
     }
@@ -1049,88 +1447,499 @@ describe("SCP-14 tenant-tag guard: who may change a tenant tag", () => {
     expect(refusedBy(guard, removesTenant(GATEWAY, { carries: "tenant-a" }))).toEqual([STAYS, TENANT_PRINCIPAL_ONLY]);
   });
 
-  it("changes no answer on a Runtime or Gateway that exists by leaving out the family taken literally", () => {
-    // The first and the third statement name ids of two characters or more, which every id is. Every case of the table
-    // that is not on a family is answered by the statements as they stood, on the whole family, as it is answered now.
-    const elsewhere = cases.filter((item) => !onAFamily(item));
-    expect(elsewhere.length).toBeGreaterThanOrEqual(99);
-    for (const item of elsewhere) expect(refusedBy(onTheWholeFamily, requestOf(item))).toEqual(item.refusedBy);
-    // On a family the two forms differ in four cases: the tag request of a create whose tenant is not the principal's
-    // own. A tenant principal is still refused there, by the value statement. Only a principal without a tenant tag,
-    // which assigns tenants, passes where it was refused.
-    const differs = cases.filter((item) => onAFamily(item) && refusedBy(onTheWholeFamily, requestOf(item)).join() !== item.refusedBy.join());
-    expect(differs.map((item) => item.name)).toEqual([
-      "a create's tags on the Runtime family: a tenant principal with another tenant",
-      "a create's tags on the Runtime family: a principal without a tenant",
-      "a create's tags on the Gateway family: a tenant principal with another tenant",
-      "a create's tags on the Gateway family: a principal without a tenant",
-    ]);
-    for (const item of differs) {
-      expect(item.refusedBy).toEqual(item.principal === null ? [] : [OWN_VALUE]);
-      expect(refusedBy(onTheWholeFamily, requestOf(item))).toEqual(item.principal === null ? [STAYS, TENANT_PRINCIPAL_ONLY] : [STAYS, OWN_VALUE]);
+  it("leaves out a tag request whose tenant is the one the resource carries, which it reads through a policy variable", () => {
+    // What IAM does with `${aws:ResourceTag/<key>}` in a condition value was measured before anything of the guard was
+    // on a role, with a tag key of its own and one Deny statement: a Runtime that carries `probe-colour=blue`, and one
+    // that carries no such tag.
+    const probe = (operator: "StringNotEquals" | "StringEquals"): GuardStatement => ({
+      Sid: "Probe",
+      Effect: "Deny",
+      Action: TAG,
+      Resource: "*",
+      Condition: {
+        Null: { "aws:RequestTag/probe-colour": "false" },
+        [operator]: { "aws:RequestTag/probe-colour": "${aws:ResourceTag/probe-colour}" },
+      },
+    });
+    const sends = (value: string, carried?: string): GuardRequest => tagRequest(RUNTIME, carried === undefined ? undefined : { "probe-colour": carried }, { "probe-colour": value });
+    // The value the resource carries is let through, another value is refused, and a variable without a value
+    // satisfies the negated operator.
+    expect(refusedBy([probe("StringNotEquals")], sends("blue", "blue"))).toEqual([]);
+    expect(refusedBy([probe("StringNotEquals")], sends("red", "blue"))).toEqual(["Probe"]);
+    expect(refusedBy([probe("StringNotEquals")], sends("blue"))).toEqual(["Probe"]);
+    // The twins under the other operator. Were the text of the variable taken literally, the first request above
+    // would be refused and the first one here allowed.
+    expect(refusedBy([probe("StringEquals")], sends("blue", "blue"))).toEqual(["Probe"]);
+    expect(refusedBy([probe("StringEquals")], sends("green", "blue"))).toEqual([]);
+
+    // In the guard the variable stands in the first and the third statement, beside the condition that the resource
+    // carries the tag, so it always has a value where it is read.
+    const exempting = guard.filter((statement) => JSON.stringify(statement).includes("${aws:ResourceTag/tenant-id}"));
+    expect(exempting.map((statement) => statement.Sid)).toEqual([STAYS, TENANT_PRINCIPAL_ONLY]);
+    for (const statement of exempting) {
+      expect(statement.Condition!.Null[RESOURCE_TAG]).toBe("false");
+      expect(statement.Condition!.StringNotEquals[REQUEST_TAG]).toBe("${aws:ResourceTag/tenant-id}");
     }
-    // A tag request on a Runtime or Gateway that exists names that resource's own ARN (measured: every refusal named
-    // it), so another tenant and a principal without a tenant are refused there as before.
-    for (const resource of [RUNTIME, GATEWAY, GUARD_CASES.resources["runtime-elsewhere"]]) {
-      expect(refusedBy(guard, setsTenant(TAG, resource, "tenant-b", { principal: "tenant-b", carries: "tenant-a" }))).toEqual([STAYS]);
-      expect(refusedBy(guard, removesTenant(resource, { principal: "tenant-b", carries: "tenant-a" }))).toEqual([STAYS]);
-      expect(refusedBy(guard, setsTenant(TAG, resource, "tenant-a", { carries: "tenant-a" }))).toEqual([STAYS, TENANT_PRINCIPAL_ONLY]);
+    for (const resource of [RUNTIME, GATEWAY]) {
+      // A principal without a tenant tag sends the value that is there, alone or among other tags: let through.
+      const again = setsTenant(TAG, resource, "tenant-a", { carries: "tenant-a" });
+      expect(refusedBy(guard, again)).toEqual([]);
+      expect(refusedBy(guard, tagRequest(resource, { "tenant-id": "tenant-a" }, { team: "travel", "tenant-id": "tenant-a" }))).toEqual([]);
+      // The forms that were measured before refused it, by the first and the third statement.
+      expect(refusedBy(SECOND_MEASURED, again)).toEqual([STAYS, TENANT_PRINCIPAL_ONLY]);
+      expect(refusedBy(FIRST_MEASURED, again)).toEqual([STAYS, TENANT_PRINCIPAL_ONLY]);
+      // It changes the tag: refused by both.
+      expect(refusedBy(guard, setsTenant(TAG, resource, "tenant-b", { carries: "tenant-a" }))).toEqual([STAYS, TENANT_PRINCIPAL_ONLY]);
+      // It removes the tag: refused by both. An untag request has no request tag, and StringNotEquals holds for a
+      // key that is absent.
       expect(refusedBy(guard, removesTenant(resource, { carries: "tenant-a" }))).toEqual([STAYS, TENANT_PRINCIPAL_ONLY]);
+      // Another tenant sets its own tenant: refused by the first statement, as before.
+      expect(refusedBy(guard, setsTenant(TAG, resource, "tenant-b", { principal: "tenant-b", carries: "tenant-a" }))).toEqual([STAYS]);
+      // Another tenant sends the value that is there: still refused, by the value statement alone. It was refused by
+      // the first statement as well.
+      const byAnother = setsTenant(TAG, resource, "tenant-a", { principal: "tenant-b", carries: "tenant-a" });
+      expect(refusedBy(guard, byAnother)).toEqual([OWN_VALUE]);
+      expect(refusedBy(SECOND_MEASURED, byAnother)).toEqual([STAYS, OWN_VALUE]);
+      // A resource that carries no tag is not theirs at all: a principal without a tenant gives it one.
+      expect(refusedBy(exempting, setsTenant(TAG, resource, "tenant-a"))).toEqual([]);
     }
-    // What the change rests on, said as a request. Were a tag request on a resource that exists ever authorized against
-    // the family (the resource's tag is another tenant's, which no create sends), the two statements would not see it:
-    // another tenant could write its own tenant, and anyone could remove the tag. The service authorizes such a request
-    // against the resource's own ARN; a live check of the guard has to keep showing that.
+    // The cases of the table that rest on it: a principal without a tenant tag whose tag request names, in one
+    // spelling, the tenant the resource carries. On a Runtime or Gateway that exists, on the family a create names,
+    // and in the two tag requests of an endpoint's create. Each passes, and each is refused by both statements as soon
+    // as the condition is taken out of them.
+    const resting = cases.filter(
+      (item) =>
+        item.action === TAG &&
+        item.principal === null &&
+        item.resource !== null &&
+        tenantTagsOf(item).length === 1 &&
+        item.tags![GUARD_CASES.tagKey] === item.resource,
+    );
+    expect(resting.map((item) => item.name)).toEqual([
+      "a principal without a tenant sends the value the Runtime already has",
+      "a create's tags on the Runtime family: a principal without a tenant",
+      "a create's tags on the Gateway family: a principal without a tenant",
+      "a principal without a tenant sends the value the Runtime already has, among other tags",
+      "a principal without a tenant sends the value the Gateway already has",
+      "an endpoint's tags on the endpoint family: a principal without a tenant",
+      "an endpoint's tags on its Runtime, which names the same tenant: a principal without a tenant",
+      "an endpoint's tags on its Runtime, which names none: a principal without a tenant (the request's tag is carried as the Runtime's)",
+    ]);
+    for (const item of resting) {
+      expect(item.refusedBy).toEqual([]);
+      expect(refusedBy(exempting.map(withoutTheExemption), requestOf(item))).toEqual([STAYS, TENANT_PRINCIPAL_ONLY]);
+    }
+  });
+
+  it("creates a Runtime endpoint as the two tag requests it was measured to be, for the tenant its Runtime names", () => {
+    // Measured 2026-11-30: `CreateAgentRuntimeEndpoint` with tags is authorized as a tag request on the Runtime's own
+    // ARN, which carries the Runtime's tenant tag (and, where the Runtime carries none, the tag the request asks
+    // for), and as a tag request on the endpoints of that Runtime taken literally, which carries the tag the request
+    // asks for as the resource's own.
+    const own = endpointCreateOf(RUNTIME, A, { "tenant-id": A, team: "travel" });
+    expect(own).toEqual([
+      { action: TAG, resource: RUNTIME, context: { [RESOURCE_TAG]: A, "aws:TagKeys": ["tenant-id", "team"], [REQUEST_TAG]: A, "aws:RequestTag/team": "travel" } },
+      {
+        action: TAG,
+        resource: ENDPOINT_FAMILY,
+        context: { [RESOURCE_TAG]: A, "aws:ResourceTag/team": "travel", "aws:TagKeys": ["tenant-id", "team"], [REQUEST_TAG]: A, "aws:RequestTag/team": "travel" },
+      },
+    ]);
+    // On a Runtime that names none, the first of the two carries the tag the request asks for.
+    expect(endpointCreateOf(RUNTIME, undefined, { "tenant-id": B })[0].context[RESOURCE_TAG]).toBe(B);
+    // On a Runtime that names a tenant, the first carries the Runtime's tag and the second the request's.
+    expect(endpointCreateOf(RUNTIME, A, { "tenant-id": B }).map((request) => request.context[RESOURCE_TAG])).toEqual([A, B]);
+
+    // The steps of the measurement, each with what refused it, request by request: [on the Runtime, on its endpoints].
+    type Step = readonly [string, GuardRequest[], readonly [string[], string[]]];
+    const steps: Step[] = [
+      // A principal without a tenant tag, with the tenant its Runtime names: the stock pipeline's endpoint.
+      ["EP1", endpointCreateOf(RUNTIME, A, { "tenant-id": A }), [[], []]],
+      ["EP2", endpointCreateOf(RUNTIME, A, { team: "travel" }), [[], []]],
+      // A tenant principal with its own tenant, on a Runtime that names its tenant.
+      ["EP3", endpointCreateOf(RUNTIME, A, { "tenant-id": A }, A), [[], []]],
+      // With another tenant than the Runtime's: refused for everybody.
+      ["EP4", endpointCreateOf(RUNTIME, A, { "tenant-id": B }, A), [[OWN_VALUE], [OWN_VALUE]]],
+      ["EP7", endpointCreateOf(RUNTIME, A, { "tenant-id": B }, B), [[STAYS], []]],
+      ["EP8", endpointCreateOf(RUNTIME, A, { "tenant-id": B }), [[STAYS, TENANT_PRINCIPAL_ONLY], []]],
+      // Under another spelling, alone and beside the tag.
+      ["EP5", endpointCreateOf(RUNTIME, A, { "Tenant-Id": A }), [[ONE_SPELLING, SET_IN_ONE_SPELLING], [ONE_SPELLING, SET_IN_ONE_SPELLING]]],
+      ["EP6", endpointCreateOf(RUNTIME, A, { "tenant-id": B, "Tenant-Id": A }, A), [[SET_IN_ONE_SPELLING], [SET_IN_ONE_SPELLING]]],
+      // On a Runtime that names none: a tenant principal its own tenant, a principal without a tenant any tenant.
+      ["EP9", endpointCreateOf(RUNTIME, undefined, { "tenant-id": A }, A), [[], []]],
+      ["EP10", endpointCreateOf(RUNTIME, undefined, { "tenant-id": B }), [[], []]],
+      ["EP11", endpointCreateOf(RUNTIME, undefined, { "tenant-id": B }, A), [[OWN_VALUE], [OWN_VALUE]]],
+    ];
+    for (const [step, requests, expected] of steps) {
+      expect(`${step}: ${JSON.stringify(requests.map((request) => refusedBy(guard, request)))}`).toBe(`${step}: ${JSON.stringify(expected)}`);
+    }
+    // Every refusal stands beside an endpoint that is created.
+    expect(steps.filter(([, , expected]) => expected.flat().length === 0).map(([step]) => step)).toEqual(["EP1", "EP2", "EP3", "EP9", "EP10"]);
+
+    // The defect of the second measurement: the form of commit dc8da49 refused the stock pipeline's endpoint. Its
+    // first and third statement named `runtime/??*`, which covers a Runtime's ARN and the endpoints under it, and
+    // held no condition on the request's tag.
+    const stock = endpointCreateOf(RUNTIME, A, { "tenant-id": A });
+    expect(stock.map((request) => refusedBy(SECOND_MEASURED, request))).toEqual([
+      [STAYS, TENANT_PRINCIPAL_ONLY],
+      [STAYS, TENANT_PRINCIPAL_ONLY],
+    ]);
+    expect(TENANT_TAG_GUARD_CLAIMABLE_RESOURCES.some((pattern) => arnLikeMatch(pattern, ENDPOINT_FAMILY))).toBe(true);
+    expect(refusedByAny(guard, stock)).toEqual([]);
+    // Twin in that form: a tenant principal's endpoint for its own tenant passed, as it does now.
+    expect(refusedByAny(SECOND_MEASURED, endpointCreateOf(RUNTIME, A, { "tenant-id": A }, A))).toEqual([]);
+
+    // The cases of the table named "an endpoint's tags on ..." are these requests.
+    const named = (name: string): GuardRequest => requestOf(cases.find((item) => item.name === name)!);
+    expect(named("an endpoint's tags on the endpoint family: a principal without a tenant")).toEqual(stock[1]);
+    expect(named("an endpoint's tags on its Runtime, which names the same tenant: a principal without a tenant")).toEqual(stock[0]);
+    expect(named("an endpoint's tags on its Runtime, which names another tenant: a principal without a tenant")).toEqual(steps[5][1][0]);
+    expect(named("an endpoint's tags on its Runtime, which names another tenant: a tenant principal with its own tenant")).toEqual(steps[4][1][0]);
+    expect(named("an endpoint's tags on its Runtime, which names none: a tenant principal with its own tenant (the request's tag is carried as the Runtime's)")).toEqual(
+      steps[8][1][0],
+    );
+    expect(named("an endpoint's tags on the endpoint family: the tag under another spelling")).toEqual({
+      ...steps[6][1][1],
+      // The table writes the resource's tag under the policy's spelling; IAM reads it in any.
+      context: { [RESOURCE_TAG]: A, "aws:TagKeys": ["Tenant-Id"], "aws:RequestTag/Tenant-Id": A },
+    });
+    const endpointCases = cases.filter((item) => item.name.startsWith("an endpoint's tags on "));
+    expect(endpointCases).toHaveLength(13);
+    expect(endpointCases.filter((item) => item.on === "runtime-endpoint-family")).toHaveLength(5);
+    expect(endpointCases.filter((item) => item.on === "runtime")).toHaveLength(8);
+    // Each of them names the step of the measurement that sent it.
+    for (const item of endpointCases) expect(`${item.name}: ${item.measured}`).toMatch(/: EP\d+(, EP\d+)?$/);
+  });
+
+  it("answered the cases, in the form of the third measurement, as the statements of commit dc8da49 did, but for what the two corrections are about", () => {
+    // What the ten statements of the third measurement changed against the form before them, case by case, over the
+    // 170 cases the file held with that measurement. A request is read the same way under both forms: a tag in two
+    // spellings from the spelling that is not the policy's.
+    const held = cases.slice(0, 170);
+    const before = (item: GuardCase): string[] => refusedBy(SECOND_MEASURED, requestOf(item));
+    const then = (item: GuardCase): string[] => refusedBy(THIRD_MEASURED, requestOf(item));
+    // The file states the answers of the guard as it is. For those 170 cases they are the answers of the third form,
+    // but for the one that the fourth measurement changed.
+    expect(held.filter((item) => then(item).join() !== item.refusedBy.join()).map((item) => item.name)).toEqual([
+      "a tenant removes the tenant tag of a Runtime that names none",
+    ]);
+    const changed = held.filter((item) => before(item).join() !== then(item).join());
+    // Of the 120 cases the file held at that commit, 18 change their answer.
+    expect(changed.filter((item) => item.measured === undefined)).toHaveLength(18);
+    const patterns = tenantTagOtherSpellingPatterns();
+    for (const item of changed) {
+      const was = before(item);
+      const now = then(item);
+      const gained = now.filter((sid) => !was.includes(sid));
+      const lost = was.filter((sid) => !now.includes(sid));
+      // What refuses now and did not: the fifth statement, and no other. It refuses a tag request or a create with a
+      // key that one of its patterns matches.
+      expect(`${item.name}: ${gained.join()}`).toBe(`${item.name}: ${gained.length > 0 ? SET_IN_ONE_SPELLING : ""}`);
+      if (gained.length > 0) {
+        expect([TAG, ...TENANT_TAG_GUARD_CREATE_ACTIONS]).toContain(item.action);
+        expect(Object.keys(item.tags ?? {}).some((key) => patterns.some((pattern) => arnLikeMatch(pattern, key)))).toBe(true);
+      }
+      // What refused and no longer does: the first or the third statement, for a tag request whose tenant is the one
+      // the resource carries. Nothing changes on the resource.
+      expect(`${item.name}: ${lost.filter((sid) => ![STAYS, TENANT_PRINCIPAL_ONLY].includes(sid)).join()}`).toBe(`${item.name}: `);
+      if (lost.length > 0) {
+        const request = requestOf(item);
+        expect(item.action).toBe(TAG);
+        expect(contextValue(request.context, REQUEST_TAG)).toBeDefined();
+        expect(`${item.name}: ${String(contextValue(request.context, REQUEST_TAG))}`).toBe(`${item.name}: ${String(contextValue(request.context, RESOURCE_TAG))}`);
+      }
+    }
+    // No request of the table that was refused is let through, but one that sends the value that is there: by a
+    // principal without a tenant tag on a Runtime or Gateway, and in the two tag requests of an endpoint's create.
+    const letThrough = changed.filter((item) => before(item).length > 0 && then(item).length === 0);
+    expect(letThrough.map((item) => item.name)).toEqual([
+      "a principal without a tenant sends the value the Runtime already has",
+      "a principal without a tenant sends the value the Runtime already has, among other tags",
+      "a principal without a tenant sends the value the Gateway already has",
+      "an endpoint's tags on the endpoint family: a principal without a tenant",
+      "an endpoint's tags on its Runtime, which names the same tenant: a principal without a tenant",
+      "an endpoint's tags on its Runtime, which names none: a principal without a tenant (the request's tag is carried as the Runtime's)",
+    ]);
+    for (const item of letThrough) expect(item.principal).toBeNull();
+
+    // What the form of commit dc8da49 rested on: that a tag request on a Runtime or Gateway that exists is never
+    // authorized against the family. Its first and third statement did not name that string, so there another tenant
+    // could have written its own tenant and anyone could have removed the tag. The third form names the whole family
+    // again and refuses both, and so does the guard as it is.
     for (const family of [RUNTIME_FAMILY, GATEWAY_FAMILY]) {
       const taken = setsTenant(TAG, family, "tenant-b", { principal: "tenant-b", carries: "tenant-a" });
       const stripped = removesTenant(family, { principal: "tenant-b", carries: "tenant-a" });
-      expect(refusedBy(guard, taken)).toEqual([]);
-      expect(refusedBy(guard, stripped)).toEqual([]);
-      expect(refusedBy(onTheWholeFamily, taken)).toEqual([STAYS]);
-      expect(refusedBy(onTheWholeFamily, stripped)).toEqual([STAYS]);
-      // The value is held there all the same: no tenant principal writes another tenant's value on a family.
-      expect(refusedBy(guard, setsTenant(TAG, family, "tenant-a", { principal: "tenant-b", carries: "tenant-a" }))).toEqual([OWN_VALUE]);
+      expect(refusedBy(SECOND_MEASURED, taken)).toEqual([]);
+      expect(refusedBy(SECOND_MEASURED, stripped)).toEqual([]);
+      for (const form of [THIRD_MEASURED, guard]) {
+        expect(refusedBy(form, taken)).toEqual([STAYS]);
+        expect(refusedBy(form, stripped)).toEqual([STAYS]);
+        expect(refusedBy(form, removesTenant(family, { carries: "tenant-a" }))).toEqual([STAYS, TENANT_PRINCIPAL_ONLY]);
+        // The value is held there as it was: no tenant principal writes another tenant's value on a family.
+        expect(refusedBy(form, setsTenant(TAG, family, "tenant-a", { principal: "tenant-b", carries: "tenant-a" }))).toEqual([OWN_VALUE]);
+      }
     }
+    // A tag request on a Runtime or Gateway that exists names that resource's own ARN (measured: every refusal named
+    // it), and another tenant and a principal without a tenant are refused there as before.
+    for (const resource of [RUNTIME, GATEWAY, GUARD_CASES.resources["runtime-elsewhere"]]) {
+      for (const form of [SECOND_MEASURED, THIRD_MEASURED, guard]) {
+        expect(refusedBy(form, setsTenant(TAG, resource, "tenant-b", { principal: "tenant-b", carries: "tenant-a" }))).toEqual([STAYS]);
+        expect(refusedBy(form, removesTenant(resource, { principal: "tenant-b", carries: "tenant-a" }))).toEqual([STAYS]);
+        expect(refusedBy(form, setsTenant(TAG, resource, "tenant-b", { carries: "tenant-a" }))).toEqual([STAYS, TENANT_PRINCIPAL_ONLY]);
+        expect(refusedBy(form, removesTenant(resource, { carries: "tenant-a" }))).toEqual([STAYS, TENANT_PRINCIPAL_ONLY]);
+      }
+    }
+  });
+
+  it("refuses a tenant principal that removes the tenant tag where authorization sees none, which the form of the third measurement let through", () => {
+    // What the fourth measurement found. For some minutes after a tenant is assigned to a Runtime or Gateway that
+    // named none, authorization can still answer for a resource without the tag, while the tag store holds it. In the
+    // form of the third measurement no statement named an untag request by a tenant principal there: the first and
+    // the third need the resource's tag to be there, the fourth needs another spelling, the fifth names no removal,
+    // and the claim statement named the tag request alone. Measured with that form: a principal of another tenant
+    // that sent the request every 1.5 seconds removed the tag 13.5 seconds after the assignment on a Runtime and 51.0
+    // seconds after it on a Gateway, and with its first request where its requests had been running before. With the
+    // removal named in the claim statement, 486 such requests in six series and 281 in a seventh were all refused.
+    const then = (item: GuardCase): string[] => refusedBy(THIRD_MEASURED, requestOf(item));
+    const changed = cases.filter((item) => then(item).join() !== item.refusedBy.join());
+    expect(changed.map((item) => item.name)).toEqual([
+      "a tenant removes the tenant tag of a Runtime that names none",
+      "a tenant removes the tenant tag of a Runtime right after a create that carried none",
+      "another tenant removes the tag of a Runtime that was just assigned a tenant, while authorization does not yet see it",
+      "the tenant a Runtime was just assigned to removes the tag, while authorization does not yet see it",
+      "a tenant removes the tenant tag of a Gateway right after a create that carried none",
+      "a tenant removes the tenant tag of a Gateway that names none",
+      "another tenant removes the tag of a Gateway that was just assigned a tenant, while authorization does not yet see it",
+      "the tenant a Gateway was just assigned to removes the tag, while authorization does not yet see it",
+      "another tenant removes the tenant tag of a Runtime endpoint that names none",
+    ]);
+    // Each is a removal that names the tag as it is spelled, by a principal that carries a tenant, where authorization
+    // sees no tenant tag, on a Runtime, a Gateway or an endpoint that exists. It passed, and the claim statement
+    // refuses it now, and no other.
+    const removesWhereNoneIsSeen = (item: GuardCase): boolean =>
+      item.action === UNTAG &&
+      (item.keys ?? []).includes(GUARD_CASES.tagKey) &&
+      item.principal !== null &&
+      item.resource === null &&
+      ["runtime", "gateway", "runtime-endpoint"].includes(item.on);
+    expect(cases.filter(removesWhereNoneIsSeen)).toEqual(changed);
+    for (const item of changed) {
+      expect(then(item)).toEqual([]);
+      expect(item.refusedBy).toEqual([NO_CLAIM]);
+      expect(refusedBy(without(NO_CLAIM), requestOf(item))).toEqual([]);
+    }
+    // The other 196 cases are answered by the third form as the file states them.
+    expect(cases.filter((item) => then(item).join() === item.refusedBy.join())).toHaveLength(cases.length - 9);
+
+    for (const resource of [RUNTIME, GATEWAY]) {
+      // The request of the series: another tenant removes the tag that tenant-a was just assigned. `unseen` is the
+      // request as it is answered while authorization does not yet see the tag, `seen` once it does.
+      const unseen = removesTenant(resource, { principal: B });
+      const seen = removesTenant(resource, { principal: B, carries: A });
+      expect(refusedBy(THIRD_MEASURED, seen)).toEqual([STAYS]);
+      expect(refusedBy(THIRD_MEASURED, unseen)).toEqual([]);
+      expect(refusedBy(guard, seen)).toEqual([STAYS]);
+      expect(refusedBy(guard, unseen)).toEqual([NO_CLAIM]);
+      // Refused in both states, by one statement each: a live answer does not tell them apart.
+      expect(refusedBy(without(NO_CLAIM), unseen)).toEqual([]);
+      expect(refusedBy(without(STAYS), seen)).toEqual([]);
+      // The sensor of the series tells them apart: the resource's own tenant sets its own value again. It passes
+      // where the tag is seen and is refused by the claim statement where it is not, in both forms. Measured with the
+      // guard as it is: no tag was seen at 0, 0, 2, 4, 38 and 31 of the 81 moments of the six series.
+      for (const form of [THIRD_MEASURED, guard]) {
+        expect(refusedBy(form, setsTenant(TAG, resource, A, { principal: A, carries: A }))).toEqual([]);
+        expect(refusedBy(form, setsTenant(TAG, resource, A, { principal: A }))).toEqual([NO_CLAIM]);
+        // No take-over followed in either form: the other tenant's own tag request is refused in both states.
+        expect(refusedBy(form, setsTenant(TAG, resource, B, { principal: B }))).toEqual([NO_CLAIM]);
+        expect(refusedBy(form, setsTenant(TAG, resource, B, { principal: B, carries: A }))).toEqual([STAYS]);
+      }
+
+      // What naming the removal gives up.
+      // A tenant principal no longer removes a tenant tag where authorization sees none. Where the resource carries
+      // none, a request that did nothing is refused now.
+      expect(refusedBy(THIRD_MEASURED, removesTenant(resource, { principal: A }))).toEqual([]);
+      expect(refusedBy(guard, removesTenant(resource, { principal: A }))).toEqual([NO_CLAIM]);
+      // While a tag that was just assigned is not yet seen, that is the resource's own tenant as well. Once the tag
+      // is seen, its removal passes as before (sent in each of the seven series, after 20 answers in a row had shown
+      // the tag).
+      expect(refusedBy(guard, removesTenant(resource, { principal: A, carries: A }))).toEqual([]);
+      // A removal of several keys is refused as a whole when the tenant tag is one of them.
+      const several: GuardRequest = { action: UNTAG, resource, context: { [PRINCIPAL_TAG]: A, "aws:TagKeys": ["team", "tenant-id"] } };
+      expect(refusedBy(guard, several)).toEqual([NO_CLAIM]);
+      expect(refusedBy(THIRD_MEASURED, several)).toEqual([]);
+
+      // What it leaves as it was.
+      // Another key, by the same principal on the same resource: the twin that was sent in each series.
+      expect(refusedBy(guard, { ...several, context: { ...several.context, "aws:TagKeys": ["team"] } })).toEqual([]);
+      expect(refusedBy(guard, { ...unseen, context: { ...unseen.context, "aws:TagKeys": ["team"] } })).toEqual([]);
+      // A principal without a tenant tag: the claim statement does not bind it. It gives a tenant to what names none,
+      // and is not refused a removal there. (Where a tag that was just assigned is not yet seen, it can remove it.)
+      expect(refusedBy(guard, setsTenant(TAG, resource, A))).toEqual([]);
+      expect(refusedBy(guard, removesTenant(resource))).toEqual([]);
+      // Where the tag is seen, that principal is refused the removal as before.
+      expect(refusedBy(guard, removesTenant(resource, { carries: A }))).toEqual([STAYS, TENANT_PRINCIPAL_ONLY]);
+      // The claim statement compares the keys exactly. A removal under another spelling alone is the fourth
+      // statement's, whatever authorization sees.
+      const respelled: GuardRequest = { action: UNTAG, resource, context: { [PRINCIPAL_TAG]: B, "aws:TagKeys": ["Tenant-Id"] } };
+      expect(refusedBy(guard, respelled)).toEqual([ONE_SPELLING]);
+      expect(refusedBy(guard, { ...respelled, context: { ...respelled.context, [RESOURCE_TAG]: A } })).toEqual([ONE_SPELLING]);
+    }
+    // The statement reaches what it reached: ids of two characters or more. Not the family taken literally, not a
+    // harness and not a Memory.
+    for (const resource of [RUNTIME_FAMILY, GATEWAY_FAMILY, GUARD_CASES.resources.harness, GUARD_CASES.resources.memory]) {
+      expect(refusedBy(guard, removesTenant(resource, { principal: B }))).toEqual([]);
+    }
+
+    // The cases of the series after an assignment stand in pairs: the same request while authorization does not yet
+    // see the tag that was assigned, and once it sees it.
+    const whileUnseen = cases.filter((item) => /, while authorization does not yet see (it|the tag)$/.test(item.name));
+    expect(whileUnseen).toHaveLength(6);
+    for (const item of whileUnseen) {
+      const twin = cases.find((other) => other.name === item.name.replace(/, while authorization does not yet see (it|the tag)$/, ", once authorization sees $1"));
+      expect(`${item.name}: ${twin !== undefined}`).toBe(`${item.name}: true`);
+      expect({ ...twin!, name: "", resource: null, refusedBy: [], measured: undefined }).toEqual({ ...item, name: "", refusedBy: [], measured: undefined });
+      expect(item.resource).toBeNull();
+      expect(twin!.resource).toBe(A);
+      // Not yet seen: the claim statement, whichever tenant asks. Seen: the first statement for another tenant, and
+      // nothing for the tenant the tag names.
+      expect(item.refusedBy).toEqual([NO_CLAIM]);
+      expect(twin!.refusedBy).toEqual(item.principal === A ? [] : [STAYS]);
+    }
+    // Right after a create that carried the tag it was seen at once (81 of 81 requests, on a Gateway and on a
+    // Runtime): those cases state the one state.
+    const afterACreate = cases.filter((item) => / right after a create that carried (it|the tag)$/.test(item.name));
+    expect(afterACreate.map((item) => [item.on, item.resource, item.refusedBy])).toEqual([
+      ["runtime", A, [STAYS]],
+      ["runtime", A, []],
+      ["gateway", A, [STAYS]],
+      ["gateway", A, []],
+    ]);
+  });
+
+  it("holds the tenant tag of a Runtime endpoint that exists by the endpoint's own tags, as it holds a Runtime's", () => {
+    // Measured in the fourth measurement: for a tag request or an untag request on an endpoint's own ARN, IAM reads the
+    // endpoint's own tags as the resource's, and not its Runtime's. A tenant principal that gave its own tenant to an
+    // endpoint without the tenant tag was refused, although the endpoint's Runtime names that tenant.
+    const steps: readonly (readonly [string, GuardRequest, string[]])[] = [
+      ["CE1", setsTenant(TAG, ENDPOINT, B, { principal: B, carries: A }), [STAYS]],
+      ["CE2", removesTenant(ENDPOINT, { principal: B, carries: A }), [STAYS]],
+      ["CE3", setsTenant(TAG, ENDPOINT, A, { principal: A, carries: A }), []],
+      ["CE4", setsTenant(TAG, ENDPOINT, A, { principal: A }), [NO_CLAIM]],
+      ["CE5", removesTenant(ENDPOINT, { principal: B }), [NO_CLAIM]],
+      ["CE6", setsTenant(TAG, ENDPOINT, B, { principal: B }), [NO_CLAIM]],
+    ];
+    for (const [step, request, expected] of steps) {
+      expect(`${step}: ${refusedBy(guard, request).join()}`).toBe(`${step}: ${expected.join()}`);
+      // The case of the table that names the step is that request.
+      const item = cases.find((candidate) => candidate.measured === step)!;
+      expect(item.on).toBe("runtime-endpoint");
+      expect(requestOf(item)).toEqual(request);
+      expect(item.refusedBy).toEqual(expected);
+    }
+    // Had IAM read the Runtime's tags for CE4, the request would have carried the Runtime's tenant as the resource's,
+    // and would have passed.
+    expect(refusedBy(guard, setsTenant(TAG, ENDPOINT, A, { principal: A, carries: A }))).toEqual([]);
+    // CE5 is the removal that the form of the third measurement let through.
+    expect(refusedBy(THIRD_MEASURED, steps[4][1])).toEqual([]);
+    // The patterns of every statement that holds a Runtime cover an endpoint's own ARN: the whole family, and ids of
+    // two characters or more.
+    for (const pattern of [...TENANT_TAG_GUARD_RESOURCES, ...TENANT_TAG_GUARD_CLAIMABLE_RESOURCES].filter((resource) => resource.includes(":runtime/"))) {
+      expect(arnLikeMatch(pattern, ENDPOINT)).toBe(true);
+    }
+    // So an endpoint that exists is answered as its Runtime is, request for request, by its own tags.
+    const onRuntime = cases.filter((item) => item.on === "runtime" && [TAG, UNTAG].includes(item.action));
+    for (const item of onRuntime) expect(refusedBy(guard, { ...requestOf(item), resource: ENDPOINT })).toEqual(item.refusedBy);
+    // Only a principal without a tenant tag gives an endpoint that names none a tenant. Not sent on an endpoint.
+    expect(refusedBy(guard, setsTenant(TAG, ENDPOINT, A))).toEqual([]);
+    // The twin beside the two refused removals was not sent either: the endpoint's own tenant removes its tag.
+    const twin = cases.find((item) => item.name === "the tenant of a Runtime endpoint removes its own tenant tag")!;
+    expect(twin.measured).toBeUndefined();
+    expect(requestOf(twin)).toEqual(removesTenant(ENDPOINT, { principal: A, carries: A }));
+    expect(twin.refusedBy).toEqual([]);
+    // The seven cases on an endpoint that exists are tag requests and untag requests, and none is a create's.
+    const onAnEndpoint = cases.filter((item) => item.on === "runtime-endpoint");
+    expect(onAnEndpoint).toHaveLength(7);
+    for (const item of onAnEndpoint) {
+      expect([TAG, UNTAG]).toContain(item.action);
+      expect(item.name.startsWith("an endpoint's tags on ")).toBe(false);
+    }
+  });
+
+  it("takes a tenant tag with an empty value for a tag that is there", () => {
+    // Measured in the fourth measurement, on a Runtime whose `tenant-id` was there with an empty value: a principal
+    // without a tenant tag that assigned a tenant was refused, which it is not on a Runtime that names none. So for
+    // IAM the tag is there. By the statements a principal without a tenant tag then neither changes nor removes it,
+    // and neither does a principal that carries a tenant: the repair is for a principal the policy does not bind.
+    const empty = { carries: "" };
+    const assigned = setsTenant(TAG, RUNTIME, A, empty);
+    expect(assigned.context[RESOURCE_TAG]).toBe("");
+    expect(refusedBy(guard, assigned)).toEqual([STAYS, TENANT_PRINCIPAL_ONLY]);
+    // Twin: the same request on a Runtime that names none.
+    expect(refusedBy(guard, setsTenant(TAG, RUNTIME, A))).toEqual([]);
+    const removed = removesTenant(RUNTIME, { principal: B, ...empty });
+    expect(refusedBy(guard, removed)).toEqual([STAYS]);
+    // Were the empty tag taken for none, the claim statement would refuse that removal and the assignment would pass.
+    expect(refusedBy(guard, removesTenant(RUNTIME, { principal: B }))).toEqual([NO_CLAIM]);
+    // The two cases of the table are those requests.
+    expect(requestOf(cases.find((item) => item.measured === "CV1")!)).toEqual(removed);
+    expect(requestOf(cases.find((item) => item.measured === "CV2")!)).toEqual(assigned);
+    // Read from the statements, not sent: no tenant principal changes or removes it, and a principal without a tenant
+    // tag does not remove it. The one request that passes sends the empty value again.
+    for (const principal of [A, B]) {
+      expect(refusedBy(guard, setsTenant(TAG, RUNTIME, principal, { principal, ...empty }))).toEqual([STAYS]);
+      expect(refusedBy(guard, removesTenant(RUNTIME, { principal, ...empty }))).toEqual([STAYS]);
+    }
+    expect(refusedBy(guard, removesTenant(RUNTIME, empty))).toEqual([STAYS, TENANT_PRINCIPAL_ONLY]);
+    expect(refusedBy(guard, setsTenant(TAG, RUNTIME, "", empty))).toEqual([]);
   });
 
   it("serves a tenant principal that creates for its own tenant, and holds the value and the spelling of what anyone creates with", () => {
     for (const [action, family] of MEASURED_CREATES) {
       // Its own tenant: neither half of the create is refused. The tag request carries the tenant it asks for, which
-      // is the principal's own, so even on the whole family the first statement let it pass (measured in that form).
+      // is the principal's own, so the first statement let it pass in every form that was measured.
       const own = createOf(action, family, { "tenant-id": "tenant-a" }, "tenant-a");
       expect(refusedByAny(guard, own)).toEqual([]);
-      expect(refusedByAny(onTheWholeFamily, own)).toEqual([]);
+      expect(refusedByAny(FIRST_MEASURED, own)).toEqual([]);
       // Another tenant: the value statement refuses the tag request and the create statement the create.
       expect(refusedByAny(guard, createOf(action, family, { "tenant-id": "tenant-b" }, "tenant-a"))).toEqual([OWN_VALUE, CREATES_OWN]);
-      // The tag only under another spelling: refused for everybody, through the tag request. The create action is not
-      // what refuses it, and without the spelling statement on the family such a create would pass.
+      // The tag only under another spelling: refused for everybody, at the create action by the fifth statement and
+      // at the tag request by the fourth and the fifth. In the form of commit dc8da49 the tag request alone refused
+      // it, and the create action passed.
       for (const principal of ["tenant-a", undefined]) {
         const spelled = createOf(action, family, { "Tenant-Id": "tenant-a" }, principal);
-        expect(spelled.map((request) => refusedBy(guard, request))).toEqual([[], [ONE_SPELLING]]);
-        expect(refusedByAny(without(ONE_SPELLING), spelled)).toEqual([]);
+        expect(spelled.map((request) => refusedBy(guard, request))).toEqual([[SET_IN_ONE_SPELLING], [ONE_SPELLING, SET_IN_ONE_SPELLING]]);
+        expect(spelled.map((request) => refusedBy(SECOND_MEASURED, request))).toEqual([[], [ONE_SPELLING]]);
+        expect(refusedByAny(without(ONE_SPELLING), spelled)).toEqual([SET_IN_ONE_SPELLING]);
+        expect(refusedByAny(without(SET_IN_ONE_SPELLING), spelled)).toEqual([ONE_SPELLING]);
+        expect(refusedByAny(without(ONE_SPELLING, SET_IN_ONE_SPELLING), spelled)).toEqual([]);
       }
-      expect(refusedByAny(guard, createOf(action, family, { "Tenant-Id": "tenant-b" }, "tenant-a"))).toEqual([OWN_VALUE, ONE_SPELLING, CREATES_OWN]);
+      expect(refusedByAny(guard, createOf(action, family, { "Tenant-Id": "tenant-b" }, "tenant-a"))).toEqual([
+        OWN_VALUE,
+        ONE_SPELLING,
+        SET_IN_ONE_SPELLING,
+        CREATES_OWN,
+      ]);
       // Twins: other tags, and no tags at all.
       for (const principal of ["tenant-a", undefined]) {
         expect(refusedByAny(guard, createOf(action, family, { team: "travel" }, principal))).toEqual([]);
         expect(refusedByAny(guard, createOf(action, family, undefined, principal))).toEqual([]);
       }
     }
-    // A harness's create was not measured: on every resource the create statement lets its own tenant pass.
+    // A harness for its own tenant: neither its create action nor the create of the Runtime it manages is refused.
+    expect(refusedByAny(guard, harnessCreateOf(HARNESS_FAMILY, RUNTIME_FAMILY, { "tenant-id": "tenant-a" }, "tenant-a"))).toEqual([]);
     expect(refusedBy(guard, setsTenant(CREATE_HARNESS, "*", "tenant-a", { principal: "tenant-a" }))).toEqual([]);
     // The same tag request on the ARN of a Runtime or Gateway that carries no tag is not a create. It is a claim of a
     // resource that exists, and is refused as one.
     expect(refusedBy(guard, setsTenant(TAG, RUNTIME, "tenant-a", { principal: "tenant-a" }))).toEqual([NO_CLAIM]);
     expect(refusedBy(guard, setsTenant(TAG, GATEWAY, "tenant-a", { principal: "tenant-a" }))).toEqual([NO_CLAIM]);
-    // What the three statements that ask whether a tag is there name: every id of two characters or more, which is
-    // every id. By the patterns of the API reference the shortest id has twelve.
+    // What the claim statement names, and it alone: every id of two characters or more, which is every id. By the
+    // patterns of the API reference the shortest id has twelve.
     expect([...TENANT_TAG_GUARD_CLAIMABLE_RESOURCES]).toEqual([
       "arn:aws:bedrock-agentcore:*:*:runtime/??*",
       "arn:aws:bedrock-agentcore:*:*:gateway/??*",
     ]);
-    for (const statement of guard.filter((candidate) => [STAYS, TENANT_PRINCIPAL_ONLY, NO_CLAIM].includes(candidate.Sid))) {
-      expect(statement.Resource).toEqual([...TENANT_TAG_GUARD_CLAIMABLE_RESOURCES]);
-    }
+    expect(guard.filter((statement) => JSON.stringify(statement.Resource).includes("??")).map((statement) => statement.Sid)).toEqual([NO_CLAIM]);
+    expect(guard.find((statement) => statement.Sid === NO_CLAIM)!.Resource).toEqual([...TENANT_TAG_GUARD_CLAIMABLE_RESOURCES]);
     const claimable = (arn: string): boolean => TENANT_TAG_GUARD_CLAIMABLE_RESOURCES.some((pattern) => arnLikeMatch(pattern, arn));
     for (const id of ["travel_agent-0123456789", "a-0123456789", "ab", "x1", "travel_agent-0123456789/runtime-endpoint/DEFAULT"]) {
       expect(claimable(`arn:aws:bedrock-agentcore:eu-west-1:444444444444:runtime/${id}`)).toBe(true);
@@ -1143,17 +1952,22 @@ describe("SCP-14 tenant-tag guard: who may change a tenant tag", () => {
       "arn:aws:bedrock-agentcore:eu-west-1:444444444444:runtime/x",
       GUARD_CASES.resources.memory,
       GUARD_CASES.resources.harness,
+      HARNESS_FAMILY,
       "*",
     ]) {
       expect(claimable(arn)).toBe(false);
     }
-    // The value statement and the spelling statement name the whole family, the string taken literally included: they
-    // are what holds the tags of a create.
-    for (const statement of guard.filter((candidate) => [OWN_VALUE, ONE_SPELLING].includes(candidate.Sid))) {
+    // The first four statements name the whole family, the string taken literally included, and with it a Runtime's
+    // endpoints taken literally: they hold the tags of a create as they hold a tag request.
+    for (const statement of guard.filter((candidate) => [STAYS, OWN_VALUE, TENANT_PRINCIPAL_ONLY, ONE_SPELLING].includes(candidate.Sid))) {
       expect(statement.Resource).toEqual([...TENANT_TAG_GUARD_RESOURCES]);
-      for (const family of [RUNTIME_FAMILY, GATEWAY_FAMILY]) {
+      for (const family of [RUNTIME_FAMILY, GATEWAY_FAMILY, ENDPOINT_FAMILY]) {
         expect([statement.Resource].flat().some((pattern) => arnLikeMatch(pattern, family))).toBe(true);
       }
+    }
+    // The fifth statement and the create statement stand on every resource.
+    for (const statement of guard.filter((candidate) => [SET_IN_ONE_SPELLING, CREATES_OWN].includes(candidate.Sid))) {
+      expect(statement.Resource).toBe("*");
     }
   });
 
@@ -1165,7 +1979,7 @@ describe("SCP-14 tenant-tag guard: who may change a tenant tag", () => {
     // Every tag request of the table on a Runtime, put to a Gateway that carries the same tag:
     // the same statements refuse it.
     const onRuntime = cases.filter((item) => item.on === "runtime" && [TAG, UNTAG].includes(item.action));
-    expect(onRuntime.length).toBeGreaterThanOrEqual(30);
+    expect(onRuntime.length).toBeGreaterThanOrEqual(60);
     for (const item of onRuntime) {
       expect(refusedBy(guard, { ...requestOf(item), resource: GATEWAY })).toEqual(item.refusedBy);
     }
@@ -1183,36 +1997,65 @@ describe("SCP-14 tenant-tag guard: who may change a tenant tag", () => {
     expect(refusedBy(guard, stripped)).toEqual([STAYS]);
     // Twin: the Gateway's own tenant sets its tenant again, and other tags are nobody's business.
     expect(refusedBy(guard, setsTenant(TAG, GATEWAY, "tenant-a", { principal: "tenant-a", carries: "tenant-a" }))).toEqual([]);
-    // No other AgentCore resource is named: a Memory's or a harness's tag is not held.
+    // No other AgentCore resource is named: who sets or removes the tag of a Memory or of a harness is not held.
     expect(refusedBy(guard, { ...taken, resource: GUARD_CASES.resources.memory })).toEqual([]);
     expect(refusedBy(guard, { ...taken, resource: GUARD_CASES.resources.harness })).toEqual([]);
+    expect(refusedBy(guard, { ...stripped, resource: GUARD_CASES.resources.memory })).toEqual([]);
   });
 
-  it("refuses a principal without a tenant, on a tag that is there, through a statement that holds no policy variable", () => {
+  it("refuses a principal without a tenant that changes or removes a tag that is there, and names that principal with Null", () => {
     const third = guard.filter((statement) => statement.Sid === TENANT_PRINCIPAL_ONLY);
     const first = guard.filter((statement) => statement.Sid === STAYS);
     const untagged = cases.filter((item) => item.refusedBy.includes(TENANT_PRINCIPAL_ONLY));
-    expect(untagged.length).toBeGreaterThanOrEqual(3);
+    expect(untagged.map((item) => item.name)).toEqual([
+      "a principal without a tenant removes the tag",
+      "a principal without a tenant removes the tenant tag of a Gateway",
+      "a principal without a tenant changes the tag of a Runtime that names a tenant",
+      "a principal without a tenant changes the tenant tag of a Gateway",
+      "an endpoint's tags on its Runtime, which names another tenant: a principal without a tenant",
+      "a principal without a tenant gives a tenant to a Runtime whose tenant tag is there with an empty value",
+    ]);
     for (const item of untagged) {
       expect(item.principal).toBeNull();
       expect(item.resource).not.toBeNull();
-      // The refusal does not rest on how IAM treats a variable that has no value.
+      // It removes the tag, or sets another value than the one that is there. A tag with an empty value is there.
+      expect(item.tags?.[GUARD_CASES.tagKey]).not.toBe(item.resource);
       expect(refusedBy(third, requestOf(item))).toEqual([TENANT_PRINCIPAL_ONLY]);
-      expect(JSON.stringify(third)).not.toContain("${");
       // By the documented rule the first statement refuses the same request as well.
       expect(refusedBy(first, requestOf(item))).toEqual([STAYS]);
     }
+    // The refusal does not rest on how IAM treats a principal tag variable that has no value: the third statement
+    // names that principal with Null. The one variable it holds is the resource's tag, beside the condition that the
+    // resource carries it.
+    expect(JSON.stringify(third)).not.toContain("${aws:PrincipalTag/");
+    expect(third[0].Condition!.Null).toEqual({ [PRINCIPAL_TAG]: "true", [RESOURCE_TAG]: "false" });
+    expect(third[0].Condition!.StringNotEquals).toEqual({ [REQUEST_TAG]: "${aws:ResourceTag/tenant-id}" });
     // Twins: it binds no principal that carries a tenant, and no request on a resource that names none.
-    for (const item of cases.filter((candidate) => candidate.principal !== null || candidate.resource === null)) {
+    for (const item of cases.filter((candidate) => candidate.principal !== null || (candidate.resource === null && candidate.carries === undefined))) {
       expect(refusedBy(third, requestOf(item))).toEqual([]);
     }
-    // Nor the tag request of a create, which names the family taken literally and carries the tag it asks for: there
-    // the two statements would refuse the principal that assigns tenants.
-    const created = cases.filter((item) => item.action === TAG && onAFamily(item) && item.principal === null && item.resource !== null);
-    expect(created.map((item) => item.on).sort()).toEqual(["gateway-family", "gateway-family", "runtime-family", "runtime-family"]);
-    for (const item of created) {
+    // Nor a tag request whose tenant is the one the resource carries: the value that is there sent again, and the tag
+    // request of a create, which names the family taken literally (or a Runtime's endpoints) and carries the tag it
+    // asks for. There the two statements would refuse the principal that assigns tenants.
+    const sameTenant = cases.filter(
+      (item) => item.action === TAG && item.principal === null && item.resource !== null && item.tags?.[GUARD_CASES.tagKey] === item.resource,
+    );
+    expect(sameTenant.map((item) => item.on).sort()).toEqual([
+      "gateway",
+      "gateway-family",
+      "runtime",
+      "runtime",
+      "runtime",
+      "runtime",
+      "runtime",
+      "runtime-endpoint-family",
+      "runtime-family",
+    ]);
+    for (const item of sameTenant) {
       expect(refusedBy(third, requestOf(item))).toEqual([]);
       expect(refusedBy(first, requestOf(item))).toEqual([]);
+      expect(refusedBy(third.map(withoutTheExemption), requestOf(item))).toEqual([TENANT_PRINCIPAL_ONLY]);
+      expect(refusedBy(first.map(withoutTheExemption), requestOf(item))).toEqual([STAYS]);
     }
   });
 
@@ -1223,38 +2066,67 @@ describe("SCP-14 tenant-tag guard: who may change a tenant tag", () => {
     // exactly do not see such a request as one about the tag, and the value statement finds the principal's own value.
     const planted = cases.find((item) => item.name === "another tenant adds the tag under another spelling with its own tenant")!;
     expect(planted.tags).toEqual({ "Tenant-Id": "tenant-b" });
-    expect(refusedBy(without(ONE_SPELLING), requestOf(planted))).toEqual([]);
-    expect(refusedBy(guard, requestOf(planted))).toEqual([ONE_SPELLING]);
+    // Two statements refuse it, and each of them alone.
+    expect(refusedBy(guard, requestOf(planted))).toEqual([ONE_SPELLING, SET_IN_ONE_SPELLING]);
+    expect(refusedBy(without(ONE_SPELLING), requestOf(planted))).toEqual([SET_IN_ONE_SPELLING]);
+    expect(refusedBy(without(SET_IN_ONE_SPELLING), requestOf(planted))).toEqual([ONE_SPELLING]);
+    expect(refusedBy(without(ONE_SPELLING, SET_IN_ONE_SPELLING), requestOf(planted))).toEqual([]);
     // What the planted tag would be worth. The Runtime would carry tenant-a under `tenant-id` and tenant-b under
-    // `Tenant-Id`, and the other tenant would then ask to write the tag as spelled. Which of the two a statement reads
-    // as the resource's tenant is neither documented nor measured, so there is no answer for that request.
-    const afterwards = (carried: Readonly<Record<string, string>>): GuardRequest => ({
-      action: TAG,
-      resource: RUNTIME,
-      context: { [PRINCIPAL_TAG]: "tenant-b", ...carried, "aws:TagKeys": ["tenant-id"], [REQUEST_TAG]: "tenant-b" },
-    });
-    expect(() => refusedBy(guard, afterwards({ [RESOURCE_TAG]: "tenant-a", "aws:ResourceTag/Tenant-Id": "tenant-b" }))).toThrow(
-      /in two spellings with two values; which one IAM reads was measured for a request tag only/,
-    );
-    // Read as the tenant's own tag, the request is refused. Read as the planted one, the first statement finds the
-    // other tenant's own tenant and lets it write the tag as spelled: the Runtime would be taken over.
-    expect(refusedBy(guard, afterwards({ [RESOURCE_TAG]: "tenant-a" }))).toEqual([STAYS]);
-    expect(refusedBy(guard, afterwards({ "aws:ResourceTag/Tenant-Id": "tenant-b" }))).toEqual([]);
-    // Every tag request of the table that names the tag only under another spelling is refused, on a Runtime, on a
-    // Gateway and in the tags of a create (on a family), whoever sends it.
-    const anotherSpelling = (item: GuardCase): boolean => {
+    // `Tenant-Id`, and the other tenant would then ask to write the tag as spelled. Measured: IAM reads the tag of a
+    // resource that carries both from the spelling that is not the policy's. So the first statement finds the other
+    // tenant's own tenant and lets it write the tag as spelled, and the Runtime is taken over.
+    const afterwards = (carried: Readonly<Record<string, string>>, principal?: string): GuardRequest =>
+      tagRequest(RUNTIME, carried, { "tenant-id": "tenant-b" }, principal);
+    const both = { "tenant-id": "tenant-a", "Tenant-Id": "tenant-b" };
+    expect(refusedBy(guard, afterwards({ "tenant-id": "tenant-a" }, "tenant-b"))).toEqual([STAYS]);
+    expect(refusedBy(guard, afterwards(both, "tenant-b"))).toEqual([]);
+    expect(refusedByReading(guard, afterwards(both, "tenant-b"), "the policy's")).toEqual([STAYS]);
+    // That is the state the guard does not close: a Runtime or Gateway that carries a second spelling from before
+    // the guard. A principal without a tenant tag can set `tenant-id` there to the value the other spelling holds,
+    // because for IAM that is the value that is there. The form of commit dc8da49 refused that. Neither was sent:
+    // both are read from the statements and from which spelling IAM was measured to read.
+    expect(refusedBy(guard, afterwards(both))).toEqual([]);
+    expect(refusedBy(SECOND_MEASURED, afterwards(both))).toEqual([STAYS, TENANT_PRINCIPAL_ONLY]);
+    // Twin: on a resource that carries the tag in the one spelling, the same principal is refused.
+    expect(refusedBy(guard, afterwards({ "tenant-id": "tenant-a" }))).toEqual([STAYS, TENANT_PRINCIPAL_ONLY]);
+    // No request the guard binds makes that state: every tag request of the table that names the tag only under
+    // another spelling is refused, on a Runtime, on a Gateway, in the tags of a create (on a family) and in those of
+    // an endpoint's create, whoever sends it.
+    const onlyAnotherSpelling = (item: GuardCase): boolean => {
       const keys = item.keys ?? Object.keys(item.tags ?? {});
       return keys.some((key) => key.toLowerCase() === "tenant-id") && !keys.includes("tenant-id");
     };
-    const spelled = cases.filter((item) => [TAG, UNTAG].includes(item.action) && !["harness", "memory"].includes(item.on) && anotherSpelling(item));
+    const spelled = cases.filter((item) => [TAG, UNTAG].includes(item.action) && !["harness", "memory"].includes(item.on) && onlyAnotherSpelling(item));
     expect(new Set(spelled.map((item) => item.principal))).toEqual(new Set([null, "tenant-a", "tenant-b"]));
-    expect(new Set(spelled.map((item) => item.on))).toEqual(new Set(["runtime", "gateway", "runtime-family", "gateway-family"]));
-    expect(spelled.length).toBeGreaterThanOrEqual(13);
+    expect(new Set(spelled.map((item) => item.on))).toEqual(new Set(["runtime", "gateway", "runtime-family", "gateway-family", "runtime-endpoint-family"]));
+    expect(spelled.length).toBeGreaterThanOrEqual(14);
     for (const item of spelled) expect(item.refusedBy).toContain(ONE_SPELLING);
     // In the tags of a create it is refused for a tenant principal and for a principal without a tenant alike.
     for (const family of ["runtime-family", "gateway-family"]) {
       expect(new Set(spelled.filter((item) => item.on === family).map((item) => item.principal === null))).toEqual(new Set([true, false]));
     }
+    // And every request of the table that sets the tag under another spelling at all, alone or beside the tag, is
+    // refused by the fifth statement: a tag request on any AgentCore resource, and a create.
+    const setsAnotherSpelling = (item: GuardCase): boolean =>
+      Object.keys(item.tags ?? {}).some((key) => key !== GUARD_CASES.tagKey && key.toLowerCase() === GUARD_CASES.tagKey);
+    const set = cases.filter((item) => [TAG, ...TENANT_TAG_GUARD_CREATE_ACTIONS].includes(item.action) && setsAnotherSpelling(item));
+    // 47 of them hold two spellings of which one is the policy's, or another spelling alone. Four hold three
+    // spellings, or two neither of which is the policy's (the fourth measurement).
+    expect(set).toHaveLength(51);
+    expect(set.filter((item) => item.measured?.startsWith("CS"))).toHaveLength(4);
+    expect(new Set(set.map((item) => item.on))).toEqual(
+      new Set(["runtime", "gateway", "runtime-family", "gateway-family", "runtime-endpoint-family", "any", "memory", "harness"]),
+    );
+    expect(new Set(set.map((item) => item.principal))).toEqual(new Set([null, "tenant-a", "tenant-b"]));
+    for (const item of set) expect(`${item.name}: ${item.refusedBy.includes(SET_IN_ONE_SPELLING)}`).toBe(`${item.name}: true`);
+    // The one other case that statement refuses holds a key that only looks like another spelling.
+    expect(cases.filter((item) => item.refusedBy.includes(SET_IN_ONE_SPELLING) && !set.includes(item)).map((item) => item.name)).toEqual([
+      "the Runtime's own tenant sets its own tenant with a key beside it that only looks like another spelling",
+    ]);
+    // Removing is not that statement's business: a resource's own tenant removes both spellings in one request.
+    const cleanup = cases.find((item) => item.name === "the Runtime's tenant removes the tag in both spellings")!;
+    expect(cleanup.keys).toEqual(["tenant-id", "Tenant-Id"]);
+    expect(refusedBy(guard, requestOf(cleanup))).toEqual([]);
     // A role's tag keys are not case sensitive: removing `TENANT-ID` removes the tenant tag.
     const strippedRole = cases.find((item) => item.name === "a tenant principal removes the tenant tag of a role under another spelling")!;
     expect(strippedRole.keys).toEqual(["TENANT-ID"]);
@@ -1274,61 +2146,234 @@ describe("SCP-14 tenant-tag guard: who may change a tenant tag", () => {
     expect(refusedBy(exact, requestOf(strippedRole))).toEqual([]);
   });
 
-  it("answers a request that holds the tag in two spellings as far as it was measured, and no further", () => {
-    // A tag request by the Runtime's own tenant that names the tag as spelled and as `Tenant-Id`.
-    const twice = (asSpelled: string, other: string, principal = "tenant-a"): GuardRequest => ({
-      action: TAG,
-      resource: RUNTIME,
-      context: {
-        [PRINCIPAL_TAG]: principal,
-        [RESOURCE_TAG]: "tenant-a",
-        "aws:TagKeys": ["tenant-id", "Tenant-Id"],
-        [REQUEST_TAG]: asSpelled,
-        "aws:RequestTag/Tenant-Id": other,
-      },
-    });
-    // Measured: with its own tenant in both spellings the request passes. (The Runtime then carries two tags.)
-    expect(refusedBy(guard, twice("tenant-a", "tenant-a"))).toEqual([]);
-    // Measured: with its own tenant as spelled and another tenant under the other spelling it is refused. Read under
-    // the policy's spelling alone, no statement would refuse it; so IAM read the other spelling, or both, and either
-    // way the value statement refuses.
-    const mixed = twice("tenant-a", "tenant-b");
-    expect(refusedByReading(guard, mixed, "the policy's")).toEqual([]);
-    expect(refusedByReading(guard, mixed, "the other")).toEqual([OWN_VALUE]);
-    expect(refusedBy(guard, mixed)).toEqual([OWN_VALUE]);
-    // The two cases of the table are these two requests.
-    const measured = cases.filter((item) => new Set(Object.keys(item.tags ?? {}).map((key) => key.toLowerCase())).size < Object.keys(item.tags ?? {}).length);
-    expect(measured.map((item) => [item.on, item.principal, item.resource, item.tags, item.refusedBy])).toEqual([
-      ["runtime", "tenant-a", "tenant-a", { "tenant-id": "tenant-a", "Tenant-Id": "tenant-b" }, [OWN_VALUE]],
-      ["runtime", "tenant-a", "tenant-a", { "tenant-id": "tenant-a", "Tenant-Id": "tenant-a" }, []],
-    ]);
-    expect(requestOf(measured[0])).toEqual(mixed);
-    // Not measured: another tenant's value as spelled, beside its own under the other spelling. If IAM reads the other
-    // spelling the request passes and the Runtime is handed to the other tenant; if it reads both it is refused. The
-    // model has no answer, and no case of the table rests on one.
-    expect(() => refusedBy(guard, twice("tenant-b", "tenant-a"))).toThrow(
-      /in two spellings, and only the value under the policy's spelling is refused \(TheTenantTagIsSetToItsOwnTenant\); whether IAM reads it there was not measured/,
-    );
-    // Not measured either: the same in a create. Both halves of it have no answer.
-    for (const [action, family] of MEASURED_CREATES) {
-      const created = createOf(action, family, { "tenant-id": "tenant-b", "Tenant-Id": "tenant-a" }, "tenant-a");
-      expect(created).toHaveLength(2);
-      expect(() => refusedBy(guard, created[0])).toThrow(/whether IAM reads it there was not measured/);
-      expect(() => refusedBy(guard, created[1])).toThrow(/in two spellings/);
+  it("refuses the tag in two spellings in every placement, most of which the form of commit dc8da49 let through", () => {
+    // A tag request that names the tag as spelled and under another spelling, on a Runtime or Gateway of tenant-a.
+    const twice = (resource: string, asSpelled: string, other: string, principal: string | undefined = A, otherKey = "Tenant-Id"): GuardRequest =>
+      tagRequest(resource, { "tenant-id": A }, { "tenant-id": asSpelled, [otherKey]: other }, principal);
+    for (const resource of [RUNTIME, GATEWAY]) {
+      // The door of the second measurement: another tenant as spelled, its own tenant under the other spelling. IAM
+      // reads the request's tenant from the other spelling, so the value statement found the principal's own tenant,
+      // and the spelling statement is silent because the tag as spelled is among the keys. It was allowed, and the
+      // resource then carried the other tenant under the key the portal reads.
+      const door = twice(resource, B, A);
+      expect(refusedBy(SECOND_MEASURED, door)).toEqual([]);
+      expect(refusedBy(guard, door)).toEqual([SET_IN_ONE_SPELLING]);
+      expect(refusedBy(without(SET_IN_ONE_SPELLING), door)).toEqual([]);
+      // Had IAM read the spelling of the policy, the value statement would have refused it. It does not.
+      expect(refusedByReading(SECOND_MEASURED, door, "the policy's")).toEqual([OWN_VALUE]);
+      // The reverse placement was refused by the value statement, and is refused by two statements now.
+      expect(refusedBy(SECOND_MEASURED, twice(resource, A, B))).toEqual([OWN_VALUE]);
+      expect(refusedBy(guard, twice(resource, A, B))).toEqual([OWN_VALUE, SET_IN_ONE_SPELLING]);
+      // Its own tenant in both spellings passed, and the resource then carried two tags.
+      expect(refusedBy(SECOND_MEASURED, twice(resource, A, A))).toEqual([]);
+      expect(refusedBy(guard, twice(resource, A, A))).toEqual([SET_IN_ONE_SPELLING]);
+      // Another other spelling.
+      expect(refusedBy(guard, twice(resource, B, A, A, "tenant-iD"))).toEqual([SET_IN_ONE_SPELLING]);
+      expect(refusedBy(guard, twice(resource, B, A, A, "TENANT-ID"))).toEqual([SET_IN_ONE_SPELLING]);
+      // Sent by another tenant, and by a principal without a tenant tag.
+      expect(refusedBy(guard, twice(resource, B, A, B))).toEqual([OWN_VALUE, SET_IN_ONE_SPELLING]);
+      expect(refusedBy(guard, twice(resource, B, A, undefined))).toEqual([SET_IN_ONE_SPELLING]);
+      expect(refusedBy(guard, twice(resource, A, A, undefined))).toEqual([SET_IN_ONE_SPELLING]);
+      // Twins: the same principal's request in the one spelling.
+      expect(refusedBy(guard, setsTenant(TAG, resource, A, { principal: A, carries: A }))).toEqual([]);
+      expect(refusedBy(guard, setsTenant(TAG, resource, A, { carries: A }))).toEqual([]);
     }
-    // Another tenant is refused by the first statement before any of this matters: it reads the resource's tag.
-    const byAnotherTenant = twice("tenant-b", "tenant-a", "tenant-b");
-    expect(refusedByReading(guard, byAnotherTenant, "the policy's")).toContain(STAYS);
-    expect(refusedByReading(guard, byAnotherTenant, "the other")).toContain(STAYS);
-    // Three spellings, or two of which neither is the policy's, were not measured.
-    const thrice = { ...mixed, context: { ...mixed.context, "aws:RequestTag/TENANT-ID": "tenant-c" } };
-    expect(() => refusedBy(guard, thrice)).toThrow(/in 3 spellings, of which 1 is the policy's/);
-    const neither: GuardRequest = {
-      action: TAG,
-      resource: RUNTIME,
-      context: { [PRINCIPAL_TAG]: "tenant-a", [RESOURCE_TAG]: "tenant-a", "aws:TagKeys": ["Tenant-Id", "TENANT-ID"], "aws:RequestTag/Tenant-Id": "tenant-a", "aws:RequestTag/TENANT-ID": "tenant-b" },
-    };
-    expect(() => refusedBy(guard, neither)).toThrow(/in 2 spellings, of which 0 is the policy's/);
+    // In a create, each half of it.
+    for (const [action, family] of MEASURED_CREATES) {
+      const door = createOf(action, family, { "tenant-id": B, "Tenant-Id": A }, A);
+      expect(door).toHaveLength(2);
+      // The tag request carries both spellings as the resource's own, and IAM reads that tag from the other one too.
+      expect(door[1].context).toMatchObject({ [RESOURCE_TAG]: B, "aws:ResourceTag/Tenant-Id": A });
+      expect(door.map((request) => refusedBy(SECOND_MEASURED, request))).toEqual([[], []]);
+      expect(door.map((request) => refusedBy(guard, request))).toEqual([[SET_IN_ONE_SPELLING], [SET_IN_ONE_SPELLING]]);
+      // The reverse placement.
+      expect(refusedByAny(guard, createOf(action, family, { "tenant-id": A, "Tenant-Id": B }, A))).toEqual([OWN_VALUE, SET_IN_ONE_SPELLING, CREATES_OWN]);
+      // A principal without a tenant tag could create a resource that carries both.
+      const assigned = createOf(action, family, { "tenant-id": A, "Tenant-Id": B });
+      expect(refusedByAny(SECOND_MEASURED, assigned)).toEqual([]);
+      expect(refusedByAny(guard, assigned)).toEqual([SET_IN_ONE_SPELLING]);
+      // Twins: the same create in the one spelling.
+      expect(refusedByAny(guard, createOf(action, family, { "tenant-id": A }, A))).toEqual([]);
+      expect(refusedByAny(guard, createOf(action, family, { "tenant-id": A }))).toEqual([]);
+    }
+    // The cases of the table that hold two spellings: every placement that was measured. Each is refused. The fifth
+    // statement refuses each but the one on a role: it names no IAM action, and the principal tag statement holds
+    // the value there. (IAM does not take a role or a session with one key in two spellings at all.)
+    const severalSpellings = cases.filter((item) => tenantTagsOf(item).length > 1);
+    expect(severalSpellings).toHaveLength(35);
+    for (const item of severalSpellings) {
+      expect(`${item.name}: ${item.refusedBy.includes(SET_IN_ONE_SPELLING)}`).toBe(`${item.name}: ${item.action.startsWith("bedrock-agentcore:")}`);
+    }
+    expect(severalSpellings.filter((item) => !item.refusedBy.includes(SET_IN_ONE_SPELLING)).map((item) => [item.action, item.refusedBy])).toEqual([
+      ["iam:TagRole", [NAMES_OWN]],
+    ]);
+    // 31 of them hold two spellings of which one is the policy's: the placements of the second and of the third
+    // measurement. 23 of those passed in the form of commit dc8da49.
+    const twoSpellings = severalSpellings.filter((item) => !item.measured?.startsWith("CS"));
+    expect(twoSpellings).toHaveLength(31);
+    for (const item of twoSpellings) expect(tenantTagsOf(item).map(([key]) => key).filter((key) => key === GUARD_CASES.tagKey)).toHaveLength(1);
+    const passed = twoSpellings.filter((item) => refusedBy(SECOND_MEASURED, requestOf(item)).length === 0);
+    expect(passed).toHaveLength(23);
+    expect(new Set(passed.map((item) => item.on))).toEqual(new Set(["runtime", "gateway", "runtime-family", "gateway-family", "any"]));
+
+    // Three spellings, and two of which neither is the policy's: the four requests of the fourth measurement (CS1 to
+    // CS4), sent by a Runtime's own tenant with its own value under each spelling, and with another tenant's value
+    // under one of them. Each was refused. A live answer names no statement, so which value IAM reads for such a
+    // request is still not known: the model reads it once for each value, and the answer of the table is what
+    // refuses it whichever is read. That is a spelling statement each time, on the keys alone.
+    const spelled = (tags: Readonly<Record<string, string>>): GuardRequest => tagRequest(RUNTIME, { "tenant-id": A }, tags, A);
+    const steps: readonly (readonly [string, GuardRequest, string[], string[]])[] = [
+      ["CS1", spelled({ "Tenant-Id": A, "TENANT-ID": A }), [ONE_SPELLING, SET_IN_ONE_SPELLING], [ONE_SPELLING, SET_IN_ONE_SPELLING]],
+      ["CS2", spelled({ "Tenant-Id": B, "TENANT-ID": A }), [ONE_SPELLING, SET_IN_ONE_SPELLING], [OWN_VALUE, ONE_SPELLING, SET_IN_ONE_SPELLING]],
+      ["CS3", spelled({ "tenant-id": A, "Tenant-Id": A, "TENANT-ID": A }), [SET_IN_ONE_SPELLING], [SET_IN_ONE_SPELLING]],
+      ["CS4", spelled({ "tenant-id": B, "Tenant-Id": A, "TENANT-ID": A }), [SET_IN_ONE_SPELLING], [OWN_VALUE, SET_IN_ONE_SPELLING]],
+    ];
+    for (const [step, request, whicheverIsRead, underSomeReading] of steps) {
+      expect(`${step}: ${refusedBy(guard, request).join()}`).toBe(`${step}: ${whicheverIsRead.join()}`);
+      expect(`${step}: ${refusedUnderSomeReading(guard, request).join()}`).toBe(`${step}: ${underSomeReading.join()}`);
+      // Refused whichever value is read, which is all the measurement can show.
+      expect(refusedBy(guard, request).length).toBeGreaterThan(0);
+      const item = cases.find((candidate) => candidate.measured === step)!;
+      expect(requestOf(item)).toEqual(request);
+      expect(item.refusedBy).toEqual(whicheverIsRead);
+      // Without the fifth statement only the requests that leave the key itself out are refused.
+      expect(refusedBy(without(SET_IN_ONE_SPELLING), request)).toEqual(whicheverIsRead.filter((sid) => sid !== SET_IN_ONE_SPELLING));
+    }
+    // With one value under every spelling there is nothing to choose, and the two answers are one.
+    expect(readingsOf(steps[0][1].context)).toHaveLength(1);
+    expect(readingsOf(steps[2][1].context)).toHaveLength(1);
+    // With two values the request has two readings. Under the one that reads the other tenant's value, the value
+    // statement refuses it as well: that statement is not in the answer of the table, because it does not refuse the
+    // request whichever value is read.
+    expect(readingsOf(steps[1][1].context).map((chosen) => chosen.get("aws:requesttag/tenant-id"))).toEqual([B, A]);
+    expect(readingsOf(steps[3][1].context).map((chosen) => chosen.get("aws:requesttag/tenant-id"))).toEqual([B, A]);
+    // In the form of commit dc8da49, which held no fifth statement: the first two were refused by the spelling
+    // statement, the third passed, and what became of the fourth depends on the value IAM reads.
+    expect(steps.map(([, request]) => refusedBy(SECOND_MEASURED, request))).toEqual([[ONE_SPELLING], [ONE_SPELLING], [], []]);
+    expect(steps.map(([, request]) => refusedUnderSomeReading(SECOND_MEASURED, request))).toEqual([[ONE_SPELLING], [OWN_VALUE, ONE_SPELLING], [], [OWN_VALUE]]);
+    // Twin (CS5): the key in its one spelling.
+    expect(refusedBy(guard, spelled({ "tenant-id": A }))).toEqual([]);
+    // A request for which the reading was measured has one answer: every reading of it is the same.
+    const door = twice(RUNTIME, B, A);
+    expect(readingsOf(door.context)).toHaveLength(2);
+    expect(refusedUnderSomeReading(guard, door)).toEqual(refusedBy(guard, door));
+    expect(refusedUnderSomeReading(SECOND_MEASURED, door)).toEqual([]);
+    // Asked for the one value of a key whose reading was not measured, the model still has no answer.
+    expect(() => contextValue(steps[3][1].context, REQUEST_TAG)).toThrow(/in 3 spellings, of which 1 is the policy's/);
+    expect(() => contextValue(steps[1][1].context, REQUEST_TAG)).toThrow(/in 2 spellings, of which 0 is the policy's/);
+  });
+
+  it("refuses every other spelling of the key beside the key itself, and a key that only looks like one beside the tag only", () => {
+    const spellings = spellingsOf("tenant-id");
+    expect(new Set(spellings).size).toBe(256);
+    const others = spellings.filter((spelling) => spelling !== "tenant-id");
+    expect(others).toHaveLength(255);
+    // The 255 requests of the live measurement: a Runtime's own tenant sends its own tenant under the key and under
+    // one other spelling. The value is the principal's own and the resource's own and the key itself is among the
+    // keys, so no statement but the fifth can refuse.
+    const beside = (key: string, value: string = A): GuardRequest => tagRequest(RUNTIME, { "tenant-id": A }, { "tenant-id": A, [key]: value }, A);
+    for (const spelling of others) {
+      expect(`${spelling}: ${refusedBy(guard, beside(spelling)).join()}`).toBe(`${spelling}: ${SET_IN_ONE_SPELLING}`);
+      expect(`${spelling}: ${refusedBy(without(SET_IN_ONE_SPELLING), beside(spelling)).join()}`).toBe(`${spelling}: `);
+      // Alone, the fourth statement refuses it as well.
+      const alone = tagRequest(RUNTIME, { "tenant-id": A }, { [spelling]: A }, A);
+      expect(`${spelling}: ${refusedBy(guard, alone).join()}`).toBe(`${spelling}: ${[ONE_SPELLING, SET_IN_ONE_SPELLING].join()}`);
+    }
+    // Twin: the key alone.
+    expect(refusedBy(guard, tagRequest(RUNTIME, { "tenant-id": A }, { "tenant-id": A }, A))).toEqual([]);
+    // Each pattern refuses the spellings whose first letter that differs is its own, and each is needed: a spelling
+    // matches one pattern only.
+    const fifth = guard.find((statement) => statement.Sid === SET_IN_ONE_SPELLING)!;
+    const patterns = fifth.Condition!["ForAnyValue:StringLike"]["aws:TagKeys"] as readonly string[];
+    expect(patterns).toEqual(tenantTagOtherSpellingPatterns());
+    expect(patterns).toHaveLength(8);
+    patterns.forEach((pattern, index) => {
+      const withOnePattern: GuardStatement[] = [{ ...fifth, Condition: { ...fifth.Condition, "ForAnyValue:StringLike": { "aws:TagKeys": [pattern] } } }];
+      const refused = others.filter((spelling) => refusedBy(withOnePattern, beside(spelling)).length > 0);
+      expect(`${pattern}: ${refused.length}`).toBe(`${pattern}: ${2 ** (7 - index)}`);
+    });
+    // The cases of the table hold one request for each pattern, and the key in upper case.
+    const eachPattern = cases.filter((item) => item.name.startsWith("the Runtime's own tenant sets its own tenant under both spellings: "));
+    expect(eachPattern.map((item) => item.name.split(": ")[1])).toEqual([
+      "Tenant-id",
+      "tEnant-id",
+      "teNant-id",
+      "tenAnt-id",
+      "tenaNt-id",
+      "tenanT-id",
+      "tenant-Id",
+      "tenant-iD",
+      "TENANT-ID",
+    ]);
+    for (const item of eachPattern) {
+      expect(requestOf(item)).toEqual(beside(item.name.split(": ")[1]));
+      expect(item.refusedBy).toEqual([SET_IN_ONE_SPELLING]);
+    }
+
+    // What the fifth statement also refuses: a key that is no spelling of the tag and matches one of its patterns.
+    // `Target-Id` has nine characters, the hyphen in the seventh place and an upper-case T: `T?????-??`. Beside the
+    // tag it is refused; in lower case it passes; without the tag beside it, it passes, in a tag request and in an
+    // untag request.
+    const untags = (key: string): GuardRequest => ({ action: UNTAG, resource: RUNTIME, context: { [PRINCIPAL_TAG]: A, [RESOURCE_TAG]: A, "aws:TagKeys": [key] } });
+    const withoutTheTag = tagRequest(RUNTIME, { "tenant-id": A }, { "Target-Id": "x" }, A);
+    expect(refusedBy(guard, beside("Target-Id", "x"))).toEqual([SET_IN_ONE_SPELLING]);
+    expect(refusedBy(guard, beside("target-id", "x"))).toEqual([]);
+    expect(refusedBy(guard, withoutTheTag)).toEqual([]);
+    expect(refusedBy(guard, untags("target-id"))).toEqual([]);
+    expect(refusedBy(guard, untags("Target-Id"))).toEqual([]);
+    // The condition that the request names the tag in some spelling is what keeps the patterns from such a request.
+    const patternsAlone: GuardStatement[] = [{ ...fifth, Condition: { "ForAnyValue:StringLike": fifth.Condition!["ForAnyValue:StringLike"] } }];
+    expect(refusedBy(patternsAlone, withoutTheTag)).toEqual([SET_IN_ONE_SPELLING]);
+    // Keys that match no pattern pass beside the tag: another length, another separator, lower case.
+    for (const key of ["tenant-id-2", "Tenant", "TenantId", "Tenant_Id", "team", "cost-centre", "tarGet"]) {
+      expect(`${key}: ${refusedBy(guard, beside(key, "x")).join()}`).toBe(`${key}: `);
+    }
+    // The form of commit dc8da49 refused none of these requests.
+    expect(refusedBy(SECOND_MEASURED, beside("Target-Id", "x"))).toEqual([]);
+    expect(refusedBy(SECOND_MEASURED, beside("TENANT-ID"))).toEqual([]);
+  });
+
+  it("holds a harness's create as it was measured, and the spelling of a tag that is set on a Memory or on a harness", () => {
+    const create = (tags: Readonly<Record<string, string>>, principal?: string): GuardRequest[] =>
+      harnessCreateOf(HARNESS_FAMILY, RUNTIME_FAMILY, tags, principal);
+    // The steps of the measurement: a tenant principal for another tenant, a principal without a tenant for a tenant,
+    // a tenant principal for its own tenant and without the tenant tag, and the tag in two spellings.
+    expect(refusedByAny(guard, create({ "tenant-id": B }, A))).toEqual([OWN_VALUE, CREATES_OWN]);
+    expect(refusedByAny(guard, create({ "tenant-id": B }))).toEqual([]);
+    expect(refusedByAny(guard, create({ "tenant-id": A }, A))).toEqual([]);
+    expect(refusedByAny(guard, create({ team: "travel" }, A))).toEqual([]);
+    const door = create({ "tenant-id": B, "Tenant-Id": A }, A);
+    expect(door.map((request) => refusedBy(guard, request))).toEqual([[SET_IN_ONE_SPELLING], [SET_IN_ONE_SPELLING], [SET_IN_ONE_SPELLING]]);
+    expect(refusedByAny(SECOND_MEASURED, door)).toEqual([]);
+    // No statement names a harness or a Memory. The two that stand on every resource see a harness's create.
+    expect(JSON.stringify(guard)).not.toMatch(/:(harness|memory)\//);
+    expect(guard.filter((statement) => statement.Resource === "*" && [statement.Action].flat().includes(CREATE_HARNESS)).map((statement) => statement.Sid)).toEqual([
+      SET_IN_ONE_SPELLING,
+      CREATES_OWN,
+    ]);
+    // The table asks about a harness's create on every resource. On `harness/*`, which a refusal was measured to
+    // name, each of those cases has the same answer.
+    const harnessCases = cases.filter((item) => item.action === CREATE_HARNESS);
+    expect(harnessCases).toHaveLength(5);
+    for (const item of harnessCases) {
+      expect(item.on).toBe("any");
+      expect(refusedBy(guard, { ...requestOf(item), resource: HARNESS_FAMILY })).toEqual(item.refusedBy);
+    }
+    // What the guard does not hold: who sets or removes the tag of a harness that exists or of a Memory, in the one
+    // spelling. Under another spelling it is refused there as well, by the fifth statement and by no other.
+    for (const resource of [GUARD_CASES.resources.harness, GUARD_CASES.resources.memory]) {
+      expect(refusedBy(guard, setsTenant(TAG, resource, B, { principal: B, carries: A }))).toEqual([]);
+      expect(refusedBy(guard, removesTenant(resource, { principal: B, carries: A }))).toEqual([]);
+      const spelled = tagRequest(resource, { "tenant-id": B }, { "Tenant-Id": B }, B);
+      expect(refusedBy(guard, spelled)).toEqual([SET_IN_ONE_SPELLING]);
+      expect(refusedBy(SECOND_MEASURED, spelled)).toEqual([]);
+    }
+    for (const name of ["a tenant principal tags a Memory under another spelling", "a tenant principal tags a harness that exists under another spelling"]) {
+      expect(cases.find((item) => item.name === name)!.refusedBy).toEqual([SET_IN_ONE_SPELLING]);
+    }
+    for (const name of ["a tenant principal tags a Memory with another tenant", "a tenant principal tags a harness that exists with another tenant"]) {
+      expect(cases.find((item) => item.name === name)!.refusedBy).toEqual([]);
+    }
   });
 
   it("lets no tenant principal give a tenant to a Runtime or Gateway that names none, and lets a principal without a tenant do it", () => {
@@ -1344,7 +2389,10 @@ describe("SCP-14 tenant-tag guard: who may change a tenant tag", () => {
     );
     const byTenant = claims.filter((item) => item.principal !== null);
     const byAssigner = claims.filter((item) => item.principal === null);
-    expect(byTenant.map((item) => item.on).sort()).toEqual(["gateway", "runtime", "runtime"]);
+    // Three on a Runtime and one on a Gateway are of the first measurements. The other two are the tag request that
+    // the fourth measurement sent beside each untag request: the tenant a resource was just assigned to sets its own
+    // value again, while authorization does not yet see the tag.
+    expect(byTenant.map((item) => item.on).sort()).toEqual(["gateway", "gateway", "runtime", "runtime", "runtime"]);
     expect(byAssigner.map((item) => item.on).sort()).toEqual(["gateway", "runtime", "runtime"]);
     for (const item of byTenant) expect(item.refusedBy).toContain(NO_CLAIM);
     for (const item of byAssigner) expect(item.refusedBy).toEqual([]);
@@ -1352,13 +2400,25 @@ describe("SCP-14 tenant-tag guard: who may change a tenant tag", () => {
     for (const item of byTenant.filter((candidate) => candidate.tags![GUARD_CASES.tagKey] === candidate.principal)) {
       expect(refusedBy(without(NO_CLAIM), requestOf(item))).toEqual([]);
     }
-    // The statement binds a tag request, on a resource without the tag, by a principal with one.
+    // The statement binds a tag request and an untag request that name the tag, on a resource without the tag, by a
+    // principal with one. It named the tag request alone until the fourth measurement.
     const claim = guard.find((statement) => statement.Sid === NO_CLAIM)!;
-    expect(claim.Action).toBe(TAG);
+    expect(claim.Action).toEqual([TAG, UNTAG]);
     expect(claim.Condition).toEqual({
       "ForAnyValue:StringEquals": { "aws:TagKeys": ["tenant-id"] },
       Null: { [PRINCIPAL_TAG]: "false", [RESOURCE_TAG]: "true" },
     });
+    // The cases it refuses: a tag request, an untag request, and no other action; by a principal that carries a
+    // tenant; where the resource names none.
+    const claimed = cases.filter((item) => item.refusedBy.includes(NO_CLAIM));
+    expect(claimed.filter((item) => item.action === TAG)).toHaveLength(7);
+    expect(claimed.filter((item) => item.action === UNTAG)).toHaveLength(9);
+    expect(claimed).toHaveLength(16);
+    for (const item of claimed) {
+      expect(item.principal).not.toBeNull();
+      expect(item.resource).toBeNull();
+      expect(["runtime", "gateway", "runtime-endpoint"]).toContain(item.on);
+    }
   });
 
   it("cannot tell a session that was tagged from outside the account, and keeps it from taking a resource over", () => {
@@ -1400,6 +2460,34 @@ describe("SCP-14 tenant-tag guard: who may change a tenant tag", () => {
     // And the other way a tenant acts as a principal without a tenant: through a role that
     // carries none, such as an execution role that several tenants deploy through.
     expect(notClosed).toContain("a CloudFormation execution role without a tenant tag that tenants deploy through");
+    // What the measured set gives up, and what it still does not hold, is said there as well.
+    expect(notClosed).toContain("already carries the tag in two spellings");
+    expect(notClosed).toContain("A key that only looks like another spelling");
+    expect(notClosed).toContain("may send again the value a Runtime or Gateway already has");
+    // What the fourth measurement found is said there too: the late change, for longer than two minutes; why the
+    // claim statement names the removal, and what that costs; and that a change of the policy is seen late as well.
+    expect(notClosed).toContain("A change of the tag is seen late, and for longer than two minutes.");
+    expect(notClosed).toContain("244.5 seconds after an assignment in the fourth");
+    expect(notClosed).toContain("That is why the claim statement names the removal");
+    expect(notClosed).toContain("A tenant principal no longer removes a tenant tag where IAM sees none.");
+    expect(notClosed).toContain("the resource's own tenant is refused as well");
+    expect(notClosed).toContain("A change of the policy is seen late as well");
+    expect(notClosed).not.toContain("about two minutes");
+    // The header no longer calls a request with two spellings open, and no longer says that nothing was measured
+    // about which spelling IAM reads.
+    const header = source.slice(0, source.indexOf(" * Copyright")).replace(/\s*\n \*\s*/g, " ");
+    expect(header).not.toContain("neither documented nor measured");
+    // It says once that the statements are not measured inside a service control policy. When a run with the guard
+    // attached is on record, this sentence changes with the ones of the documents.
+    expect(header).toContain("Not measured: the statements inside an SCP");
+    expect(header.match(/inside an SCP|without an SCP|Nothing was attached|has not been attached|not been validated/g)).toEqual(["inside an SCP"]);
+    // The four measurements, each by its statements, and the figures of the fourth.
+    expect(header).toContain("Measured four times on 2026-11-30");
+    expect(header).toContain("the third of ten statements that differ from the ones this module renders now in one action: the claim statement named `TagResource` alone");
+    expect(header).toContain("486 requests and 486 refusals");
+    expect(header).toContain("281 of 281 refused, no tag seen at 56 moments, the last 244.5 seconds after the assignment");
+    expect(header).toContain("left the tenant tag of the Runtime the harness manages as it was");
+    expect(header).not.toContain("Measured three times");
   });
 
   it("binds only a tenant principal with the principal tag statements, and leaves them out when switched off", () => {
@@ -1484,6 +2572,16 @@ describe("SCP-14 tenant-tag guard: the policy and the operator guide", () => {
     // anyone reads to know what "attached" means. A guide that showed two of the statements was
     // followed to a guard that another spelling of the key defeats.
     expect(guideDifferences(guideStatements(), tenantTagGuardStatements())).toEqual([]);
+    // To the byte: what the guide prints, as one policy document, is the policy that was measured.
+    const shown = asPolicy(guideStatements() as unknown as GuardStatement[]);
+    expect(shown).toBe(scp14TenantTagGuard().bodyJson);
+    expect(shown.length).toBe(3773);
+    expect(sha256(shown)).toBe("6239521ee93db1abd5433be638885fa2448173186ae45b3c2fadee644641dcb8");
+    // The sixth statement as the guide prints it names both tag actions.
+    expect(guideStatements().find((statement) => statement.Sid === "NoTenantPrincipalClaimsWhatNamesNoTenant")?.Action).toEqual([
+      "bedrock-agentcore:TagResource",
+      "bedrock-agentcore:UntagResource",
+    ]);
   });
 
   it("is not satisfied by a guide that shows some of the statements, another order or a changed one", () => {
@@ -1494,9 +2592,33 @@ describe("SCP-14 tenant-tag guard: the policy and the operator guide", () => {
     expect(guideDifferences(copy().slice(0, 2), code)).toEqual(
       code.slice(2).map((statement) => `the guide does not show ${String(statement.Sid)}`),
     );
-    // The six resource tag statements without the three about a principal's own tag.
-    expect(guideDifferences(copy().slice(0, 6), code)).toHaveLength(3);
+    // The seven resource tag statements without the three about a principal's own tag.
+    expect(guideDifferences(copy().slice(0, 7), code)).toHaveLength(3);
     expect(guideDifferences([], code)).toHaveLength(code.length);
+    // The ten statements of the third measurement, as a guide written from them would print them: the claim statement
+    // named the tag request alone, and that one statement is not the policy's.
+    const CLAIM = "NoTenantPrincipalClaimsWhatNamesNoTenant";
+    const ten = copy().map((statement) => (statement.Sid === CLAIM ? { ...statement, Action: "bedrock-agentcore:TagResource" } : statement));
+    expect(asPolicy(ten as unknown as GuardStatement[]).length).toBe(3737);
+    expect(guideDifferences(ten, code)).toEqual([`${CLAIM} is not the policy's statement`]);
+    // The nine statements the guide printed for the build of commit dc8da49: the fifth is missing, and the first, the
+    // third and the claim statement are not the policy's.
+    const nine = ten
+      .filter((statement) => statement.Sid !== "TheTenantTagIsSetInOneSpellingOnly")
+      .map((statement) => {
+        if (!["TheTenantTagStaysWithItsTenant", "OnlyATenantPrincipalChangesTheTenantTag"].includes(String(statement.Sid))) return statement;
+        const condition = statement.Condition as Record<string, Record<string, unknown>>;
+        delete condition.StringNotEquals["aws:RequestTag/tenant-id"];
+        if (Object.keys(condition.StringNotEquals).length === 0) delete condition.StringNotEquals;
+        return { ...statement, Resource: [...TENANT_TAG_GUARD_CLAIMABLE_RESOURCES] };
+      });
+    expect(asPolicy(nine as unknown as GuardStatement[]).length).toBe(3163);
+    expect(guideDifferences(nine, code)).toEqual([
+      "the guide does not show TheTenantTagIsSetInOneSpellingOnly",
+      "TheTenantTagStaysWithItsTenant is not the policy's statement",
+      "OnlyATenantPrincipalChangesTheTenantTag is not the policy's statement",
+      `${CLAIM} is not the policy's statement`,
+    ]);
     // The two statements as the guide printed them before the Gateway and the create were held.
     const before = [
       {
@@ -1538,25 +2660,163 @@ describe("SCP-14 tenant-tag guard: the policy and the operator guide", () => {
     expect(guideDifferences(JSON.parse(JSON.stringify(widened)) as Record<string, unknown>[], code)).toEqual([
       `${String(code[0].Sid)} is not the policy's statement`,
     ]);
+    // Two keys of one condition in the other order, and one pattern in another case: each is another policy.
+    const reordered = copy();
+    (reordered[0].Condition as Record<string, unknown>).StringNotEquals = {
+      "aws:RequestTag/tenant-id": "${aws:ResourceTag/tenant-id}",
+      "aws:ResourceTag/tenant-id": "${aws:PrincipalTag/tenant-id}",
+    };
+    expect(guideDifferences(reordered, code)).toEqual([`${String(code[0].Sid)} is not the policy's statement`]);
+    const respelled = copy();
+    ((respelled[4].Condition as Record<string, Record<string, string[]>>)["ForAnyValue:StringLike"]["aws:TagKeys"])[0] = "t?????-??";
+    expect(guideDifferences(respelled, code)).toEqual([`${String(code[4].Sid)} is not the policy's statement`]);
   });
 
   it("is one policy an account can hold next to the others, under the size limit", () => {
     const scp14 = scp14TenantTagGuard();
     expect(scp14.bodyJson.length).toBeLessThanOrEqual(SCP_BODY_SOFT_LIMIT);
     expect(scp14.bodyJson.length).toBeLessThan(SCP_BODY_HARD_LIMIT);
-    expect((scp14.body as { Statement: unknown[] }).Statement).toHaveLength(9);
+    expect((scp14.body as { Statement: unknown[] }).Statement).toHaveLength(10);
     for (const statement of (scp14.body as { Statement: GuardStatement[] }).Statement) {
       expect(statement.Effect).toBe("Deny");
     }
     // The guide states the number of statements and the size of the policy they make, as they are.
     const size = scp14.bodyJson.length.toLocaleString("en-US");
-    expect(fs.readFileSync(GUIDE, "utf8")).toContain(
-      `These are its statements, all nine (${size} characters as one policy; a service control policy holds ${SCP_BODY_HARD_LIMIT.toLocaleString("en-US")}):`,
-    );
+    expect(size).toBe("3,773");
+    const guide = fs.readFileSync(GUIDE, "utf8");
+    expect(guide.split("\n").filter((line) => line.startsWith("These are its statements"))).toEqual([
+      `These are its statements, all ten (${size} characters as one policy; a service control policy holds ${SCP_BODY_HARD_LIMIT.toLocaleString("en-US")}):`,
+    ]);
+    // It no longer states the count and the size of the nine statements of the build before as those of the guard,
+    // nor the size of the ten of the third measurement.
+    expect(guide.includes("all nine")).toBe(false);
+    expect(guide.includes("3,163 characters as one policy")).toBe(false);
+    expect(guide.includes("3,737")).toBe(false);
+  });
+
+  it("says what was measured of these statements, what they give up and what is not validated yet", () => {
+    const guide = fs.readFileSync(GUIDE, "utf8");
+    const start = guide.indexOf(HEADING);
+    const rest = guide.slice(start + HEADING.length);
+    const next = rest.search(/\n#{1,4} /);
+    const section = next === -1 ? rest : rest.slice(0, next);
+    // The statements are the measured set, and the attachment is not validated yet. The section says so once, in this
+    // sentence. What the attachment has to show stands after it, and the other places of the section point there.
+    // When a run with the guard attached is on record, this sentence and the ones like it change together (the guide,
+    // the evidence record, README section 15 and the docs-site copies).
+    expect(section.includes("**The statements of the guard are the set that was measured, and its attachment has not been validated yet.**")).toBe(true);
+    expect(section.match(/has not been validated|is not validated|has not been attached|not inside a service control policy|No service control policy was created/g)).toEqual([
+      "has not been validated",
+    ]);
+    expect(
+      section.includes(
+        "What the attachment has to show: that AWS Organizations takes this document, which holds a policy variable on a resource tag and `ForAnyValue:StringLike`, as a service control policy",
+      ),
+    ).toBe(true);
+    expect(section.split("the beginning of this section").length - 1).toBe(3);
+    // It no longer forbids attaching because of the two defects of the statements before these: they are closed.
+    expect(section.includes("Do not attach the guard of this build")).toBe(false);
+    expect(/corrects neither|not corrected in this build|neither is corrected/i.test(section)).toBe(false);
+    expect(section.includes("both defects of the second measurement are closed")).toBe(true);
+    // Twin: the one thing it still tells an operator not to do.
+    expect(section.includes("Do not attach the guard to an account with one tenant")).toBe(true);
+    // Four measurements, each by the statements it was made of.
+    expect(section.includes("The statements were measured four times on 2026-11-30")).toBe(true);
+    for (const opening of [
+      "The first measurement was of the statements of commit `4b082b8`",
+      "The second measurement was of the statements of commit `dc8da49`",
+      "The third measurement was of ten statements that differ from the ones shown here in one action: the sixth statement named `bedrock-agentcore:TagResource` alone",
+      "The fourth measurement was of those ten statements first, and then of the statements shown here, which are the ones the repository holds now",
+    ]) {
+      expect(`${opening}: ${section.includes(opening)}`).toBe(`${opening}: true`);
+    }
+    expect(/measured three times|any of the three runs|The three measurements/.test(section)).toBe(false);
+    // What the measured set gives up, with the figures the module makes.
+    const scp14 = scp14TenantTagGuard();
+    const statements = (scp14.body as { Statement: GuardStatement[] }).Statement;
+    const largest = Math.max(...statements.map((statement) => JSON.stringify(statement).length));
+    const resourceOnly = scp14TenantTagGuard({ protectPrincipalTenantTag: false }).bodyJson.length;
+    const longestKey = [...Array(128).keys()]
+      .map((index) => index + 1)
+      .filter((length) => {
+        try {
+          return scp14TenantTagGuard({ tagKey: "t".repeat(length) }).bodyJson.length <= SCP_BODY_HARD_LIMIT;
+        } catch {
+          return false;
+        }
+      })
+      .pop();
+    expect([largest, resourceOnly, longestKey]).toEqual([484, 2951, 27]);
+    for (const limit of [
+      "A principal without a tenant tag may send again the value a Runtime or Gateway already has",
+      "A key that only looks like another spelling.",
+      "such as `Target-Id`",
+      `It is ${scp14.bodyJson.length.toLocaleString("en-US")} of the ${SCP_BODY_HARD_LIMIT.toLocaleString("en-US")} characters a service control policy holds.`,
+      `The largest statement is ${largest} characters, so two more statements of that size fit and a third does not.`,
+      `Without the three statements about a principal's own tag the policy is ${resourceOnly.toLocaleString("en-US")} characters.`,
+      `A key of nothing but letters fits up to ${longestKey} characters`,
+    ]) {
+      expect(`${limit}: ${section.includes(limit)}`).toBe(`${limit}: true`);
+    }
+    expect(scp14.bodyJson.length + 2 * (largest + 1)).toBeLessThanOrEqual(SCP_BODY_HARD_LIMIT);
+    expect(scp14.bodyJson.length + 3 * (largest + 1)).toBeGreaterThan(SCP_BODY_HARD_LIMIT);
+    // What the fourth measurement found, how the sixth statement closes it, and what that costs, with its figures.
+    for (const found of [
+      "| Remove the tag of one that names none | Refused | Allowed |",
+      "The sixth statement names the removal beside the tag request",
+      "A change of the tag is seen late, and for longer than two minutes.",
+      "the last answer that did not see a tag came 244.5 seconds after the tag had been assigned, and that is no bound",
+      "13.5 seconds after the assignment on a Runtime and 51.0 seconds after it on a Gateway",
+      "the same six series of 81 requests each were refused, all 486",
+      "the 281 requests of a seventh series, which ran for 420 seconds",
+      "A tenant principal can no longer remove a tenant tag where authorization sees none.",
+      "the resource's own tenant is refused as well",
+      "A principal without a tenant tag is not bound by the sixth statement.",
+      "A change of the policy is seen late as well.",
+      "a check that passes for one session does not show that the policy binds another",
+      "an update of the harness by that tenant and one by the harness's own tenant each left the tenant tag of the harness's Runtime as it was",
+      "A tenant tag with an empty value. For IAM such a tag is there",
+      "for a request on its own ARN IAM reads the endpoint's own tags as the resource's, not its Runtime's",
+      "486 requests, 486 refused",
+      "It did not see the tag at 0, 0, 2, 4, 38 and 31 of the 81 moments of the six series",
+      "281 of 281 refused, no tag seen at 56 moments, the last 244.5 seconds after the assignment",
+      "22 refused, 27 allowed, none differs from what the statements say",
+    ]) {
+      expect(`${found}: ${section.includes(found)}`).toBe(`${found}: true`);
+    }
+    // No sentence of the guide still gives two minutes as the time a change of the tag takes to be seen.
+    expect(/about two minutes|Wait two minutes/.test(guide)).toBe(false);
+    // The portal's rule for a tag in two spellings is said with the build that holds it, and is listed as resting on
+    // unit tests.
+    expect(section.includes("That rule is in the portal API from the commit that holds the statements shown here. A portal built from commit `dc8da49` reads the key as it is spelled")).toBe(true);
+    const notValidatedLive = guide.slice(guide.indexOf("\n### Not validated live\n"), guide.indexOf("\n### What became of the items earlier releases left open\n"));
+    expect(notValidatedLive.includes("- What the portal answers for a Runtime or Tool Gateway whose tags hold the `tenant-id` key in more than one spelling")).toBe(true);
+    expect(notValidatedLive.includes("it rests on unit tests")).toBe(true);
+    // What is not measured.
+    const notMeasured = section.slice(section.indexOf("Not measured in any of the four runs:"));
+    expect(section.includes("Not measured in any of the four runs:")).toBe(true);
+    for (const item of [
+      "- What the attachment has to show, which is listed at the beginning of this section.",
+      "- A tag key other than `tenant-id`.",
+      "- How long at most a change of the tag can go unseen, and what decides it.",
+      "- A resource that already carries the tag in two spellings",
+    ]) {
+      expect(`${item}: ${notMeasured.includes(item)}`).toBe(`${item}: true`);
+    }
+    // What the fourth measurement sent is no longer listed there.
+    for (const measured of ["on a Runtime endpoint that exists", "three spellings in one request", "a tag with an empty value,"]) {
+      expect(`${measured}: ${notMeasured.includes(measured)}`).toBe(`${measured}: false`);
+    }
+    // The simulator: asked about these statements, with the counts of the cases file as it is.
+    const simulated = GUARD_CASES.cases.filter((item) => Object.keys(item.tags ?? {}).filter((key) => key.toLowerCase() === GUARD_CASES.tagKey).length < 2);
+    const createsOnAFamily = simulated.filter((item) => (item.action.endsWith(":CreateAgentRuntime") && item.on === "runtime-family") || (item.action.endsWith(":CreateGateway") && item.on === "gateway-family"));
+    expect([GUARD_CASES.cases.length - simulated.length, simulated.length, createsOnAFamily.length]).toEqual([35, 170, 8]);
+    expect(section.includes(`it agreed with ${simulated.length - createsOnAFamily.length} of the ${simulated.length} cases that hold no tag key in more than one spelling`)).toBe(true);
+    expect(section.includes(`for those ${GUARD_CASES.cases.length - simulated.length} requests the live measurement is the only evidence`)).toBe(true);
   });
 
   it("the model reads a statement the way the guard relies on", () => {
-    // The four operators, each with the request that must hold and the one that must not.
+    // The operators, each with the request that must hold and the one that must not.
     const context = { "aws:PrincipalTag/tenant-id": "tenant-a", "aws:TagKeys": ["team", "tenant-id"] };
     expect(conditionHolds("StringEquals", "aws:PrincipalTag/tenant-id", "tenant-a", context)).toBe(true);
     expect(conditionHolds("StringEquals", "aws:ResourceTag/tenant-id", "tenant-a", context)).toBe(false);
@@ -1571,6 +2831,17 @@ describe("SCP-14 tenant-tag guard: the policy and the operator guide", () => {
     const emptyTag = { "aws:ResourceTag/tenant-id": "" };
     expect(conditionHolds("StringNotEquals", "aws:ResourceTag/tenant-id", "${aws:PrincipalTag/missing}", emptyTag)).toBe(true);
     expect(conditionHolds("StringEquals", "aws:ResourceTag/tenant-id", "${aws:PrincipalTag/missing}", emptyTag)).toBe(false);
+    // A variable on the resource's tag is the value the resource carries (measured): the request that sends it does
+    // not differ from it, another value does, and a request without the tag, such as an untag request, does.
+    const carried = { "aws:ResourceTag/tenant-id": "tenant-a", "aws:RequestTag/tenant-id": "tenant-a" };
+    const there = "${aws:ResourceTag/tenant-id}";
+    expect(conditionHolds("StringNotEquals", "aws:RequestTag/tenant-id", there, carried)).toBe(false);
+    expect(conditionHolds("StringNotEquals", "aws:RequestTag/tenant-id", there, { ...carried, "aws:RequestTag/tenant-id": "tenant-b" })).toBe(true);
+    expect(conditionHolds("StringNotEquals", "aws:RequestTag/tenant-id", there, { "aws:ResourceTag/tenant-id": "tenant-a" })).toBe(true);
+    expect(conditionHolds("StringEquals", "aws:RequestTag/tenant-id", there, carried)).toBe(true);
+    expect(conditionHolds("StringEquals", "aws:RequestTag/tenant-id", there, { ...carried, "aws:RequestTag/tenant-id": "tenant-b" })).toBe(false);
+    // Where the resource carries no such tag the variable has no value, and the negated operator holds (measured).
+    expect(conditionHolds("StringNotEquals", "aws:RequestTag/tenant-id", there, { "aws:RequestTag/tenant-id": "tenant-a" })).toBe(true);
     expect(conditionHolds("Null", "aws:ResourceTag/tenant-id", "true", context)).toBe(true);
     expect(conditionHolds("Null", "aws:PrincipalTag/tenant-id", "true", context)).toBe(false);
     expect(conditionHolds("Null", "aws:PrincipalTag/tenant-id", "false", context)).toBe(true);
@@ -1589,20 +2860,62 @@ describe("SCP-14 tenant-tag guard: the policy and the operator guide", () => {
     expect(conditionHolds("ForAllValues:StringNotEquals", "aws:TagKeys", ["tenant-id"], context)).toBe(false);
     // A request that names no tag satisfies ForAllValues, which is why it never stands alone.
     expect(conditionHolds("ForAllValues:StringNotEquals", "aws:TagKeys", ["tenant-id"], {})).toBe(true);
+    // A pattern is compared case by case: `?` is exactly one character and `*` any run of them. One value of the key
+    // that matches one pattern is enough, and a request that names no tag never matches.
+    expect(conditionHolds("ForAnyValue:StringLike", "aws:TagKeys", ["T?????-??"], spelled)).toBe(true);
+    expect(conditionHolds("ForAnyValue:StringLike", "aws:TagKeys", ["tE????-??", "tenant-iD"], spelled)).toBe(false);
+    expect(conditionHolds("ForAnyValue:StringLike", "aws:TagKeys", ["tE????-??", "T?????-??"], spelled)).toBe(true);
+    expect(conditionHolds("ForAnyValue:StringLike", "aws:TagKeys", ["T?????-??"], context)).toBe(false);
+    expect(conditionHolds("ForAnyValue:StringLike", "aws:TagKeys", ["t?????-??"], context)).toBe(true);
+    expect(conditionHolds("ForAnyValue:StringLike", "aws:TagKeys", ["T?????-??"], { "aws:TagKeys": ["Tenant-Idx"] })).toBe(false);
+    expect(conditionHolds("ForAnyValue:StringLike", "aws:TagKeys", ["T*"], { "aws:TagKeys": ["Tenant-Idx"] })).toBe(true);
+    expect(conditionHolds("ForAnyValue:StringLike", "aws:TagKeys", ["T?????-??"], { "aws:TagKeys": ["Target-Id"] })).toBe(true);
+    expect(conditionHolds("ForAnyValue:StringLike", "aws:TagKeys", ["T?????-??"], {})).toBe(false);
     // The name of a context key is read in any spelling; its value is not.
     expect(conditionHolds("StringEquals", "aws:RequestTag/tenant-id", "tenant-a", spelled)).toBe(true);
     expect(conditionHolds("StringEquals", "aws:RequestTag/tenant-id", "Tenant-A", spelled)).toBe(false);
     expect(conditionHolds("Null", "aws:RequestTag/tenant-id", "false", spelled)).toBe(true);
     expect(() => conditionHolds("ForAllValues:StringEquals", "aws:TagKeys", ["tenant-id"], context)).toThrow(/Unexpected operator/);
-    // A key held in two spellings: one value in both is that value; two values are read as the spelling that is asked for.
+    // A key held in two spellings: one value in both is that value; two values are read from the spelling that is
+    // not the policy's, which is what was measured, for a tag of the request and for a tag of the resource.
     const twice = { "aws:RequestTag/tenant-id": "tenant-a", "aws:RequestTag/Tenant-Id": "tenant-b" };
     expect(contextValue({ "aws:RequestTag/tenant-id": "tenant-a", "aws:RequestTag/Tenant-Id": "tenant-a" }, "aws:RequestTag/tenant-id")).toBe("tenant-a");
-    expect(contextValue(twice, "aws:RequestTag/tenant-id")).toBe("tenant-a");
-    expect(contextValue(twice, "aws:RequestTag/tenant-id", "the other")).toBe("tenant-b");
-    expect(conditionHolds("StringNotEquals", "aws:RequestTag/tenant-id", "tenant-a", twice)).toBe(false);
-    expect(conditionHolds("StringNotEquals", "aws:RequestTag/tenant-id", "tenant-a", twice, "the other")).toBe(true);
+    expect(contextValue(twice, "aws:RequestTag/tenant-id")).toBe("tenant-b");
+    expect(contextValue(twice, "aws:RequestTag/tenant-id", "the policy's")).toBe("tenant-a");
+    expect(contextValue({ "aws:ResourceTag/tenant-id": "tenant-a", "aws:ResourceTag/Tenant-Id": "tenant-b" }, "aws:ResourceTag/tenant-id")).toBe("tenant-b");
+    expect(conditionHolds("StringNotEquals", "aws:RequestTag/tenant-id", "tenant-a", twice)).toBe(true);
+    expect(conditionHolds("StringNotEquals", "aws:RequestTag/tenant-id", "tenant-a", twice, "the policy's")).toBe(false);
+    // A variable is resolved the same way.
+    expect(resolvedValue("${aws:RequestTag/tenant-id}", twice)).toBe("tenant-b");
+    expect(resolvedValue("${aws:RequestTag/tenant-id}", twice, "the policy's")).toBe("tenant-a");
+    expect(resolvedValue("${aws:RequestTag/tenant-id}", {})).toBeUndefined();
     expect(heldInTwoSpellings({ ...twice, "aws:TagKeys": ["tenant-id", "Tenant-Id"] })).toEqual(["aws:requesttag/tenant-id"]);
     expect(heldInTwoSpellings({ "aws:RequestTag/tenant-id": "tenant-a", "aws:RequestTag/Tenant-Id": "tenant-a" })).toEqual([]);
+    // Three spellings, and two of which neither is the policy's, have no one value: which IAM reads was not measured.
+    const thrice = { ...twice, "aws:RequestTag/TENANT-ID": "tenant-c" };
+    expect(() => contextValue(thrice, "aws:RequestTag/tenant-id")).toThrow(/in 3 spellings, of which 1 is the policy's/);
+    expect(() => contextValue({ "aws:RequestTag/Tenant-Id": "tenant-a", "aws:RequestTag/TENANT-ID": "tenant-b" }, "aws:RequestTag/tenant-id")).toThrow(
+      /in 2 spellings, of which 0 is the policy's/,
+    );
+    // Such a key is read once for each of its values. A value that is chosen for it is the one that is read, and a
+    // choice is not looked at where the reading was measured.
+    expect(readingsOf(thrice).map((reading) => reading.get("aws:requesttag/tenant-id"))).toEqual(["tenant-a", "tenant-b", "tenant-c"]);
+    expect(readingsOf({ "aws:RequestTag/tenant-id": "tenant-a", "aws:TagKeys": ["tenant-id"] })).toEqual([new Map()]);
+    const chosen = new Map([["aws:requesttag/tenant-id", "tenant-c"]]);
+    expect(contextValue(thrice, "aws:RequestTag/tenant-id", "the other", chosen)).toBe("tenant-c");
+    expect(resolvedValue("${aws:RequestTag/tenant-id}", thrice, "the other", chosen)).toBe("tenant-c");
+    expect(contextValue(twice, "aws:RequestTag/tenant-id", "the other", chosen)).toBe("tenant-b");
+    // A statement that compares the value refuses such a request under one reading, and a statement that looks at
+    // what the request names refuses it under all. The answer is what refuses it whichever value is read.
+    const byValue: GuardStatement = { Sid: "V", Effect: "Deny", Action: "x:Do", Resource: "*", Condition: { StringEquals: { "aws:RequestTag/tenant-id": "tenant-c" } } };
+    const byName: GuardStatement = { Sid: "N", Effect: "Deny", Action: "x:Do", Resource: "*", Condition: { Null: { "aws:RequestTag/tenant-id": "false" } } };
+    const asked: GuardRequest = { action: "x:Do", resource: "*", context: thrice };
+    expect(refusedBy([byValue, byName], asked)).toEqual(["N"]);
+    expect(refusedUnderSomeReading([byValue, byName], asked)).toEqual(["V", "N"]);
+    // Twin: a request whose reading was measured has one answer under both.
+    const measuredReading: GuardRequest = { action: "x:Do", resource: "*", context: twice };
+    expect(refusedBy([{ ...byValue, Condition: { StringEquals: { "aws:RequestTag/tenant-id": "tenant-b" } } }, byName], measuredReading)).toEqual(["V", "N"]);
+    expect(refusedUnderSomeReading([{ ...byValue, Condition: { StringEquals: { "aws:RequestTag/tenant-id": "tenant-a" } } }, byName], measuredReading)).toEqual(["N"]);
     // A statement on a resource: `*` is any run of characters and `?` exactly one. `*` alone names every resource,
     // the family taken literally included; a pattern that asks for two characters does not name that string.
     const statement = (resource: string): GuardStatement => ({ Sid: "S", Effect: "Deny", Action: "x:Do", Resource: resource });
@@ -1614,5 +2927,8 @@ describe("SCP-14 tenant-tag guard: the policy and the operator guide", () => {
     expect(refusedBy([statement("arn:aws:x:*:*:thing/??*")], on("arn:aws:x:eu-west-1:444444444444:thing/ab"))).toEqual(["S"]);
     expect(refusedBy([statement("arn:aws:x:*:*:thing/??*")], on("arn:aws:x:eu-west-1:444444444444:thing/*"))).toEqual([]);
     expect(refusedBy([statement("*")], on("arn:aws:x:eu-west-1:444444444444:thing/*"))).toEqual(["S"]);
+    // A family under an id, taken literally, is covered by both forms: the endpoints of a Runtime.
+    expect(refusedBy([statement("arn:aws:x:*:*:thing/??*")], on("arn:aws:x:eu-west-1:444444444444:thing/abc/part/*"))).toEqual(["S"]);
+    expect(refusedBy([statement("arn:aws:x:*:*:thing/*")], on("arn:aws:x:eu-west-1:444444444444:thing/abc/part/*"))).toEqual(["S"]);
   });
 });

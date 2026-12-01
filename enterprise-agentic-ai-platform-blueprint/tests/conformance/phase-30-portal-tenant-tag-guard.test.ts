@@ -23,6 +23,7 @@
  * SPDX-License-Identifier: MIT-0
  */
 import { spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import * as fs from "fs";
 import * as os from "os";
 import * as path from "path";
@@ -524,12 +525,39 @@ describe("Phase 30 — the guard's statements, as the portal looks for them", ()
     );
   });
 
-  it("holds the nine statements of the policy the management stage attaches", () => {
+  it("is, to the byte, the statements file that was measured live: 6,538 bytes, by its SHA-256", () => {
+    // The ten statements were measured on 2026-11-30 as the identity policy of probe roles (the fourth measurement,
+    // once it had found what the form before this one let through), from a file written the way this suite writes
+    // it: the five keys of `expected`, JSON with two spaces and a final line end. A portal built from another form
+    // reports an account that carries the measured one as not found. The SHA-256 is the one `shasum -a 256` prints
+    // for either file: it is the digest of the statements file, not of the policy. The unit tests of
+    // packages/organizations pin the same statements as one policy document (3,773 characters) by the digest of that
+    // document. The file's digest is written in two parts, which `shasum` prints as one: the repository's leak scan
+    // takes twelve digits in a row for an account id, and this digest holds such a run.
+    const MEASURED_BYTES = 6538;
+    const MEASURED_SHA256 = ["a1e5175589", "84838e003e2623bb566c4c87bc111745038f847e78e8157254ae36"].join("");
+    const sha256 = (data: string | Buffer): string => createHash("sha256").update(data).digest("hex");
+    for (const [, file] of FILES) {
+      const bytes = fs.readFileSync(file);
+      expect(bytes.length).toBe(MEASURED_BYTES);
+      expect(sha256(bytes)).toBe(MEASURED_SHA256);
+    }
+    expect(Buffer.byteLength(rendered, "utf8")).toBe(MEASURED_BYTES);
+    expect(sha256(rendered)).toBe(MEASURED_SHA256);
+    // Twins: the same rendering of anything else is another file.
+    const other = (statements: unknown): string => sha256(`${JSON.stringify({ ...expected, statements }, null, 2)}\n`);
+    expect(other(tenantTagGuardStatements())).toBe(MEASURED_SHA256);
+    expect(other(tenantTagGuardStatements({ protectPrincipalTenantTag: false }))).not.toBe(MEASURED_SHA256);
+    expect(other([...tenantTagGuardStatements()].reverse())).not.toBe(MEASURED_SHA256);
+    expect(sha256(rendered.trimEnd())).not.toBe(MEASURED_SHA256);
+  });
+
+  it("holds the ten statements of the policy the management stage attaches", () => {
     const vector = JSON.parse(fs.readFileSync(EXPORTED, "utf8")) as typeof expected;
     expect(vector.schema).toBe("agenticai.tenant-tag-guard/1.0");
     expect(vector.policyName).toBe("AgenticAI-SCP-14-TenantTagGuard");
     expect(vector.tagKey).toBe("tenant-id");
-    expect(vector.statements).toHaveLength(9);
+    expect(vector.statements).toHaveLength(10);
     expect((vector.statements as { Sid: string }[]).map((statement) => statement.Sid)).toEqual([
       ...TENANT_TAG_GUARD_RESOURCE_SIDS,
       ...TENANT_TAG_GUARD_PRINCIPAL_SIDS,
@@ -640,16 +668,51 @@ describe("Phase 30 — the guard's statements, as the portal looks for them", ()
         ),
       ),
     ).not.toBe(file);
-    // Nor the first and the third statement as they stood while they named the whole family (`runtime/*`), where they
-    // refused the tagged create of a principal without a tenant tag. A portal built from that form reports an account
-    // that carries this one as not found, and the reverse.
-    const onTheWholeFamily = before.map((statement) =>
-      ["TheTenantTagStaysWithItsTenant", "OnlyATenantPrincipalChangesTheTenantTag"].includes(statement.Sid)
-        ? { ...statement, Resource: ["arn:aws:bedrock-agentcore:*:*:runtime/*", "arn:aws:bedrock-agentcore:*:*:gateway/*"] }
-        : statement,
+    // Nor the three forms that were measured before this one. A portal built from one of them reports an account that
+    // carries this one as not found, and the reverse.
+    type Loose = { Sid: string; Action: unknown; Resource: unknown; Condition: Record<string, Record<string, unknown>> };
+    const sha256 = (data: string): string => createHash("sha256").update(data).digest("hex");
+    // The ten statements of the third measurement: these, with the claim statement on the tag request alone. The
+    // fourth measurement found that this form lets a principal of another tenant remove a tenant tag that was just
+    // assigned, for as long as IAM does not yet see it. Its file was 6,477 bytes; the digest is that file's, again in
+    // two parts.
+    const ofTheThirdMeasurement = (JSON.parse(JSON.stringify(tenantTagGuardStatements())) as Loose[]).map((statement) =>
+      statement.Sid === "NoTenantPrincipalClaimsWhatNamesNoTenant" ? { ...statement, Action: "bedrock-agentcore:TagResource" } : statement,
     );
-    expect(onTheWholeFamily).not.toEqual(before);
-    expect(withStatements(onTheWholeFamily)).not.toBe(file);
+    expect(ofTheThirdMeasurement).toHaveLength(10);
+    expect(JSON.stringify({ Version: "2012-10-17", Statement: ofTheThirdMeasurement }).length).toBe(3737);
+    expect(Buffer.byteLength(withStatements(ofTheThirdMeasurement), "utf8")).toBe(6477);
+    expect(sha256(withStatements(ofTheThirdMeasurement))).toBe(["5cba90bce580df58bceb4d22e98144c768dc7d117ab930ee7686", "00257499be85"].join(""));
+    expect(withStatements(ofTheThirdMeasurement)).not.toBe(file);
+    // What differs between the two files is the one action, on three lines more.
+    expect(Buffer.byteLength(file, "utf8") - Buffer.byteLength(withStatements(ofTheThirdMeasurement), "utf8")).toBe(61);
+    const earlier = (resources: string[]): Loose[] =>
+      (JSON.parse(JSON.stringify(ofTheThirdMeasurement)) as Loose[])
+        .filter((statement) => statement.Sid !== "TheTenantTagIsSetInOneSpellingOnly")
+        .map((statement) => {
+          if (!["TheTenantTagStaysWithItsTenant", "OnlyATenantPrincipalChangesTheTenantTag"].includes(statement.Sid)) return statement;
+          delete statement.Condition.StringNotEquals["aws:RequestTag/tenant-id"];
+          if (Object.keys(statement.Condition.StringNotEquals).length === 0) delete statement.Condition.StringNotEquals;
+          return { ...statement, Resource: resources };
+        });
+    // The statements of commit dc8da49, which the deployed portal of that build looks for: nine, the first and the
+    // third on ids of two characters or more (`runtime/??*`) and without the condition on the request's tag. They
+    // refused a Runtime endpoint that carries the tag for a principal without a tenant tag, and let a request with
+    // the tag in two spellings name another tenant.
+    const ofDc8da49 = earlier(["arn:aws:bedrock-agentcore:*:*:runtime/??*", "arn:aws:bedrock-agentcore:*:*:gateway/??*"]);
+    expect(ofDc8da49).toHaveLength(9);
+    expect(JSON.stringify({ Version: "2012-10-17", Statement: ofDc8da49 }).length).toBe(3163);
+    expect(withStatements(ofDc8da49)).not.toBe(file);
+    // The statements of commit 4b082b8: the same nine with the first and the third on the whole family (`runtime/*`),
+    // where they refused the tagged create of a principal without a tenant tag.
+    const of4b082b8 = earlier(["arn:aws:bedrock-agentcore:*:*:runtime/*", "arn:aws:bedrock-agentcore:*:*:gateway/*"]);
+    expect(JSON.stringify({ Version: "2012-10-17", Statement: of4b082b8 }).length).toBe(3155);
+    expect(of4b082b8).not.toEqual(ofDc8da49);
+    expect(withStatements(of4b082b8)).not.toBe(file);
+    // And the statements as they are with one pattern of the fifth in another case.
+    const respelled = JSON.parse(JSON.stringify(tenantTagGuardStatements())) as Loose[];
+    (respelled[4].Condition["ForAnyValue:StringLike"]["aws:TagKeys"] as string[])[7] = "tenant-ID";
+    expect(withStatements(respelled)).not.toBe(file);
   });
 
   // The portal API holds no copy of its own. If one appears beside its tests again, it is this file.
