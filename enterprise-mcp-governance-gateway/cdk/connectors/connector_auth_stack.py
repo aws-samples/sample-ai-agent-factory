@@ -11,7 +11,7 @@ stack hosts a tiny browser SPA that does it out-of-band, ONCE per user per provi
       → Cognito Hosted UI login (the gateway's OWN user pool; federatable to Entra/Okta)
       → SPA probes a tool via the gateway /mcp (CORS-allowed) → -32042 authorization URL
       → provider consent in the browser
-      → /callback: Cognito Identity Pool → temp AWS creds → CompleteResourceTokenAuth
+      → /callback: Cognito-authorized backend → caller-bound CompleteResourceTokenAuth
       → token vaulted for that user; Kiro (same user) now just works.
 
 Design choices (see the connectors README):
@@ -21,15 +21,13 @@ Design choices (see the connectors README):
     self-drive GetResourceOauth2Token ("cannot retrieve an access token by the
     caller"). Instead the SPA probes the gateway /mcp (CORS is open: allow-origin
     ``*``, allow-headers authorization/content-type/mcp-protocol-version) to get the
-    ``-32042`` URL, and completes with CompleteResourceTokenAuth from the browser —
-    the proven path (authorize.py + the enterprise-mcp-demo).
-  * Provider-generic: one SPA + Identity Pool + role serve every connector. A new
+    ``-32042`` URL. A backend verifies the same caller and completes the session.
+  * Provider-generic: one SPA + completion backend serve every connector. A new
     connector (GitHub, Slack, …) is just another entry in the SPA ``config.json``
     providers map + its own credential provider + Cedar policy. Fits the
     ``mcp-connector-*`` convention already used by the gateway role grant.
 
-The JWT never touches any server: the browser holds it and exchanges it via the
-Identity Pool for scoped temp creds. This stack stores NO secrets.
+The browser receives no AWS credentials or confidential application secrets.
 """
 from pathlib import Path
 
@@ -44,6 +42,9 @@ from aws_cdk import (
     aws_cloudfront as cloudfront,
     aws_cloudfront_origins as origins,
     aws_cognito as cognito,
+    aws_apigatewayv2 as apigateway,
+    aws_apigatewayv2_authorizers as authorizers,
+    aws_apigatewayv2_integrations as integrations,
     aws_iam as iam,
     aws_lambda as lambda_,
     aws_s3 as s3,
@@ -66,8 +67,8 @@ class ConnectorAuthStack(Stack):
             self, "/enterprise-mcp-gateway/cognito/pool-id")
         gateway_id = ssm.StringParameter.value_for_string_parameter(
             self, "/enterprise-mcp-gateway/gateway/id")
-        # The gateway's auto-created workload identity name == the gateway id; the
-        # SPA passes this to GetWorkloadAccessTokenForUserId / GetResourceOauth2Token.
+        # The gateway's auto-created workload identity name == the gateway id.
+        # The completion backend is scoped to this gateway's workload identity.
         workload_name = gateway_id
 
         user_pool = cognito.UserPool.from_user_pool_id(self, "GatewayUserPool", pool_id)
@@ -116,59 +117,59 @@ class ConnectorAuthStack(Stack):
                 flows=cognito.OAuthFlows(authorization_code_grant=True),
                 scopes=[cognito.OAuthScope.OPENID, cognito.OAuthScope.EMAIL,
                         cognito.OAuthScope.PROFILE,
-                        # The gateway requires an MCP-authorizing scope on the access
-                        # token. The admin-flow token Kiro uses carries
-                        # aws.cognito.signin.user.admin; a Hosted-UI token has none of
-                        # that, so tools/call → -32002 insufficient_scope. Request the
-                        # gateway pool's resource-server scope instead ("mcp-gateway"
-                        # resource server, "read" scope) — matches the enterprise-mcp-demo.
+                        cognito.OAuthScope.COGNITO_ADMIN,
+                        # Resource-server read authorizes gateway calls. The
+                        # Cognito admin scope above authorizes GetUser validation
+                        # at the caller-bound completion backend.
                         cognito.OAuthScope.custom("mcp-gateway/read")],
                 # Cognito Hosted UI login returns to the SPA root; localhost for dev.
                 callback_urls=[site_url, "http://localhost:5173"],
                 logout_urls=[site_url, "http://localhost:5173"],
             ),
             supported_identity_providers=[cognito.UserPoolClientIdentityProvider.COGNITO],
+            write_attributes=cognito.ClientAttributes().with_standard_attributes(email=True),
             generate_secret=False,  # public SPA client (PKCE), no secret in the browser
         )
 
-        # ── Cognito Identity Pool → temp AWS creds for the browser ───────────────
-        identity_pool = cognito.CfnIdentityPool(
-            self,
-            "ConnectorAuthIdentityPool",
-            identity_pool_name="mcp-connector-auth-identity-pool",
-            allow_unauthenticated_identities=False,
-            cognito_identity_providers=[
-                cognito.CfnIdentityPool.CognitoIdentityProviderProperty(
-                    client_id=web_client.user_pool_client_id,
-                    provider_name=f"cognito-idp.{self.region}.amazonaws.com/{pool_id}",
-                )
-            ],
+        # Existing local users without individual credentials must reset before
+        # this public OAuth client becomes available. Federated users are excluded.
+        reset_fn = lambda_.Function(
+            self, "ResetLegacyCredentialsFn",
+            runtime=lambda_.Runtime.PYTHON_3_12,
+            handler="index.on_event",
+            code=bundled_asset(_HERE / "reset_legacy_credentials"),
+            timeout=Duration.minutes(2),
         )
+        reset_fn.add_to_role_policy(iam.PolicyStatement(
+            actions=["cognito-idp:ListUsers", "cognito-idp:AdminSetUserPassword",
+                     "cognito-idp:AdminUserGlobalSignOut"],
+            resources=[f"arn:aws:cognito-idp:{self.region}:{self.account}:userpool/{pool_id}"],
+        ))
+        reset_fn.add_to_role_policy(iam.PolicyStatement(
+            actions=["secretsmanager:GetSecretValue"],
+            resources=[f"arn:aws:secretsmanager:{self.region}:{self.account}:secret:enterprise-mcp-gateway/users/*"],
+        ))
+        reset_provider = cr.Provider(self, "ResetLegacyCredentialsProvider", on_event_handler=reset_fn)
+        reset = CustomResource(
+            self, "ResetLegacyCredentials", service_token=reset_provider.service_token,
+            properties={
+                "UserPoolId": pool_id,
+                "CredentialVersion": "individual-v1",
+                "MigrationRevision": "owner-record-v2",
+            },
+        )
+        web_client.node.add_dependency(reset)
 
-        # ── AuthOnboardingRole — assumed by authenticated Identity Pool users ────
-        # The browser (as the signed-in user) assumes this via AssumeRoleWithWebIdentity
-        # and calls the AgentCore Identity APIs to drive + complete the 3LO consent.
-        auth_role = iam.Role(
-            self,
-            "AuthOnboardingRole",
-            assumed_by=iam.FederatedPrincipal(
-                "cognito-identity.amazonaws.com",
-                conditions={
-                    "StringEquals": {"cognito-identity.amazonaws.com:aud": identity_pool.ref},
-                    "ForAnyValue:StringLike": {"cognito-identity.amazonaws.com:amr": "authenticated"},
-                },
-                assume_role_action="sts:AssumeRoleWithWebIdentity",
-            ),
-            description="Authenticated Cognito Identity Pool users: drive + complete "
-                        "AgentCore 3LO consent for mcp-connector-* providers",
+        completion_fn = lambda_.Function(
+            self, "CompleteConsentFn",
+            runtime=lambda_.Runtime.PYTHON_3_12,
+            handler="index.handler",
+            code=bundled_asset(_HERE / "complete_consent"),
+            timeout=Duration.seconds(30),
+            environment={"USER_POOL_ID": pool_id},
+            description="Complete OAuth consent using the verified Cognito caller's exact token",
         )
-        # Complete the 3LO session binding from the browser. NOTE: the SPA does NOT
-        # self-drive GetResourceOauth2Token — the gateway's workload identity is
-        # service-linked ("cannot retrieve an access token by the caller"), so the
-        # SPA instead PROBES a tool through the gateway (/mcp tools/call, CORS-allowed)
-        # to obtain the -32042 authorization URL, then completes here. So the only
-        # AgentCore action the browser needs is CompleteResourceTokenAuth.
-        auth_role.add_to_policy(
+        completion_fn.add_to_role_policy(
             iam.PolicyStatement(
                 sid="CompleteResourceTokenAuth",
                 effect=iam.Effect.ALLOW,
@@ -195,15 +196,9 @@ class ConnectorAuthStack(Stack):
                 ],
             )
         )
-        # Browser-side CompleteResourceTokenAuth exchanges the auth code using the
-        # provider's client secret. It reads it either from AgentCore's MANAGED vault
-        # (bedrock-agentcore-identity*) or, for EXTERNAL providers, from the connector's
-        # own secret — so grant both. Scoped to the enterprise-mcp-connector/* naming
-        # convention to stay generic across connectors (not tied to one provider).
-        # NOTE (hardening): this is inherent to browser-side completion — the federated
-        # SPA role can read connector client secrets. A server-side completion Lambda
-        # would remove that exposure (tracked as a future option).
-        auth_role.add_to_policy(
+        # Only the trusted completion service can satisfy AgentCore's confidential
+        # secret read. No Identity Pool or browser-assumable IAM role is created.
+        completion_fn.add_to_role_policy(
             iam.PolicyStatement(
                 sid="ConnectorProviderSecretRead",
                 effect=iam.Effect.ALLOW,
@@ -214,11 +209,24 @@ class ConnectorAuthStack(Stack):
                 ],
             )
         )
-        cognito.CfnIdentityPoolRoleAttachment(
-            self,
-            "ConnectorAuthIdentityPoolRoles",
-            identity_pool_id=identity_pool.ref,
-            roles={"authenticated": auth_role.role_arn},
+        completion_api = apigateway.HttpApi(
+            self, "ConsentCompletionApi",
+            cors_preflight=apigateway.CorsPreflightOptions(
+                allow_origins=[site_url],
+                allow_methods=[apigateway.CorsHttpMethod.POST],
+                allow_headers=["Authorization", "Content-Type"],
+            ),
+        )
+        completion_api.add_routes(
+            path="/complete",
+            methods=[apigateway.HttpMethod.POST],
+            integration=integrations.HttpLambdaIntegration("CompleteConsentIntegration", completion_fn),
+            authorizer=authorizers.HttpJwtAuthorizer(
+                "ConsentCaller",
+                f"https://cognito-idp.{self.region}.amazonaws.com/{pool_id}",
+                jwt_audience=[web_client.user_pool_client_id],
+            ),
+            authorization_scopes=["aws.cognito.signin.user.admin"],
         )
 
         # ── Register the SPA client in the gateway's allowedClients (Option A) ───
@@ -323,7 +331,7 @@ class ConnectorAuthStack(Stack):
         CfnOutput(self, "SiteUrl", value=site_url,
                   description="Connector Authorize SPA URL (visit /auth?provider=<name>)")
         CfnOutput(self, "SiteBucketName", value=site_bucket.bucket_name)
-        CfnOutput(self, "IdentityPoolId", value=identity_pool.ref)
+        CfnOutput(self, "CompletionUrl", value=f"{completion_api.api_endpoint}/complete")
         CfnOutput(self, "UserPoolClientId", value=web_client.user_pool_client_id)
         CfnOutput(self, "HostedUiDomain", value=hosted_ui.domain_name)
         CfnOutput(self, "CognitoLoginDomain", value=cognito_login)

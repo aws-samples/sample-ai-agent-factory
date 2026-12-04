@@ -13,8 +13,13 @@ authorizes AWS to act on **their own** Atlassian account (OAuth **3LO**).
 - **Inbound** (MCP client → gateway): the Cognito JWT + Cedar, exactly as the core gateway.
 - **Outbound** (gateway → Atlassian, *as the user*): a per-user Atlassian OAuth token,
   obtained once via **3LO consent** and stored in AgentCore Identity's token vault
-  (keyed to the caller's `sub`). Governance is unchanged — the connector only adds
-  this outbound consent.
+  (keyed to the caller's `sub`).
+- **At the connector**: the request interceptor copies the authenticated Cognito
+  access JWT into `X-Enterprise-Access-Token`. The target and Runtime allowlist
+  this separate header while `Authorization` retains the user's Atlassian token.
+  The server independently verifies the enterprise signature, fixed issuer,
+  expiry, access-token type, subject and current gateway client allowlist.
+  Every write also requires the signed `role` claim to equal `atlassian-writer`.
 
 It ships **fully in CDK** as two independent stacks:
 
@@ -22,7 +27,7 @@ It ships **fully in CDK** as two independent stacks:
   Runtime, the **OAuth2 credential provider**, the gateway **target**, and the
   **12 Cedar policies** (read = all, write = role `atlassian-writer`).
 - **`ConnectorAuthStack`** — a shared, provider-generic **consent SPA** (Cognito
-  Hosted UI + Identity Pool + S3/CloudFront) that completes the browser-based 3LO
+  Hosted UI + authorized completion API + S3/CloudFront) that completes the browser-based 3LO
   for MCP clients (e.g. Kiro) that can't drive the consent themselves.
 
 ## Prerequisites
@@ -153,10 +158,13 @@ tool is filtered from the list for non-`atlassian-writer` users).
   `https://api.atlassian.com`, so it needs internet egress. Atlassian is third-party SaaS —
   there is no PrivateLink target — so a VPC-private runtime would still need a NAT gateway to
   reach the same public endpoint: more cost and moving parts, no less exposure. Inbound is
-  restricted: the runtime accepts only requests carrying a valid **Atlassian OIDC token**
-  (JWT authorizer), limited to the declared scopes, and only the `Authorization` header is
-  forwarded into the container. In this sample it is reached **only** through the AgentCore
-  Gateway, which applies the Cognito JWT check, the interceptors and Cedar `ENFORCE` first.
+  restricted by the provider JWT authorizer and by independent enterprise
+  authorization inside the server. A provider token alone cannot invoke tools;
+  a signed enterprise reader cannot invoke any write, even through the direct
+  Runtime endpoint. A valid enterprise writer with a valid provider token can
+  still call Runtime directly; this extra check enforces enterprise write
+  permission, and does not claim that direct calls traverse Gateway interceptors
+  or its audit trail. Clients should use the governed Gateway endpoint.
   For an internal MCP server with no third-party egress, use a VPC configuration and front it
   with PrivateLink instead.
 - **The client secret never enters CloudFormation.** AgentCore Identity reads it straight from
@@ -165,6 +173,37 @@ tool is filtered from the list for non-`atlassian-writer` users).
 - **Per-user tokens are vaulted by AgentCore Identity**, keyed to the caller's Cognito `sub`.
   One user's consent never grants another user access, and the same Cedar policies apply to
   every caller regardless of whose Atlassian token is used.
+- **The browser has no secret-read role.** The completion API validates the access
+  token's subject with Cognito `GetUser`, compares it with the JWT-authorizer subject,
+  and sends that exact token to AgentCore for session binding. The optional stack
+  resets unmarked legacy shared-password accounts before creating its public client;
+  register/reset affected local users with individual credentials first.
+- **Error logs omit private arguments.** HTTP, network, invalid URL, and decode
+  failures emit fixed status text without Jira/Confluence queries, paths, bodies,
+  tokens, or raw chained exception messages.
+
+For an existing deployment, update `EnterpriseMcpGatewayStack` first so its
+request interceptor forwards the authenticated enterprise token, then update
+`AtlassianConnectorStack` to rebuild the server image, update the Runtime
+allowlist and role, and update target metadata. The Runtime role receives only
+`GetGateway` on the configured gateway for client discovery. Verification fails
+closed if JWKS retrieval or gateway discovery fails, or the allowlist is empty.
+The consent SPA continues to work because the server reads the gateway's current
+allowed clients, including the separately registered SPA client.
+
+Writes remain denied for the sample's current demo access tokens. Enabling writes
+requires a trusted Cognito pre-token-generation trigger that emits the exact
+`role=atlassian-writer` access-token claim used by both Cedar and the server.
+Users must not be able to set that claim or its source attribute themselves.
+After rollout, test a reader through Gateway, a reader directly against Runtime,
+and a signed writer through Gateway with their own provider consent. These local
+changes have not exercised live provider token acceptance or header propagation.
+
+The server pins MCP SDK `1.30.0`, the patched 1.x release for the SDK's published
+High/Medium advisories, with `PyJWT 2.15.1` and `cryptography 50.0.2`
+for enterprise JWT verification. Local registered-tool dispatch tests preserve the
+current tools' text-only MCP response shape and exercise their existing PII
+screening; they do not establish live Gateway response transformations.
 
 ## Teardown
 

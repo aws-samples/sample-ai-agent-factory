@@ -63,6 +63,7 @@ SCOPES = [
     "read:confluence-content.all", "write:confluence-content",
     "read:confluence-space.summary", "search:confluence", "offline_access",
 ]
+ENTERPRISE_TOKEN_HEADER = "X-Enterprise-Access-Token"
 
 
 # Static tool schema (schema-upfront). Mirrors connectors/atlassian/mcp_server/server.py.
@@ -117,6 +118,8 @@ class AtlassianConnectorStack(Stack):
             self, "/enterprise-mcp-gateway/gateway/arn")
         policy_engine_id = ssm.StringParameter.value_for_string_parameter(
             self, "/enterprise-mcp-gateway/policy-engine/id")
+        enterprise_pool_id = ssm.StringParameter.value_for_string_parameter(
+            self, "/enterprise-mcp-gateway/cognito/pool-id")
 
         # Non-secret connector config → SSM (discovery pattern).
         ssm.StringParameter(self, "ClientIdParam",
@@ -139,11 +142,9 @@ class AtlassianConnectorStack(Stack):
             # target; a VPC-private runtime would need a NAT gateway to reach the same
             # public endpoint — added cost and complexity for no reduction in exposure.
             #
-            # Inbound is not open: the runtime accepts only requests bearing a valid
-            # Atlassian OIDC token (JWT authorizer below), restricted to the listed scopes,
-            # and only the Authorization header is forwarded into the container. In this
-            # sample it is reached solely through the AgentCore Gateway, which applies the
-            # Cognito JWT check, the interceptors and Cedar ENFORCE first.
+            # The Runtime validates the provider OAuth token. The container independently
+            # verifies the enterprise Cognito JWT and signed writer role too: a provider
+            # token alone must not bypass Cedar's enterprise write authorization.
             #
             # For a VPC-only deployment (an internal MCP server with no third-party egress),
             # swap this for a VPC configuration and front it with PrivateLink.
@@ -155,9 +156,20 @@ class AtlassianConnectorStack(Stack):
                 allowed_scopes=["read:jira-work", "write:jira-work", "read:jira-user",
                                 "offline_access"]),
             request_header_configuration=agentcore.RequestHeaderConfiguration(
-                allowlisted_headers=["Authorization"]),
-            environment_variables={"ATLASSIAN_CLOUD_ID": cloud_id},
+                allowlisted_headers=["Authorization", ENTERPRISE_TOKEN_HEADER]),
+            environment_variables={
+                "ATLASSIAN_CLOUD_ID": cloud_id,
+                "ENTERPRISE_TOKEN_ISSUER":
+                    f"https://cognito-idp.{self.region}.amazonaws.com/{enterprise_pool_id}",
+                "ENTERPRISE_GATEWAY_ID": gateway_id,
+                "ENTERPRISE_REGION": self.region,
+            },
         )
+        runtime.role.add_to_principal_policy(iam.PolicyStatement(
+            sid="ReadEnterpriseGatewayClients",
+            actions=["bedrock-agentcore:GetGateway"],
+            resources=[gateway_arn],
+        ))
 
         # Native Atlassian OAuth2 credential provider — AgentCore Identity reads the
         # client secret DIRECTLY from Secrets Manager (client_secret_config), so the
@@ -213,6 +225,7 @@ class AtlassianConnectorStack(Stack):
                 "DefaultReturnUrl": RETURN_URL,
                 "ToolSchema": json.dumps({"tools": MCP_TOOL_SCHEMA}),
                 "TargetName": "Atlassian",
+                "EnterpriseTokenHeader": ENTERPRISE_TOKEN_HEADER,
             },
         )
 

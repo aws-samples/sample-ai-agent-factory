@@ -21,11 +21,32 @@
 #   bash scripts/connect-coding-agent.sh kiro-global    # merge into the GLOBAL Kiro config (~/.kiro/settings/mcp.json)
 #
 set -euo pipefail
+umask 077
 cd "$(dirname "$0")/.."
 ROOT="$(pwd)"
 REGION="${AWS_REGION:-${AWS_DEFAULT_REGION:-us-west-2}}"
 SSM_PREFIX="${SSM_PREFIX:-/enterprise-mcp-gateway}"
 MODE="${1:-claude}"
+case "$MODE" in claude|claude-register|kiro-cli|kiro|kiro-global) ;; *)
+  echo "Unknown mode: $MODE" >&2; exit 1 ;;
+esac
+TEMP_MCP_DIR=""
+AGENT_CONFIG_CREATED=0
+AGENT_BACKUP=""
+cleanup() {
+  if [ "$AGENT_CONFIG_CREATED" -eq 1 ]; then
+    if [ -n "$AGENT_BACKUP" ]; then
+      mv -- "$AGENT_BACKUP" "$ROOT/.kiro/agents/governance-test.json"
+    else
+      rm -f -- "$ROOT/.kiro/agents/governance-test.json"
+    fi
+  fi
+  [ -z "$TEMP_MCP_DIR" ] || rm -rf -- "$TEMP_MCP_DIR"
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+trap 'exit 129' HUP
 
 ssm_get() { aws ssm get-parameter --region "$REGION" --name "$1" --query 'Parameter.Value' --output text 2>/dev/null || true; }
 
@@ -44,19 +65,16 @@ JWT="$(bash "$ROOT/scripts/get-token.sh")"
 [ -n "$JWT" ] || { echo "Failed to mint JWT — run scripts/seed-demo-users.sh after deploy"; exit 1; }
 echo ">> Token minted (valid ~1h)."
 
-MCP_CONFIG="/tmp/agc_mcp.json"
-python3 - "$GATEWAY_URL" "$JWT" > "$MCP_CONFIG" <<'PY'
-import json,sys
-url,tok=sys.argv[1],sys.argv[2]
-print(json.dumps({"mcpServers":{"enterprise-gateway":{"type":"http","url":url,
-  "headers":{"Authorization":"Bearer "+tok}}}}, indent=2))
-PY
+export GATEWAY_URL JWT
+if [ "$MODE" = "claude" ]; then
+  TEMP_MCP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/agc-mcp.XXXXXXXX")"
+  MCP_CONFIG="$TEMP_MCP_DIR/mcp.json"
+  python3 "$ROOT/scripts/private_mcp_config.py" "$MCP_CONFIG" --kind claude
+fi
 
 case "$MODE" in
   claude-register)
-    claude mcp remove enterprise-gateway 2>/dev/null || true
-    claude mcp add --transport http --scope project enterprise-gateway "$GATEWAY_URL" \
-      --header "Authorization: Bearer $JWT"
+    python3 "$ROOT/scripts/private_mcp_config.py" "$ROOT/.mcp.json" --kind claude --backup >/dev/null
     echo ">> Registered in .mcp.json (project scope). Run 'claude' and approve the server."
     echo ">> NOTE: token expires in ~1h; re-run to refresh the header."
     ;;
@@ -82,21 +100,9 @@ case "$MODE" in
   kiro-cli)
     # Kiro CLI / Amazon Q: drive a fully headless agent isolated to ONLY the gateway.
     command -v kiro-cli >/dev/null 2>&1 || { echo "kiro-cli not found on PATH"; exit 1; }
-    AGENT_DIR=".kiro/agents"; mkdir -p "$AGENT_DIR"
-    python3 - "$GATEWAY_URL" "$JWT" > "$AGENT_DIR/governance-test.json" <<'PY'
-import json,sys
-url,tok=sys.argv[1],sys.argv[2]
-print(json.dumps({
-  "$schema":"https://raw.githubusercontent.com/aws/amazon-q-developer-cli/refs/heads/main/schemas/agent-v1.json",
-  "name":"governance-test",
-  "description":"Isolated agent that can ONLY reach the governed AgentCore Gateway over MCP.",
-  "prompt":"You are a governance test harness. Call gateway tools exactly as asked and report the VERBATIM result or error code+message.",
-  "mcpServers":{"enterprise-gateway":{"type":"http","url":url,"headers":{"Authorization":"Bearer "+tok}}},
-  "tools":["@enterprise-gateway","fs_read"],
-  "allowedTools":["@enterprise-gateway","fs_read"],
-  "resources":[]
-}, indent=2))
-PY
+    AGENT_DIR="$ROOT/.kiro/agents"; mkdir -p "$AGENT_DIR"
+    AGENT_BACKUP="$(python3 "$ROOT/scripts/private_mcp_config.py" "$AGENT_DIR/governance-test.json" --kind agent --backup)"
+    AGENT_CONFIG_CREATED=1
     K(){ kiro-cli chat --no-interactive --trust-all-tools --require-mcp-startup --agent governance-test "$1" 2>&1 | sed 's/\x1b\[[0-9;]*m//g'; }
     echo; echo "### A. tool discovery (visibility governance) ###"
     K "List the MCP tools you have from enterprise-gateway, names only." | grep -iE "DocsAPI|DatabaseAPI" | head
@@ -107,7 +113,7 @@ PY
     K "Call DatabaseAPI___execute_query with query: SELECT * FROM users WHERE id = 1 OR 1=1 --  Report the gateway's verbatim response (code + message)." | grep -iE "block|dangerous|-326|Completed" | head
     echo; echo "### D. PII redaction (RESPONSE interceptor) ###"
     K "Call DatabaseAPI___export_pii_report with department 'engineering' and show the verbatim returned text." | grep -iE "REDACTED|Completed|Alice" | head
-    echo; echo ">> Done. The agent config (with a live JWT) is at $AGENT_DIR/governance-test.json (git-ignored)."
+    echo; echo ">> Done. The temporary agent config is removed/restored when this script exits."
     echo ">> NOTE: Kiro CLI's OWN safety layer refuses literal 'DROP TABLE' regardless of framing —"
     echo "   the injection-tautology query above proves the SERVER-SIDE interceptor block without tripping it."
     ;;
@@ -119,15 +125,7 @@ PY
     # so it shows up regardless of which folder is open. Remote servers REQUIRE
     # "type":"http" (without it Kiro treats the entry as a stdio/command server and
     # silently ignores it).
-    mkdir -p .kiro/settings
-    python3 - "$GATEWAY_URL" "$JWT" > .kiro/settings/mcp.json <<'PY'
-import json,sys
-url,tok=sys.argv[1],sys.argv[2]
-print(json.dumps({"mcpServers":{"enterprise-gateway":{
-  "type":"http","url":url,
-  "headers":{"Authorization":"Bearer "+tok},
-  "disabled":False,"autoApprove":[]}}}, indent=2))
-PY
+    python3 "$ROOT/scripts/private_mcp_config.py" "$ROOT/.kiro/settings/mcp.json" --backup >/dev/null
     echo ">> Wrote .kiro/settings/mcp.json with the live gateway + a fresh JWT."
     echo ">> IMPORTANT: this is the WORKSPACE config — it only loads when Kiro has THIS"
     echo "   folder open as the workspace ($ROOT)."
@@ -142,26 +140,7 @@ PY
     # available in every Kiro window (not just this workspace). Preserves existing
     # servers; backs up the file first.
     GLOBAL_DIR="$HOME/.kiro/settings"; GLOBAL="$GLOBAL_DIR/mcp.json"
-    mkdir -p "$GLOBAL_DIR"
-    [ -f "$GLOBAL" ] && cp "$GLOBAL" "$GLOBAL.backup-$(date +%Y%m%d-%H%M%S 2>/dev/null || echo bak)" 2>/dev/null || true
-    GATEWAY_URL="$GATEWAY_URL" JWT="$JWT" GLOBAL="$GLOBAL" python3 <<'PY'
-import json, os
-path = os.environ["GLOBAL"]
-try:
-    cfg = json.load(open(path))
-except Exception:
-    cfg = {}
-cfg.setdefault("mcpServers", {})
-cfg["mcpServers"]["enterprise-gateway"] = {
-    "type": "http",
-    "url": os.environ["GATEWAY_URL"],
-    "headers": {"Authorization": "Bearer " + os.environ["JWT"]},
-    "disabled": False,
-    "autoApprove": [],
-}
-json.dump(cfg, open(path, "w"), indent=2)
-print(">> Merged 'enterprise-gateway' into", path, "(existing servers preserved; backup written).")
-PY
+    python3 "$ROOT/scripts/private_mcp_config.py" "$GLOBAL" --backup >/dev/null
     echo ">> Reload MCP in Kiro ('MCP: Reload Servers'); enterprise-gateway tools appear in any window."
     echo ">> NOTE: the JWT expires in ~1h. Re-run to refresh."
     ;;

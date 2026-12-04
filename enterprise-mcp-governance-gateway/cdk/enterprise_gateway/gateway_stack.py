@@ -29,6 +29,7 @@ from aws_cdk import (
     aws_bedrock as bedrock,
     aws_bedrockagentcore as agentcore,
     aws_cognito as cognito,
+    aws_cloudwatch as cloudwatch,
     aws_iam as iam,
     aws_kms as kms,
     aws_lambda as lambda_,
@@ -285,6 +286,29 @@ class EnterpriseGatewayStack(Stack):
                     actions=["bedrock:ApplyGuardrail"],
                     resources=[guardrail_arn],
                 )
+            )
+            alarm = cloudwatch.Alarm(
+                self, key + "GuardrailFailureAlarm",
+                metric=cloudwatch.MathExpression(
+                    expression="screening + invocation",
+                    using_metrics={
+                        "screening": cloudwatch.Metric(
+                            namespace="AgentCoreGateway", metric_name="GuardrailFailure",
+                            dimensions_map={"FunctionName": fn.function_name},
+                            statistic="Sum", period=Duration.minutes(1),
+                        ),
+                        "invocation": fn.metric_errors(period=Duration.minutes(1), statistic="Sum"),
+                    },
+                    period=Duration.minutes(1),
+                ),
+                threshold=1, evaluation_periods=1,
+                comparison_operator=cloudwatch.ComparisonOperator.GREATER_THAN_OR_EQUAL_TO_THRESHOLD,
+                treat_missing_data=cloudwatch.TreatMissingData.NOT_BREACHING,
+                alarm_description="Managed screening or interceptor invocation failure, including startup errors",
+            )
+            alarm.node.default_child.override_logical_id(
+                "RequestGuardrailFailureAlarm" if key == "request_interceptor"
+                else "ResponseGuardrailFailureAlarm"
             )
 
     # ------------------------------------------------------------------
@@ -552,8 +576,8 @@ class EnterpriseGatewayStack(Stack):
         the gateway authenticates via the user pool's OIDC discovery URL (not the
         hosted domain), and the user-scoped Cedar policies need a *user* token.
         Demo-user *records* and the permanent-password set are handled by a
-        post-deploy seed script (Option B); the generated credential itself lives
-        in Secrets Manager (see ``_create_demo_credential``).
+        post-deploy seed script (Option B); each user's generated credential lives
+        in its own Secrets Manager record (see ``scripts/user_credentials.py``).
         """
         pool = cognito.UserPool(
             self,
@@ -574,6 +598,7 @@ class EnterpriseGatewayStack(Stack):
             # surface it in the access token is a tracked enhancement.
             custom_attributes={
                 "role": cognito.StringAttribute(min_len=1, max_len=64, mutable=True),
+                "credential_version": cognito.StringAttribute(min_len=1, max_len=64, mutable=True),
             },
             removal_policy=RemovalPolicy.DESTROY,  # demo: cdk destroy fully tears down
         )
@@ -603,31 +628,26 @@ class EnterpriseGatewayStack(Stack):
             supported_identity_providers=[
                 cognito.UserPoolClientIdentityProvider.COGNITO,
             ],
+            write_attributes=cognito.ClientAttributes().with_standard_attributes(email=True),
         )
         return pool, client
 
     # ------------------------------------------------------------------
-    # 3b. Demo credential (Secrets Manager) - replaces the file-stored password
+    # 3b. Legacy credential resource retained for stack-update compatibility
     # ------------------------------------------------------------------
     def _create_demo_credential(self) -> secretsmanager.Secret:
-        """Generate the demo user password into Secrets Manager (Risk #2).
+        """Retain the old secret's logical ID during credential migration.
 
-        Replaces the reference deployer's generated-password-in-DEPLOY_STATE.json.
-        The post-deploy seed script reads this secret and applies it to the demo
-        user(s) via ``admin_set_user_password``. One shared password across the
-        throwaway demo identities keeps it to a single secret; switch to per-user
-        secrets if stricter separation is wanted.
-
-        ``require_each_included_type`` guarantees an upper/lower/digit/symbol mix so
-        the value satisfies the pool's password policy; shell/JSON-hostile
-        characters (and the CLI-shorthand delimiters ``,`` and ``=``) are excluded
-        so the value is safe to use from the seed/token scripts.
+        Registration and token helpers never read this resource. They generate
+        independent owner-bound records under ``enterprise-mcp-gateway/users/``.
+        The consent stack replaces unmarked legacy passwords before admitting
+        its public client; operators can retire the old record after migration.
         """
         return secretsmanager.Secret(
             self,
             "DemoUserSecret",
             secret_name="enterprise-mcp-gateway/demo-user",  # nosec B106 - Secrets Manager secret NAME, not a credential; the password is generated by Secrets Manager (see generate_secret_string above)
-            description="Generated password for the demo Cognito user(s). DEMO ONLY.",
+            description="Legacy credential resource; registration/authentication no longer consume it.",
             generate_secret_string=secretsmanager.SecretStringGenerator(
                 secret_string_template=json.dumps({}),
                 generate_string_key="password",

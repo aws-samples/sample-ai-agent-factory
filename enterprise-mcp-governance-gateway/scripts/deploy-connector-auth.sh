@@ -23,7 +23,7 @@ ssm() { aws ssm get-parameter --region "$REGION" --name "$1" \
 SITE_URL="$(out SiteUrl)"
 BUCKET="$(out SiteBucketName)"
 CLIENT_ID="$(out UserPoolClientId)"
-IDENTITY_POOL="$(out IdentityPoolId)"
+COMPLETION_URL="$(out CompletionUrl)"
 LOGIN_DOMAIN="$(out CognitoLoginDomain)"
 GATEWAY_URL="$(ssm /enterprise-mcp-gateway/gateway/url)"
 POOL_ID="$(ssm /enterprise-mcp-gateway/cognito/pool-id)"
@@ -32,6 +32,8 @@ POOL_ID="$(ssm /enterprise-mcp-gateway/cognito/pool-id)"
   echo "ERROR: ConnectorAuthStack outputs not found; deploy it first (cdk deploy ConnectorAuthStack)." >&2; exit 1; }
 [ -n "$GATEWAY_URL" ] && [ "$GATEWAY_URL" != "None" ] || {
   echo "ERROR: gateway SSM params not found; deploy the gateway stack first." >&2; exit 1; }
+[ -n "$COMPLETION_URL" ] && [ "$COMPLETION_URL" != "None" ] || {
+  echo "ERROR: caller-bound completion endpoint missing; deploy the updated ConnectorAuthStack first." >&2; exit 1; }
 
 echo ">> Writing $SPA_DIR/config.json (gateway=$GATEWAY_URL)"
 cat > "$SPA_DIR/config.json" <<JSON
@@ -41,7 +43,7 @@ cat > "$SPA_DIR/config.json" <<JSON
   "cognitoLoginDomain": "${LOGIN_DOMAIN}",
   "userPoolId": "${POOL_ID}",
   "userPoolClientId": "${CLIENT_ID}",
-  "identityPoolId": "${IDENTITY_POOL}",
+  "completionUrl": "${COMPLETION_URL}",
   "redirectUri": "${SITE_URL}",
   "providers": {
     "atlassian": {
