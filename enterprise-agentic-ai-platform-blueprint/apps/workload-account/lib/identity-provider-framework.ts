@@ -16,7 +16,7 @@ export const IDENTITY_PROVIDER_FRAMEWORK_ZIP_SHA256 =
 
 function reviewedArtifact(): string {
   let directory = __dirname;
-  while (true) {
+  for (;;) {
     const packagePath = join(directory, "package.json");
     if (existsSync(packagePath)) {
       const pkg = JSON.parse(readFileSync(packagePath, "utf8")) as { name?: string };
