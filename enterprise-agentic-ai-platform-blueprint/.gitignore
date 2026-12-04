@@ -17,6 +17,9 @@ cdk.context.json
 *.d.ts
 !jest.config.js
 !jest.config.ts
+# The pipeline stacks bundle this handler as it is (pipelines/artifact-cleanup-provider.ts).
+# It is source, not build output: without it no pipeline stack synthesizes from a clean checkout.
+!pipelines/assets/s3-auto-delete-objects-handler/index.js
 
 # Python caches
 __pycache__/
