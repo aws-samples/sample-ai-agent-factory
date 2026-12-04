@@ -66,6 +66,7 @@ PROJECT_KEY_DESCRIPTION = re.compile(
     r"|CMK for VPC flow-log encryption\."
     r"|CMK for per-app CloudWatch alarm SNS topic\."
     r"|CMK for short-lived AgenticAI pipeline artifacts"
+    r"|CMK for the owned runtime router log group\."
     r"|Platform-level Bedrock Model Invocation Logging CMK\."
     r"|Platform-shared registry \+ experiment-tracking CMK\."
     r"|AgentCore Memory CMK for .+ \(spec §3\.4\.7\)\."
