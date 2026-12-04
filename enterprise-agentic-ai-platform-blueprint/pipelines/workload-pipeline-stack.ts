@@ -1543,7 +1543,7 @@ export class WorkloadPipelineStack extends Stack {
         {
           id: "AwsSolutions-S1",
           reason:
-            "SEC-001: Pipeline artifacts expire after 30 days; CodePipeline execution history and CloudTrail provide the audit trail without a recursive access-log bucket.",
+            "SEC-001: Pipeline artifacts expire after 30 days and their noncurrent versions 30 days after that; CodePipeline execution history and CloudTrail provide the audit trail without a recursive access-log bucket.",
         },
         {
           id: "AwsSolutions-L1",
@@ -1576,7 +1576,7 @@ export class WorkloadPipelineStack extends Stack {
         {
           id: "NIST.800.53.R5-S3BucketLoggingEnabled",
           reason:
-            "SEC-001: The short-lived artifact bucket uses a 30-day lifecycle; pipeline execution history and CloudTrail retain access evidence.",
+            "SEC-001: The short-lived artifact bucket removes an artifact at most 60 days after it was written (30 days current, 30 days noncurrent); pipeline execution history and CloudTrail retain access evidence.",
         },
         {
           id: "NIST.800.53.R5-S3BucketReplicationEnabled",
