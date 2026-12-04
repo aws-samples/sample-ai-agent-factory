@@ -8,7 +8,9 @@
 #
 # Run this:
 #   * Before every commit (git pre-commit hook)
-#   * In CI, alongside gitleaks (see .gitleaks.toml)
+#   * In CI: the leak-scan job of .github/workflows/enterprise-blueprint-ci.yml
+#     runs it on every pull request that touches this directory. gitleaks with
+#     .gitleaks.toml is a second scan to run by hand; no workflow runs it.
 #
 # Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 # SPDX-License-Identifier: MIT-0
