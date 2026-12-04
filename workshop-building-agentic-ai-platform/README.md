@@ -98,6 +98,11 @@ works identically.
 
 ### Quick start (self-paced)
 
+The deployer reuses an existing active Transaction Search configuration in the
+selected account and Region. It preserves that configuration's indexing settings
+and leaves it outside the workshop stack. On a fresh account, the workshop creates
+and manages its own configuration.
+
 ```bash
 git clone https://github.com/aws-samples/sample-ai-agent-factory.git
 cd sample-ai-agent-factory/workshop-building-agentic-ai-platform
@@ -106,14 +111,18 @@ cd sample-ai-agent-factory/workshop-building-agentic-ai-platform
 aws configure set region us-west-2   # or us-east-1, eu-west-1
 
 # Deploy all 5 stacks (LLM Gateway, MCP Registry, Tools Gateway, AgentCore, Code Editor IDE)
-./scripts/self-service-deploy.sh        # ~30-45 min; prints the IDE URL + password at the end
+./scripts/self-service-deploy.sh        # ~30-45 min; prints the IDE URL and password secret ARN
 
 # Verify the environment is healthy (use the region you deployed into)
 ./scripts/self-test.sh -r "$(aws configure get region)"   # expect: 5 passed, 0 failed
 
 ```
 
-Open the printed IDE URL, sign in with the generated `IdePassword`, and follow the workshop guide
+If account VPC Block Public Access blocks ingress, the preflight stops before provisioning. Pass `--allow-cloudfront-origin-bpa-exclusions` to explicitly create exceptions for the Registry's three public ALB subnets and the IDE's selected public subnet. The account-wide block remains enabled, and both origin security groups continue to admit only CloudFront on port 80. Accounts that prohibit exclusions must use a networking design approved by their administrator.
+
+When using scoped deployment permissions, the opt-in also needs `ec2:CreateVpcBlockPublicAccessExclusion`, `ec2:ModifyVpcBlockPublicAccessExclusion`, `ec2:DeleteVpcBlockPublicAccessExclusion`, and creation-time `ec2:CreateTags`. Grant these only to the deploying principal or CloudFormation executor, scoped to the selected workshop subnet ARNs and workshop-tagged exclusion resources. The participant policies do not gain these write permissions, and the deployment never calls `ModifyVpcBlockPublicAccessOptions`.
+
+Open the printed IDE URL, retrieve the password field from `IdePasswordSecretArn` through authorized Secrets Manager access, sign in, and follow the workshop guide
 starting at **Module 1**. The full self-paced walkthrough lives in
 `content/introduction/getting-started/self-service.en.md`.
 

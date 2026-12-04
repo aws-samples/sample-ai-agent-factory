@@ -17,6 +17,11 @@ set -euo pipefail
 CONTENTSPEC="contentspec.yaml"
 
 OPERATION="${1:-}"
+ALLOW_ORIGIN_BPA_EXCLUSIONS="${WORKSHOP_ALLOW_CLOUDFRONT_ORIGIN_BPA_EXCLUSIONS:-false}"
+case "$ALLOW_ORIGIN_BPA_EXCLUSIONS" in
+  true|false) ;;
+  *) echo "ERROR: WORKSHOP_ALLOW_CLOUDFRONT_ORIGIN_BPA_EXCLUSIONS must be true or false."; exit 1 ;;
+esac
 
 if [[ "$OPERATION" != "deploy" && "$OPERATION" != "destroy" && "$OPERATION" != "cleanup" ]]; then
   echo "Usage: $0 <deploy|destroy|cleanup>"
@@ -163,6 +168,18 @@ export AWS_REGION="$REGION"
 
 # Derive S3 bucket name from the current directory name and region
 ACCOUNT_ID=$(aws sts get-caller-identity --query Account --output text)
+
+# Transaction Search is one configuration per account and Region. Reuse an
+# existing active configuration without taking ownership of it. A configuration
+# already created by this stack stays managed on every subsequent update.
+MANAGE_TRANSACTION_SEARCH=true
+if [[ "$OPERATION" == "deploy" ]]; then
+  source scripts/transaction-search-preflight.sh
+  MANAGE_TRANSACTION_SEARCH=$(workshop_transaction_search_mode "$REGION" "$ACCOUNT_ID")
+  if [[ "$MANAGE_TRANSACTION_SEARCH" == "false" ]]; then
+    echo "Transaction Search: reusing the existing active configuration; its indexing settings and ownership are preserved."
+  fi
+fi
 
 # The identity that will open CloudWatch Omni from the AWS console (Module 5).
 # Workshop Studio resolves {{.ParticipantRoleArn}} to WSParticipantRole, a
@@ -510,6 +527,27 @@ if [[ -d "source" ]]; then
   echo ""
 fi
 
+# The IDE syncs assets/ into /workshop without changing relative paths. Its
+# module scripts resolve static/cfn/ from that root, and the live walkthrough
+# runner reads scripts/ and content/. Keep that repository layout alongside
+# the cfn/ prefix that CloudFormation uses for nested templates.
+for IDE_DIRECTORY in static scripts content; do
+  if [[ -d "$IDE_DIRECTORY" ]]; then
+    echo "Syncing $IDE_DIRECTORY/ for the workshop IDE ..."
+    aws s3 sync "$IDE_DIRECTORY/" "s3://$S3_BUCKET/assets/$IDE_DIRECTORY/" \
+      --exclude "*.pyc" \
+      --exclude "__pycache__/*" --exclude "*/__pycache__/*" \
+      --exclude ".pytest_cache/*" --exclude "*/.pytest_cache/*" \
+      --exclude ".DS_Store" \
+      --only-show-errors
+  fi
+done
+for IDE_FILE in README.md contentspec.yaml deploy-cfn.sh; do
+  if [[ -f "$IDE_FILE" ]]; then
+    aws s3 cp "$IDE_FILE" "s3://$S3_BUCKET/assets/$IDE_FILE" --only-show-errors
+  fi
+done
+
 fi  # OPERATION != destroy
 
 TEMPLATES=$(yq -r '.infrastructure.cloudformationTemplates // [] | length' "$CONTENTSPEC")
@@ -548,6 +586,12 @@ if [[ "$OPERATION" == "deploy" ]]; then
       PARAM_VALUE="${PARAM_VALUE//\{\{.TeamId\}\}/${TEAM_ID:-00000000-0000-4000-8000-000000000000}}"
       PARAM_VALUE="${PARAM_VALUE//\{\{.TeamIndex\}\}/0}"
       PARAM_VALUE="${PARAM_VALUE//\{\{.ParticipantRoleArn\}\}/$OMNI_CONSOLE_PRINCIPAL_ARN}"
+      if [[ "$PARAM_NAME" == "AllowCloudFrontOriginBpaExclusions" ]]; then
+        PARAM_VALUE="$ALLOW_ORIGIN_BPA_EXCLUSIONS"
+      fi
+      if [[ "$PARAM_NAME" == "ManageTransactionSearch" ]]; then
+        PARAM_VALUE="$MANAGE_TRANSACTION_SEARCH"
+      fi
 
       # Skip if unresolvable magic variables remain
       if [[ "$PARAM_VALUE" == *'{{.'*'}}'* ]]; then
@@ -575,8 +619,8 @@ if [[ "$OPERATION" == "deploy" ]]; then
         DEFAULT_VPC=$(aws ec2 describe-vpcs --region "$REGION" \
           --filters Name=isDefault,Values=true \
           --query 'Vpcs[0].VpcId' --output text 2>/dev/null || true)
-        if [[ -z "$DEFAULT_VPC" || "$DEFAULT_VPC" == "None" ]]; then
-          echo "code-editor: no default VPC in $REGION — reusing the workshop LLM-gateway VPC."
+        if [[ -z "$DEFAULT_VPC" || "$DEFAULT_VPC" == "None" || "$ALLOW_ORIGIN_BPA_EXCLUSIONS" == "true" ]]; then
+          echo "code-editor: using a public subnet in the workshop LLM-gateway VPC."
           CE_VPC=$(aws cloudformation describe-stacks --region "$REGION" \
             --stack-name workshop-llm-gateway-stack \
             --query "Stacks[0].Outputs[?OutputKey=='VpcId'].OutputValue" --output text 2>/dev/null || true)

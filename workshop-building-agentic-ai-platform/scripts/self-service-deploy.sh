@@ -11,7 +11,7 @@
 # runs a few preflight checks (region allow-list + Bedrock/AgentCore dependency
 # probes), deploys ALL workshop CloudFormation stacks listed in contentspec.yaml
 # (including the browser-based Code Editor IDE), and then prints the IDE URL and
-# password so you can open the same environment AWS-run event participants get.
+# password secret ARN so you can open the same environment AWS-run event participants get.
 #
 # The workshop deploys into your chosen supported region. Region is resolved
 # from (in order): --region flag, AWS_REGION, AWS_DEFAULT_REGION, then
@@ -20,7 +20,7 @@
 # (AgentCore Registry is not GA in eu-central-1 / ap-southeast-1 — those break
 #  Modules 3b/4, so they are intentionally excluded.)
 #
-# Usage:   ./scripts/self-service-deploy.sh [--region <region>]
+# Usage:   ./scripts/self-service-deploy.sh [--region <region>] [--allow-cloudfront-origin-bpa-exclusions]
 # Cleanup: ./deploy-cfn.sh destroy        (see content/cleanup/)
 
 set -euo pipefail
@@ -33,16 +33,18 @@ ALLOWED_REGIONS=(us-west-2 us-east-1 eu-west-1)
 # Refuse ONLY when empty; never refuse on inequality to a literal, and never
 # silently fall back to a default region.
 REGION_FLAG=""
+ALLOW_ORIGIN_BPA_EXCLUSIONS=false
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --region) REGION_FLAG="${2:-}"; shift 2 ;;
     --region=*) REGION_FLAG="${1#*=}"; shift ;;
+    --allow-cloudfront-origin-bpa-exclusions) ALLOW_ORIGIN_BPA_EXCLUSIONS=true; shift ;;
     -h|--help)
-      echo "Usage: $0 [--region <region>]"
+      echo "Usage: $0 [--region <region>] [--allow-cloudfront-origin-bpa-exclusions]"
       exit 0 ;;
     *)
       echo "ERROR: unknown argument '$1'"
-      echo "Usage: $0 [--region <region>]"
+      echo "Usage: $0 [--region <region>] [--allow-cloudfront-origin-bpa-exclusions]"
       exit 1 ;;
   esac
 done
@@ -64,6 +66,7 @@ fi
 
 # Propagate to every child aws/CFN call so they all target the same region.
 export AWS_REGION="$REGION"
+export WORKSHOP_ALLOW_CLOUDFRONT_ORIGIN_BPA_EXCLUSIONS="$ALLOW_ORIGIN_BPA_EXCLUSIONS"
 
 # deploy-cfn.sh and contentspec.yaml live at the repository root; this wrapper
 # lives in scripts/. Run everything from the repo root so deploy-cfn.sh can find
@@ -161,6 +164,32 @@ if ! aws bedrock-agentcore-control list-gateways --region "$REGION" \
 fi
 echo "  [OK] AgentCore control plane reachable"
 
+# Public origins need a subnet exception when the account blocks IGW ingress.
+# This is an explicit deployment choice and never changes the account-wide mode.
+if ! BPA_MODE="$(aws ec2 describe-vpc-block-public-access-options --region "$REGION" \
+      --query 'VpcBlockPublicAccessOptions.InternetGatewayBlockMode' --output text)"; then
+  echo "ERROR: cannot read VPC Block Public Access settings before deploying public origins."
+  exit 1
+fi
+case "$BPA_MODE" in
+  off) ;;
+  block-ingress|block-bidirectional)
+    if [[ "$ALLOW_ORIGIN_BPA_EXCLUSIONS" != "true" ]]; then
+      echo "ERROR: VPC Block Public Access is $BPA_MODE; CloudFront cannot reach the workshop origins."
+      echo "Use --allow-cloudfront-origin-bpa-exclusions to provision exceptions for the workshop's public origin subnets."
+      exit 1
+    fi
+    BPA_EXCLUSIONS="$(aws ec2 describe-vpc-block-public-access-options --region "$REGION" \
+      --query 'VpcBlockPublicAccessOptions.ExclusionsAllowed' --output text)"
+    if [[ "$BPA_EXCLUSIONS" != "allowed" ]]; then
+      echo "ERROR: account VPC Block Public Access settings do not allow subnet exclusions."
+      exit 1
+    fi
+    echo "  [OK] Explicit public origin subnet exclusions enabled; account-wide BPA remains $BPA_MODE"
+    ;;
+  *) echo "ERROR: unrecognized VPC Block Public Access mode '$BPA_MODE'."; exit 1 ;;
+esac
+
 # VPCs per Region: the workshop needs two (Module 2 LLM gateway, Module 3
 # registry network stack). The default quota is 5 and it counts the default VPC
 # plus anything else already in the account, so on a shared account this is the
@@ -216,7 +245,7 @@ echo "=============================================================="
 if ! aws cloudformation describe-stacks \
   --stack-name code-editor \
   --region "$REGION" \
-  --query "Stacks[0].Outputs[?OutputKey=='URL' || OutputKey=='IdePassword'].[OutputKey,OutputValue]" \
+  --query "Stacks[0].Outputs[?OutputKey=='URL' || OutputKey=='IdePasswordSecretArn'].[OutputKey,OutputValue]" \
   --output table 2>/dev/null; then
   echo "WARNING: could not read code-editor outputs. Check the stack in the"
   echo "         CloudFormation console (region $REGION)."
@@ -225,7 +254,8 @@ fi
 echo
 echo "Next steps:"
 echo "  1. Verify the environment:   ./scripts/self-test.sh -r $REGION"
-echo "  2. Open the URL above in a browser and sign in with the IdePassword value."
+echo "  2. Retrieve the password field from IdePasswordSecretArn using your"
+echo "     authorized Secrets Manager access, then sign in at the URL above."
 echo "  3. In the IDE, the workshop source is pre-staged at /workshop. Run all"
 echo "     module commands in the IDE terminal."
 echo "  4. Proceed to Module 1 in the workshop guide."

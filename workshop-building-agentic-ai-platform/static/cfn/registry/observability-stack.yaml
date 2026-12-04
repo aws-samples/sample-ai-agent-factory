@@ -122,12 +122,9 @@ Parameters:
     Default: ''
     Description: ECR URI for metrics-service container image
 
-  MetricsApiKey:
+  MetricsApiKeySecretArn:
     Type: String
-    NoEcho: true
-    Description: >
-      Shared API key for metrics collection. Generate your own unique key
-      (e.g. via `openssl rand -hex 32`).
+    Description: ARN of the shared metrics API key in Secrets Manager.
 
   ServiceDiscoveryNamespaceId:
     Type: String
@@ -563,6 +560,14 @@ Resources:
             Action: sts:AssumeRole
       ManagedPolicyArns:
         - !Sub 'arn:${AWS::Partition}:iam::aws:policy/service-role/AmazonECSTaskExecutionRolePolicy'
+      Policies:
+        - PolicyName: MetricsSecretRead
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: secretsmanager:GetSecretValue
+                Resource: !Ref MetricsApiKeySecretArn
 
   MetricsServiceLogGroup:
     Type: AWS::Logs::LogGroup
@@ -612,11 +617,12 @@ Resources:
               Value: '5000'
             - Name: SQLITE_DB_PATH
               Value: '/tmp/metrics.db'
+          Secrets:
             # Pre-shared API keys for services (auto-registered at startup)
             - Name: METRICS_API_KEY_REGISTRY
-              Value: !Ref MetricsApiKey
+              ValueFrom: !Ref MetricsApiKeySecretArn
             - Name: METRICS_API_KEY_AUTH
-              Value: !Ref MetricsApiKey
+              ValueFrom: !Ref MetricsApiKeySecretArn
           LogConfiguration:
             LogDriver: awslogs
             Options:
