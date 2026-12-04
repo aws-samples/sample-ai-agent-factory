@@ -727,13 +727,12 @@ cdk destroy EnterpriseMcpGatewayStack
 cd ..
 ```
 
-Removes the entire stack (gateway, targets, policies, policy engine, Cognito pool
-
-- legacy secret, the 4 Lambdas, IAM roles, and the SSM parameters). The demo users seeded
-  by `seed-demo-users.sh` live in the pool and are deleted when the pool is removed.
-  Individual credential records created by the registration helpers are outside
-  CloudFormation; remove the records tagged with the deleted pool's `UserPoolId`
-  after teardown.
+Removes the entire stack (gateway, targets, policies, policy engine, Cognito pool -
+legacy secret, the 4 Lambdas, IAM roles, and the SSM parameters). The demo users seeded
+by `seed-demo-users.sh` live in the pool and are deleted when the pool is removed.
+Individual credential records created by the registration helpers are outside
+CloudFormation; remove the records tagged with the deleted pool's `UserPoolId`
+after teardown.
 
 > **CloudWatch log groups are NOT removed by `cdk destroy`.** Lambda auto-creates
 > `/aws/lambda/<function>` log groups that CloudFormation doesn't own, so they
