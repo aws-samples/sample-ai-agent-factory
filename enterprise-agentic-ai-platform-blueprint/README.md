@@ -304,9 +304,11 @@ Shared governance and inference services live in Platform; agent execution, Memo
 
 ### 3.4 Dependency exceptions
 
-`npm audit --package-lock-only` reports one accepted high-severity finding in this package: a `brace-expansion` copy bundled inside the `aws-cdk-lib` tarball, where npm `overrides` cannot reach it and no newer `aws-cdk-lib` release exists. It is a build-time denial-of-service issue in glob expansion, reachable only from the synthesizing project's own patterns and never from deployed infrastructure.
+`npm audit --package-lock-only` reports one accepted high-severity finding in this package and nothing critical: a `brace-expansion` copy bundled inside the `aws-cdk-lib` tarball, where npm `overrides` cannot reach it. A newer `aws-cdk-lib` release bundles a fixed copy; this package has not moved to it, because the Workload pipeline's artifact cleanup provider carries a patched copy of the present release's handler and refuses to synthesize with another one until that patch is reviewed. It is a build-time denial-of-service issue in glob expansion, reachable only from the synthesizing project's own patterns and never from deployed infrastructure.
 
-Anything beyond that single finding is new and needs fixing. See [DEPENDENCY_EXCEPTIONS.md](DEPENDENCY_EXCEPTIONS.md) for the exposure analysis and the retirement condition.
+It also reports accepted moderate-severity findings in `glob` and `minimatch`, in the test tooling and in the same bundle, for which no release inside the declared ranges exists. They are build-time as well.
+
+Anything beyond these is new and needs fixing. See [DEPENDENCY_EXCEPTIONS.md](DEPENDENCY_EXCEPTIONS.md) for the exposure analysis and the retirement conditions.
 
 ---
 
