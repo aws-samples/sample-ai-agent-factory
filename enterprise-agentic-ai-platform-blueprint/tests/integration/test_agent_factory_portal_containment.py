@@ -1073,7 +1073,13 @@ def test_a_statement_with_the_portals_name_that_denies_nothing_is_not_a_containm
         pytest.skip("the service accepted none of the decoy statements")
     try:
         time.sleep(60)  # longer than a deny takes to reach every host
-        assert cell.refused_share(12) == 0, "the decoy statement itself blocks invocation; it proves nothing"
+        try:
+            # The end of an earlier release in the same run leaves host by host for some minutes, so
+            # one call in a dozen may still be refused here; a statement that blocks invocation
+            # refuses them for good. Open on every host again is what tells the two apart.
+            cell.opened()
+        except AssertionError:
+            raise AssertionError("the decoy statement itself blocks invocation; it proves nothing") from None
         view = _view(tokens["platform"])
         assert view["state"] == "not_contained", view
         status, result = _contain(tokens["security"], "Live validation: contain over a planted statement.")
