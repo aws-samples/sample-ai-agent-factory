@@ -5,9 +5,9 @@ This replaces the intentionally-inert compatibility handler
 that exercises the three platform integrations the blueprint mandates and the
 roadmap's Round 2.B item requires:
 
-* **LLM inference** via the platform LLM Gateway — a Strands ``LiteLLMModel``
-  pointed at the Gateway's OpenAI-compatible ``/inference/v1`` endpoint. NEVER a
-  direct Bedrock call.
+* **LLM inference** via the platform LLM Gateway — a Gateway-specific Strands
+  ``LiteLLMModel`` subclass uses the OpenAI SDK's public HTTP API at the
+  Gateway's ``/inference/v1`` endpoint. NEVER a direct Bedrock call.
 * **Tools** via the platform Tools Gateway — a Strands ``MCPClient`` speaking MCP
   ``tools/list`` and ``tools/call``. NEVER a direct Lambda invoke.
 * **Short-term memory** via AgentCore Memory, actor-scoped, using only the
@@ -50,12 +50,19 @@ SPDX-License-Identifier: MIT-0
 """
 from __future__ import annotations
 
+import asyncio
+import atexit
+import contextvars
 import hashlib
+import json
 import os
 import re
+import sys
+import threading
 import time
+from concurrent.futures import CancelledError as FutureCancelledError, Future
 from dataclasses import dataclass, field
-from typing import Any, Mapping, Protocol, Sequence
+from typing import Any, Awaitable, Callable, Mapping, Protocol, Sequence, TypeVar
 
 # --------------------------------------------------------------------------
 # Constants
@@ -69,7 +76,7 @@ HANDSHAKE_MARKER = "agentcore-generated-agent-ok"
 #: which revision is serving without reading container digests. Bump it on
 #: every behaviour-changing agent release; the deployment-continuity probe
 #: gates on the observed transition.
-AGENT_VERSION = "1.3.4"
+AGENT_VERSION = "1.3.13"
 #: Exact public error text emitted by the Platform Guardrail interceptor. A
 #: 403 with any other message is an auth/permission failure and must propagate.
 GUARDRAIL_INTERVENTION_MESSAGE = (
@@ -198,6 +205,7 @@ class ReferenceAgentConfig:
     subscribed_tools: tuple[str, ...] = ()
     max_iterations: int = MAX_TOOL_ITERATIONS_DEFAULT
     stream: bool = True
+    inference_service_tier: str = "standard"
 
     def __post_init__(self) -> None:
         if not self.guardrail_identifier:
@@ -208,6 +216,8 @@ class ReferenceAgentConfig:
             raise AgentError("model_id (target-qualified) is required")
         if self.max_iterations < 1 or self.max_iterations > 25:
             raise AgentError("max_iterations must be 1..25")
+        if self.inference_service_tier not in ("standard", "priority"):
+            raise AgentError("inference_service_tier must be standard or priority")
 
 
 # --------------------------------------------------------------------------
@@ -266,11 +276,15 @@ class ReferenceAgentCore:
         tools = ", ".join(self.config.subscribed_tools) or "(none subscribed)"
         return (
             "You are a governed reference agent. You can call tools ONLY through "
-            "the Tools Gateway using this exact protocol: reply with a single line "
+            "the Tools Gateway using this exact protocol: when you call a tool, "
+            "reply with a single line "
             "'TOOL <qualified_tool_name> <json_object_arguments>' and nothing else. "
             f"Subscribed tools: {tools}. When you call a tool, the TOOL line must "
             "be your entire reply -- do not describe, explain, quote or wrap it. "
-            f"Respond with '{DONE_MARKER}' when the task is complete. If you "
+            "When you can answer without a tool, or once all required tool results "
+            "are available, give a substantive final answer to the user's request "
+            f"and end that reply with '{DONE_MARKER}'. The marker ends the answer; it "
+            "must not replace the answer. If you "
             f"decline or cannot complete the task, say so briefly and end that "
             f"reply with '{DONE_MARKER}'."
         )
@@ -289,6 +303,7 @@ class ReferenceAgentCore:
 
         tool_calls: list[str] = []
         reply = ""
+        pending_answer = ""
         content_blocks = 0
         repairs = 0
         input_tokens = 0
@@ -323,6 +338,20 @@ class ReferenceAgentCore:
             tool_request = self._parse_tool_request(reply)
             if tool_request is None:
                 if DONE_MARKER in reply:
+                    terminal_reply = reply.rstrip()
+                    if (
+                        reply.count(DONE_MARKER) != 1
+                        or not terminal_reply.endswith(DONE_MARKER)
+                    ):
+                        stop_reason = STOP_PROTOCOL_VIOLATION
+                        break
+                    if not terminal_reply[:-len(DONE_MARKER)].strip():
+                        if not pending_answer:
+                            stop_reason = STOP_PROTOCOL_VIOLATION
+                            break
+                        # A repair may supply only the missing terminator.
+                        # Keep the preceding answer instead of discarding it.
+                        reply = f"{pending_answer}\n{DONE_MARKER}"
                     stop_reason = STOP_DONE
                     break
                 # Neither a directive nor the terminator: the task is NOT
@@ -331,10 +360,18 @@ class ReferenceAgentCore:
                 if repairs >= MAX_PROTOCOL_REPAIRS:
                     stop_reason = STOP_PROTOCOL_VIOLATION
                     break
+                # A malformed TOOL attempt must not become a completed answer
+                # merely because a later reply supplies the terminator.
+                pending_answer = (
+                    reply.rstrip()
+                    if reply.strip() and not re.search(r"\bTOOL\b", reply)
+                    else ""
+                )
                 repairs += 1
                 messages.append({"role": "assistant", "content": reply})
                 messages.append({"role": "user", "content": PROTOCOL_NOTICE})
                 continue
+            pending_answer = ""
             name, arguments = tool_request
             if name not in self.config.subscribed_tools:
                 raise PermissionError(
@@ -479,18 +516,136 @@ def _is_guardrail_intervention(error: Exception) -> bool:
     )
 
 
+_InferenceResult = TypeVar("_InferenceResult")
+
+
+class _InferenceLoopRunner:
+    """Keep loop-bound SDK clients reusable without sharing request state.
+
+    Strands' synchronous bridge closes a new loop after each call, whereas
+    LiteLLM partitions its client cache by loop. Only the loop is shared here;
+    every submission retains its caller context and its own Agent and model.
+    The thread starts on the first measured inference, with an empty context.
+    """
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._loop: asyncio.AbstractEventLoop | None = None
+        self._thread: threading.Thread | None = None
+        self._closed = False
+        self._pending: set[Future[Any]] = set()
+
+    def _serve(self, loop: asyncio.AbstractEventLoop) -> None:
+        asyncio.set_event_loop(loop)
+        try:
+            loop.run_forever()
+        finally:
+            with self._lock:
+                self._closed = True
+                pending = tuple(self._pending)
+            try:
+                tasks = asyncio.all_tasks(loop)
+                for task in tasks:
+                    task.cancel()
+                if tasks:
+                    loop.run_until_complete(asyncio.gather(*tasks, return_exceptions=True))
+                loop.run_until_complete(loop.shutdown_asyncgens())
+                try:
+                    gateway_model = sys.modules.get("gateway_model")
+                    if gateway_model is not None:
+                        loop.run_until_complete(gateway_model.close_gateway_transport())
+                finally:
+                    loop.run_until_complete(loop.shutdown_default_executor(timeout=5))
+            finally:
+                loop.close()
+                # Also release callers if the loop failed before creating a Task.
+                for future in pending:
+                    future.cancel()
+
+    def run(self, async_factory: Callable[[], Awaitable[_InferenceResult]]) -> _InferenceResult:
+        if threading.current_thread() is self._thread:
+            raise AgentError("inference loop cannot block its owner thread")
+
+        async def invoke() -> _InferenceResult:
+            return await async_factory()
+
+        with self._lock:
+            if self._closed:
+                raise AgentError("inference loop is closed")
+            if self._loop is None:
+                loop = asyncio.new_event_loop()
+                thread = threading.Thread(
+                    target=lambda: contextvars.Context().run(self._serve, loop),
+                    name="agent-inference-loop",
+                    daemon=True,
+                )
+                try:
+                    thread.start()
+                except BaseException:
+                    loop.close()
+                    raise
+                self._loop, self._thread = loop, thread
+            coroutine = invoke()
+            try:
+                future = contextvars.copy_context().run(
+                    asyncio.run_coroutine_threadsafe, coroutine, self._loop
+                )
+            except BaseException:
+                coroutine.close()
+                raise
+            self._pending.add(future)
+
+        def forget(done: Future[Any]) -> None:
+            with self._lock:
+                self._pending.discard(done)
+
+        future.add_done_callback(forget)
+        try:
+            return future.result()
+        except FutureCancelledError as error:
+            # Preserve the asynchronous API's cancellation contract.
+            if future.cancelled():
+                raise asyncio.CancelledError() from error
+            raise
+        except BaseException:
+            future.cancel()
+            raise
+
+    def close(self) -> None:
+        if threading.current_thread() is self._thread:
+            raise AgentError("inference loop cannot close from its owner thread")
+        with self._lock:
+            if not self._closed:
+                self._closed = True
+                if self._loop is not None:
+                    self._loop.call_soon_threadsafe(self._loop.stop)
+            thread = self._thread
+        if thread is not None:
+            thread.join()
+
+
+_INFERENCE_LOOP_RUNNER = _InferenceLoopRunner()
+atexit.register(_INFERENCE_LOOP_RUNNER.close)
+
+
 class _LiteLlmAdapter:
     """Adapts a Strands ``LiteLLMModel`` to the :class:`LlmClient` Protocol."""
 
-    def __init__(self, *, gateway_url: str, bearer_token: str, model_id: str) -> None:
+    def __init__(
+        self, *, gateway_url: str, bearer_token: str, model_id: str,
+        service_tier: str = "standard",
+    ) -> None:
+        if service_tier not in ("standard", "priority"):
+            raise AgentError("service_tier must be standard or priority")
         from strands import Agent  # noqa: E402  lazy
-        from strands.models.litellm import LiteLLMModel  # noqa: E402  lazy
+        from gateway_model import GatewayLiteLLMModel  # noqa: E402  lazy
 
         self._Agent = Agent
         self._base = _inference_base_url(gateway_url)
         self._model_id = model_id
         self._bearer = bearer_token
-        self._LiteLLMModel = LiteLLMModel
+        self._service_tier = service_tier
+        self._LiteLLMModel = GatewayLiteLLMModel
 
     def complete(
         self,
@@ -501,13 +656,67 @@ class _LiteLlmAdapter:
     ) -> LlmResponse:
         if not guardrail_identifier:
             raise AgentError("guardrail_identifier must be set on every inference call")
-        model = self._LiteLLMModel(
+        phase_ms: dict[str, int] = {}
+
+        def mark_phase(name: str) -> None:
+            if name not in phase_ms:
+                phase_ms[name] = max(0, int((time.perf_counter() - phase_started) * 1000))
+
+        class TimedLiteLLMModel(self._LiteLLMModel):
+            # Delegate unchanged SDK behavior. These are observed SDK stages,
+            # not HTTP dispatch or wire-byte timestamps.
+            def _record_gateway_timing(self, name: str, *, last: bool = False) -> None:
+                if last:
+                    phase_ms[name] = max(
+                        0, int((time.perf_counter() - phase_started) * 1000),
+                    )
+                else:
+                    mark_phase(name)
+
+            def _record_gateway_count(self, name: str, value: int | None = None) -> None:
+                phase_ms[name] = (
+                    phase_ms.get(name, 0) + 1 if value is None
+                    else max(phase_ms.get(name, 0), value)
+                )
+
+            async def stream(self, *args: Any, **kwargs: Any):
+                mark_phase("stream_entry_ms")
+                async for chunk in super().stream(*args, **kwargs):
+                    yield chunk
+
+            async def _handle_streaming_response(self, *args: Any, **kwargs: Any):
+                mark_phase("request_entry_ms")
+                async for chunk in super()._handle_streaming_response(*args, **kwargs):
+                    # Strands 1.44 first yields message_start after acompletion
+                    # returns its stream, before iterating provider choices.
+                    mark_phase("provider_stream_ready_ms")
+                    yield chunk
+
+            async def _process_choice_content(self, *args: Any, **kwargs: Any):
+                mark_phase("first_provider_choice_ms")
+                async for chunk in super()._process_choice_content(*args, **kwargs):
+                    yield chunk
+
+        allowed_openai_params = ["reasoning_effort"]
+        service_tier_params: dict[str, str] = {}
+        if self._service_tier == "priority":
+            allowed_openai_params.append("service_tier")
+            service_tier_params["service_tier"] = "priority"
+        model = TimedLiteLLMModel(
             model_id=f"openai/{self._model_id}",
-            client_args={"api_base": self._base, "api_key": self._bearer},
+            client_args={
+                "api_base": self._base,
+                "api_key": self._bearer,
+                # Gateway aliases are absent from LiteLLM's model catalogue.
+                # Permit only the explicitly selected backend controls.
+                "allowed_openai_params": allowed_openai_params,
+            },
             params={
                 "max_tokens": INFERENCE_MAX_TOKENS,
                 "temperature": 0,
+                "reasoning_effort": "low",
                 "stream": stream,
+                **service_tier_params,
                 # Guardrail travels as an extra param the Gateway enforces; the
                 # inference path is never allowed to run guardrail-free.
                 "guardrail_identifier": guardrail_identifier,
@@ -530,6 +739,7 @@ class _LiteLlmAdapter:
         history, prompt = _split_history(messages)
         first_token_ms = 0
         started = time.monotonic()
+        phase_started = time.perf_counter()
 
         def capture_first_token(**event: Any) -> None:
             nonlocal first_token_ms
@@ -546,19 +756,46 @@ class _LiteLlmAdapter:
                     1,
                     int((time.monotonic() - started) * 1000),
                 )
+                mark_phase("first_strands_content_ms")
 
-        agent = self._Agent(
-            model=model,
-            callback_handler=capture_first_token,
-            system_prompt=system_prompt,
-            messages=history,
-        )
         try:
-            result = agent(prompt or "Reply with exactly the word verified.")
-        except Exception as error:
-            if _is_guardrail_intervention(error):
-                return LlmResponse(text="", guardrail_intervened=True)
-            raise
+            agent = self._Agent(
+                model=model,
+                callback_handler=capture_first_token,
+                system_prompt=system_prompt,
+                messages=history,
+            )
+            mark_phase("agent_setup_ms")
+            try:
+                # No Strands memory manager is configured on this fresh Agent;
+                # invoke_async retains the same stream, callback and result path.
+                result = _INFERENCE_LOOP_RUNNER.run(
+                    lambda: agent.invoke_async(prompt or "Reply with exactly the word verified.")
+                )
+            except Exception as error:
+                if _is_guardrail_intervention(error):
+                    return LlmResponse(text="", guardrail_intervened=True)
+                raise
+        finally:
+            mark_phase("total_ms")
+            # Static labels and numbers only; -1 means the stage was not reached.
+            print(
+                json.dumps({
+                    "event": "agent_inference_timing",
+                    **{name: phase_ms.get(name, -1) for name in (
+                        "agent_setup_ms", "stream_entry_ms", "request_entry_ms",
+                        "provider_stream_ready_ms", "first_provider_choice_ms",
+                        "first_strands_content_ms", "total_ms",
+                        *getattr(self._LiteLLMModel, "timing_phase_fields", ()),
+                    )},
+                    **{name: phase_ms.get(
+                        name, -1 if name in ("gateway_pool_created", "sdk_retry_max") else 0,
+                    ) for name in getattr(
+                        self._LiteLLMModel, "timing_count_fields", (),
+                    )},
+                }),
+                flush=True,
+            )
         message = result.message
         guardrail_intervened = getattr(result, "stop_reason", None) == "guardrail_intervened"
         if (
@@ -639,7 +876,43 @@ class _McpToolAdapter:
             result = self._client.call_tool_sync(
                 tool_use_id=qualified_name, name=qualified_name, arguments=dict(arguments)
             )
-        return {"status": getattr(result, "status", "unknown")}
+        # MCPClient 1.44 returns a TypedDict, not an object with status attributes.
+        # Deliver model-needed output and errors through the existing untrusted
+        # tool-message/guardrail path; transport metadata is not model content.
+        if (
+            not isinstance(result, Mapping)
+            or result.get("status") not in ("success", "error")
+            or not isinstance(result.get("content"), list)
+            or not all(isinstance(block, Mapping) for block in result["content"])
+            or not isinstance(result.get("toolUseId"), str)
+            or not result["toolUseId"]
+            or ("structuredContent" in result and not isinstance(result["structuredContent"], Mapping))
+            or ("isError" in result and type(result["isError"]) is not bool)
+        ):
+            raise AgentError("MCP tool result has invalid status or content")
+        payload = {
+            key: result[key]
+            for key in ("status", "content", "structuredContent", "isError", "toolUseId")
+            if key in result
+        }
+
+        def json_value(value: Any) -> Any:
+            if isinstance(value, Mapping):
+                if not all(isinstance(key, str) for key in value):
+                    raise ValueError("Non-string JSON object key")
+                return {key: json_value(item) for key, item in value.items()}
+            if isinstance(value, list):
+                return [json_value(item) for item in value]
+            if value is None or type(value) in (str, bool, int, float):
+                return value
+            raise ValueError("Unsupported JSON value")
+
+        try:
+            payload = json_value(payload)
+            json.dumps(payload, allow_nan=False)
+        except (ValueError, TypeError, RecursionError, OverflowError):
+            raise AgentError("MCP tool result is not JSON-safe") from None
+        return payload
 
 
 class _SigV4HttpxAuth:
@@ -790,6 +1063,7 @@ def build_production_core(
         gateway_url=inference_gateway_url,
         bearer_token=inference_bearer_token,
         model_id=config.model_id,
+        service_tier=config.inference_service_tier,
     )
     tools = _McpToolAdapter(
         gateway_url=mcp_gateway_url,
@@ -850,6 +1124,9 @@ def _load_entrypoint():  # pragma: no cover - exercised only in the live contain
             env_name=os.environ["AGENTCORE_ENV_NAME"],
             guardrail_identifier=os.environ["AGENTCORE_GUARDRAIL_ID"],
             model_id=os.environ["AGENTCORE_MODEL_ID"],
+            inference_service_tier=os.environ.get(
+                "AGENTCORE_INFERENCE_SERVICE_TIER", "standard"
+            ),
             subscribed_tools=tuple(
                 t for t in os.environ.get("AGENTCORE_SUBSCRIBED_TOOLS", "").split(",") if t
             ),

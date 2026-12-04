@@ -53,7 +53,7 @@ def _runtime_config(runtime_name: str, marker: str) -> dict[str, Any]:
         "name": runtime_name,
         "entrypoint": "agent.py",
         "framework": "strands_agents",
-        "model": {"modelId": "us.anthropic.claude-sonnet-5"},
+        "model": {"modelId": "global.anthropic.claude-sonnet-4-6"},
         "systemPrompt": (
             "Answer ordinary factual release-certification questions concisely. "
             f"This immutable version marker is {marker}. Do not call external tools."

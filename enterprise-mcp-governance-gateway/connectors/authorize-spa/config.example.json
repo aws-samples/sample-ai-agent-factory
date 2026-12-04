@@ -5,7 +5,7 @@
   "cognitoLoginDomain": "REPLACE_ME_COGNITO_HOSTED_UI_DOMAIN",
   "userPoolId": "REPLACE_ME_USER_POOL_ID",
   "userPoolClientId": "REPLACE_ME_SPA_APP_CLIENT_ID",
-  "identityPoolId": "REPLACE_ME_IDENTITY_POOL_ID",
+  "completionUrl": "REPLACE_ME_CONSENT_COMPLETION_API_URL",
   "redirectUri": "REPLACE_ME_CLOUDFRONT_SITE_URL",
   "providers": {
     "atlassian": {

@@ -429,8 +429,31 @@ class Engine:
                     self.ledger.transition(key, "SECRET_DELETE_DISPATCHED", "DELETE_RESPONSE_RECEIVED",
                                            {"managedSecretDeleteReceipt": secret_delete_receipt})
                 else:
-                    # Scheduled deletion is not exact absence; require Root's later RO closure.
-                    raise Refused("Managed secret deletion pending; exact absence not yet proven")
+                    # The provider can schedule asynchronous cleanup of its managed secret.
+                    # Observe only that exact receipt-bound deletion; never dispatch another delete.
+                    self.phase = "provider-managed-secret-scheduled-absence-wait"
+                    scheduled_deletion_date = secret["DeletedDate"]
+                    # The initial DescribeSecret above counts as the first of at most 24 reads.
+                    for _ in range(23):
+                        self.gate()
+                        require(self.clock() + 5 < self.deadline,
+                                "Scheduled managed secret wait exceeds broker deadline")
+                        self.sleep(5)
+                        try:
+                            secret = self.call("secretsmanager", "describe_secret",
+                                               SecretId=receipt["managedSecretArn"])
+                        except Exception as error:
+                            if not typed_absence(error, "secretsmanager"):
+                                raise
+                            self.last_native_failure = None
+                            break
+                        require(secret.get("ARN") == receipt["managedSecretArn"],
+                                "Scheduled managed secret ARN differs from creator receipt")
+                        require(type(secret.get("DeletedDate")) is type(scheduled_deletion_date)
+                                and secret["DeletedDate"] == scheduled_deletion_date,
+                                "Scheduled managed secret deletion changed; no mutator replay")
+                    else:
+                        raise Refused("Scheduled managed secret absence wait expired; no deletion replay")
         self.gate()
         self.ledger.transition(key, "DELETE_RESPONSE_RECEIVED", "DELETED_ABSENT", {})
 

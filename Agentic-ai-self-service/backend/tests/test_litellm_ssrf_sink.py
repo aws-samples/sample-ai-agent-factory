@@ -73,7 +73,7 @@ def _never_actually_send(monkeypatch):
     def _boom(*a, **k):  # pragma: no cover - reaching this IS the failure
         raise AssertionError("a request was sent for a URL the guard should have blocked")
 
-    monkeypatch.setattr(G.urllib.request, "urlopen", _boom)
+    monkeypatch.setattr(G, "no_redirect_urlopen", _boom)
 
 
 @pytest.mark.parametrize(("url", "dns", "expected"), _BLOCKED)
@@ -150,7 +150,7 @@ def test_a_public_https_url_is_allowed_through_to_the_request(monkeypatch):
         sent["headers"] = req.headers
         return _Resp()
 
-    monkeypatch.setattr(G.urllib.request, "urlopen", _capture)
+    monkeypatch.setattr(G, "no_redirect_urlopen", _capture)
     with patch("socket.getaddrinfo", return_value=_PUBLIC):
         assert G._get_json("https://litellm.example.com/v1/mcp/server", _KEY) == []
     assert sent["url"] == "https://litellm.example.com/v1/mcp/server"

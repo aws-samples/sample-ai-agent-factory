@@ -47,6 +47,7 @@ from app.services.auth import (
     get_caller_sub,
     is_registry_admin,
 )
+from app.services.owned_slug import EntryOwnershipConflict, owner_slug
 from app.services.rbac import require_scopes
 from app.services.registry_providers import get_registry_provider
 from app.services.registry_store import (
@@ -99,6 +100,8 @@ def _registry_errors(handler: _F) -> _F:
         except UnsupportedRegistryOperation as e:
             raise HTTPException(status_code=501, detail=e.detail) from e
         except ValueError as e:
+            if isinstance(e, EntryOwnershipConflict):
+                raise HTTPException(status_code=409, detail="Registry name is already in use.") from e
             # RegistryEntryConflict subclasses ValueError; keep the import local so
             # the default path never imports the LiteLLM module.
             from app.services.registry_providers.litellm import RegistryEntryConflict
@@ -207,9 +210,16 @@ class RegistryCanvasSnapshotV2(BaseModel):
         # A published snapshot is cloned into other users' canvases: a raw LiteLLM key, MCP
         # apiKey or OAuth clientSecret anywhere in it (nodes, edges, viewport, governance) would be
         # handed to every cloner. Scrub the WHOLE snapshot, not one field of it.
-        from app.services.credential_scrub import scrub_write_only_credentials
+        from app.services.credential_scrub import (
+            scrub_write_only_credentials,
+            strip_invalid_identity_secret_references,
+        )
 
-        return scrub_write_only_credentials(value) if isinstance(value, dict) else value
+        return (
+            strip_invalid_identity_secret_references(scrub_write_only_credentials(value))
+            if isinstance(value, dict)
+            else value
+        )
 
 
 RegistryCanvasSnapshot = LegacyRegistryCanvasSnapshot | RegistryCanvasSnapshotV2
@@ -241,6 +251,7 @@ class RegistryEntryResponse(BaseModel):
     visibility: str
     latest_version_id: str | None = None
     usage_count: int
+    content_digest: str
     source_runtime_name: str | None = None
     created_at: str
     updated_at: str
@@ -278,6 +289,7 @@ class RegistryEntryResponse(BaseModel):
             visibility=e.visibility,
             latest_version_id=e.latest_version_id,
             usage_count=e.usage_count,
+            content_digest=e.content_digest,
             source_runtime_name=e.source_runtime_name,
             created_at=e.created_at,
             updated_at=e.updated_at,
@@ -339,8 +351,10 @@ async def publish(
     existing = store.get(org_id, slug)
     if existing is not None and existing.owner_sub != caller_sub:
         # Collision with another owner — disambiguate with a sub-derived suffix.
-        slug = f"{base_slug}-{caller_sub[:6]}"[:128]
+        slug = owner_slug(base_slug, caller_sub)
         existing = store.get(org_id, slug)  # re-check the disambiguated slug
+        if existing is not None and existing.owner_sub != caller_sub:
+            raise HTTPException(status_code=409, detail="Registry name is already in use.")
 
     own_existing = existing if (existing and existing.owner_sub == caller_sub) else None
     snapshot = body.canvas_snapshot.model_dump(mode="json", by_alias=True)
@@ -376,7 +390,7 @@ async def publish(
         reviewed_by=(own_existing.reviewed_by if (own_existing and status == own_existing.status) else None),
         reviewed_at=(own_existing.reviewed_at if (own_existing and status == own_existing.status) else None),
     )
-    store.put(entry)
+    store.put(entry, expected_entry=own_existing)
     return RegistryEntryResponse.from_entry(entry, caller_sub)
 
 
@@ -881,7 +895,7 @@ async def clone(
     # is not a blueprint. Returning an empty snapshot would drop an empty canvas
     # on the user with no explanation, so say what it is instead.
     _assert_mutable(entry, store, "cloned onto a canvas — it has no blueprint")
-    store.increment_usage(org_id, slug)
+    store.increment_usage(org_id, slug, expected_entry=entry)
     return CloneResponse(
         agent_slug=entry.agent_slug,
         display_name=entry.display_name,
@@ -919,7 +933,7 @@ async def update_entry(
     # Admin edits preserve the existing status.
     if not is_admin:
         updates["status"] = "pending"
-    updated = store.update(org_id, slug, updates)
+    updated = store.update(org_id, slug, updates, expected_entry=entry)
     if updated is None:
         raise HTTPException(status_code=404, detail="Not found")
     return RegistryEntryResponse.from_entry(updated, caller_sub)
@@ -946,7 +960,9 @@ async def delete_entry(
     # F-34: a delete that did not happen is not a 200. The store raises; the exception type
     # (never its text, which can echo the request) is logged and the client gets a 503 to retry.
     try:
-        store.delete(org_id, slug)
+        store.delete(org_id, slug, expected_entry=entry)
+    except EntryOwnershipConflict:
+        raise
     except HTTPException:
         raise
     except Exception as exc:  # noqa: BLE001
@@ -964,12 +980,17 @@ class RejectRequest(BaseModel):
     reason: str | None = Field(default=None, max_length=2000)
 
 
+class ApproveRequest(BaseModel):
+    expected_content_digest: str = Field(pattern=r"^[0-9a-f]{64}$")
+
+
 @router.post(
     "/{slug}/approve", response_model=RegistryEntryResponse, dependencies=[Depends(require_scopes("registry:write"))]
 )
 @_registry_errors
 async def approve_entry(
     slug: str,
+    body: ApproveRequest | None = None,
     caller_sub: str = Depends(get_caller_sub),
     is_admin: bool = Depends(caller_is_admin),
 ) -> RegistryEntryResponse:
@@ -986,6 +1007,10 @@ async def approve_entry(
     # projected row's approval lives THERE (enable/disable the MCP server), so
     # writing a platform verdict onto it would be a badge that governs nothing.
     _assert_mutable(_entry, store, "approved")
+    if body is None:
+        raise HTTPException(status_code=428, detail="Review the submission and include its content digest.")
+    if body.expected_content_digest != _entry.content_digest:
+        raise HTTPException(status_code=409, detail="The submission changed. Review it again before approval.")
     now = datetime.now(timezone.utc).isoformat()
     updated = store.update(
         org_id,
@@ -996,6 +1021,8 @@ async def approve_entry(
             "reviewed_at": now,
             "rejection_reason": None,
         },
+        expected_entry=_entry,
+        expected_content_digest=body.expected_content_digest,
     )
     if updated is None:
         raise HTTPException(status_code=404, detail="Not found")
@@ -1032,6 +1059,7 @@ async def reject_entry(
             "reviewed_at": now,
             "rejection_reason": (body.reason if body else None),
         },
+        expected_entry=_entry,
     )
     if updated is None:
         raise HTTPException(status_code=404, detail="Not found")

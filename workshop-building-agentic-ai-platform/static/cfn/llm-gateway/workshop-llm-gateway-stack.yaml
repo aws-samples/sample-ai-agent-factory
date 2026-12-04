@@ -410,14 +410,16 @@ Resources:
         skip:
           - id: CKV_AWS_149
             comment: "Workshop secrets use the AWS-managed Secrets Manager key; a customer-managed KMS CMK is out of scope for this ephemeral workshop."
-    Condition: GenerateAdminKey
     Properties:
       Name: !Sub '${AWS::StackName}-admin-key'
-      Description: LiteLLM admin key (raw value — consumers must prepend sk- prefix)
-      GenerateSecretString:
-        ExcludePunctuation: true
-        PasswordLength: 32
-        IncludeSpace: false
+      Description: LiteLLM admin key (generated values require the sk- prefix)
+      SecretString: !If [GenerateAdminKey, !Ref 'AWS::NoValue', !Ref AdminKey]
+      GenerateSecretString: !If
+        - GenerateAdminKey
+        - ExcludePunctuation: true
+          PasswordLength: 32
+          IncludeSpace: false
+        - !Ref 'AWS::NoValue'
 
   PostgresPasswordSecret:
     Type: AWS::SecretsManager::Secret
@@ -512,10 +514,7 @@ Resources:
                   - secretsmanager:GetSecretValue
                 Resource:
                   - !Ref PostgresPasswordSecret
-                  - !If
-                    - GenerateAdminKey
-                    - !Ref AdminKeySecret
-                    - !Ref AWS::NoValue
+                  - !Ref AdminKeySecret
 
   ECSTaskRole:
     Type: AWS::IAM::Role
@@ -655,23 +654,31 @@ Resources:
             - ContainerPort: 4000
               Protocol: tcp
           Environment:
-            # DATABASE_URL uses resolve: because ECS Secrets only inject individual
-            # secret values, not formatted connection strings. The password is from
-            # a Secrets Manager secret that is not human-visible in the task definition.
-            - Name: DATABASE_URL
-              Value: !Sub 'postgresql://litellm:{{resolve:secretsmanager:${PostgresPasswordSecret}}}@localhost:5432/litellm'
-            - Name: LITELLM_MASTER_KEY
-              # Note: LITELLM_MASTER_KEY is the upstream LiteLLM env var name; our wrapper uses ADMIN_KEY terminology
-              Value: !If
-                - GenerateAdminKey
-                - !Sub 'sk-{{resolve:secretsmanager:${AdminKeySecret}}}'
-                - !Ref AdminKey
-            - Name: LITELLM_SALT_KEY
-              Value: !Sub '{{resolve:secretsmanager:${PostgresPasswordSecret}}}'
             - Name: AWS_DEFAULT_REGION
               Value: !Ref AWS::Region
             - Name: STORE_MODEL_IN_DB
               Value: 'True'
+          Secrets:
+            - Name: DATABASE_PASSWORD
+              ValueFrom: !Ref PostgresPasswordSecret
+            - Name: LITELLM_MASTER_KEY
+              ValueFrom: !Ref AdminKeySecret
+            - Name: LITELLM_SALT_KEY
+              ValueFrom: !Ref PostgresPasswordSecret
+          # Build derived values inside the container. DescribeTaskDefinition
+          # and RunTask metadata contain only references, never credentials.
+          EntryPoint: [python, '-c']
+          Command:
+            - |
+              import os
+              from urllib.parse import quote
+              password = os.environ.pop("DATABASE_PASSWORD")
+              os.environ["DATABASE_URL"] = (
+                  "postgresql://litellm:" + quote(password, safe="") + "@localhost:5432/litellm"
+              )
+              key = os.environ["LITELLM_MASTER_KEY"]
+              os.environ["LITELLM_MASTER_KEY"] = key if key.startswith("sk-") else "sk-" + key
+              os.execv("/app/docker/prod_entrypoint.sh", ["docker/prod_entrypoint.sh", "--port", "4000"])
           DependsOn:
             - ContainerName: postgres
               Condition: HEALTHY
@@ -939,7 +946,6 @@ Outputs:
 
   # Note: LITELLM_MASTER_KEY is the upstream LiteLLM env var name; our wrapper uses ADMIN_KEY terminology
   AdminKeySecretArn:
-    Condition: GenerateAdminKey
     Description: Secrets Manager ARN for the LiteLLM admin key
     Value: !Ref AdminKeySecret
 

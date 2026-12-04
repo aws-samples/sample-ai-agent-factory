@@ -28,6 +28,12 @@ const WRITE_ONLY_KEYS = new Set([
   'bearer_token',
 ]);
 
+/** A canvas stores full ARNs so a pasted password cannot masquerade as a name. */
+export function isIdentitySecretReference(value: unknown): value is string {
+  return typeof value === 'string'
+    && /^arn:aws[a-z-]*:secretsmanager:[a-z0-9-]+:\d{12}:secret:[A-Za-z0-9/_+=.@-]+$/.test(value);
+}
+
 export function isWriteOnlyCredentialKey(key: string): boolean {
   return WRITE_ONLY_KEYS.has(key);
 }
@@ -41,6 +47,8 @@ export function stripWriteOnlyCredentials<T>(value: T): T {
     const out: Record<string, unknown> = {};
     for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
       if (isWriteOnlyCredentialKey(k)) continue;
+      if (k.toLowerCase().replace(/[^a-z0-9]/g, '') === 'clientsecretref'
+          && !isIdentitySecretReference(v)) continue;
       out[k] = stripWriteOnlyCredentials(v);
     }
     return out as T;

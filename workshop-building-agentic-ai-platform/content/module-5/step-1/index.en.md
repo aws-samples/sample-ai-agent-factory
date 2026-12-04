@@ -14,7 +14,8 @@ Your platform team — Workshop Studio, when it provisioned this account — cre
 Every AgentCore span, from the Runtime, the Gateway and Memory, reaches CloudWatch only when the account's trace destination is CloudWatch Logs. Workshop Studio enabled this when it deployed `workshop-agentcore-stack`, because the change takes about 10 minutes to apply. Check it rather than trusting it:
 
 :::code{showCopyAction=true showLineNumbers=false language=bash}
-REGION=$(aws configure get region)
+REGION="${AWS_REGION:-${AWS_DEFAULT_REGION:-$(aws configure get region 2>/dev/null || true)}}"
+[ -n "$REGION" ] || { echo "Set AWS_REGION or configure a default AWS Region" >&2; exit 1; }
 ACCOUNT_ID=$(aws sts get-caller-identity --query Account --output text)
 
 aws xray get-trace-segment-destination --region $REGION

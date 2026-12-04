@@ -67,12 +67,37 @@ def _cfg() -> RuntimeConfig:
     )
 
 
+def _assert_guarded_strands_constructors(code: str) -> None:
+    tree = ast.parse(code)
+    calls = [node for node in ast.walk(tree) if isinstance(node, ast.Call)]
+    agents = [call for call in calls if isinstance(call.func, ast.Name) and call.func.id == "Agent"]
+    # Token, delegated-token, local-tool fallback and model-only fallback paths.
+    assert len(agents) == 4
+    expected_hooks = ast.parse("globals().get('_GUARDRAIL_HOOKS', []) + _APPROVAL_HOOKS", mode="eval").body
+    for call in agents:
+        hooks = [keyword for keyword in call.keywords if keyword.arg == "hooks"]
+        assert len(hooks) == 1
+        assert ast.dump(hooks[0].value) == ast.dump(expected_hooks)
+        models = [keyword for keyword in call.keywords if keyword.arg == "model"]
+        assert len(models) == 1
+        assert ast.dump(models[0].value) == ast.dump(ast.Name(id="model", ctx=ast.Load()))
+
+    models = [call for call in calls if isinstance(call.func, ast.Name) and call.func.id == "BedrockModel"]
+    assert len(models) == 2
+    for call in models:
+        splats = [keyword for keyword in call.keywords if keyword.arg is None]
+        assert len(splats) == 1
+        assert ast.dump(splats[0].value) == ast.dump(ast.Name(id="_GUARDRAIL_KWARGS", ctx=ast.Load()))
+        assert not any(keyword.arg in {"hooks", "guardrail_config", "guardrailConfig"} for keyword in call.keywords)
+    assert not any(isinstance(call.func, ast.Attribute) and call.func.attr == "converse" for call in calls)
+
+
 def test_managed_web_search_uses_strands_guardrail_hooks_not_converse_splats():
     """The gallery search template migrated from hand-rolled Converse to Gateway."""
     code = generate_agent_code(_cfg(), tools=["guardrails"], template_id="web-search-agent")
 
     assert "MCPClient" in code
-    assert 'hooks=globals().get("_GUARDRAIL_HOOKS", [])' in code
+    _assert_guarded_strands_constructors(code)
     assert "guardrailConfig" not in code
     assert "{{" not in code
     ast.parse(code)

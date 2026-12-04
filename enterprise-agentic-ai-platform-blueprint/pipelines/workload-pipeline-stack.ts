@@ -39,6 +39,7 @@ import {
   StageProps,
 } from "aws-cdk-lib";
 import { PipelineType } from "aws-cdk-lib/aws-codepipeline";
+import { ManualApprovalAction } from "aws-cdk-lib/aws-codepipeline-actions";
 import {
   BuildSpec,
   LinuxArmBuildImage,
@@ -67,7 +68,7 @@ import {
   type RuntimeTelemetryConfig,
 } from "../apps/workload-account/lib/d03-workstream-runtime-memory-stack";
 import type { GaRegistryConsumerContext } from "@agenticai/agent-registry";
-import { gatewayModelPrice } from "@agenticai/platform-baselines";
+import { gatewayModelPrice, type GatewayModelServiceTier } from "@agenticai/platform-baselines";
 import {
   applyPipelineResourceTags,
   createPipelineArtifactBucket,
@@ -134,6 +135,8 @@ export interface GeneratedAgentInferenceInputs {
   readonly inferenceGatewayUrl: string;
   readonly inferenceScope: string;
   readonly modelId: string;
+  /** Requested inference service tier. Defaults to Standard. */
+  readonly serviceTier?: GatewayModelServiceTier;
   readonly guardrailId: string;
   readonly m2mSecretArn: string;
 }
@@ -241,6 +244,7 @@ export class WorkloadDeploymentStage extends Stage {
     mcpGatewayUrl: string;
     inferenceGatewayUrl: string;
     modelId: string;
+    serviceTier?: GatewayModelServiceTier;
     guardrailId: string;
     subscribedTools: readonly string[];
     inferenceScope: string;
@@ -261,6 +265,7 @@ export class WorkloadDeploymentStage extends Stage {
       mcpGatewayUrl: this.gatewayStack.mcpGatewayUrl,
       inferenceGatewayUrl: inf.inferenceGatewayUrl,
       modelId: inf.modelId,
+      serviceTier: inf.serviceTier,
       guardrailId: inf.guardrailId,
       subscribedTools: this.gatewayStack.subscribedToolQualifiedNames,
       inferenceScope: inf.inferenceScope,
@@ -544,11 +549,26 @@ export interface WorkloadPipelineStackProps extends StackProps, PipelineSourcePr
    * remains intentionally fail-closed until a real traffic-shift API is wired,
    */
   readonly canaryDeployCommands?: readonly string[];
+  /**
+   * Provision the normal CanaryRole before published router versions exist.
+   * This is only the exact prospective nonprod RoutingRole ARN; it does not
+   * enable traffic shifting. When runtimeCanary is also set, its target must agree.
+   */
+  readonly runtimeCanaryBootstrapRoutingRoleArn?: string;
   /** Real weighted Lambda alias; each published router pins an AgentCore endpoint. */
   readonly runtimeCanary?: {
     readonly aliasArn: string;
     readonly baselineVersion: string;
-    readonly candidateVersion: string;
+    readonly baselineRuntimeVersion: string;
+    readonly sourceRevision: string;
+    readonly sourceVersionId: string;
+    readonly routerStackArn: string;
+    readonly runtimeStackArn: string;
+    readonly minimumRuntimeExclusive: string;
+    readonly receiptBucketName: string;
+    readonly receiptKeyPrefix: string;
+    readonly receiptKmsKeyArn: string;
+    readonly approverArn: string;
     readonly routingRoleArn: string;
     readonly alarmName?: string;
   };
@@ -697,6 +717,18 @@ export class WorkloadPipelineStack extends Stack {
 
   constructor(scope: Construct, id: string, props: WorkloadPipelineStackProps) {
     super(scope, id, props);
+
+    const bootstrapRoutingRoleArn = props.runtimeCanaryBootstrapRoutingRoleArn;
+    const bootstrapRoleMatch = typeof bootstrapRoutingRoleArn === "string"
+      ? /^arn:aws:iam::(\d{12}):role\/[A-Za-z0-9+=,.@_-]{1,64}$/.exec(bootstrapRoutingRoleArn)
+      : null;
+    const bootstrapContext = props.synthContext?.["agenticai/runtimeCanaryBootstrapRoutingRoleArn"];
+    if ((bootstrapRoutingRoleArn !== undefined &&
+        (!bootstrapRoleMatch || bootstrapRoleMatch[1] !== props.workloadNonprodEnv.account ||
+          (props.runtimeCanary !== undefined && props.runtimeCanary.routingRoleArn !== bootstrapRoutingRoleArn))) ||
+        (bootstrapContext !== undefined && bootstrapContext !== bootstrapRoutingRoleArn)) {
+      throw new Error("WorkloadPipelineStack: runtimeCanary bootstrap requires one exact nonprod routing role and consistent synth context.");
+    }
 
     const applicationId = props.applicationId ?? props.tenantId;
     if (props.gaRegistry) {
@@ -1034,7 +1066,18 @@ export class WorkloadPipelineStack extends Stack {
         runtimeRolePropagation.addStepDependency(gatewayPermissionReady);
         postSteps.push(runtimeRolePropagation);
       }
-      this.pipeline.addStage(rolesStage, { post: postSteps });
+      this.pipeline.addStage(rolesStage, {
+        post: postSteps,
+        stackSteps: props.enablePipelineRuntimeMemory &&
+            props.agentImageVariant === "generated-agent"
+          ? [{
+              stack: rolesStage.prod,
+              changeSet: [new ManualApprovalStep("ProdRegistryRolesPlanReview", {
+                comment: "Review the exact prepared production RegistryRoles change set before execution. Prior execution approvals do not transfer; changed scope requires fresh human approval.",
+              })],
+            }]
+          : [],
+      });
     }
 
     // Non-prod stage.
@@ -1079,6 +1122,7 @@ export class WorkloadPipelineStack extends Stack {
       ? gatewayModelPrice(
           evaluationRegion,
           props.generatedAgentInference?.nonprod.modelId ?? "",
+          props.generatedAgentInference?.nonprod.serviceTier,
         )
       : undefined;
 
@@ -1246,13 +1290,28 @@ export class WorkloadPipelineStack extends Stack {
       const aliasMatch = /^arn:aws:lambda:([a-z0-9-]+):(\d{12}):function:([A-Za-z0-9_-]+):([A-Za-z0-9_-]+)$/.exec(cfg.aliasArn);
       if (!aliasMatch || aliasMatch[1] !== props.workloadNonprodEnv.region ||
           aliasMatch[2] !== props.workloadNonprodEnv.account || /^\d+$/.test(aliasMatch[4]) ||
-          !/^[1-9]\d*$/.test(cfg.baselineVersion) || !/^[1-9]\d*$/.test(cfg.candidateVersion) ||
-          cfg.baselineVersion === cfg.candidateVersion ||
+          !/^[1-9]\d*$/.test(cfg.baselineVersion) ||
+          !/^[1-9]\d*$/.test(cfg.baselineRuntimeVersion) ||
+          !/^[1-9]\d*$/.test(cfg.minimumRuntimeExclusive) || Number(cfg.minimumRuntimeExclusive) < 15 ||
+          !/^s3-sha256:[0-9a-f]{64}$/.test(cfg.sourceRevision) ||
+          !/^[A-Za-z0-9._~+/=-]{1,256}$/.test(cfg.sourceVersionId) || cfg.sourceVersionId === "null" ||
+          !props.s3Source ||
+          cfg.sourceRevision !== `s3-sha256:${props.s3Source?.objectKey.slice(8, -4)}` ||
+          !props.gaRegistry ||
+          [props.gaRegistry.nonprod, props.gaRegistry.prod].some(context =>
+            context.sourceArchive?.versionId !== cfg.sourceVersionId ||
+            context.sourceRevision !== cfg.sourceRevision) ||
+          !new RegExp(`^arn:aws:cloudformation:${aliasMatch[1]}:${aliasMatch[2]}:stack/[A-Za-z0-9-]+/[a-f0-9-]+$`).test(cfg.routerStackArn) ||
+          !new RegExp(`^arn:aws:cloudformation:${aliasMatch[1]}:${aliasMatch[2]}:stack/[A-Za-z0-9-]+/[a-f0-9-]+$`).test(cfg.runtimeStackArn) ||
+          !/^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$/.test(cfg.receiptBucketName) ||
+          !/^[A-Za-z0-9_-]+(?:\/[A-Za-z0-9_-]+)*\/$/.test(cfg.receiptKeyPrefix) ||
+          !new RegExp(`^arn:aws:kms:${this.region}:${this.account}:key/[a-f0-9-]+$`).test(cfg.receiptKmsKeyArn) ||
+          !new RegExp(`^arn:aws:iam::${this.account}:user/[A-Za-z0-9+=,.@_/-]+$`).test(cfg.approverArn) ||
           !new RegExp(`^arn:aws:iam::${aliasMatch[2]}:role/[A-Za-z0-9+=,.@_/-]+$`).test(cfg.routingRoleArn) ||
           !/^[A-Za-z0-9_.-]{1,255}$/.test(onlineEvalAlarmName) ||
           !Number.isInteger(canaryPercent) || canaryPercent < 1 || canaryPercent >= 100 ||
           !Number.isInteger(canarySoakMinutes) || canarySoakMinutes < 1 || canarySoakMinutes > 55) {
-        throw new Error("WorkloadPipelineStack: runtimeCanary requires reviewed nonprod alias, distinct published versions, routing role and bounded soak.");
+        throw new Error("WorkloadPipelineStack: runtimeCanary requires exact approved-publication receipt scope, source, baseline, owner stacks, routing role and bounded soak.");
       }
       if (props.canaryDeployCommands) {
         throw new Error("WorkloadPipelineStack: choose runtimeCanary or custom canary commands, never both.");
@@ -1261,23 +1320,33 @@ export class WorkloadPipelineStack extends Stack {
         throw new Error("WorkloadPipelineStack: runtimeCanary requires the generated-agent evaluation gate.");
       }
     }
-    const canaryRole = props.runtimeCanary ? new Role(this, "CanaryRole", {
+    const canaryRoutingRoleArn = props.runtimeCanary?.routingRoleArn ?? bootstrapRoutingRoleArn;
+    const canaryRole = canaryRoutingRoleArn ? new Role(this, "CanaryRole", {
       roleName: `AgenticAI-WLP-${props.tenantId}-${props.agentId}-Canary`,
       assumedBy: new ServicePrincipal("codebuild.amazonaws.com"),
       inlinePolicies: {
         AssumeRoutingRole: new PolicyDocument({
           statements: [new PolicyStatement({
-            actions: ["sts:AssumeRole"], resources: [props.runtimeCanary.routingRoleArn],
+            actions: ["sts:AssumeRole"], resources: [canaryRoutingRoleArn],
           })],
         }),
       },
     }) : undefined;
+    if (canaryRole && props.runtimeCanary) {
+      canaryRole.addToPolicy(new PolicyStatement({
+        actions: ["codepipeline:GetPipelineExecution", "codepipeline:ListActionExecutions"],
+        resources: [`arn:${this.partition}:codepipeline:${this.region}:${this.account}:agenticai-workload-${props.tenantId}-${props.agentId}`],
+      }));
+    }
     const describeAlarmState =
       `aws cloudwatch describe-alarms --alarm-names ${onlineEvalAlarmName}` +
       ` --alarm-types CompositeAlarm --query 'CompositeAlarms[0].StateValue' --output text`;
 
     const canaryDeployStep = new CodeBuildStep("CanaryDeploy", {
       input: source,
+      ...(props.runtimeCanary ? {
+        env: { CANARY_PIPELINE_EXECUTION_ID: "#{codepipeline.PipelineExecutionId}" },
+      } : {}),
       commands: this.canaryDeployCommands(props, canaryPercent),
       ...(canaryRole ? { role: canaryRole } : {}),
       partialBuildSpec: BuildSpec.fromObject({
@@ -1291,7 +1360,13 @@ export class WorkloadPipelineStack extends Stack {
     const canarySoakStep = new CodeBuildStep("CanarySoak", {
       input: source,
       ...(props.runtimeCanary ? {
-        env: { CANARY_OWNED_REVISION: canaryDeployStep.exportedVariable("CANARY_OWNED_REVISION") },
+        env: {
+          CANARY_PIPELINE_EXECUTION_ID: "#{codepipeline.PipelineExecutionId}",
+          CANARY_OWNED_REVISION: canaryDeployStep.exportedVariable("CANARY_OWNED_REVISION"),
+          CANARY_APPROVED_RECEIPT: canaryDeployStep.exportedVariable("CANARY_APPROVED_RECEIPT"),
+          CANARY_PUBLICATION_BINDING_SHA256: canaryDeployStep.exportedVariable("CANARY_PUBLICATION_BINDING_SHA256"),
+          CANARY_STARTED_CANDIDATE: canaryDeployStep.exportedVariable("CANARY_STARTED_CANDIDATE"),
+        },
       } : {}),
       commands: props.runtimeCanary ? this.runtimeCanaryCommands(props, "soak", canaryPercent) : [
         "set -eu",
@@ -1370,6 +1445,23 @@ export class WorkloadPipelineStack extends Stack {
         pre: evaluationEnabled
           ? [...promotionGates, gaApproval, canaryDeployStep, canarySoakStep]
           : [gaApproval],
+        stackSteps: props.enablePipelineRuntimeMemory &&
+            props.agentImageVariant === "generated-agent"
+          ? [
+              {
+                stack: prodStage.gatewayStack!,
+                changeSet: [new ManualApprovalStep("ProdToolGatewayPlanReview", {
+                  comment: "Review the exact prepared production ToolGateway change set before execution. Prior execution approvals do not transfer; changed scope requires fresh human approval.",
+                })],
+              },
+              {
+                stack: prodStage.runtimeMemoryStack!,
+                changeSet: [new ManualApprovalStep("ProdRuntimeMemoryPlanReview", {
+                  comment: "Review the exact prepared production RuntimeMemory change set before execution. Prior execution approvals do not transfer; changed scope requires fresh human approval.",
+                })],
+              },
+            ]
+          : [],
       });
     } else {
       const approvalStep = new ManualApprovalStep("ProdApproval", {
@@ -1389,6 +1481,20 @@ export class WorkloadPipelineStack extends Stack {
       this.pipeline.addStage(prodStage, {
         pre: [...promotionGates, approvalStep, canaryDeployStep, canarySoakStep],
       });
+    }
+
+    // Persist the asset-only boundary in every self-mutating source graph.
+    // Assets publish before this action; RegistryRoles cannot enter until it is
+    // explicitly approved. Assets-only qualification must stop here unapproved.
+    if (props.gaRegistry && props.enablePipelineRuntimeMemory &&
+        props.agentImageVariant === "generated-agent") {
+      this.pipeline.buildPipeline();
+      this.pipeline.pipeline.stage("Assets").addAction(new ManualApprovalAction({
+        actionName: "AssetsQualifiedBeforeRegistryRoles",
+        runOrder: 2,
+        additionalInformation:
+          "Assets-only qualification stops here. Do not approve in that phase. Review exact published image/file evidence and stop the execution; RegistryRoles and production require separate approval.",
+      }));
     }
 
     NagSuppressions.addStackSuppressions(
@@ -1560,6 +1666,9 @@ export class WorkloadPipelineStack extends Stack {
         props.generatedAgentInference,
       );
     }
+    if (props.runtimeCanaryBootstrapRoutingRoleArn !== undefined) {
+      derived["agenticai/runtimeCanaryBootstrapRoutingRoleArn"] = props.runtimeCanaryBootstrapRoutingRoleArn;
+    }
     if (props.runtimeCanary) {
       derived["agenticai/runtimeCanary"] = JSON.stringify(props.runtimeCanary);
       derived["agenticai/canaryPercent"] = String(props.canaryPercent ?? 5);
@@ -1608,16 +1717,30 @@ export class WorkloadPipelineStack extends Stack {
     const invocation =
       `python3 pipelines/runtime_canary.py --action ${action} ` +
       `--alias-arn ${shellQuote(cfg.aliasArn)} --baseline-version ${shellQuote(cfg.baselineVersion)} ` +
-      `--candidate-version ${shellQuote(cfg.candidateVersion)} --assume-role-arn ${shellQuote(cfg.routingRoleArn)} ` +
+      `--baseline-runtime-version ${shellQuote(cfg.baselineRuntimeVersion)} --source-revision ${shellQuote(cfg.sourceRevision)} ` +
+      `--source-version-id ${shellQuote(cfg.sourceVersionId)} --source-bucket ${shellQuote(props.s3Source!.bucketName)} ` +
+      `--source-key ${shellQuote(props.s3Source!.objectKey)} ` +
+      `--router-stack-arn ${shellQuote(cfg.routerStackArn)} --runtime-stack-arn ${shellQuote(cfg.runtimeStackArn)} ` +
+      `--minimum-runtime-exclusive ${shellQuote(cfg.minimumRuntimeExclusive)} ` +
+      `--pipeline-name ${shellQuote(`agenticai-workload-${props.tenantId}-${props.agentId}`)} ` +
+      `--pipeline-execution-id "$CANARY_PIPELINE_EXECUTION_ID" --approver-arn ${shellQuote(cfg.approverArn)} ` +
+      `--receipt-bucket ${shellQuote(cfg.receiptBucketName)} --receipt-prefix ${shellQuote(cfg.receiptKeyPrefix)} ` +
+      `--receipt-bucket-owner ${shellQuote(this.account)} --receipt-kms-key-arn ${shellQuote(cfg.receiptKmsKeyArn)} ` +
+      `--assume-role-arn ${shellQuote(cfg.routingRoleArn)} ` +
       `--percent ${percent} --minutes ${props.canarySoakMinutes ?? 30} ` +
       `--alarm ${shellQuote(props.runtimeCanary?.alarmName ?? `agenticai-online-eval-nonprod-${props.tenantId}-${props.agentId}`)}` +
-      (action === "soak" ? ` --owned-revision "$CANARY_OWNED_REVISION"` : "");
+      (action === "soak" ? ` --owned-revision "$CANARY_OWNED_REVISION"` +
+        ` --start-candidate-version "$CANARY_STARTED_CANDIDATE"` +
+        ` --approved-receipt "$CANARY_APPROVED_RECEIPT" --publication-binding-sha256 "$CANARY_PUBLICATION_BINDING_SHA256"` : "");
     return [
       "set -eu", enterBlueprintSourceDirectory(),
       'python3 -m pip install --disable-pip-version-check "boto3==1.43.98"',
       ...(action === "start" ? [
         `${invocation} >runtime-canary-start-result.json`,
         `export CANARY_OWNED_REVISION="$(python3 -c 'import json; print(json.load(open("runtime-canary-start-result.json"))["ownedRevisionId"])')"`,
+        `export CANARY_APPROVED_RECEIPT="$(python3 -c 'import json; print(json.load(open("runtime-canary-start-result.json"))["approvedReceipt"])')"`,
+        `export CANARY_PUBLICATION_BINDING_SHA256="$(python3 -c 'import json; print(json.load(open("runtime-canary-start-result.json"))["publicationBindingSha256"])')"`,
+        `export CANARY_STARTED_CANDIDATE="$(python3 -c 'import json; print(json.load(open("runtime-canary-start-result.json"))["candidateVersion"])')"`,
       ] : [invocation]),
     ];
   }

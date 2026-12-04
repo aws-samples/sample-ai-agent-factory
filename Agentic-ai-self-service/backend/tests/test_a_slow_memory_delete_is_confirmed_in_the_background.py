@@ -195,7 +195,7 @@ def _pending(message: str = "Resources retained by deletion-authority policy: ia
 
 
 def _wire_async(monkeypatch, result: dh.DeleteResponse):
-    monkeypatch.setattr(dh, "_lookup_deployment_record", lambda _rid: {"deployment_id": "dep-1"})
+    monkeypatch.setattr(dh, "_lookup_deployment_record", lambda _rid: {"deployment_id": "dep-1", "user_id": OWNER})
     monkeypatch.setattr(dh, "_run_delete_cleanup", lambda *_a, **_k: result)
     terminal = MagicMock()
     progress = MagicMock()

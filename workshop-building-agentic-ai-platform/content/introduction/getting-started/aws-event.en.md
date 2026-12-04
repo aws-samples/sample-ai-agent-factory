@@ -38,12 +38,12 @@ Workshop Studio surfaces the IDE URL directly on your [Event dashboard](https://
 
 The first time you open the IDE URL you will see a password prompt from code-server. This gates the IDE so only you — not anyone who happens to stumble on the CloudFront URL — can reach it.
 
-Copy the **`IdePassword`** value from the Event outputs (right next to **`URL`**) and paste it into the login form:
+Use the **`IdePasswordSecretArn`** reference from Event outputs to open the `workshop-ide-` secret in Secrets Manager in the event region, using your workshop participant console session. Choose **Retrieve secret value**, copy the **password** field, and paste that password into the login form:
 
 | Output key | What to do with it |
 |---|---|
 | `URL` | Click to open the IDE (you did this already) |
-| `IdePassword` | Copy and paste into the code-server "Welcome to code-server" password field |
+| `IdePasswordSecretArn` | Retrieve the secret with authorized Secrets Manager access; paste its password field into code-server |
 
 ::alert[The password is **randomly generated** on every fresh workshop deploy — a 32-character string, not shared across events or participants. code-server remembers your session via a cookie, so you won't be prompted again unless you close the browser.]{type="info"}
 
@@ -107,7 +107,7 @@ Useful in-chat commands: `/clear` (reset context), `/model` (switch models), `/t
 If you have not used VS Code in the browser before, three quick orientation tips:
 
 1. **Open a terminal.** Top menu → **Terminal** → **New Terminal** (keyboard: `` Ctrl+` `` on Windows/Linux, `` Cmd+` `` on macOS). A panel opens at the bottom — this is where you paste the `aws` / `bash` / `python` commands from every module. The terminal already runs as user `participant` inside the `/workshop/` folder.
-2. **Copy the IDE URL again if you lose it.** If you accidentally close the IDE tab, the URL is always available on the Workshop Studio **Event outputs** panel (the same row as `IdePassword`) — see screenshot above. Re-open that URL and paste your password again.
+2. **Copy the IDE URL again if you lose it.** If you accidentally close the IDE tab, the URL is always available on the Workshop Studio **Event outputs** panel (the same row as `IdePasswordSecretArn`) — see screenshot above. Re-open that URL and paste your password again.
 3. **Open a file from the explorer.** The left-hand panel shows the `/workshop/` folder tree. Click a `.py`, `.md`, or `.ipynb` file to open it. Notebooks open in VS Code's notebook view — when a kernel is needed, pick **`Python 3 (workshop)`** from the kernel-picker at the top-right of the notebook.
 
 ### Using a local terminal (not recommended)

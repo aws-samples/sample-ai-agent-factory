@@ -71,7 +71,7 @@ def _runtime_config(runtime_name: str) -> dict[str, Any]:
         "name": runtime_name,
         "entrypoint": "agent.py",
         "framework": "strands_agents",
-        "model": {"modelId": "us.anthropic.claude-sonnet-5"},
+        "model": {"modelId": "global.anthropic.claude-sonnet-4-6"},
         "systemPrompt": (
             "You are a knowledgeable, helpful assistant. Give a direct, accurate, and thorough "
             "answer that fully resolves the user's question: state the answer clearly, then add the "

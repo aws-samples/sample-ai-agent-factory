@@ -425,6 +425,8 @@ Core Workload context:
 - `agenticai/agentImageVariant=generated-agent`
 - `agenticai/generatedAgentInference`
 
+The generated agent uses a Gateway-specific `LiteLLMModel` subclass for Strands request and response formats, with the OpenAI SDK's public HTTP API for chat dispatch. This avoids loading unused SDK endpoint modules during the first inference. Required client setup remains inside the first-token timer; inference still uses the configured Gateway, identity, model, Guardrail and service tier.
+
 Pin `agenticai/githubBranch` when deploying an unmerged branch. If omitted, the pipeline can silently source the repository's default branch instead of the revision under review.
 
 Management stage context:

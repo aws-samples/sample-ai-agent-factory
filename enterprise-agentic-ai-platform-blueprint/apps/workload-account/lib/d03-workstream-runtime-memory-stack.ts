@@ -39,8 +39,10 @@ import {
 import { CfnMemory, CfnRuntime } from "aws-cdk-lib/aws-bedrockagentcore";
 import { Platform } from "aws-cdk-lib/aws-ecr-assets";
 import { DockerImageAsset } from "aws-cdk-lib/aws-ecr-assets";
+import type { GatewayModelServiceTier } from "@agenticai/platform-baselines";
 import {
   ArnPrincipal,
+  CfnManagedPolicy,
   Effect,
   ManagedPolicy,
   PolicyDocument,
@@ -161,6 +163,8 @@ export interface GeneratedAgentRuntimeConfig {
   readonly inferenceGatewayUrl: string;
   /** Allow-listed provider-qualified model id for inference. */
   readonly modelId: string;
+  /** Requested inference service tier. Defaults to Standard. */
+  readonly serviceTier?: GatewayModelServiceTier;
   /** Mandatory Bedrock Guardrail identifier applied on every inference call. */
   readonly guardrailId: string;
   /** Exact subscribed qualified tool names (`<TargetName>___<ToolName>`). */
@@ -307,6 +311,8 @@ const AGENT_IMAGE_SCAN_GATE_HANDLER = `
 import json
 import os
 import re
+import time
+from datetime import datetime, timezone
 
 import boto3
 from botocore.config import Config
@@ -434,29 +440,145 @@ def start_basic_scan(client, registry_id, repository_name, digest):
     return _scan_status(response) or "IN_PROGRESS"
 
 
-def describe_digest_findings(client, registry_id, repository_name, digest):
-    """Read scan state for ONLY this digest — never by mutable tag."""
-    response = client.describe_image_scan_findings(
-        registryId=registry_id,
-        repositoryName=repository_name,
-        imageId={"imageDigest": digest},
-        maxResults=1,
-    )
+def _scan_page_identity(response, registry_id, repository_name, digest):
+    if not isinstance(response, dict):
+        _deny("missing scan response.")
     if response.get("registryId") != registry_id:
         _deny("registry identity drift in DescribeImageScanFindings.")
     if response.get("repositoryName") != repository_name:
         _deny("repository identity drift in DescribeImageScanFindings.")
     if ((response.get("imageId") or {}).get("imageDigest")) != digest:
         _deny("digest identity drift in DescribeImageScanFindings.")
-    return response
+
+
+def _scan_counts(payload):
+    severities = {"INFORMATIONAL", "LOW", "MEDIUM", "HIGH", "CRITICAL"}
+    counts = payload.get("findingSeverityCounts")
+    if (not isinstance(counts, dict) or not set(counts) <= severities
+            or any(type(value) is not int or value < 0 for value in counts.values())):
+        _deny("missing or invalid scan severity counts.")
+    return counts
+
+
+def _scan_page_header(response):
+    payload = response.get("imageScanFindings")
+    if not isinstance(payload, dict):
+        _deny("missing scan findings payload.")
+    _scan_counts(payload)
+    completed = payload.get("imageScanCompletedAt")
+    if (not isinstance(completed, datetime) or completed.tzinfo is None
+            or completed > datetime.now(timezone.utc)):
+        _deny("missing or invalid scan completion timestamp.")
+    source_updated = payload.get("vulnerabilitySourceUpdatedAt")
+    if source_updated is not None and (
+            not isinstance(source_updated, datetime) or source_updated.tzinfo is None
+            or source_updated > datetime.now(timezone.utc)):
+        _deny("invalid vulnerability source timestamp.")
+    return {
+        "imageScanStatus": response.get("imageScanStatus"),
+        "imageId": response.get("imageId"),
+        "metadata": {key: value for key, value in payload.items()
+                     if key not in {"findings", "enhancedFindings"}},
+    }
+
+
+def describe_digest_findings(client, registry_id, repository_name, digest):
+    """Read every bounded findings page for ONLY this exact digest."""
+    iterator = iter(client.get_paginator("describe_image_scan_findings").paginate(
+        registryId=registry_id,
+        repositoryName=repository_name,
+        imageId={"imageDigest": digest},
+        PaginationConfig={"PageSize": 1000},
+    ))
+    deadline = time.monotonic() + 20
+    first = header = None
+    seen_tokens, seen_rows = set(), set()
+    rows = {"findings": [], "enhancedFindings": []}
+    for page_index in range(8):
+        if time.monotonic() >= deadline:
+            _deny("scan pagination deadline exceeded.")
+        response = next(iterator)
+        _scan_page_identity(response, registry_id, repository_name, digest)
+        if first is None:
+            first = response
+            # Pending/terminal/unknown states are handled by the existing
+            # waiter. Only a usable scan may supply qualification evidence.
+            if _classify(_scan_status(response)) != "USABLE":
+                return response
+            header = _scan_page_header(response)
+        payload = response.get("imageScanFindings")
+        token = response.get("nextToken")
+        if token is not None and not isinstance(token, str):
+            _deny("invalid scan pagination token.")
+        # Observed ECR enhanced-scanning terminal response: the continuation
+        # is empty and omits global counters/source time. It is admissible
+        # only after a fully validated first page; never as a first page.
+        empty_terminal = (
+            page_index > 0 and not token
+            and isinstance(payload, dict)
+            and payload == {
+                "findings": [],
+                "imageScanCompletedAt": header["metadata"]["imageScanCompletedAt"],
+            }
+            and response.get("imageScanStatus") == header["imageScanStatus"]
+            and response.get("imageId") == header["imageId"]
+        )
+        if not empty_terminal:
+            if _scan_page_header(response) != header:
+                _deny("scan status, counts or timestamps changed during pagination.")
+            names = [name for name in rows if name in payload]
+            if not names or any(not isinstance(payload[name], list) for name in names):
+                _deny("missing or invalid scan findings lists.")
+            if sum(len(payload[name]) for name in names) > 1000:
+                _deny("scan page exceeds the bounded finding count.")
+            for name in names:
+                for row in payload[name]:
+                    if not isinstance(row, dict) or row.get("severity") not in {
+                            "INFORMATIONAL", "LOW", "MEDIUM", "HIGH", "CRITICAL"}:
+                        _deny("unknown or invalid finding severity.")
+                    if name == "enhancedFindings":
+                        key = row.get("findingArn")
+                        if not isinstance(key, str) or not key:
+                            _deny("missing enhanced finding identity.")
+                    else:
+                        key = json.dumps(row, sort_keys=True, separators=(",", ":"))
+                    identity = (name, key)
+                    if identity in seen_rows:
+                        _deny("duplicate finding during pagination.")
+                    seen_rows.add(identity)
+                    rows[name].append(row)
+        if not token:
+            counts = header["metadata"]["findingSeverityCounts"]
+            all_rows = rows["findings"] + rows["enhancedFindings"]
+            observed = {severity: sum(row["severity"] == severity for row in all_rows)
+                        for severity in {"INFORMATIONAL", "LOW", "MEDIUM", "HIGH", "CRITICAL"}}
+            # A missing severity key is zero only after explicit typed global
+            # counts, complete pagination and exact full-list reconciliation.
+            if any(observed[severity] != counts.get(severity, 0) for severity in observed):
+                _deny("complete findings disagree with global severity counts.")
+            combined = dict(first)
+            combined.pop("nextToken", None)
+            combined["imageScanFindings"] = dict(header["metadata"])
+            combined["imageScanFindings"].update(rows)
+            combined["_scanPaginationComplete"] = True
+            return combined
+        if token in seen_tokens:
+            _deny("repeated scan pagination token.")
+        seen_tokens.add(token)
+    _deny("scan pagination exceeds eight pages.")
 
 
 def blocking_findings(response):
-    """Nonzero counts in the blocking severities, as an ordered dict."""
-    counts = (response.get("imageScanFindings") or {}).get("findingSeverityCounts") or {}
+    """Require complete validated evidence before the unchanged zero gate."""
+    if response.get("_scanPaginationComplete") is not True:
+        _deny("scan findings pagination is incomplete.")
+    payload = response.get("imageScanFindings")
+    if not isinstance(payload, dict):
+        _deny("missing scan findings payload.")
+    counts = _scan_counts(payload)
     blocking = {}
     for severity in sorted(_status_set("BLOCKING_SCAN_SEVERITIES")):
-        observed = int(counts.get(severity) or 0)
+        observed = counts.get(severity, 0)
         if observed > 0:
             blocking[severity] = observed
     return blocking
@@ -489,10 +611,19 @@ def on_event(event, _context):
     if state == "UNKNOWN":
         _deny("refusing image with unknown scan status '" + status + "'.")
     if state == "ABSENT":
-        status = start_basic_scan(client, registry_id, repository_name, digest)
-        started_state = _classify(status)
-        if started_state in ("ABSENT", "TERMINAL", "UNKNOWN"):
-            _deny("refusing non-converging StartImageScan status '" + status + "'.")
+        # Enhanced and newer basic scans omit status from DescribeImages.
+        # Only an explicit absence of digest findings permits a basic start.
+        try:
+            status = _scan_status(describe_digest_findings(
+                client, registry_id, repository_name, digest
+            ))
+        except ClientError as error:
+            if error.response.get("Error", {}).get("Code", "") != "ScanNotFoundException":
+                raise
+            status = start_basic_scan(client, registry_id, repository_name, digest)
+        resolved_state = _classify(status)
+        if resolved_state in ("ABSENT", "TERMINAL", "UNKNOWN"):
+            _deny("refusing non-converging scan status '" + status + "'.")
     return {
         "PhysicalResourceId": "agent-image-scan-" + asset_hash + "-" + contract_hash[:12],
         "Data": {
@@ -761,6 +892,12 @@ export class D03WorkstreamRuntimeMemoryStack extends Stack {
         "D03WorkstreamRuntimeMemoryStack: generatedAgentRuntimeConfig.subscribedTools must list at least one qualified tool name.",
       );
     }
+    const serviceTier = cfg.serviceTier === undefined ? "standard" : cfg.serviceTier;
+    if (serviceTier !== "standard" && serviceTier !== "priority") {
+      throw new Error(
+        "D03WorkstreamRuntimeMemoryStack: generatedAgentRuntimeConfig.serviceTier must be standard or priority.",
+      );
+    }
     if (!identityProvider) {
       throw new Error(
         "D03WorkstreamRuntimeMemoryStack: the generated-agent variant requires the inference credential-provider custom resource to supply the workload identity name.",
@@ -777,6 +914,7 @@ export class D03WorkstreamRuntimeMemoryStack extends Stack {
       AGENTCORE_REGION: this.region,
       AGENTCORE_GUARDRAIL_ID: cfg.guardrailId,
       AGENTCORE_MODEL_ID: cfg.modelId,
+      AGENTCORE_INFERENCE_SERVICE_TIER: serviceTier,
       AGENTCORE_GATEWAY_URL: cfg.mcpGatewayUrl,
       AGENTCORE_INFERENCE_GATEWAY_URL: cfg.inferenceGatewayUrl,
       AGENTCORE_SUBSCRIBED_TOOLS: cfg.subscribedTools.join(","),
@@ -844,7 +982,16 @@ export class D03WorkstreamRuntimeMemoryStack extends Stack {
     if (roleName.length > 64) {
       throw new Error("Identity provisioner name exceeds 64 characters.");
     }
-    const bindings = this.node.tryGetContext("agenticai/identityProvisionerBrokerByAllocation");
+    const rawBindings = this.node.tryGetContext("agenticai/identityProvisionerBrokerByAllocation");
+    // CDK CLI supplies context as strings; retain the original per-allocation checks.
+    let bindings = rawBindings;
+    if (typeof bindings === "string") {
+      try {
+        bindings = JSON.parse(bindings);
+      } catch {
+        throw new Error("Identity broker requires an exact reviewed published version/config binding for this allocation.");
+      }
+    }
     const key = `${this.account}:${this.region}:${props.envName}:${props.tenantId}:${props.agentId}`;
     const binding = bindings?.[key];
     const brokerName = `AgenticAI-D03-${props.envName}-${props.tenantId}-${props.agentId}-idbroker`;
@@ -1069,8 +1216,8 @@ export class D03WorkstreamRuntimeMemoryStack extends Stack {
   }
 
   /**
-   * Least-privilege role for the scan gate: the three exact ECR actions, scoped
-   * to the exact bootstrap container-assets repository ARN. No image, tag, or
+   * Scan gate role: exact repository-scoped ECR actions, plus enhanced finding
+   * reads for isolated production under a stack-owned purpose boundary. No image, tag, or
    * repository deletion action is granted — the shared bootstrap assets must
    * survive this stack's deletion.
    */
@@ -1083,6 +1230,48 @@ export class D03WorkstreamRuntimeMemoryStack extends Stack {
       throw new Error(
         `D03WorkstreamRuntimeMemoryStack: generated image scan gate role name '${roleName}' exceeds 64 characters.`,
       );
+    }
+    // The isolated production scan role has a purpose boundary owned by this
+    // stack. Other roles and nonproduction keep their existing boundaries.
+    const scanBoundaryQualifier = this.node.tryGetContext("agenticai/bootstrapQualifier");
+    const scanDefaultBoundary = this.node.tryGetContext("agenticai/workloadRoleBoundaryName");
+    let imageScanBoundary: ManagedPolicy | undefined;
+    if (props.envName === "prod" && scanBoundaryQualifier !== undefined) {
+      if (typeof scanBoundaryQualifier !== "string" || scanBoundaryQualifier === "hnb659fds" ||
+          !/^[A-Za-z0-9]{1,10}$/.test(scanBoundaryQualifier) ||
+          typeof scanDefaultBoundary !== "string" || !scanDefaultBoundary.endsWith("-RoleBoundary") ||
+          !/^[A-Za-z0-9+=,.@_-]{1,128}$/.test(scanDefaultBoundary)) {
+        throw new Error("Production image scan boundary requires the matching owned isolated workload boundary.");
+      }
+      const scanRoleArn = `arn:${this.partition}:iam::${this.account}:role/${roleName}`;
+      const scanFunctionPrefix = `agenticai-d03-${props.envName}-${props.tenantId}-${props.agentId}-imgscan`;
+      const scanFunctionName = scanFunctionPrefix.length <= 61 ? scanFunctionPrefix
+        : `${scanFunctionPrefix.slice(0, 52)}-${createHash("sha256").update(scanFunctionPrefix).digest("hex").slice(0, 8)}`;
+      const scanConditions = { StringEquals: {
+        "aws:PrincipalArn": scanRoleArn, "aws:RequestedRegion": this.region,
+      } };
+      imageScanBoundary = new ManagedPolicy(this, "AgentImageScanPermissionsBoundary", {
+        managedPolicyName: `AgenticAI-${props.tenantId}-${props.agentId}-${props.envName}-ImageScanBoundary`,
+        description: "Purpose boundary for the production image scan role: exact ECR scan, enhanced finding reads, and its two function logs.",
+        statements: [
+          new PolicyStatement({ sid: "OwnedScanFunctionLogs", effect: Effect.ALLOW,
+            actions: ["logs:CreateLogGroup", "logs:CreateLogStream", "logs:PutLogEvents"],
+            resources: ["oe", "ic"].map(suffix =>
+              `arn:${this.partition}:logs:${this.region}:${this.account}:log-group:/aws/lambda/${scanFunctionName}-${suffix}:*`),
+            conditions: scanConditions }),
+          new PolicyStatement({ sid: "ExactBootstrapRepositoryScan", effect: Effect.ALLOW,
+            actions: ["ecr:DescribeImageScanFindings", "ecr:DescribeImages", "ecr:StartImageScan"],
+            resources: [asset.repository.repositoryArn], conditions: scanConditions }),
+          new PolicyStatement({ sid: "ReadEnhancedScanMetadata", effect: Effect.ALLOW,
+            actions: ["inspector2:ListCoverage", "inspector2:ListFindings"],
+            resources: ["*"], conditions: scanConditions }),
+        ],
+      });
+      (imageScanBoundary.node.defaultChild as CfnManagedPolicy).overrideLogicalId("AgentImageScanPermissionsBoundary");
+      NagSuppressions.addResourceSuppressions(imageScanBoundary, [{
+        id: "AwsSolutions-IAM5", appliesTo: ["Resource::*"],
+        reason: "Inspector ListCoverage and ListFindings have no resource-level authorization; this boundary limits them to the exact scan role and deployment region.",
+      }], true);
     }
     const role = new Role(this, "AgentImageScanGateRole", {
       roleName,
@@ -1102,6 +1291,12 @@ export class D03WorkstreamRuntimeMemoryStack extends Stack {
               ],
               resources: [asset.repository.repositoryArn],
             }),
+            ...(imageScanBoundary ? [new PolicyStatement({
+              sid: "ReadEnhancedImageScanMetadata", effect: Effect.ALLOW,
+              actions: ["inspector2:ListCoverage", "inspector2:ListFindings"],
+              resources: ["*"],
+              conditions: { StringEquals: { "aws:RequestedRegion": this.region } },
+            })] : []),
           ],
         }),
       },
@@ -1111,6 +1306,13 @@ export class D03WorkstreamRuntimeMemoryStack extends Stack {
         ),
       ],
     });
+    if (imageScanBoundary) {
+      RolePermissionsBoundary.of(role).apply(imageScanBoundary);
+      NagSuppressions.addResourceSuppressions(role, [{
+        id: "AwsSolutions-IAM5", appliesTo: ["Resource::*"],
+        reason: "Read-only enhanced scan metadata has no resource ARN; the purpose boundary enforces the exact principal and region.",
+      }], true);
+    }
     NagSuppressions.addResourceSuppressions(
       role,
       [
@@ -1363,6 +1565,10 @@ export class D03WorkstreamRuntimeMemoryStack extends Stack {
     new CfnOutput(this, "RuntimeId", {
       description: "AgentCore Runtime id (non-secret).",
       value: this.runtime.attrAgentRuntimeId,
+    });
+    new CfnOutput(this, "RuntimeVersion", {
+      description: "Actual deployed AgentCore Runtime version; never a predicted number.",
+      value: this.runtime.attrAgentRuntimeVersion,
     });
     new CfnOutput(this, "RuntimeStatus", {
       description: "AgentCore Runtime status (non-secret).",

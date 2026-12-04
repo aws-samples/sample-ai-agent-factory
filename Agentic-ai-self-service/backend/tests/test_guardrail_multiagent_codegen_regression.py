@@ -10,6 +10,7 @@ from app.services.code_generator import (
     _append_kwarg_to_calls,
     _generate_default_agent,
     _inject_guardrails,
+    _maybe_inject_hitl,
     generate_agent_code,
 )
 
@@ -24,9 +25,11 @@ def _calls(source: str, name: str) -> list[ast.Call]:
     ]
 
 
-def _assert_hooks(call: ast.Call) -> None:
+def _assert_hooks(call: ast.Call, *, mandatory_approval: bool = False) -> None:
     actual = [keyword for keyword in call.keywords if keyword.arg == "hooks"]
-    expected = ast.parse(f"_call({_HOOKS})").body[0].value.keywords[0]
+    expected = (
+        ast.parse(f"_call({_HOOKS}{' + _APPROVAL_HOOKS' if mandatory_approval else ''})").body[0].value.keywords[0]
+    )
     assert len(actual) == 1
     assert ast.dump(actual[0]) == ast.dump(expected)
 
@@ -79,7 +82,7 @@ def test_all_bedrock_multiagent_source_compiles_and_guards_every_constructor(pat
     agent_calls = _calls(source, "Agent")
     assert len(agent_calls) == 2
     for call in agent_calls:
-        _assert_hooks(call)
+        _assert_hooks(call, mandatory_approval=True)
     prompt_values = [
         node.value
         for node in ast.walk(ast.parse(source))
@@ -96,6 +99,47 @@ def test_multiagent_guardrail_injection_is_idempotent(pattern):
     twice = _inject_guardrails(source)
     compile(twice, f"guarded-twice-{pattern}.py", "exec")
     assert twice == source
+
+
+@pytest.mark.parametrize(
+    "existing",
+    [
+        "_APPROVAL_HOOKS",
+        "custom_hooks + _APPROVAL_HOOKS",
+        "custom_hooks if enabled else []",
+        "[describe(globals().get('_GUARDRAIL_HOOKS', []))]",
+    ],
+)
+def test_guardrail_hook_merge_preserves_existing_hooks_and_is_idempotent(existing):
+    source = f"agent = Agent(hooks={existing})\n"
+    patched = _append_kwarg_to_calls(source, "Agent(", _HOOKS)
+    compile(patched, "merged-hooks.py", "exec")
+    actual = [keyword for keyword in _calls(patched, "Agent")[0].keywords if keyword.arg == "hooks"]
+    expected = ast.parse(f"_call(hooks=({existing}) + globals().get('_GUARDRAIL_HOOKS', []))").body[0].value.keywords[0]
+    assert len(actual) == 1
+    assert ast.dump(actual[0]) == ast.dump(expected)
+    assert _append_kwarg_to_calls(patched, "Agent(", _HOOKS) == patched
+
+
+@pytest.mark.parametrize("include_tool", [False, True])
+def test_approval_injection_is_idempotent_and_preserves_guardrail_hooks(include_tool):
+    source = "from strands import Agent\nagent = Agent(hooks=custom_hooks if enabled else [], tools=[base_tool])\n"
+    patched = _maybe_inject_hitl(source, include_tool=include_tool)
+    compile(patched, "approval-hooks.py", "exec")
+    assert _maybe_inject_hitl(patched, include_tool=include_tool) == patched
+    actual = [keyword for keyword in _calls(patched, "Agent")[0].keywords if keyword.arg == "hooks"]
+    expected = ast.parse("_call(hooks=(custom_hooks if enabled else []) + _APPROVAL_HOOKS)").body[0].value.keywords[0]
+    assert len(actual) == 1
+    assert ast.dump(actual[0]) == ast.dump(expected)
+
+
+def test_approval_tool_alone_does_not_skip_required_hook_installation():
+    patched = _maybe_inject_hitl("from strands import Agent\nagent = Agent(tools=[human_approval])\n")
+    actual = _calls(patched, "Agent")[0]
+    hooks = [keyword for keyword in actual.keywords if keyword.arg == "hooks"]
+    assert len(hooks) == 1
+    assert isinstance(hooks[0].value, ast.Name)
+    assert hooks[0].value.id == "_APPROVAL_HOOKS"
 
 
 @pytest.mark.parametrize(

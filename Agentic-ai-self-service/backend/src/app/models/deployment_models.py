@@ -99,7 +99,7 @@ def _validate_bedrock_model_id(model_id: str) -> None:
                 f"Bedrock model '{model_id}' is outside the supported window "
                 f"(Oct 2025 – May 2026) and Bedrock flags it Legacy. "
                 f"Use a current ID such as "
-                f"{p}.anthropic.claude-sonnet-5, "
+                "global.anthropic.claude-sonnet-4-6, "
                 f"{p}.anthropic.claude-opus-4-8, "
                 f"or {p}.amazon.nova-2-lite-v1:0."
             )
@@ -122,7 +122,7 @@ def _validate_bedrock_model_id(model_id: str) -> None:
         raise ValueError(
             f"Bedrock model '{model_id}' is not one of the models this platform "
             f"supports. Choose one from the model list in the runtime configuration "
-            f"panel, such as {p}.anthropic.claude-sonnet-5, "
+            "panel, such as global.anthropic.claude-sonnet-4-6, "
             f"{p}.anthropic.claude-haiku-4-5-20251001-v1:0, "
             f"or {p}.amazon.nova-2-lite-v1:0."
         )
@@ -297,6 +297,9 @@ class DeploymentState(BaseModel):
     # recognized by their ``imported-<id>`` workflow_id instead (see
     # deployment_handler._is_imported_record), so None here does not mean "ours".
     imported: bool | None = None
+    # Server-derived resource-owner proof at import. Invocation also verifies
+    # live tags, so old unverified rows and revoked ownership cannot grant use.
+    import_authorization_owner_hash: str | None = None
     error_details: str | None = None
     # Unix epoch used only for successfully deleted tombstones (30 days after
     # deletion). Live, failed, and retained records must remain durable because
@@ -408,6 +411,7 @@ class DeploymentState(BaseModel):
 INTERNAL_ONLY_STATE_FIELDS: frozenset[str] = frozenset(
     {
         "execution_arn",
+        "import_authorization_owner_hash",
         "friendly_runtime_name",
         "resource_manifest_complete",
         "resource_manifest_error",

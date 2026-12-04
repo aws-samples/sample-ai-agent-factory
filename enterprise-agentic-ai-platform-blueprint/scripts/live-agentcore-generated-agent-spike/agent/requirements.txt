@@ -1,33 +1,39 @@
 # Real generated-agent container dependencies. Unlike the inert compatibility
 # handler, this agent DOES wire the platform integrations, so it installs the
 # clients the contract mandates:
-#   * strands-agents            -> Agent + LiteLLMModel (LLM Gateway inference)
-#   * strands-agents-tools      -> MCPClient (Tools Gateway)
-#   * litellm                   -> OpenAI-compatible transport for LiteLLMModel
+#   * strands-agents            -> Agent + LiteLLMModel + MCPClient
+#                                  (LLM Gateway inference + Tools Gateway)
+#   * litellm                   -> LiteLLMModel request/event compatibility
+#   * openai                    -> public completion types and streaming decoder
+#   * httpx                     -> HTTP dispatch through the inference Gateway
 #   * mcp                       -> streamable-http MCP client transport
 #                                  (brought in transitively by strands-agents,
 #                                   not pinned here — see note below)
 #   * bedrock-agentcore         -> BedrockAgentCoreApp runtime contract + Memory
 #   * boto3/botocore            -> AgentCore Memory data-plane client
 #
-# Pins match the versions live-proven by the inference-Gateway and Identity M2M
-# spikes (strands-agents 1.44.0, litellm 1.89.7, boto3/botocore 1.43.97/.98).
-# Keep an exact pin for every dependency actually installed; the image is built
-# and vulnerability-scanned before any Runtime consumes it.
+# Direct pins preserve the Gateway and Identity integration dependency set.
+# requirements.lock fixes and hashes the complete Linux ARM64 / Python 3.13
+# runtime closure. The image must be built and vulnerability-scanned before any
+# Runtime consumes it; a local dependency update is not a deployed fix.
 #
-# mcp is intentionally NOT pinned here: strands-agents 1.44.0 requires
+# mcp is intentionally NOT a direct dependency here: strands-agents requires
 # mcp>=1.23.0,<2.0.0, and the MCPClient + streamablehttp_client APIs this agent
 # imports are stable across that range. Pinning an exact mcp version that
 # conflicts with the strands-agents constraint (as an earlier 1.15.0 pin did)
-# breaks the image build. Let strands-agents resolve a compatible mcp; the
-# Dockerfile's `pip check` still verifies overall consistency.
+# breaks the image build. requirements.lock pins the compatible transitive MCP
+# version; the Dockerfile's `pip check` verifies overall consistency.
 boto3==1.43.98
 botocore==1.43.98
-strands-agents==1.44.0
-strands-agents-tools==0.2.9
-# litellm 1.89.7 patches the authenticated SSRF and provider-credential
-# exfiltration via unvalidated request-body routing parameters
-# (GHSA-3cv6-jpf6-8222 / CVE-2026-84377, affects >= 1.89.0 < 1.89.7). Smallest
-# release on the live-proven 1.89 line that clears it.
-litellm==1.89.7
+# Includes the FileSessionManager symlink and private-permission fixes
+# (GHSA-3w55-933p-8pv5 / GHSA-763v-5pjm-fx36).
+strands-agents==1.48.0
+# Native J scanning rejected 1.95.0 for CVE-2026-114612 /
+# GHSA-7hp6-4w63-5g45. The upstream advisory fixes this branch in 1.100.4;
+# retain the earlier GHSA-g5ff-637f-6q2m fix and require fresh native scans.
+litellm==1.100.4
+# Preserve the SDK version installed by the previous native image build.
+openai==2.54.0
+# The Gateway dispatcher uses HTTPX directly; pin the reviewed native version.
+httpx==0.29.0
 bedrock-agentcore==1.23.1

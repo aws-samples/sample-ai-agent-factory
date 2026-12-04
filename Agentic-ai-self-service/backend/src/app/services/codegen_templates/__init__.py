@@ -14,6 +14,7 @@ lint/compile-checked, and there is no brace-escaping hell. Substitution, when
 needed, uses plain ``str.replace`` markers — never f-strings.
 """
 
+import ast
 from importlib import resources
 
 _DOCSTRING_DELIM = '"""'
@@ -45,6 +46,47 @@ def load_impl(name: str) -> str:
     if start >= 0 and end > start:
         src = src[:start] + src[end + len(_IMPORTS_END) :]
     return src.lstrip("\n")
+
+
+def pinned_https_transport_source() -> str:
+    """Embed the control plane's canonical pinned HTTPS transport in an agent."""
+    support = load_impl("dynamic_tools_impl")
+    dependencies = {
+        "ToolUnavailable",
+        "_remaining",
+        "_DeadlineReader",
+        "_DeadlineSocket",
+        "_PinnedHTTPConnection",
+        "_PinnedHTTPSConnection",
+    }
+    support_nodes = [
+        node
+        for node in ast.parse(support).body
+        if isinstance(node, ast.FunctionDef | ast.ClassDef) and node.name in dependencies
+    ]
+    if {node.name for node in support_nodes} != dependencies:
+        raise RuntimeError("Pinned HTTPS transport dependencies are incomplete")
+    transport = resources.files("app.services").joinpath("outbound_http.py").read_text(encoding="utf-8")
+    transport_nodes = [
+        node
+        for node in ast.parse(transport).body
+        if not (
+            isinstance(node, ast.Expr) and isinstance(node.value, ast.Constant) and isinstance(node.value.value, str)
+        )
+        and not (
+            isinstance(node, ast.ImportFrom) and node.module == "app.services.codegen_templates.dynamic_tools_impl"
+        )
+    ]
+    imports = [node for node in transport_nodes if isinstance(node, ast.Import | ast.ImportFrom)]
+    definitions = [node for node in transport_nodes if node not in imports]
+    return "\n\n".join(
+        [
+            "import http.client\nimport io",
+            *(ast.get_source_segment(transport, node) for node in imports),
+            *(ast.get_source_segment(support, node) for node in support_nodes),
+            *(ast.get_source_segment(transport, node) for node in definitions),
+        ]
+    )
 
 
 def dynamic_tools_lambda_source() -> str:

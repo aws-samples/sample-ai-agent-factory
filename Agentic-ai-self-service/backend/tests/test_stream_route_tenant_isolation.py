@@ -30,7 +30,7 @@ happened" and "the refusal is reported as a refusal" are different claims.
 Three kinds of assertion, because the obvious one is satisfied by a route that refuses
 everybody:
   * the refusal (both routes, both deployment modes),
-  * the happy path and the documented pre-tenancy carve-out (the vacuity guards),
+  * the happy path and the trusted legacy ownership backfill (the vacuity guards),
   * a structural guard -- any route that resolves a deployment from a caller-supplied id must
     take a ``Request``, so the next route written this way fails this suite instead of shipping.
 """
@@ -209,18 +209,36 @@ class TestTheStreamingRouteEnforcesOwnership:
         assert "".join(tokens) == ANSWER
         assert resp.headers["content-type"].startswith("text/event-stream")
 
-    def test_a_pre_tenancy_record_stays_readable(self, runtime_mode, monkeypatch):
-        """``user_id=None`` rows predate tenancy and stay accessible until a backfill.
-
-        This is the sync route's documented carve-out (tasks/lessons.md Bug 37); the
-        streaming route has to make the SAME choice or the two disagree about one record.
-        """
-        record, _ = runtime_mode
-        legacy = {**record, "user_id": None}
+    @pytest.mark.parametrize("owner", [None, "", " ", False, 0])
+    def test_an_unattributable_record_is_refused_before_dispatch(self, runtime_mode, monkeypatch, owner):
+        record, invoked = runtime_mode
+        legacy = {**record, "user_id": owner}
         monkeypatch.setattr(dh, "_scan_for_runtime", lambda table, rid: dict(legacy))
         tokens, errors = _frames(_post(OTHER).text)
+        assert errors == ["Runtime not found"]
+        assert tokens == []
+        assert invoked == []
+
+    def test_a_trusted_backfill_restores_only_the_assigned_owners_access(self, runtime_mode, monkeypatch):
+        record, invoked = runtime_mode
+        legacy = {**record}
+        del legacy["user_id"]
+        monkeypatch.setattr(dh, "_scan_for_runtime", lambda table, rid: dict(legacy))
+        assert _frames(_post(OWNER).text) == ([], ["Runtime not found"])
+        legacy["user_id"] = OWNER
+        assert _frames(_post(OTHER).text) == ([], ["Runtime not found"])
+        tokens, errors = _frames(_post(OWNER).text)
         assert errors == []
         assert "".join(tokens) == ANSWER
+        assert len(invoked) == 1
+
+    @pytest.mark.parametrize("owner", [None, "", " "])
+    def test_an_ownerless_harness_is_refused_before_dispatch(self, harness_mode, monkeypatch, owner):
+        record, invoked = harness_mode
+        legacy = {**record, "user_id": owner}
+        monkeypatch.setattr(dh, "_scan_for_runtime", lambda table, rid: dict(legacy))
+        assert _frames(_post(OTHER).text) == ([], ["Runtime not found"])
+        assert invoked == []
 
     def test_the_harness_branch_refuses_a_non_owner_before_invoking(self, harness_mode):
         """HARNESS mode is a second invoke path through the same route (Bug 190)."""
@@ -295,9 +313,12 @@ class TestTheStatusRouteDoesNotServeAnotherTenantsRecord:
     def _get(self, sub, did="5bb2084b-d586-46d6-a5f3-494cd24cfc89"):
         return _client(sub).get(f"/api/deploy/{did}")
 
-    def test_a_non_owner_gets_404(self, stored):
+    def test_a_non_owner_gets_404(self, stored, monkeypatch):
+        promote = MagicMock()
+        monkeypatch.setattr(dh, "_maybe_promote_policy", promote)
         resp = self._get(OTHER)
         assert resp.status_code == 404, resp.text
+        promote.assert_not_called()
 
     def test_the_refusal_leaks_neither_the_owner_nor_the_record(self, stored):
         body = self._get(OTHER).text
@@ -317,9 +338,17 @@ class TestTheStatusRouteDoesNotServeAnotherTenantsRecord:
         assert resp.status_code == 200, resp.text
         assert resp.json()["runtime_id"] == RUNTIME
 
-    def test_a_pre_tenancy_record_stays_readable(self, stored):
-        stored.user_id = None
-        assert self._get(OTHER).status_code == 200
+    @pytest.mark.parametrize("owner", [None, "", " \t"])
+    def test_a_pre_tenancy_record_is_quarantined(self, stored, owner, monkeypatch):
+        promote = MagicMock()
+        monkeypatch.setattr(dh, "_maybe_promote_policy", promote)
+        stored.user_id = owner
+        for caller in (OWNER, OTHER):
+            response = self._get(caller)
+            assert response.status_code == 404, response.text
+            for leak in (RUNTIME, "succeeded"):
+                assert leak not in response.text
+        promote.assert_not_called()
 
 
 class TestARouteThatResolvesADeploymentCanIdentifyItsCaller:

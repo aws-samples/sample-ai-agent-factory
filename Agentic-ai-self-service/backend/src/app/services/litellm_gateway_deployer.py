@@ -58,6 +58,7 @@ from app.services.gateway_deployer import (
     bind_connector_secret_for_deployment,
     delete_deployment_bound_secret,
 )
+from app.services.outbound_http import no_redirect_urlopen
 
 logger = logging.getLogger(__name__)
 
@@ -256,10 +257,8 @@ def _get_json(url: str, api_key: str, servers: list[str] | None = None) -> objec
     * A guard enforced only at call sites is one new call site away from being
       absent, and this is the single point every LiteLLM probe funnels through.
 
-    It narrows but does NOT close the window between resolving a hostname and
-    connecting to it: urlopen resolves DNS again, so a record that changes in
-    between remains a rebinding risk. Closing that needs connect-time IP pinning,
-    which urllib does not expose.
+    The shared transport independently validates and pins its public address
+    records, retaining this URL's original TLS hostname and Host header.
     """
     validated = _validate_outbound_url(url, label="LiteLLM URL rejected —")
     # CodeQL reports py/full-ssrf on the line below, and it is right that the URL is
@@ -270,8 +269,7 @@ def _get_json(url: str, api_key: str, servers: list[str] | None = None) -> objec
     # So the mitigation is stated here: https-only, every resolved A/AAAA record
     # checked against the private / link-local / IMDS denylist, plus an optional host
     # allowlist. Unconditional, at the sink, covered by test_litellm_ssrf_sink.py.
-    # The residual risk is DNS rebinding, documented in the docstring above; no
-    # validation at this layer closes it.
+    # The shared transport closes the DNS check/use window by pinning its peer.
     #
     # The alert is dismissed in code scanning ("won't fix") rather than suppressed
     # here: this repo uses CodeQL default setup, which ignores `# codeql[...]`
@@ -280,7 +278,7 @@ def _get_json(url: str, api_key: str, servers: list[str] | None = None) -> objec
     req = urllib.request.Request(validated, headers=_headers(api_key, servers), method="GET")
     # nosemgrep: dynamic-urllib-use-detected -- validated on the line above
     # (https-only + DNS-resolved private/IMDS denylist).
-    with urllib.request.urlopen(req, timeout=_PROBE_TIMEOUT) as resp:  # nosec B310  # noqa: S310
+    with no_redirect_urlopen(req, timeout=_PROBE_TIMEOUT) as resp:
         return json.loads(resp.read().decode("utf-8") or "null")
 
 

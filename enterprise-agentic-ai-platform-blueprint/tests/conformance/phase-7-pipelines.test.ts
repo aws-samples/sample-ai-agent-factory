@@ -179,6 +179,9 @@ function synthWorkloadGa(
   readonly template: Template;
 } {
   const generated = overrides.agentImageVariant === "generated-agent";
+  const source = options?.s3Source ?? (overrides.runtimeCanary ? {
+    bucketName: "reviewed-blueprint-source", objectKey: `sources/${"a".repeat(64)}.zip`,
+  } : undefined);
   const app = new App({ context: generated ? {
     "agenticai/bootstrapQualifier": "isolated1",
     "agenticai/workloadRoleBoundaryName": "Isolated-RoleBoundary",
@@ -216,13 +219,13 @@ function synthWorkloadGa(
     workloadProdAvailabilityZones: ["us-west-2a", "us-west-2b", "us-west-2c"],
     auditOamSinkArn: options?.auditOamSinkArn,
     gaRegistry: {
-      nonprod: archiveConsumerContext("nonprod", options?.s3Source),
-      prod: archiveConsumerContext("prod", options?.s3Source),
+      nonprod: archiveConsumerContext("nonprod", source),
+      prod: archiveConsumerContext("prod", source),
       gatewayRegion: "us-west-2",
     },
     policyEngine,
     identityProvisionerPermissionsBoundaryName: generated ? "Isolated-IdentityProvisionerBoundary" : undefined,
-    s3Source: options?.s3Source,
+    s3Source: source,
     ...overrides,
   });
   return { stack, template: Template.fromStack(stack) };
@@ -957,7 +960,13 @@ describe("Phase 7 — R2 GA Registry Workload pipeline", () => {
       canaryPercent: 5, canarySoakMinutes: 1,
       runtimeCanary: {
         aliasArn: "arn:aws:lambda:us-west-2:444444444444:function:reviewed-router:live",
-        baselineVersion: "1", candidateVersion: "2",
+        baselineVersion: "1", baselineRuntimeVersion: "1", minimumRuntimeExclusive: "15",
+        sourceRevision: `s3-sha256:${"a".repeat(64)}`, sourceVersionId: "reviewed-immutable-version",
+        routerStackArn: "arn:aws:cloudformation:us-west-2:444444444444:stack/Router/11111111-1111-1111-1111-111111111111",
+        runtimeStackArn: "arn:aws:cloudformation:us-west-2:444444444444:stack/Runtime/22222222-2222-2222-2222-222222222222",
+        receiptBucketName: "reviewed-pipeline-artifacts", receiptKeyPrefix: "canary-publications/",
+        receiptKmsKeyArn: "arn:aws:kms:us-west-2:111111111111:key/11111111-1111-1111-1111-111111111111",
+        approverArn: "arn:aws:iam::111111111111:user/ReviewedApprover",
         routingRoleArn: "arn:aws:iam::444444444444:role/ReviewedRouting",
         alarmName: "agenticai-runtime-canary-nonprod-shared-shared",
       },
@@ -981,25 +990,154 @@ describe("Phase 7 — R2 GA Registry Workload pipeline", () => {
     expect(builds).toContain("pipelines/runtime_canary.py --action soak");
     expect(builds).toContain("--alarm 'agenticai-runtime-canary-nonprod-shared-shared'");
     expect(builds).toContain('export CANARY_OWNED_REVISION=');
+    expect(builds).toContain("--source-version-id 'reviewed-immutable-version'");
+    expect(builds).not.toContain("--candidate-version");
     const deployAction = actions.find((a: any) => a.Name === "CanaryDeploy");
     const soakAction = actions.find((a: any) => a.Name === "CanarySoak");
     expect(deployAction.Namespace).toBeTruthy();
     const soakEnvironment = JSON.parse(soakAction.Configuration.EnvironmentVariables);
-    expect(soakEnvironment).toContainEqual({
-      name: "CANARY_OWNED_REVISION", type: "PLAINTEXT",
-      value: `#{${deployAction.Namespace}.CANARY_OWNED_REVISION}`,
-    });
+    for (const action of [deployAction, soakAction]) {
+      expect(JSON.parse(action.Configuration.EnvironmentVariables)).toContainEqual({
+        name: "CANARY_PIPELINE_EXECUTION_ID", type: "PLAINTEXT",
+        value: "#{codepipeline.PipelineExecutionId}",
+      });
+    }
+    for (const name of ["CANARY_OWNED_REVISION", "CANARY_APPROVED_RECEIPT", "CANARY_PUBLICATION_BINDING_SHA256", "CANARY_STARTED_CANDIDATE"]) {
+      expect(soakEnvironment).toContainEqual({
+        name, type: "PLAINTEXT", value: `#{${deployAction.Namespace}.${name}}`,
+      });
+    }
     const projects = Object.values(template.findResources("AWS::CodeBuild::Project")) as any[];
     const deployProject = projects.find((p: any) =>
       String(p.Properties.Source.BuildSpec).includes("runtime_canary.py --action start"));
     expect(JSON.parse(deployProject.Properties.Source.BuildSpec).env["exported-variables"])
-      .toContain("CANARY_OWNED_REVISION");
+      .toEqual(expect.arrayContaining(["CANARY_OWNED_REVISION", "CANARY_APPROVED_RECEIPT", "CANARY_PUBLICATION_BINDING_SHA256", "CANARY_STARTED_CANDIDATE"]));
+    for (const project of projects) {
+      expect((project.Properties.Environment?.EnvironmentVariables ?? [])
+        .filter((item: any) => item.Name === "CANARY_PIPELINE_EXECUTION_ID")).toEqual([]);
+    }
     const soakProject = projects.find((p: any) =>
       String(p.Properties.Source.BuildSpec).includes("runtime_canary.py --action soak"));
     expect(JSON.parse(soakProject.Properties.Source.BuildSpec).phases.build.commands.join("\n"))
       .toContain('--owned-revision "$CANARY_OWNED_REVISION"');
     template.hasResourceProperties("AWS::IAM::Role", {
       RoleName: "AgenticAI-WLP-demo-primary-Canary",
+    });
+  });
+
+  describe("normal CanaryRole bootstrap before Router publication", () => {
+    const routingRoleArn = "arn:aws:iam::444444444444:role/ReviewedRouting";
+    const inference = (envName: "nonprod" | "prod") => ({
+      inferenceGatewayUrl: `https://inference-${envName}.gateway.bedrock-agentcore.us-west-2.amazonaws.com/mcp`,
+      inferenceScope: `agenticai-inference-${envName}-api/invoke`,
+      modelId: `agenticai-inference-${envName}-bedrock/openai.gpt-oss-120b`,
+      guardrailId: "reviewed-guardrail",
+      m2mSecretArn: `arn:aws:secretsmanager:us-west-2:111111111111:secret:agenticai/inference-m2m/${envName}-abcdef`,
+    });
+    const base: Partial<WorkloadPipelineStackProps> = {
+      enablePipelineRuntimeMemory: true, agentImageVariant: "generated-agent",
+      generatedAgentInference: { nonprod: inference("nonprod"), prod: inference("prod") },
+      permissionsBoundary: PermissionsBoundary.fromName("ReviewedPipelineBoundary"),
+      workloadPermissionsBoundaryName: "ReviewedWorkloadBoundary",
+    };
+    // Published numbers below are only synthetic template-test fixtures.
+    const runtimeCanary = {
+      aliasArn: "arn:aws:lambda:us-west-2:444444444444:function:reviewed-router:live",
+      baselineVersion: "1", baselineRuntimeVersion: "1", minimumRuntimeExclusive: "15",
+        sourceRevision: `s3-sha256:${"a".repeat(64)}`, sourceVersionId: "reviewed-immutable-version",
+        routerStackArn: "arn:aws:cloudformation:us-west-2:444444444444:stack/Router/11111111-1111-1111-1111-111111111111",
+        runtimeStackArn: "arn:aws:cloudformation:us-west-2:444444444444:stack/Runtime/22222222-2222-2222-2222-222222222222",
+        receiptBucketName: "reviewed-pipeline-artifacts", receiptKeyPrefix: "canary-publications/",
+        receiptKmsKeyArn: "arn:aws:kms:us-west-2:111111111111:key/11111111-1111-1111-1111-111111111111",
+        approverArn: "arn:aws:iam::111111111111:user/ReviewedApprover", routingRoleArn,
+      alarmName: "agenticai-runtime-canary-nonprod-demo-primary",
+    };
+    const canaryRoles = (template: Template) => Object.entries(
+      template.findResources("AWS::IAM::Role"),
+    ).filter(([, role]: [string, any]) => role.Properties.RoleName === "AgenticAI-WLP-demo-primary-Canary");
+
+    it("is absent by default and leaves the unconfigured traffic gate fail-closed", () => {
+      const { template } = synthWorkloadGa(undefined, undefined, base);
+      expect(canaryRoles(template)).toHaveLength(0);
+      expect(codeBuildBlob(template)).toContain("CanaryDeploy: NOT IMPLEMENTED");
+      expect(codeBuildBlob(template)).not.toContain("pipelines/runtime_canary.py --action");
+    });
+
+    it("creates the normal bounded principal without versions and preserves bootstrap self-synthesis", () => {
+      const { template } = synthWorkloadGa(undefined, undefined, {
+        ...base, runtimeCanaryBootstrapRoutingRoleArn: routingRoleArn,
+      });
+      const roles = canaryRoles(template);
+      expect(roles).toHaveLength(1);
+      const role = roles[0][1] as any;
+      expect(role.Properties.AssumeRolePolicyDocument.Statement).toEqual([
+        { Action: "sts:AssumeRole", Effect: "Allow", Principal: { Service: "codebuild.amazonaws.com" } },
+      ]);
+      expect(role.Properties.Policies).toEqual([{
+        PolicyName: "AssumeRoutingRole", PolicyDocument: {
+          Version: "2012-10-17",
+          Statement: [{ Action: "sts:AssumeRole", Effect: "Allow", Resource: routingRoleArn }],
+        },
+      }]);
+      expect(JSON.stringify(role.Properties.PermissionsBoundary)).toContain("ReviewedPipelineBoundary");
+      expect(JSON.stringify(role.Properties.PermissionsBoundary)).not.toContain("ReviewedWorkloadBoundary");
+      const builds = codeBuildBlob(template);
+      expect(builds).toContain("agenticai/runtimeCanaryBootstrapRoutingRoleArn");
+      expect(builds).toContain(routingRoleArn);
+      expect(builds).toContain("CanaryDeploy: NOT IMPLEMENTED");
+      expect(builds).not.toContain("pipelines/runtime_canary.py --action");
+      expect(builds).not.toContain("--baseline-version");
+      expect(builds).not.toContain("--candidate-version");
+    });
+
+    it("keeps the same role logical ID and replacement properties when real canary mode is enabled", () => {
+      const bootstrap = synthWorkloadGa(undefined, undefined, {
+        ...base, runtimeCanaryBootstrapRoutingRoleArn: routingRoleArn,
+      }).template;
+      const enabled = synthWorkloadGa(undefined, undefined, { ...base, runtimeCanary }).template;
+      const before = canaryRoles(bootstrap), after = canaryRoles(enabled);
+      expect(before).toHaveLength(1);
+      expect(after).toHaveLength(1);
+      expect(after[0][0]).toBe(before[0][0]);
+      expect((after[0][1] as any).Properties).toEqual((before[0][1] as any).Properties);
+      expect(codeBuildBlob(enabled)).toContain("pipelines/runtime_canary.py --action start");
+      expect(codeBuildBlob(enabled)).toContain("pipelines/runtime_canary.py --action soak");
+    });
+
+    it("accepts matching bootstrap, live-canary and self-synth targets without a second role", () => {
+      const { template } = synthWorkloadGa(undefined, undefined, {
+        ...base, runtimeCanary, runtimeCanaryBootstrapRoutingRoleArn: routingRoleArn,
+        synthContext: { "agenticai/runtimeCanaryBootstrapRoutingRoleArn": routingRoleArn },
+      });
+      expect(canaryRoles(template)).toHaveLength(1);
+    });
+
+    it.each([
+      "", " " + routingRoleArn, routingRoleArn + " ",
+      "arn:aws:iam::111111111111:role/ReviewedRouting",
+      "arn:aws:iam::555555555555:role/ReviewedRouting",
+      "arn:aws:iam::444444444444:role/*",
+      "arn:aws:iam::444444444444:role/path/ReviewedRouting",
+      "arn:aws:iam::444444444444:user/ReviewedRouting",
+      "arn:aws:iam::444444444444:role/" + "R".repeat(65),
+      false,
+    ])("rejects malformed or cross-account bootstrap target %p", target => {
+      expect(() => synthWorkloadGa(undefined, undefined, {
+        ...base, runtimeCanaryBootstrapRoutingRoleArn: target as unknown as string,
+      })).toThrow(/runtimeCanary bootstrap/);
+    });
+
+    it("rejects divergent live-canary and bootstrap targets", () => {
+      expect(() => synthWorkloadGa(undefined, undefined, {
+        ...base, runtimeCanary, runtimeCanaryBootstrapRoutingRoleArn: routingRoleArn + "Other",
+      })).toThrow(/runtimeCanary bootstrap/);
+    });
+
+    it.each([undefined, routingRoleArn])("rejects a self-mutation target that disagrees with the actual prop %p", target => {
+      expect(() => synthWorkloadGa(undefined, undefined, {
+        ...base, runtimeCanaryBootstrapRoutingRoleArn: target,
+        synthContext: { "agenticai/runtimeCanaryBootstrapRoutingRoleArn": routingRoleArn + "Other" },
+      })).toThrow(/runtimeCanary bootstrap/);
     });
   });
 
@@ -1497,6 +1635,7 @@ describe("Round 1 integration — CDK app self-synth contract", () => {
       "costCentre",
       "inferenceModelRateLimits",
       "gaRegistryRecordGenerations",
+      "gatewayAdminBoundary",
     ]) {
       expect(appSource).toContain(`agenticai/${key}`);
     }

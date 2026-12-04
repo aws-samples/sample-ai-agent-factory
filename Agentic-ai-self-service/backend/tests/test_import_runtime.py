@@ -15,13 +15,18 @@ from fastapi.testclient import TestClient
 sys.path.insert(0, "src")
 
 import app.deployment_handler as dh  # noqa: E402
+from app.services.resource_ownership import owner_sub_hash  # noqa: E402
 
 VALID_ARN = "arn:aws:bedrock-agentcore:us-east-1:123456789012:runtime/myagent_abc123"
 
 
 class _FakeCtrl:
     def get_agent_runtime(self, agentRuntimeId):  # noqa: N803
-        return {"agentRuntimeName": agentRuntimeId, "status": "READY"}
+        return {"agentRuntimeName": agentRuntimeId, "agentRuntimeArn": VALID_ARN, "status": "READY"}
+
+    def list_tags_for_resource(self, resourceArn):  # noqa: N803
+        assert resourceArn == VALID_ARN
+        return {"tags": {"OwnerSubHash": owner_sub_hash("tester")}}
 
 
 class _FakeStore:

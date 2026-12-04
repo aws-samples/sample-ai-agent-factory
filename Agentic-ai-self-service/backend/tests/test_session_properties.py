@@ -71,10 +71,10 @@ def _capture_invoke_kwargs():
 
     A deployment RECORD is stubbed in too (F-9). These properties are about session-id
     passthrough, but they used to reach the invoke only because a runtime with no record
-    was invoked anyway — the very defect F-9 closed. The stub uses ``user_id=None``, the
-    documented pre-tenancy carve-out, so the properties stay about session ids and not
-    about who the caller is. It carries no ``runtime_arn`` so the target session's
-    hermetic STS client still exercises the legacy ARN-construction branch.
+    was invoked anyway — the very defect F-9 closed. The stub has an explicit owner
+    matching the authenticated caller, so the properties exercise an authorized
+    invocation. It carries no ``runtime_arn`` so the target session's hermetic STS
+    client still exercises the legacy ARN-construction branch.
     """
     captured = {}
     mock_client = MagicMock()
@@ -106,7 +106,7 @@ def _capture_invoke_kwargs():
     _record = {
         "deployment_id": "dep-session-props",
         "workflow_id": "wf-session-props",
-        "user_id": None,
+        "user_id": "session-test-owner",
         "runtime_id": "diag_runtime_abc123",
         "status": "succeeded",
     }
@@ -114,6 +114,7 @@ def _capture_invoke_kwargs():
     patcher = _MultiPatch(
         patch("app.deployment_handler._get_state_store", return_value=_store),
         patch("app.deployment_handler._scan_for_runtime", return_value=_record),
+        patch("app.deployment_handler._get_user_id", return_value=_record["user_id"]),
         patch("app.services.step_clients.session_for_event", return_value=_Session()),
     )
     return patcher, captured

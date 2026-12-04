@@ -48,6 +48,7 @@ export interface RegistryEntry {
   // the browse grid does not carry full snapshots. Lets the Components tab render
   // the blueprint's nodes/edges without triggering a clone.
   canvas_snapshot?: RegistryCanvasSnapshot | null;
+  content_digest?: string;
 }
 
 export interface PublishRegistryRequest {
@@ -175,10 +176,10 @@ export async function deleteRegistryEntry(slug: string): Promise<void> {
 }
 
 /** Approve a pending registry entry (admin only). */
-export async function approveRegistry(slug: string): Promise<RegistryEntry> {
+export async function approveRegistry(slug: string, expectedContentDigest: string): Promise<RegistryEntry> {
   return apiRequest<RegistryEntry>(
     `/api/registry/${encodeURIComponent(slug)}/approve`,
-    { method: 'POST' }
+    { method: 'POST', body: JSON.stringify({ expected_content_digest: expectedContentDigest }) }
   );
 }
 

@@ -292,6 +292,16 @@ class ValidationEngine:
         if config.gateway_provider == "litellm":
             return errors
 
+        if config.oauth2_credentials is not None and not config.oauth2_credentials.client_secret_ref:
+            errors.append(
+                ValidationError(
+                    component_id=component.id,
+                    field="oauth2_credentials.client_secret_ref",
+                    message="A Secrets Manager reference is required for OAuth2 deployment",
+                    severity="error",
+                )
+            )
+
         # Defensive even though GatewayConfiguration's model validator rejects
         # this shape: model_construct/legacy records can bypass that boundary,
         # and validation should return structured errors rather than raise.
@@ -326,6 +336,15 @@ class ValidationEngine:
                     component_id=component.id,
                     field="oauth2_config",
                     message="OAuth2 configuration is required when credential_type is 'oauth2'",
+                    severity="error",
+                )
+            )
+        elif config.credential_type == "oauth2" and not config.oauth2_config.client_secret_ref:
+            errors.append(
+                ValidationError(
+                    component_id=component.id,
+                    field="oauth2_config.client_secret_ref",
+                    message="A Secrets Manager reference is required for OAuth2 deployment",
                     severity="error",
                 )
             )

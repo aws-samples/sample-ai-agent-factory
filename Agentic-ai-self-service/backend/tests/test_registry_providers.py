@@ -170,10 +170,15 @@ def test_dynamo_provider_is_behaviorally_identical_to_the_store(store):
     assert provider.get("default-org", "alpha").display_name == "alpha"
     assert [e.agent_slug for e in provider.list_for_org("default-org")] == ["alpha"]
     assert [e.agent_slug for e in provider.list_for_owner(CALLER)] == ["alpha"]
-    provider.increment_usage("default-org", "alpha")
+    provider.increment_usage("default-org", "alpha", expected_entry=provider.get("default-org", "alpha"))
     assert provider.get("default-org", "alpha").usage_count == 1
-    assert provider.update("default-org", "alpha", {"description": "d"}).description == "d"
-    assert provider.delete("default-org", "alpha") is True
+    assert (
+        provider.update(
+            "default-org", "alpha", {"description": "d"}, expected_entry=provider.get("default-org", "alpha")
+        ).description
+        == "d"
+    )
+    assert provider.delete("default-org", "alpha", expected_entry=provider.get("default-org", "alpha")) is True
     assert provider.get("default-org", "alpha") is None
 
     # Same results as calling the store directly.
@@ -362,7 +367,7 @@ def test_the_router_maps_a_conflict_to_409_rather_than_500(store, monkeypatch):
         def get(self, org_id, slug):
             return None
 
-        def put(self, entry):
+        def put(self, entry, *, expected_entry=None):
             raise lgl.RegistryEntryConflict("'x' already names an MCP server; choose a different name.")
 
     monkeypatch.setattr(registry_router_mod, "get_registry_provider", lambda: _Conflicting())
@@ -385,14 +390,18 @@ def test_a_preexisting_sidecar_row_wins_over_a_projection(store, litellm_configu
 def test_mutating_a_projection_raises_unsupported_not_a_silent_noop(store, litellm_configured):
     provider = lgl.LiteLLMRegistryProvider()
     with pytest.raises(UnsupportedRegistryOperation, match="no write API"):
-        provider.update("default-org", "github-mcp", {"description": "x"})
+        provider.update(
+            "default-org", "github-mcp", {"description": "x"}, expected_entry=provider.get("default-org", "github-mcp")
+        )
     with pytest.raises(UnsupportedRegistryOperation, match="no write API"):
-        provider.delete("default-org", "github-mcp")
+        provider.delete("default-org", "github-mcp", expected_entry=provider.get("default-org", "github-mcp"))
 
 
 def test_increment_usage_on_a_projection_is_a_silent_skip(store, litellm_configured):
     """Telemetry must never fail a clone; there is simply no row to bump."""
-    lgl.LiteLLMRegistryProvider().increment_usage("default-org", "github-mcp")
+    lgl.LiteLLMRegistryProvider().increment_usage(
+        "default-org", "github-mcp", expected_entry=lgl.LiteLLMRegistryProvider().get("default-org", "github-mcp")
+    )
 
 
 def test_pending_queue_and_mine_and_public_are_sidecar_only(store, litellm_configured):
@@ -523,7 +532,13 @@ def test_the_default_backend_leaves_every_operation_available(store):
         ).status_code
         == 200
     )
-    assert client.post("/api/registry/a/approve").status_code == 200
+    assert (
+        client.post(
+            "/api/registry/a/approve",
+            json={"expected_content_digest": client.get("/api/registry/a").json()["content_digest"]},
+        ).status_code
+        == 200
+    )
     assert client.put("/api/registry/a", json={"description": "d"}).status_code == 200
     assert client.post("/api/registry/a/clone").status_code == 200
     assert client.delete("/api/registry/a").status_code == 200

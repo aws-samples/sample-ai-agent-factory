@@ -16,7 +16,8 @@ Modules 2, 3a and 3b each left a trail: LiteLLM request logs on ECS, the interce
 Telemetry queries run inside a session, and a session name is unique per account, so the command stamps the name with the time. Every query needs an explicit time range; the Dataset scans the whole range you ask for, so keep ranges tight:
 
 :::code{showCopyAction=true showLineNumbers=false language=bash}
-REGION=$(aws configure get region)
+REGION="${AWS_REGION:-${AWS_DEFAULT_REGION:-$(aws configure get region 2>/dev/null || true)}}"
+[ -n "$REGION" ] || { echo "Set AWS_REGION or configure a default AWS Region" >&2; exit 1; }
 QUERY_SESSION=$(aws cloudwatchomni start-telemetry-query-session \
   --session-name "workshop-cli-$(date +%s)" --region $REGION \
   --query sessionId --output text)

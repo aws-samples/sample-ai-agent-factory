@@ -25,7 +25,7 @@ TOOL_GENERATOR_MODEL_ID = to_regional_model_id(
         "TOOL_GENERATOR_MODEL_ID",
         # Bedrock flagged the dated Sonnet 4 (May 2025) IDs as Legacy in 2026-Q2.
         # Use the current date-less generation. See tasks/lessons.md Bug 26.
-        "us.anthropic.claude-sonnet-5",
+        "global.anthropic.claude-sonnet-4-6",
     )
 )
 

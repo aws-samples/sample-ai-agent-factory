@@ -10,10 +10,12 @@ Routes ``bedrockAgentCoreToolName`` to the canonical customer-support handlers
 import json
 
 from app.services.codegen_templates.customer_support_impl import (
+    ToolInputError,
     _do_get_customer,
     _do_get_order,
     _do_list_orders,
     _do_process_refund,
+    _support_validation_body,
 )
 
 # --- end template-only imports ---
@@ -32,5 +34,7 @@ def lambda_handler(event, context):
             return {"statusCode": 200, "body": _do_process_refund(event)}
         else:
             return {"statusCode": 200, "body": json.dumps({"error": f"Unknown tool: {tool_name}"})}
-    except Exception as e:
-        return {"statusCode": 200, "body": json.dumps({"error": str(e)})}
+    except ToolInputError as e:
+        return {"statusCode": 200, "body": _support_validation_body(e)}
+    except Exception:
+        return {"statusCode": 200, "body": json.dumps({"error": "tool_execution_failed"})}

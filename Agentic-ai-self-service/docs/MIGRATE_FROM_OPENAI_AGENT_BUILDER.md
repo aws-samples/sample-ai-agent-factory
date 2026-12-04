@@ -119,11 +119,13 @@ Mint a platform access token for the owner (the signed-in user who will own the 
 
 ```bash
 export API_BEARER_TOKEN=...   # the platform user's Cognito access token
+export PLATFORM_USER_SUB=... # that platform user's Cognito sub
 backend/.venv/bin/python scripts/import/openai_agents_sdk.py deploy ./my-export \
   --out ./my-export-bundle --model-provider bedrock \
   --runtime-name support_triage --region us-east-1 --profile <aws-profile> \
   --bucket <platform-artifacts-bucket> \
   --platform-url https://<cloudfront-domain> \
+  --platform-owner-sub "$PLATFORM_USER_SUB" \
   --smoke-prompt "What is the status of order ORD-1?" \
   --result-json ./import-result.json
 ```
@@ -141,11 +143,16 @@ In order:
    (direct code deploy, `PYTHON_3_13`, entry `agent.py`, HTTP protocol, `PUBLIC` network mode
    for egress to Bedrock; invocation is still IAM-only), tagged
    `ManagedBy=openai_agents_sdk_importer`, `ImporterVersion=1.0.0` plus any `--tag key=value`.
+   When adopting, `--platform-owner-sub` also stamps `OwnerSubHash` with the first 32 hex
+   characters of SHA-256 of the platform caller's exact sub.
    Deliberately **not** the platform's `ManagedBy`/`AgentCoreStack` ownership tags: the platform
    must keep seeing this runtime as one it did not build.
 4. **Wait for `READY`** (well under a minute for the fixture).
 5. **Adopt**: `POST /api/runtime/import {"runtimeArn", "awsRegion"}` (scope `agent:write`) records
-   the runtime as a caller-owned, `imported: true` deployment. The response carries
+   the runtime as a caller-owned, `imported: true` deployment after verifying the live ARN
+   and `OwnerSubHash` tag. Existing runtimes need that tag set by their AWS resource owner.
+   Imported runtimes are checked again before invocation, including older imported records.
+   The response carries
    `deploymentId` and `runtimeId`.
 6. **Smoke**: a warm-up call absorbs the cold start, then `POST /api/test-runtime
    {"input", "runtimeId"}` with your prompt (retried a bounded number of times only while the

@@ -22,6 +22,7 @@ import {
   AccountPrincipal,
   Effect,
   ManagedPolicy,
+  PermissionsBoundary as RolePermissionsBoundary,
   Policy,
   PolicyDocument,
   PolicyStatement,
@@ -569,7 +570,9 @@ export class PlatformInferenceGatewayConstruct extends Construct {
         runtime: Runtime.PYTHON_3_13,
         handler: 'index.handler',
         timeout: Duration.seconds(25),
-        memorySize: 256,
+        // Keep first-request client setup inside enforcement while providing
+        // more CPU for the interceptor's synchronous Python work.
+        memorySize: 1024,
         reservedConcurrentExecutions: 10,
         role: this.guardrailInterceptorRole,
         code: Code.fromAsset(
@@ -584,6 +587,14 @@ export class PlatformInferenceGatewayConstruct extends Construct {
             trustedSystemPromptHashes,
           ),
           ENV_NAME: props.envName,
+          ...(props.envName === 'workload-nonprod'
+            ? {
+                INFERENCE_REQUEST_DEFAULTS_MODEL:
+                  'agenticai-workload-test-nonprod-bedrock/openai.gpt-oss-120b',
+                INFERENCE_REQUEST_DEFAULTS_JSON:
+                  '{"reasoning_effort":"low","service_tier":"priority"}',
+              }
+            : {}),
         },
       },
     );
@@ -598,6 +609,79 @@ export class PlatformInferenceGatewayConstruct extends Construct {
       ],
     });
     this.gatewayRole.attachInlinePolicy(interceptorInvokePolicy);
+    // Opt in only for an owned isolated bootstrap. Keep the shared boundary
+    // unchanged and replace it on this Gateway role alone.
+    const dedicatedGatewayBoundary = this.node.tryGetContext(
+      'agenticai/inferenceGatewayRoleBoundary',
+    );
+    if (dedicatedGatewayBoundary !== undefined && dedicatedGatewayBoundary !== false) {
+      const qualifier = this.node.tryGetContext('agenticai/bootstrapQualifier');
+      const defaultBoundary = this.node.tryGetContext(
+        'agenticai/workloadRoleBoundaryName',
+      );
+      const globalBoundary = this.node.tryGetContext(
+        '@aws-cdk/core:permissionsBoundary',
+      );
+      if (
+        (dedicatedGatewayBoundary !== true && dedicatedGatewayBoundary !== 'true') ||
+        typeof qualifier !== 'string' ||
+        !/^[A-Za-z0-9]{1,10}$/.test(qualifier) ||
+        qualifier === 'hnb659fds' ||
+        typeof defaultBoundary !== 'string' ||
+        !/^[A-Za-z0-9+=,.@_-]{1,128}$/.test(defaultBoundary) ||
+        !defaultBoundary.endsWith('-RoleBoundary') ||
+        !globalBoundary ||
+        typeof globalBoundary !== 'object' ||
+        globalBoundary.name !== defaultBoundary
+      ) {
+        throw new Error(
+          'PlatformInferenceGatewayConstruct: inferenceGatewayRoleBoundary requires true or \'true\', an isolated bootstrap and matching global workload boundary.',
+        );
+      }
+      const boundaryName =
+        `AgenticAI-Workload-InferenceGateway-${props.envName}-Boundary`;
+      if (!/^[A-Za-z0-9+=,.@_-]{1,128}$/.test(boundaryName)) {
+        throw new Error(
+          'PlatformInferenceGatewayConstruct: invalid dedicated inference Gateway boundary name.',
+        );
+      }
+      const mantleProjectArn = stack.formatArn({
+        service: 'bedrock-mantle',
+        resource: 'project',
+        resourceName: 'default',
+        arnFormat: ArnFormat.SLASH_RESOURCE_NAME,
+      });
+      const boundary = new ManagedPolicy(this, 'GatewayRoleBoundary', {
+        managedPolicyName: boundaryName,
+        statements: [
+          new PolicyStatement({
+            sid: 'ListBedrockMantleModels',
+            actions: ['bedrock-mantle:ListModels'],
+            resources: [mantleProjectArn],
+            conditions: {
+              StringEquals: { 'aws:RequestedRegion': stack.region },
+            },
+          }),
+          new PolicyStatement({
+            sid: 'InvokeAllocatedBedrockMantleModels',
+            actions: ['bedrock-mantle:CreateInference'],
+            resources: [mantleProjectArn],
+            conditions: {
+              StringEquals: {
+                'aws:RequestedRegion': stack.region,
+                'bedrock-mantle:Model': allowedMantleModelIds(props.modelRateLimits),
+              },
+            },
+          }),
+          new PolicyStatement({
+            sid: 'InvokeGuardrailInterceptor',
+            actions: ['lambda:InvokeFunction'],
+            resources: [this.guardrailInterceptor.functionArn],
+          }),
+        ],
+      });
+      RolePermissionsBoundary.of(this.gatewayRole).apply(boundary);
+    }
     NagSuppressions.addResourceSuppressions(
       this.guardrailInterceptorRole,
       [

@@ -2553,7 +2553,7 @@ def build_deployment_lambda(
             ),
             "WORKFORCE_REGION": stack.region,
             "POWERTOOLS_SERVICE_NAME": "deployment",
-            "TOOL_GENERATOR_MODEL_ID": f"{'eu' if stack.region.startswith('eu-') else 'apac' if stack.region.startswith('ap-') else 'us'}.anthropic.claude-sonnet-5",
+            "TOOL_GENERATOR_MODEL_ID": "global.anthropic.claude-sonnet-4-6",
             # Tool-test sandbox network (F-11). Testing a generated tool executes
             # code a language model wrote, and without these the temporary function
             # gets default Lambda egress: the open internet. ARCC

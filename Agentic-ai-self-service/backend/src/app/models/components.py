@@ -153,7 +153,9 @@ class OAuth2Credentials(BaseModel):
     """OAuth2 credentials for gateway targets."""
 
     client_id: str = Field(min_length=1)
-    client_secret_ref: str = Field(min_length=1)  # Reference to Secrets Manager
+    # Drafts remain readable after historical plaintext references are scrubbed.
+    # Deployment requires a valid, owner-bound Secrets Manager reference.
+    client_secret_ref: str | None = Field(default=None, min_length=1)
     discovery_url: str = Field(min_length=1)
     scopes: list[str] = Field(default_factory=list)
 
@@ -495,7 +497,8 @@ class OAuth2Configuration(BaseModel):
 
     provider: OAuth2Provider
     client_id: str = Field(min_length=1)
-    client_secret_ref: str = Field(min_length=1)  # Reference to Secrets Manager
+    # A scrubbed historical canvas must remain available for owner repair.
+    client_secret_ref: str | None = Field(default=None, min_length=1)
     scopes: list[str] = Field(default_factory=list)
     custom_config: CustomOAuth2Config | None = None
 

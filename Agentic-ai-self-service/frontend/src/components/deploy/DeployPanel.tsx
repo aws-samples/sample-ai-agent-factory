@@ -283,12 +283,17 @@ export function DeployPanel({
   const { externalMcpServers, gatewayConfigForDeploy } = useMemo(() => {
     if (!gatewayConfig) return { externalMcpServers: undefined, gatewayConfigForDeploy: gatewayConfig };
     const { externalMcpServers: mcp, gatewayTargets } = mapGatewayDeployTargets(gatewayConfig);
+    const deployConfig = { ...gatewayConfig, targets: gatewayTargets };
+    // The legacy primary mirror can name an MCP target just moved into the
+    // external list. Send one authoritative inventory for the remaining targets.
+    delete deployConfig.targetType;
+    delete deployConfig.targetConfig;
     return {
       externalMcpServers: mcp.length > 0 ? mcp : undefined,
       // Backend deploy loop reads gateway_config.targets for the non-MCP
       // families. Overwrite with just those so mcp_server entries (handled via
       // externalMcpServers) aren't double-deployed.
-      gatewayConfigForDeploy: { ...gatewayConfig, targets: gatewayTargets },
+      gatewayConfigForDeploy: deployConfig,
     };
   }, [gatewayConfig]);
 

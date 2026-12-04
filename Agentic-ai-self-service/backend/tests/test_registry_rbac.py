@@ -39,6 +39,14 @@ from app.services.registry_store import (  # noqa: E402
 from moto import mock_aws  # noqa: E402
 
 
+def _approve(client, slug):
+    reviewed = client.get(f"/api/registry/{slug}")
+    assert reviewed.status_code == 200, reviewed.text
+    return client.post(
+        f"/api/registry/{slug}/approve", json={"expected_content_digest": reviewed.json()["content_digest"]}
+    )
+
+
 def _create_table() -> None:
     ddb = boto3.client("dynamodb", region_name="us-east-1")
     ddb.create_table(
@@ -270,7 +278,7 @@ def test_republish_unchanged_preserves_approved_status(store: RegistryStore):
     _publish(alice, "Stable Bot")
     # Admin approves it.
     admin = _client("carol", admin=True)
-    approved = admin.post("/api/registry/stable-bot/approve").json()
+    approved = _approve(admin, "stable-bot").json()
     assert approved["status"] == "approved"
     assert approved["reviewed_by"]
 
@@ -295,7 +303,7 @@ def test_republish_changed_canvas_resets_to_pending(store: RegistryStore):
     matches what was reviewed → reset to pending for re-review."""
     alice = _client("alice")
     _publish(alice, "Evolving Bot")
-    _client("carol", admin=True).post("/api/registry/evolving-bot/approve")
+    _approve(_client("carol", admin=True), "evolving-bot")
 
     body = alice.post(
         "/api/registry",
@@ -340,7 +348,7 @@ def test_developer_cannot_reject(store: RegistryStore):
 def test_admin_can_approve(store: RegistryStore):
     _publish(_client("alice"), "Pending Bot")
     admin = _client("admin-user", admin=True)
-    resp = admin.post("/api/registry/pending-bot/approve")
+    resp = _approve(admin, "pending-bot")
     assert resp.status_code == 200, resp.text
     body = resp.json()
     assert body["status"] == "approved"
@@ -430,7 +438,7 @@ def test_developer_pending_scope_only_own(store: RegistryStore):
 
 def test_approved_entry_visible_to_non_owner(store: RegistryStore):
     _publish(_client("alice"), "Will Approve")
-    _client("admin-user", admin=True).post("/api/registry/will-approve/approve")
+    _approve(_client("admin-user", admin=True), "will-approve")
     bob = _client("bob", admin=False)
     assert bob.get("/api/registry/will-approve").status_code == 200
     listing = bob.get("/api/registry?scope=all").json()
@@ -466,7 +474,7 @@ def test_clone_allowed_for_admin_even_pending(store: RegistryStore):
 
 def test_clone_allowed_on_approved_for_non_owner(store: RegistryStore):
     _publish(_client("alice"), "Approved Clone")
-    _client("admin-user", admin=True).post("/api/registry/approved-clone/approve")
+    _approve(_client("admin-user", admin=True), "approved-clone")
     bob = _client("bob", admin=False)
     resp = bob.post("/api/registry/approved-clone/clone")
     assert resp.status_code == 200
@@ -509,7 +517,7 @@ def test_owner_can_delete_own(store: RegistryStore):
 def test_put_by_non_admin_resets_to_pending(store: RegistryStore):
     _publish(_client("alice"), "Edit Me")
     # Approve it first so we can observe the reset.
-    _client("admin-user", admin=True).post("/api/registry/edit-me/approve")
+    _approve(_client("admin-user", admin=True), "edit-me")
     assert store.get(DEFAULT_ORG_ID, "edit-me").status == "approved"
 
     alice = _client("alice", admin=False)
@@ -522,7 +530,7 @@ def test_put_by_non_admin_resets_to_pending(store: RegistryStore):
 
 def test_put_by_admin_preserves_status(store: RegistryStore):
     _publish(_client("alice"), "Admin Edit")
-    _client("admin-user", admin=True).post("/api/registry/admin-edit/approve")
+    _approve(_client("admin-user", admin=True), "admin-edit")
     assert store.get(DEFAULT_ORG_ID, "admin-edit").status == "approved"
 
     # Admin happens to also own a different entry; here admin edits alice's via
@@ -546,7 +554,7 @@ def test_detail_get_includes_canvas_snapshot_but_list_omits_it(store: RegistrySt
     list response omits it (null) to keep the browse-grid payload lean."""
     alice = _client("alice", admin=True)
     _publish(alice, "snap-bot")
-    alice.post("/api/registry/snap-bot/approve")
+    _approve(alice, "snap-bot")
 
     detail = alice.get("/api/registry/snap-bot")
     assert detail.status_code == 200, detail.text

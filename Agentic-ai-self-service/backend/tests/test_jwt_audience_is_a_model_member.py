@@ -11,7 +11,6 @@ validator used here does reject the old key.
 from __future__ import annotations
 
 import socket
-import urllib.request
 from io import BytesIO
 from unittest.mock import MagicMock, patch
 
@@ -62,10 +61,10 @@ def _external_config(audience: str | None):
     with (
         patch("socket.getaddrinfo", return_value=_PUBLIC),
         patch.object(
-            urllib.request, "urlopen", return_value=MagicMock(__enter__=lambda s: doc, __exit__=lambda *a: None)
+            gd, "no_redirect_urlopen", return_value=MagicMock(__enter__=lambda s: doc, __exit__=lambda *a: None)
         ),
     ):
-        return gd._create_external_oauth_config(identity, region="us-east-1")
+        return gd._create_external_oauth_config(identity, region="us-east-1", authorizer_preview_only=True)
 
 
 def test_an_external_idp_audience_builds_a_valid_gateway_authorizer():
@@ -115,6 +114,7 @@ def test_deploy_gateway_sends_a_create_request_the_model_accepts():
             identity_config={
                 "provider": "custom",
                 "client_id": "cid",
+                "client_secret_ref": "fixture-bound-reference",  # pragma: allowlist secret
                 "discovery_url": DISCOVERY,
                 "audience": AUDIENCE,
             },

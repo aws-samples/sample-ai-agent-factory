@@ -36,6 +36,16 @@ Parameters:
     Default: 10.0.0.0/16
     Description: CIDR block for VPC
 
+  AllowCloudFrontOriginBpaExclusions:
+    Type: String
+    Default: 'false'
+    AllowedValues: ['true', 'false']
+    Description: >
+      Explicitly allow internet ingress through VPC Block Public Access only
+      for the registry ALB's three public subnets. Enable only when these subnet
+      exclusions are authorized. Keeps account-wide blocking and ALB ingress
+      restricted to CloudFront.
+
   # Domain Configuration
   BaseDomain:
     Type: String
@@ -349,6 +359,7 @@ Resources:
       Parameters:
         EnvironmentName: !Ref EnvironmentName
         VpcCidr: !Ref VpcCidr
+        AllowCloudFrontOriginBpaExclusions: !Ref AllowCloudFrontOriginBpaExclusions
       Tags:
         - Key: Name
           Value: !Sub ${EnvironmentName}-network
@@ -428,12 +439,7 @@ Resources:
         McpgwImageTag: !If [UseDefaultMcpgwTag, 'latest', !Ref McpgwImageTag]
         RealServerFakeToolsImageRepo: !Ref RealServerFakeToolsImageRepo
         RealServerFakeToolsImageTag: !If [UseDefaultRealServerFakeToolsTag, 'latest', !Ref RealServerFakeToolsImageTag]
-        # Resolve the auto-generated metrics API key (created in data-stack) at
-        # deploy time and pass it to the services stack's NoEcho parameter. No
-        # key literal lives in source.
-        MetricsApiKey: !Sub
-          - '{{resolve:secretsmanager:${SecretArn}:SecretString}}'
-          - SecretArn: !GetAtt DataStack.Outputs.MetricsApiKeySecretArn
+        MetricsApiKeySecretArn: !GetAtt DataStack.Outputs.MetricsApiKeySecretArn
         ServiceCpu: !Ref ServiceCpu
         ServiceMemory: !Ref ServiceMemory
         EnableAutoScaling: !Ref EnableAutoScaling

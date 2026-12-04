@@ -4,7 +4,7 @@ KB-backed teardowns (managed KB cascade + S3-Vectors/OSS backing stores)
 exceed API Gateway's 29s integration cap and used to 503 even though the
 Lambda finished. handle_delete_runtime now classifies deletes:
 
-* FAST class (no KB / KB-adjacent resources): runs _run_delete_cleanup
+* FAST class (no resource requiring asynchronous confirmation): runs _run_delete_cleanup
   inline — unchanged behavior, no self-invoke.
 * SLOW class (knowledge_base_result.created_by_flow OR any created_resources
   entry of type knowledge_base / oss_collection / s3_vectors_bucket):
@@ -33,10 +33,8 @@ from app.models.deployment_models import DeleteResponse  # noqa: E402
 
 FAST_RECORD = {
     "deployment_id": "dep-fast-1",
-    "runtime_id": "rt_fast_1",
     "user_id": "tester",
     "created_resources": [
-        {"type": "agent_runtime", "id": "rt_fast_1", "region": "us-east-1"},
         {"type": "iam_role", "id": "role-1", "region": "us-east-1"},
     ],
 }
@@ -395,7 +393,20 @@ def test_a_delete_claim_storage_failure_prevents_destructive_work(delete_client)
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("record", [SLOW_RECORD_KB_RESULT, SLOW_RECORD_MANIFEST])
+@pytest.mark.parametrize(
+    "record",
+    [
+        SLOW_RECORD_KB_RESULT,
+        SLOW_RECORD_MANIFEST,
+        {"deployment_id": "dep-runtime-only", "runtime_id": "rt_only", "user_id": "tester"},
+        {
+            "deployment_id": "dep-runtime-manifest",
+            "runtime_id": "rt_manifest",
+            "user_id": "tester",
+            "created_resources": [{"type": "agent_runtime", "id": "rt_manifest"}],
+        },
+    ],
+)
 def test_slow_delete_dispatches_background_invoke(delete_client, record):
     delete_client._state["record"] = record
     resp = delete_client.delete(f"/api/runtime/{record['runtime_id']}")
@@ -442,7 +453,9 @@ def test_slow_delete_falls_back_inline_when_invoke_fails(delete_client):
 
 
 def test_async_delete_writes_deleted_on_success(monkeypatch):
-    monkeypatch.setattr(dh, "_lookup_deployment_record", lambda rid: {"deployment_id": "dep-slow-1"})
+    monkeypatch.setattr(
+        dh, "_lookup_deployment_record", lambda rid: {"deployment_id": "dep-slow-1", "user_id": "tester"}
+    )
     monkeypatch.setattr(
         dh,
         "_run_delete_cleanup",
@@ -457,7 +470,9 @@ def test_async_delete_writes_deleted_on_success(monkeypatch):
 
 
 def test_async_delete_writes_delete_failed_on_partial_cleanup(monkeypatch):
-    monkeypatch.setattr(dh, "_lookup_deployment_record", lambda rid: {"deployment_id": "dep-slow-1"})
+    monkeypatch.setattr(
+        dh, "_lookup_deployment_record", lambda rid: {"deployment_id": "dep-slow-1", "user_id": "tester"}
+    )
     monkeypatch.setattr(
         dh,
         "_run_delete_cleanup",
@@ -472,7 +487,9 @@ def test_async_delete_writes_delete_failed_on_partial_cleanup(monkeypatch):
 
 
 def test_async_delete_writes_delete_retained_for_a_safety_refusal(monkeypatch):
-    monkeypatch.setattr(dh, "_lookup_deployment_record", lambda rid: {"deployment_id": "dep-slow-1"})
+    monkeypatch.setattr(
+        dh, "_lookup_deployment_record", lambda rid: {"deployment_id": "dep-slow-1", "user_id": "tester"}
+    )
     monkeypatch.setattr(
         dh,
         "_run_delete_cleanup",
@@ -504,7 +521,9 @@ def test_async_delete_writes_delete_retained_for_a_safety_refusal(monkeypatch):
 
 
 def test_async_delete_writes_delete_failed_on_exception(monkeypatch):
-    monkeypatch.setattr(dh, "_lookup_deployment_record", lambda rid: {"deployment_id": "dep-slow-1"})
+    monkeypatch.setattr(
+        dh, "_lookup_deployment_record", lambda rid: {"deployment_id": "dep-slow-1", "user_id": "tester"}
+    )
     monkeypatch.setattr(dh, "_run_delete_cleanup", MagicMock(side_effect=RuntimeError("boom")))
     status_mock = MagicMock()
     monkeypatch.setattr(dh, "_set_delete_status", status_mock)
@@ -560,6 +579,45 @@ def test_memory_teardown_is_slow_because_its_deletion_is_confirmed():
     assert dh._is_slow_delete(legacy) is True
     assert dh._is_slow_delete({"memory_result": {}}) is False
     assert dh._is_slow_delete({"memory_result": {"memory_id": ""}}) is False
+
+
+def test_runtime_teardown_is_slow_for_manifest_and_legacy_records():
+    assert dh._is_slow_delete({"created_resources": [{"type": "agent_runtime", "id": "rt-1"}]}) is True
+    assert dh._is_slow_delete({"runtime_id": "rt-1"}) is True
+    assert dh._is_slow_delete({"runtime_id": ""}) is False
+    assert dh._is_slow_delete({"runtime_id": "rt-1", "imported": True}) is True
+
+
+def test_imported_runtime_forget_stays_inline_and_non_destructive(delete_client):
+    delete_client._state["record"] = {
+        "deployment_id": "dep-imported",
+        "runtime_id": "rt-imported",
+        "user_id": "tester",
+        "imported": True,
+    }
+    response = delete_client.delete("/api/runtime/rt-imported")
+    assert response.status_code == 200 and response.json()["success"] is True
+    delete_client._cleanup.assert_not_called()
+    delete_client._claim.assert_not_called()
+    delete_client._lambda.invoke.assert_not_called()
+    assert delete_client._status.call_args.args[:2] == ("dep-imported", "deleted")
+
+
+def test_imported_runtime_explicit_destroy_dispatches_confirmation_in_background(delete_client):
+    delete_client._state["record"] = {
+        "deployment_id": "dep-imported",
+        "runtime_id": "rt-imported",
+        "user_id": "tester",
+        "imported": True,
+    }
+    response = delete_client.delete("/api/runtime/rt-imported?destroy=true")
+    assert response.status_code == 200 and "background" in response.json()["message"]
+    delete_client._cleanup.assert_not_called()
+    delete_client._claim.assert_called_once_with("dep-imported")
+    import json
+
+    payload = json.loads(delete_client._lambda.invoke.call_args.kwargs["Payload"])
+    assert payload["allow_imported_destroy"] is True and payload["caller_sub"] == "tester"
 
 
 # ---------------------------------------------------------------------------

@@ -157,7 +157,7 @@ def test_projections_are_derived_from_the_graph_and_classifications_default_to_u
     assert {t.type for t in spec.tools} == {"lambda"}
     # A v1 canvas carries no risk classification; the migration must not invent one.
     assert {t.risk_class for t in spec.tools} == {"unclassified"}
-    assert spec.model is not None and spec.model.model_id == "us.anthropic.claude-sonnet-5"
+    assert spec.model is not None and spec.model.model_id == "global.anthropic.claude-sonnet-4-6"
     assert spec.model.provider == "bedrock" and spec.model.vendor == "anthropic"
     assert spec.instructions.system.startswith("You are")
     web = _migrated("web-search-agent")

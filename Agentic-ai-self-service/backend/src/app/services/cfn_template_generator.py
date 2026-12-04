@@ -1040,7 +1040,7 @@ def _bedrock_model_resources() -> list[dict]:
 def _bedrock_model_arn(model_id: str) -> dict:
     """The ARN that names *model_id* to Bedrock — profile or foundation model.
 
-    A geography-prefixed id (``us.anthropic.claude-sonnet-5``) is a cross-region
+    A geography-prefixed id (``global.anthropic.claude-sonnet-4-6``) is a cross-region
     inference profile, not a foundation model, and profiles are account-qualified.
     Putting one under a ``foundation-model/`` path is accepted by CloudFormation and
     fails only when the Lambda runs, which is how it survived: proven live,
@@ -1048,7 +1048,7 @@ def _bedrock_model_arn(model_id: str) -> dict:
 
         ValidationException ... Received validation exception when calling
         GetInferenceProfile for
-        arn:aws:bedrock:us-east-1::foundation-model/us.anthropic.claude-sonnet-5
+        arn:aws:bedrock:us-east-1::foundation-model/global.anthropic.claude-sonnet-4-6
 
     on a stack that reached CREATE_COMPLETE with ``FunctionError: null`` — the error
     was in the response body, so even an invoke-based smoke test reads as a pass.
@@ -8064,7 +8064,7 @@ def handler(event, context):
         # `foundation-model/` ARN, and an on-demand ID that never had a
         # geography prefix must not gain one (see knowledge_base_step).
         foundation_model_id = repoint_regional_prefix(
-            kb_config.get("foundationModelId", "us.anthropic.claude-sonnet-5")
+            kb_config.get("foundationModelId", "global.anthropic.claude-sonnet-4-6")
         )
 
         # For "existing" mode, KB ID is a parameter; for "create_new", it's created by the KB resources
@@ -8373,7 +8373,7 @@ def handler(event, context):
             # reached through its inference profile, which is why this needs both the
             # profile ARN and the foundation-model family the profile routes to — the
             # same reason _bedrock_model_resources wildcards the region there.
-            parsing_model = repoint_regional_prefix(kb_config.get("parsingModelId", "us.anthropic.claude-sonnet-5"))
+            parsing_model = repoint_regional_prefix(kb_config.get("parsingModelId", "global.anthropic.claude-sonnet-4-6"))
             parsing_resources = [_bedrock_model_arn(parsing_model)]
             if is_inference_profile_id(parsing_model):
                 base_model = parsing_model.split(".", 1)[1]
@@ -8575,7 +8575,7 @@ def handler(event, context):
                 "BedrockDataAutomationConfiguration": {"ParsingModality": "MULTIMODAL"},
             }
         elif parsing_strategy == "bedrock_foundation_model":
-            parsing_model_id = repoint_regional_prefix(kb_config.get("parsingModelId", "us.anthropic.claude-sonnet-5"))
+            parsing_model_id = repoint_regional_prefix(kb_config.get("parsingModelId", "global.anthropic.claude-sonnet-4-6"))
             fm_cfg: dict = {
                 # The parsing model default IS geography-prefixed, so this is the same
                 # profile-vs-foundation-model trap as the KB tool's summarising model.

@@ -85,8 +85,33 @@ Parameters:
       with VpcId; leave empty to use the default VPC.
     Type: String
     Default: ''
+  AllowCloudFrontOriginBpaExclusions:
+    Description: Explicitly allow this public origin subnet through VPC Block Public Access. Requires VpcId and SubnetId; the CloudFront-only security group remains enforced.
+    Type: String
+    AllowedValues: ['true', 'false']
+    Default: 'false'
+  ExistingBootstrapCommandId:
+    Description: Optional completed repair of failed bootstrap steps on this stack's IDE instance. Leave empty for the command dispatched by CloudFormation.
+    Type: String
+    Default: ''
+    AllowedPattern: '^$|^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+  ExistingBootstrapCommandDocument:
+    Description: Exact document name of an explicitly supplied bootstrap repair command.
+    Type: String
+    Default: AWS-RunShellScript
+    AllowedPattern: '^[A-Za-z0-9_.-]{3,128}$'
+
+Rules:
+  BpaExclusionRequiresExplicitSubnet:
+    RuleCondition: !Equals [!Ref AllowCloudFrontOriginBpaExclusions, 'true']
+    Assertions:
+      - Assert: !And
+          - !Not [!Equals [!Ref VpcId, '']]
+          - !Not [!Equals [!Ref SubnetId, '']]
+        AssertDescription: VpcId and SubnetId are required when enabling the public origin subnet exclusion.
 
 Conditions:
+  HasExistingBootstrapCommand: !Not [!Equals [!Ref ExistingBootstrapCommandId, '']]
   IsAL2023: !Equals [!Ref InstanceOperatingSystem, 'AmazonLinux-2023']
   # When the override is supplied, the AWSRegionsPrefixListID FindInMap (which
   # would fail for an unmapped region) is NOT evaluated.
@@ -110,6 +135,9 @@ Conditions:
   HasCustomNetwork: !And
     - !Not [!Equals [!Ref VpcId, '']]
     - !Not [!Equals [!Ref SubnetId, '']]
+  CreateCloudFrontOriginBpaExclusion: !And
+    - !Equals [!Ref AllowCloudFrontOriginBpaExclusions, 'true']
+    - !Condition HasCustomNetwork
   IsGraviton: !Not [
     !Equals [
       !Select [0, !Split ['g', !Select [0, !Split ['.', !Ref InstanceType]]]],
@@ -242,7 +270,7 @@ Resources:
     UpdateReplacePolicy: Delete
     Properties:
       Name: !Sub
-      - ${InstanceName}-${RandomGUID}
+      - workshop-ide-${InstanceName}-${RandomGUID}
       - RandomGUID: !Select [0, !Split ['-', !Select [2, !Split ['/', !Ref AWS::StackId ]]]]
       Description: Code Editor user details
       GenerateSecretString:
@@ -250,123 +278,6 @@ Resources:
         SecretStringTemplate: !Sub '{"username":"${CodeEditorUser}"}'
         GenerateStringKey: 'password'
         ExcludePunctuation: true
-
-  SecretPlaintextLambdaRole:
-    Type: AWS::IAM::Role
-    Properties:
-      PermissionsBoundary: !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:policy/workshop-permissions-boundary'
-      AssumeRolePolicyDocument:
-        Version: 2012-10-17
-        Statement:
-          - Effect: Allow
-            Principal:
-              Service: !Sub lambda.${AWS::URLSuffix}
-            Action: sts:AssumeRole
-      ManagedPolicyArns:
-        - !Sub arn:${AWS::Partition}:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
-      Policies:
-        - PolicyName: AwsSecretsManager
-          PolicyDocument:
-            Version: 2012-10-17
-            Statement:
-              - Effect: Allow
-                Action:
-                  - secretsmanager:GetSecretValue
-                Resource: !Ref CodeEditorSecret
-
-  SecretPlaintextLambda:
-    Type: AWS::Lambda::Function
-    Metadata:
-      cfn_nag:
-        rules_to_suppress:
-          - id: W58
-            reason: Warning incorrectly reported. The role associated with the Lambda function has the AWSLambdaBasicExecutionRole managed policy attached, which includes permission to write CloudWatch Logs. See https://docs.aws.amazon.com/aws-managed-policy/latest/reference/AWSLambdaBasicExecutionRole.html
-          - id: W89
-            reason: CloudFormation custom function does not need the scaffolding of a VPC, to do so would add unnecessary complexity
-          - id: W92
-            reason: CloudFormation custom function does not need reserved concurrent executions, to do so would add unnecessary complexity
-    Properties:
-      Description: Return the value of the secret
-      Handler: index.lambda_handler
-      Runtime: python3.13
-      MemorySize: 128
-      Timeout: 10
-      Architectures:
-        - arm64
-      Role: !GetAtt SecretPlaintextLambdaRole.Arn
-      Code:
-        ZipFile: |
-          import boto3
-          import json
-          import cfnresponse
-          import logging
-
-          logger = logging.getLogger()
-          logger.setLevel(logging.INFO)
-
-          def is_valid_json(json_string):
-              # Never log json_string: the only caller passes the plaintext
-              # SecretString, so interpolating it here would write the secret to
-              # CloudWatch Logs the moment anyone raises the log level to DEBUG.
-              logger.debug('Calling is_valid_json')
-              try:
-                  json.loads(json_string)
-                  logger.info(f'Secret is in json format')
-                  return True
-              except json.JSONDecodeError:
-                  logger.info(f'Secret is in string format')
-                  return False
-
-          def lambda_handler(event, context):
-              # Envelope fields only. ResourceProperties carries the workshop
-              # password (RunSSMDoc) and secret ARNs, so logging the whole event
-              # would copy those into CloudWatch Logs as soon as anyone raises
-              # the level to DEBUG. context holds no secrets but nothing useful.
-              logger.debug('event: RequestType=%s StackId=%s LogicalResourceId=%s',
-                           event.get('RequestType'), event.get('StackId'),
-                           event.get('LogicalResourceId'))
-              try:
-                  if event['RequestType'] == 'Delete':
-                      cfnresponse.send(event, context, cfnresponse.SUCCESS, responseData={}, reason='No action to take')
-                  else:
-                      resource_properties = event['ResourceProperties']
-                      secret_name = resource_properties['SecretArn']
-                      secrets_mgr = boto3.client('secretsmanager')
-
-                      logger.info(f'Getting secret from {secret_name}')
-
-                      secret = secrets_mgr.get_secret_value(SecretId = secret_name)
-                      secret_value = secret['SecretString']
-
-                      # Both branches must end with a dict, because cfnresponse
-                      # serialises responseData itself and CloudFormation
-                      # resolves !GetAtt against its keys. Parsing inside the
-                      # json branch (rather than calling json.loads on the
-                      # result of both branches) is what keeps that true: the
-                      # else branch already holds a dict, and json.loads() on a
-                      # dict raises TypeError, which would fail the custom
-                      # resource and roll the whole stack back.
-                      if is_valid_json(secret_value):
-                          responseData = json.loads(secret_value)
-                      else:
-                          responseData = {'secret': secret_value}
-                      logger.debug(f'type(responseData): {type(responseData)}')
-                      cfnresponse.send(event, context, cfnresponse.SUCCESS, responseData=responseData, reason='OK', noEcho=True)
-              except Exception as e:
-                  # Type only. This function holds the plaintext secret in
-                  # secret_value, and json.loads() puts the offending text in its
-                  # own error message -- so str(e) can copy the secret into both
-                  # the log group and the CloudFormation reason field, which is
-                  # readable via DescribeStackEvents regardless of noEcho.
-                  logger.error('SecretPlaintext failed: %s', type(e).__name__)
-                  cfnresponse.send(event, context, cfnresponse.FAILED, responseData={}, reason=f'SecretPlaintext failed: {type(e).__name__} (see the Lambda log group)')
-
-  SecretPlaintext:
-    Type: Custom::SecretPlaintextLambda
-    Properties:
-      ServiceToken: !GetAtt SecretPlaintextLambda.Arn
-      ServiceTimeout: 15
-      SecretArn: !Ref CodeEditorSecret
 
   InstallCodeEditorExtensionSSMDoc:
     Type: AWS::SSM::Document
@@ -426,6 +337,7 @@ Resources:
     Type: AWS::SSM::Document
     Properties:
       DocumentType: Command
+      UpdateMethod: NewVersion
       Content:
         schemaVersion: '2.2'
         description: Bootstrap Code Editor instance
@@ -433,11 +345,27 @@ Resources:
           LinuxFlavor:
             type: String
             default: 'al2023'
-          CodeEditorPassword:
+          CodeEditorPasswordSecretArn:
             type: String
-            default: !Ref AWS::StackId
+            default: !Ref CodeEditorSecret
         # all mainSteps scripts are in in /var/lib/amazon/ssm/<instanceid>/document/orchestration/<uuid>/<StepName>/_script.sh
         mainSteps:
+          - name: WaitForPackageManagers
+            action: aws:runShellScript
+            inputs:
+              timeoutSeconds: 330
+              runCommand:
+                - |
+                  # Cloud-init can still be installing packages when SSM first
+                  # becomes Online. Avoid racing its package-manager lock.
+                  for attempt in $(seq 1 100); do
+                    if ! pgrep -x 'dnf|yum|rpm|apt|apt-get|dpkg|packagekitd' >/dev/null; then
+                      exit 0
+                    fi
+                    sleep 3
+                  done
+                  echo 'Package manager remained busy; bootstrap was not started.'
+                  exit 1
           - name: InstallCloudWatchAgent
             action: aws:configurePackage
             inputs:
@@ -512,7 +440,6 @@ Resources:
                   echo 'Adding user: ${CodeEditorUser}'
                   adduser -c '' ${CodeEditorUser}
                   passwd -l ${CodeEditorUser}
-                  echo "${CodeEditorUser}:{{ CodeEditorPassword }}" | chpasswd
                   usermod -aG wheel ${CodeEditorUser}
                   sed -i 's/# %wheel/%wheel/g' /etc/sudoers
                 - echo "User added. Checking configuration"
@@ -536,7 +463,6 @@ Resources:
                   else
                     echo 'Adding user: ${CodeEditorUser}'
                     adduser --disabled-password --gecos '' ${CodeEditorUser}
-                    echo "${CodeEditorUser}:{{ CodeEditorPassword }}" | chpasswd
                     usermod -aG sudo ${CodeEditorUser}
                   fi
                 - !Sub |
@@ -891,12 +817,25 @@ Resources:
                 - set -euo pipefail
                 - !Sub |
                   sudo -u ${CodeEditorUser} mkdir -p /home/${CodeEditorUser}/.config/code-server
-                  tee /home/${CodeEditorUser}/.config/code-server/config.yaml <<EOF
+                  umask 077
+                  CODE_EDITOR_PASSWORD="$(aws secretsmanager get-secret-value --region ${AWS::Region} --secret-id "{{ CodeEditorPasswordSecretArn }}" --query SecretString --output text | python3 -c 'import json,sys; print(json.load(sys.stdin)["password"])')"
+                  if [ "{{ LinuxFlavor }}" = "al2023" ] || [ "${CodeEditorUser}" != "ubuntu" ]; then
+                    printf '%s:%s\n' '${CodeEditorUser}' "$CODE_EDITOR_PASSWORD" | chpasswd
+                  fi
+                  chmod 700 /home/${CodeEditorUser}/.config/code-server
+                  CONFIG_TMP="$(mktemp /home/${CodeEditorUser}/.config/code-server/.config.XXXXXX)"
+                  trap 'rm -f "$CONFIG_TMP"' EXIT
+                  cat > "$CONFIG_TMP" <<EOF
                   bind-addr: 127.0.0.1:8080
                   auth: password
-                  password: "{{ CodeEditorPassword }}"
+                  password: "$CODE_EDITOR_PASSWORD"
                   cert: false
                   EOF
+                  unset CODE_EDITOR_PASSWORD
+                  chmod 600 "$CONFIG_TMP"
+                  chown ${CodeEditorUser}:${CodeEditorUser} "$CONFIG_TMP"
+                  mv -f "$CONFIG_TMP" /home/${CodeEditorUser}/.config/code-server/config.yaml
+                  trap - EXIT
                   chown -R ${CodeEditorUser}:${CodeEditorUser} /home/${CodeEditorUser}/.config
           - name: ConfigureCodeEditor
             action: aws:runShellScript
@@ -1811,6 +1750,53 @@ Resources:
                 - systemctl status nginx
 # Install Workshop specific packages here
 
+  CodeEditorAuthSSMDoc:
+    Type: AWS::SSM::Document
+    Properties:
+      DocumentType: Command
+      UpdateMethod: NewVersion
+      Content:
+        schemaVersion: '2.2'
+        description: Rotate the Code Editor password without rerunning instance bootstrap
+        parameters:
+          LinuxFlavor:
+            type: String
+            default: 'al2023'
+          CodeEditorPasswordSecretArn:
+            type: String
+            default: !Ref CodeEditorSecret
+        mainSteps:
+          - name: RotateCodeEditorPassword
+            action: aws:runShellScript
+            inputs:
+              timeoutSeconds: 600
+              runCommand:
+                - '#!/bin/bash'
+                - set -euo pipefail
+                - !Sub |
+                  sudo -u ${CodeEditorUser} mkdir -p /home/${CodeEditorUser}/.config/code-server
+                  umask 077
+                  CODE_EDITOR_PASSWORD="$(aws secretsmanager get-secret-value --region ${AWS::Region} --secret-id "{{ CodeEditorPasswordSecretArn }}" --query SecretString --output text | python3 -c 'import json,sys; print(json.load(sys.stdin)["password"])')"
+                  if [ "{{ LinuxFlavor }}" = "al2023" ] || [ "${CodeEditorUser}" != "ubuntu" ]; then
+                    printf '%s:%s\n' '${CodeEditorUser}' "$CODE_EDITOR_PASSWORD" | chpasswd
+                  fi
+                  chmod 700 /home/${CodeEditorUser}/.config/code-server
+                  CONFIG_TMP="$(mktemp /home/${CodeEditorUser}/.config/code-server/.config.XXXXXX)"
+                  trap 'rm -f "$CONFIG_TMP"' EXIT
+                  cat > "$CONFIG_TMP" <<EOF
+                  bind-addr: 127.0.0.1:8080
+                  auth: password
+                  password: "$CODE_EDITOR_PASSWORD"
+                  cert: false
+                  EOF
+                  unset CODE_EDITOR_PASSWORD
+                  chmod 600 "$CONFIG_TMP"
+                  chown ${CodeEditorUser}:${CodeEditorUser} "$CONFIG_TMP"
+                  mv -f "$CONFIG_TMP" /home/${CodeEditorUser}/.config/code-server/config.yaml
+                  trap - EXIT
+                  chown -R ${CodeEditorUser}:${CodeEditorUser} /home/${CodeEditorUser}/.config
+                - !Sub systemctl restart code-server@${CodeEditorUser}
+
   SSMDocLambdaRole:
     Type: AWS::IAM::Role
     Metadata:
@@ -1839,6 +1825,7 @@ Resources:
                   - ssm:SendCommand
                 Resource:
                   - !Sub arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:document/${CodeEditorSSMDoc}
+                  - !Sub arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:document/${CodeEditorAuthSSMDoc}
                   - !Sub arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:document/AmazonCloudWatch-ManageAgent
                   - !Sub arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:instance/${CodeEditorInstance}
               - Effect: Allow
@@ -1883,22 +1870,22 @@ Resources:
           logger.setLevel(logging.INFO)
 
           def lambda_handler(event, context):
-              # Envelope fields only. ResourceProperties carries the workshop
-              # password (RunSSMDoc) and secret ARNs, so logging the whole event
+              # Envelope fields only. ResourceProperties carries secret ARNs,
+              # so logging the whole event
               # would copy those into CloudWatch Logs as soon as anyone raises
               # the level to DEBUG. context holds no secrets but nothing useful.
               logger.debug('event: RequestType=%s StackId=%s LogicalResourceId=%s',
                            event.get('RequestType'), event.get('StackId'),
                            event.get('LogicalResourceId'))
 
-              if event['RequestType'] != 'Create':
+              if event['RequestType'] == 'Delete' or (event['RequestType'] == 'Update' and not event['ResourceProperties'].get('UpdateDocumentName')):
                   cfnresponse.send(event, context, cfnresponse.SUCCESS, responseData={}, reason='No action to take')
               else:
                   sleep_ms = int(os.environ.get('RetrySleep'))
                   timeout_threshold_ms = int(os.environ.get('TimeoutThreshold'))
-                  resource_properties = event['ResourceProperties']
+                  resource_properties = dict(event['ResourceProperties'])
                   instance_id = resource_properties['InstanceId']
-                  document_name = resource_properties['DocumentName']
+                  document_name = (resource_properties.get('UpdateDocumentName') if event['RequestType'] == 'Update' else resource_properties['DocumentName'])
                   cloudwatch_log_group_name = resource_properties['CloudWatchLogGroupName']
 
                   logger.info(f'Running SSM Document {document_name} on EC2 instance {instance_id}. Logging to {cloudwatch_log_group_name}')
@@ -1908,15 +1895,15 @@ Resources:
                       del resource_properties['ServiceTimeout']
                   del resource_properties['InstanceId']
                   del resource_properties['DocumentName']
+                  resource_properties.pop('UpdateDocumentName', None)
                   del resource_properties['CloudWatchLogGroupName']
                   if 'PhysicalResourceId' in resource_properties:
                       del resource_properties['PhysicalResourceId']
 
                   # Keys only. What is left after the deletions above is the SSM
                   # document's parameter map, and one of those parameters is
-                  # CodeEditorPassword (see the Custom::RunSSMDocLambda resource),
-                  # so logging the values would put the workshop password in
-                  # CloudWatch Logs.
+                  # CodeEditorPasswordSecretArn (see Custom::RunSSMDocLambda).
+                  # Credential values never enter this Lambda or its logs.
                   logger.debug(f'resource_properties filtered (keys): {sorted(resource_properties)}')
 
                   parameters = {}
@@ -1944,7 +1931,25 @@ Resources:
                           logger.debug(f'response: {response}')
                           command_id = response['Command']['CommandId']
                           responseData = {'CommandId': command_id}
-                          cfnresponse.send(event, context, cfnresponse.SUCCESS, responseData, reason='OK')
+                          if event['RequestType'] == 'Update':
+                              # Report rotation success only after the existing
+                              # instance has replaced its config and restarted.
+                              while context.get_remaining_time_in_millis() > timeout_threshold_ms:
+                                  try:
+                                      result = ssm.get_command_invocation(CommandId=command_id, InstanceId=instance_id)
+                                  except ssm.exceptions.InvocationDoesNotExist:
+                                      time.sleep(2)
+                                      continue
+                                  status = result['Status']
+                                  if status == 'Success':
+                                      break
+                                  if status not in ('Pending', 'InProgress', 'Delayed'):
+                                      raise RuntimeError('Code Editor password rotation failed')
+                                  time.sleep(2)
+                              else:
+                                  raise RuntimeError('Code Editor password rotation timed out')
+                          cfnresponse.send(event, context, cfnresponse.SUCCESS, responseData,
+                                           physicalResourceId=event.get('PhysicalResourceId'), reason='OK')
                           retry = False
 
                       except ssm.exceptions.InvalidInstanceId as e:
@@ -1971,8 +1976,9 @@ Resources:
       ServiceTimeout: 600
       InstanceId: !Ref CodeEditorInstance
       DocumentName: !Ref CodeEditorSSMDoc
+      UpdateDocumentName: !Ref CodeEditorAuthSSMDoc
       CloudWatchLogGroupName: !Sub /aws/ssm/${CodeEditorSSMDoc}
-      CodeEditorPassword: !GetAtt SecretPlaintext.password
+      CodeEditorPasswordSecretArn: !Ref CodeEditorSecret
       LinuxFlavor: !If [IsAL2023, 'al2023', 'ubuntu']
 
   # GENERATED FROM static/cfn/workshop-iam-policy-network.json -- DO NOT EDIT BY HAND.
@@ -4063,7 +4069,7 @@ Resources:
         # `npx cdk bootstrap --cloudformation-execution-policies <arns>` using
         # the seven managed-policy ARNs this stack creates, so the CFN execution
         # role is no broader than the participant. The stack does not export
-        # them (Outputs are URL and IdePassword only) — read them with
+        # them (Outputs contain the URL and password secret ARN) — read them with
         # `aws cloudformation describe-stack-resources --stack-name code-editor
         #  --query "StackResources[?ResourceType=='AWS::IAM::ManagedPolicy']"`.
         - !Ref CodeEditorParticipantPolicyNetwork
@@ -4205,6 +4211,18 @@ Resources:
       - Key: Name
         Value: !Ref InstanceName
 
+  CloudFrontOriginBpaExclusion:
+    Type: AWS::EC2::VPCBlockPublicAccessExclusion
+    Condition: CreateCloudFrontOriginBpaExclusion
+    Properties:
+      SubnetId: !Ref SubnetId
+      InternetGatewayExclusionMode: allow-bidirectional
+      Tags:
+        - Key: Workshop
+          Value: AgentCore-Platform
+        - Key: Component
+          Value: IDE-CloudFront-Origin
+
   CodeEditorInstanceEIP:
     Type: AWS::EC2::EIP
     Properties:
@@ -4224,7 +4242,7 @@ Resources:
         MaxTTL: 31536000
         MinTTL: 1
         Name: !Sub
-        - ${InstanceName}-${RandomGUID}
+        - workshop-ide-${InstanceName}-${RandomGUID}
         - RandomGUID: !Select [0, !Split ['-', !Select [2, !Split ['/', !Ref AWS::StackId ]]]]
         ParametersInCacheKeyAndForwardedToOrigin:
           CookiesConfig:
@@ -4559,16 +4577,24 @@ Resources:
                            event.get('RequestType'), event.get('StackId'),
                            event.get('LogicalResourceId'))
 
-              if event['RequestType'] != 'Create':
-                  cfnresponse.send(event, context, cfnresponse.SUCCESS, responseData={}, reason='No action to take')
+              if event['RequestType'] == 'Delete':
+                  cfnresponse.send(event, context, cfnresponse.SUCCESS, responseData={},
+                                   physicalResourceId=event.get('PhysicalResourceId'), reason='No action to take')
+                  return
               else:
+                  import re
                   sleep_ms = int(os.environ.get('RetrySleep'))
                   timeout_threshold_ms = int(os.environ.get('TimeoutThreshold'))
                   resource_properties = event['ResourceProperties']
                   instance_id = resource_properties['InstanceId']
                   document_name = resource_properties['DocumentName']
+                  command_id = resource_properties.get('CommandId', '')
+                  if not isinstance(command_id, str) or not re.fullmatch(r'[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}', command_id):
+                      cfnresponse.send(event, context, cfnresponse.FAILED, responseData={},
+                                       physicalResourceId=event.get('PhysicalResourceId'), reason='A valid dispatched command ID is required')
+                      return
 
-                  logger.info(f'Checking SSM Document {document_name} on EC2 instance {instance_id}')
+                  logger.info('Checking the dispatched SSM command on the IDE instance')
 
                   retry = True
                   attempt_no = 0
@@ -4582,17 +4608,24 @@ Resources:
                       try:
                           # check to see if document has completed running on instance
                           response = ssm.list_command_invocations(
+                              CommandId=command_id,
                               InstanceId=instance_id,
                               Details=True
                           )
-                          logger.debug(f'Response: {response}')
+                          if len(response['CommandInvocations']) > 1 or any(
+                              x['CommandId'] != command_id or x['InstanceId'] != instance_id
+                              for x in response['CommandInvocations']
+                          ):
+                              raise RuntimeError('Unexpected command invocation identity')
                           for invocation in response['CommandInvocations']:
-                              if invocation['DocumentName'] == document_name:
+                              if invocation['CommandId'] == command_id and invocation['InstanceId'] == instance_id:
+                                  if resource_properties.get('ExistingBootstrapCommand') == 'true' and invocation['DocumentName'] != document_name:
+                                      raise RuntimeError('Retry command does not belong to the bootstrap document')
                                   invocation_status = invocation['Status']
                                   if invocation_status == 'Success':
-                                      logger.info(f'SSM Document {document_name} on EC2 instance {instance_id} complete. Status: {invocation_status}')
-                                      cfnresponse.send(event, context, cfnresponse.SUCCESS, responseData={}, reason='OK')
-                                      retry = False
+                                      cfnresponse.send(event, context, cfnresponse.SUCCESS, responseData={},
+                                                       physicalResourceId=event.get('PhysicalResourceId'), reason='OK')
+                                      return
                                   elif invocation_status == 'Failed' or invocation_status == 'Cancelled' or invocation_status == 'TimedOut':
                                       logger.info(f'SSM Document {document_name} on EC2 instance {instance_id} failed. Status: {invocation_status}')
                                       reason = ''
@@ -4600,29 +4633,17 @@ Resources:
                                       for step in invocation['CommandPlugins']:
                                           step_name = step['Name']
                                           step_status = step['Status']
-                                          step_output = step['Output']
-                                          logger.debug(f'Step {step_name} {step_status}: {step_output}')
                                           if step_status != 'Success':
-                                              try:
-                                                  response_step = ssm.get_command_invocation(
-                                                      CommandId=invocation['CommandId'],
-                                                      InstanceId=instance_id,
-                                                      PluginName=step_name
-                                                  )
-                                                  logger.debug(f'Step details: {response_step}')
-                                                  step_output = response_step['StandardErrorContent']
-                                              except Exception as e:
-                                                  logger.error(e, exc_info=True)
-                                              logger.info(f'Step {step_name} {step_status}: {step_output}')
                                               if reason == '':
-                                                  reason = f'Step {step_name} {step_status}: {step_output}'
+                                                  reason = f'Step {step_name}: {step_status}'
                                               else:
-                                                  reason += f'\nStep {step_name} {step_status}: {step_output}'
+                                                  reason += f'\nStep {step_name}: {step_status}'
                                       if reason == '':
                                           reason = f'SSM Document {document_name} on EC2 instance {instance_id} failed. Status: {invocation_status}'
                                       logger.info(f'{reason}')
-                                      cfnresponse.send(event, context, cfnresponse.FAILED, responseData={}, reason=reason)
-                                      retry = False
+                                      cfnresponse.send(event, context, cfnresponse.FAILED, responseData={},
+                                                       physicalResourceId=event.get('PhysicalResourceId'), reason=reason)
+                                      return
                                   else:
                                       logger.info(f'SSM Document {document_name} on EC2 instance {instance_id} not yet complete. Status: {invocation_status}')
                                       retry = True
@@ -4634,12 +4655,14 @@ Resources:
                               else:
                                   logger.info(f'Time remaining {time_remaining_ms/1000}s < Timeout threshold {timeout_threshold_ms/1000}s')
                                   logger.info(f'Stopping check due to timeout as time remaining {time_remaining_ms/1000}s < Timeout threshold {timeout_threshold_ms/1000}s')
-                                  cfnresponse.send(event, context, cfnresponse.FAILED, responseData={}, reason='Timed out. Time remaining: ' + str(time_remaining_ms/1000) + 's < Timeout threshold: ' + str(timeout_threshold_ms/1000) + 's')
-                                  retry = False
+                                  cfnresponse.send(event, context, cfnresponse.FAILED, responseData={},
+                                                   physicalResourceId=event.get('PhysicalResourceId'), reason='Timed out. Time remaining: ' + str(time_remaining_ms/1000) + 's < Timeout threshold: ' + str(timeout_threshold_ms/1000) + 's')
+                                  return
                       except Exception as e:
                           logger.error(e, exc_info=True)
-                          cfnresponse.send(event, context, cfnresponse.FAILED, responseData={}, reason=str(e))
-                          retry = False
+                          cfnresponse.send(event, context, cfnresponse.FAILED, responseData={},
+                                           physicalResourceId=event.get('PhysicalResourceId'), reason=str(e))
+                          return
 
   CheckCodeEditorSSMDoc:
     Type: Custom::CheckSSMDocLambda
@@ -4648,7 +4671,15 @@ Resources:
       ServiceToken: !GetAtt CheckSSMDocLambda.Arn
       ServiceTimeout: 610
       InstanceId: !Ref CodeEditorInstance
-      DocumentName: !Ref CodeEditorSSMDoc
+      DocumentName: !If
+        - HasExistingBootstrapCommand
+        - !Ref ExistingBootstrapCommandDocument
+        - !Ref CodeEditorSSMDoc
+      CommandId: !If
+        - HasExistingBootstrapCommand
+        - !Ref ExistingBootstrapCommandId
+        - !GetAtt RunCodeEditorSSMDoc.CommandId
+      ExistingBootstrapCommand: !If [HasExistingBootstrapCommand, 'true', 'false']
 
   # Module 5: admit the IDE instance role to the CloudWatch Omni space that
   # workshop-agentcore-stack created. Every terminal command and notebook cell
@@ -4676,8 +4707,8 @@ Resources:
 
 Outputs:
   URL:
-    Description: Workshop IDE URL. Open in a browser, then paste the IdePassword value at the code-server sign-in prompt.
+    Description: Workshop IDE URL. Retrieve the password using authorized Secrets Manager access.
     Value: !Sub https://${CloudFrontDistribution.DomainName}/?folder=${HomeFolder}
-  IdePassword:
-    Description: Password for the Workshop IDE login. Randomly generated on stack create; paste this into the code-server sign-in form when prompted.
-    Value: !GetAtt SecretPlaintext.password
+  IdePasswordSecretArn:
+    Description: Retrieve this secret through authorized Secrets Manager access; use its password field at the IDE sign-in prompt.
+    Value: !Ref CodeEditorSecret

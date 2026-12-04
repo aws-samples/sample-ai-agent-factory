@@ -80,6 +80,11 @@ const isolatedRoleBoundaryName = app.node.tryGetContext("agenticai/workloadRoleB
 const isolatedPipelineBoundaryName = app.node.tryGetContext("agenticai/pipelineRoleBoundaryName");
 const identityProvisionerBoundaryName = app.node.tryGetContext("agenticai/identityProvisionerRoleBoundaryName");
 const artifactCleanupBoundaryName = app.node.tryGetContext("agenticai/artifactCleanupRoleBoundaryName");
+const gatewayAdminBoundary = app.node.tryGetContext("agenticai/gatewayAdminBoundary");
+if (gatewayAdminBoundary !== undefined && gatewayAdminBoundary !== false &&
+    gatewayAdminBoundary !== true && gatewayAdminBoundary !== "true") {
+  throw new Error("agenticai/gatewayAdminBoundary must be true, 'true', false or omitted.");
+}
 if (isolatedBootstrapQualifier !== undefined) {
   if (typeof isolatedBootstrapQualifier !== "string" ||
       !/^[A-Za-z0-9]{1,10}$/.test(isolatedBootstrapQualifier)) {
@@ -98,6 +103,13 @@ if (isolatedBootstrapQualifier !== undefined) {
     app.node.setContext("@aws-cdk/core:permissionsBoundary", { name: isolatedRoleBoundaryName });
     Tags.of(app).add("deployment-scope", "fresh-security-remediation");
   }
+}
+
+if ((gatewayAdminBoundary === true || gatewayAdminBoundary === "true") &&
+    (typeof isolatedBootstrapQualifier !== "string" || isolatedBootstrapQualifier === "hnb659fds" ||
+     !/^[A-Za-z0-9]{1,10}$/.test(isolatedBootstrapQualifier) ||
+     typeof isolatedRoleBoundaryName !== "string" || !isolatedRoleBoundaryName.endsWith("-RoleBoundary"))) {
+  throw new Error("agenticai/gatewayAdminBoundary requires an isolated bootstrap and owned workload boundary.");
 }
 
 if (identityProvisionerBoundaryName !== undefined) {
@@ -281,10 +293,17 @@ function parseGeneratedAgentInferenceContext(
       }
       return v;
     };
+    const serviceTier = obj.serviceTier === undefined ? "standard" : obj.serviceTier;
+    if (serviceTier !== "standard" && serviceTier !== "priority") {
+      throw new Error(
+        `agenticai/generatedAgentInference.${envName}.serviceTier must be standard or priority.`,
+      );
+    }
     return {
       inferenceGatewayUrl: field("inferenceGatewayUrl"),
       inferenceScope: field("inferenceScope"),
       modelId: field("modelId"),
+      serviceTier,
       guardrailId: field("guardrailId"),
       m2mSecretArn: field("m2mSecretArn"),
     };
@@ -1618,6 +1637,9 @@ switch (stage) {
       sharedSynthContext["agenticai/bootstrapQualifier"] = isolatedBootstrapQualifier;
       if (typeof isolatedRoleBoundaryName === "string") {
         sharedSynthContext["agenticai/workloadRoleBoundaryName"] = isolatedRoleBoundaryName;
+        if (gatewayAdminBoundary === true || gatewayAdminBoundary === "true") {
+          sharedSynthContext["agenticai/gatewayAdminBoundary"] = "true";
+        }
         if (typeof artifactCleanupBoundaryName === "string") {
           sharedSynthContext["agenticai/artifactCleanupRoleBoundaryName"] = artifactCleanupBoundaryName;
         }
@@ -1685,6 +1707,16 @@ switch (stage) {
     }
     if (includeWorkload && enablePipelineRuntimeMemory) {
       sharedSynthContext["agenticai/enablePipelineRuntimeMemory"] = "true";
+      // Carry immutable broker inputs into the pipeline's own synth.
+      const identityBrokerBindings = app.node.tryGetContext(
+        "agenticai/identityProvisionerBrokerByAllocation",
+      );
+      if (identityBrokerBindings !== undefined) {
+        sharedSynthContext["agenticai/identityProvisionerBrokerByAllocation"] =
+          typeof identityBrokerBindings === "string"
+            ? identityBrokerBindings
+            : JSON.stringify(identityBrokerBindings);
+      }
       if (agentImageVariant === "generated-agent") {
         sharedSynthContext["agenticai/agentImageVariant"] = "generated-agent";
         sharedSynthContext["agenticai/generatedAgentInference"] =
@@ -1770,21 +1802,32 @@ switch (stage) {
       const goldenDatasetId = app.node.tryGetContext("agenticai/goldenDatasetId");
       const runtimeCanaryRaw = app.node.tryGetContext("agenticai/runtimeCanary");
       let runtimeCanary: {
-        aliasArn: string; baselineVersion: string; candidateVersion: string; routingRoleArn: string;
+        aliasArn: string; baselineVersion: string; baselineRuntimeVersion: string; routingRoleArn: string;
+        sourceRevision: string; sourceVersionId: string; routerStackArn: string; runtimeStackArn: string; minimumRuntimeExclusive: string;
+        receiptBucketName: string; receiptKeyPrefix: string; receiptKmsKeyArn: string; approverArn: string;
         alarmName?: string;
       } | undefined;
       if (runtimeCanaryRaw !== undefined) {
         let parsed: unknown;
         try { parsed = typeof runtimeCanaryRaw === "string" ? JSON.parse(runtimeCanaryRaw) : runtimeCanaryRaw; }
         catch { throw new Error("agenticai/runtimeCanary must be JSON."); }
-        const keys = ["aliasArn", "baselineVersion", "candidateVersion", "routingRoleArn"];
+        const keys = ["aliasArn", "baselineVersion", "baselineRuntimeVersion", "routingRoleArn",
+          "sourceRevision", "sourceVersionId", "routerStackArn", "runtimeStackArn", "minimumRuntimeExclusive",
+          "receiptBucketName", "receiptKeyPrefix", "receiptKmsKeyArn", "approverArn"];
         if (!parsed || typeof parsed !== "object" || Array.isArray(parsed) ||
             Object.keys(parsed).some(k => ![...keys, "alarmName"].includes(k)) ||
             !keys.every(k => typeof (parsed as Record<string, unknown>)[k] === "string") ||
             ("alarmName" in parsed && typeof (parsed as Record<string, unknown>).alarmName !== "string")) {
-          throw new Error("agenticai/runtimeCanary requires aliasArn, baselineVersion, candidateVersion and routingRoleArn, with optional alarmName.");
+          throw new Error("agenticai/runtimeCanary requires the exact approved-publication receipt configuration and baseline; candidateVersion is resolved only from the approved actual receipt.");
         }
         runtimeCanary = parsed as typeof runtimeCanary;
+      }
+      const runtimeCanaryBootstrapRoutingRoleArn = app.node.tryGetContext("agenticai/runtimeCanaryBootstrapRoutingRoleArn");
+      if (runtimeCanaryBootstrapRoutingRoleArn !== undefined &&
+          (typeof runtimeCanaryBootstrapRoutingRoleArn !== "string" ||
+            !runtimeCanaryBootstrapRoutingRoleArn.trim() ||
+            runtimeCanaryBootstrapRoutingRoleArn !== runtimeCanaryBootstrapRoutingRoleArn.trim())) {
+        throw new Error("agenticai/runtimeCanaryBootstrapRoutingRoleArn must be a trimmed nonempty string.");
       }
       const goldenDatasetVersion = app.node.tryGetContext("agenticai/goldenDatasetVersion");
       if ((goldenDatasetId === undefined) !== (goldenDatasetVersion === undefined)) {
@@ -1826,6 +1869,7 @@ switch (stage) {
           ? identityProvisionerBoundaryName : undefined,
         goldenDataset,
         runtimeCanary,
+        runtimeCanaryBootstrapRoutingRoleArn,
         canaryPercent: runtimeCanary ? Number(app.node.tryGetContext("agenticai/canaryPercent") ?? 5) : undefined,
         canarySoakMinutes: runtimeCanary ? Number(app.node.tryGetContext("agenticai/canarySoakMinutes") ?? 30) : undefined,
         env: { account: platformNonprodAccount, region },
@@ -1930,6 +1974,9 @@ switch (stage) {
       healthAlarmName: required("routerHealthAlarmName"),
       baselineLambdaVersion: app.node.tryGetContext("agenticai/routerBaselineLambdaVersion"),
       baselineRuntimeVersion: app.node.tryGetContext("agenticai/routerBaselineRuntimeVersion"),
+      runtimeContainerDigestUri: required("routerRuntimeContainerDigestUri"),
+      retainedManagedEndpointVersions: stringArrayContext("agenticai/routerRetainedManagedEndpointVersions"),
+      retainedInvokeRuntimeVersions: stringArrayContext("agenticai/routerRetainedInvokeRuntimeVersions"),
     });
     break;
   }

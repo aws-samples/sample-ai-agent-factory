@@ -138,7 +138,8 @@ def foundation(a):
                 "Environment": {"Variables": {
                     "BROKER_CONFIG": {"Ref": "BrokerConfigJson"},
                     "BROKER_CONFIG_SHA256": {"Ref": "BrokerConfigSha256"}}}}},
-        "BrokerVersion": {"Type": "AWS::Lambda::Version", "Properties": {
+        "BrokerVersion": {"Type": "AWS::Lambda::Version", "DeletionPolicy": "Retain",
+            "UpdateReplacePolicy": "Retain", "Properties": {
             "FunctionName": {"Ref": "BrokerFunction"}, "CodeSha256": {"Ref": "CodeSha256"}}},
     }
     return {"AWSTemplateFormatVersion": "2010-09-09", "Description": "Prospective Root-owned exact-allocation identity broker.",

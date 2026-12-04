@@ -153,6 +153,9 @@ class Trigger:
     status: str = STATUS_ACTIVE
     schedule: str | None = None  # cron expr (type=cron)
     pattern: dict | None = None  # event JSON (type=eventbridge/s3)
+    # Server-assigned only after shared-source administrator authorization.
+    # Historical rows default to false and must be reviewed/recreated.
+    event_source_authorized: bool = False
     webhook_secret_ref: str | None = None  # Secrets Manager ARN (never the secret)
     webhook_out_url: str | None = None  # validated outbound POST target
     eventbridge_rule_arn: str | None = None  # provisioned handle (cleanup)
@@ -178,6 +181,7 @@ class Trigger:
             "status": self.status,
             "created_at": self.created_at,
             "updated_at": self.updated_at,
+            "event_source_authorized": self.event_source_authorized,
         }
         for fld in (
             "schedule",
@@ -212,6 +216,7 @@ class Trigger:
             status=item.get("status", STATUS_ACTIVE),
             schedule=item.get("schedule"),
             pattern=item.get("pattern"),
+            event_source_authorized=item.get("event_source_authorized") is True,
             webhook_secret_ref=item.get("webhook_secret_ref"),
             webhook_out_url=item.get("webhook_out_url"),
             eventbridge_rule_arn=item.get("eventbridge_rule_arn"),
@@ -388,6 +393,7 @@ class TriggerStore:
         status: str = STATUS_REGISTERED,
         schedule: str | None = None,
         pattern: dict | None = None,
+        event_source_authorized: bool = False,
         webhook_secret_ref: str | None = None,
         webhook_out_url: str | None = None,
         eventbridge_rule_arn: str | None = None,
@@ -442,6 +448,7 @@ class TriggerStore:
             status=status,
             schedule=schedule,
             pattern=pattern,
+            event_source_authorized=event_source_authorized,
             webhook_secret_ref=webhook_secret_ref,
             webhook_out_url=webhook_out_url,
             eventbridge_rule_arn=eventbridge_rule_arn,

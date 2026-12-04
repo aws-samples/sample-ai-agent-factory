@@ -17,7 +17,7 @@
         "framework": "strands_agents",
         "model": {
           "provider": "anthropic",
-          "model_id": "us.anthropic.claude-sonnet-5",
+          "model_id": "global.anthropic.claude-sonnet-4-6",
           "temperature": 0.7,
           "top_p": 0.9
         },
@@ -131,6 +131,11 @@
             "type": "semantic",
             "name": "support_semantic",
             "description": "Long-term facts about the customer and their orders, recalled across sessions"
+          },
+          {
+            "type": "user_preferences",
+            "name": "support_preferences",
+            "description": "Preferred delivery update channels and weekdays, recalled across sessions"
           }
         ],
         "component_type": "memory"

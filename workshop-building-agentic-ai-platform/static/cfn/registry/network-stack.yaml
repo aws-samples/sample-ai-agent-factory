@@ -16,6 +16,19 @@ Parameters:
     Default: 10.0.0.0/16
     Description: CIDR block for VPC (matches Terraform default)
 
+  AllowCloudFrontOriginBpaExclusions:
+    Type: String
+    Default: 'false'
+    AllowedValues: ['true', 'false']
+    Description: >
+      Explicitly allow internet ingress through VPC Block Public Access only
+      for the three public ALB subnets. Enable when the account blocks ingress
+      and these subnet exclusions are authorized. The account setting and
+      CloudFront-only ALB security group remain unchanged.
+
+Conditions:
+  CreatePublicIngressExclusions: !Equals [!Ref AllowCloudFrontOriginBpaExclusions, 'true']
+
 Resources:
   #============================================================================
   # VPC
@@ -88,6 +101,47 @@ Resources:
           Value: !Sub ${EnvironmentName}-public-3
         - Key: subnet-type
           Value: public
+
+  # VPC Block Public Access is an account-level control, separate from route
+  # tables and security groups. An internet-facing ALB remains unreachable
+  # through an Internet Gateway when the account blocks ingress. These
+  # explicit, optional exclusions apply only to its three public subnets;
+  # private subnets and the account setting are not changed.
+  PublicSubnet1IngressExclusion:
+    Type: AWS::EC2::VPCBlockPublicAccessExclusion
+    Condition: CreatePublicIngressExclusions
+    Properties:
+      SubnetId: !Ref PublicSubnet1
+      InternetGatewayExclusionMode: allow-bidirectional
+      Tags:
+        - Key: Name
+          Value: !Sub ${EnvironmentName}-public-1-ingress-exclusion
+        - Key: Workshop
+          Value: AgentCore-Platform
+
+  PublicSubnet2IngressExclusion:
+    Type: AWS::EC2::VPCBlockPublicAccessExclusion
+    Condition: CreatePublicIngressExclusions
+    Properties:
+      SubnetId: !Ref PublicSubnet2
+      InternetGatewayExclusionMode: allow-bidirectional
+      Tags:
+        - Key: Name
+          Value: !Sub ${EnvironmentName}-public-2-ingress-exclusion
+        - Key: Workshop
+          Value: AgentCore-Platform
+
+  PublicSubnet3IngressExclusion:
+    Type: AWS::EC2::VPCBlockPublicAccessExclusion
+    Condition: CreatePublicIngressExclusions
+    Properties:
+      SubnetId: !Ref PublicSubnet3
+      InternetGatewayExclusionMode: allow-bidirectional
+      Tags:
+        - Key: Name
+          Value: !Sub ${EnvironmentName}-public-3-ingress-exclusion
+        - Key: Workshop
+          Value: AgentCore-Platform
 
   #============================================================================
   # Private Subnets (3 AZs) - /20 subnets (10.0.0.0/20, 10.0.16.0/20, 10.0.32.0/20)

@@ -111,6 +111,7 @@ _TOOL_IMPL_BLOCK = (
 # after f-string evaluation like the tool-impl block, so the template needs no escaping.
 _TOOL_RECEIPTS_MARKER = "__TOOL_RECEIPTS__"
 _TOOL_RECEIPTS_BLOCK = codegen_templates.load_impl("tool_receipts")
+_PINNED_HTTPS_TRANSPORT_BLOCK = codegen_templates.pinned_https_transport_source()
 
 # Legacy provider-package compatibility map. Runtime and downloadable exporters use
 # PROVIDER_STRANDS_EXTRA plus Strands' own extras metadata as their authority; this map
@@ -314,14 +315,14 @@ def _get_model_id(config: RuntimeConfig) -> str:
     # MCP branch below ignores the returned id, but this helper still runs at the
     # top of generate_agent_code, so tolerate None rather than raising here.
     model = config.model or {}
-    model_id = model.get("modelId", "us.anthropic.claude-sonnet-5")
+    model_id = model.get("modelId", "global.anthropic.claude-sonnet-4-6")
     provider = getattr(config, "model_provider", None) or model.get("provider") or "bedrock"
     return _sanitize_identifier(region_models.to_regional_model_id_for_provider(model_id, provider))
 
 
 # Public alias. The CloudFormation exporter has to arrive at the *same* model the
 # generated agent code embeds, and it did not: it hardcoded
-# ``to_regional_model_id("us.anthropic.claude-sonnet-5")`` as the ModelId default and
+# ``to_regional_model_id("global.anthropic.claude-sonnet-4-6")`` as the ModelId default and
 # ignored ``config.model`` entirely, so a canvas built on Opus 4.8 exported a template
 # that deployed Sonnet 5 — a silent substitution, with a CREATE_COMPLETE stack. Sharing
 # this function is what makes the two paths incapable of disagreeing; do not reimplement
@@ -387,7 +388,24 @@ def _sanitize_string_literal(value: str) -> str:
     SECURITY: Prevents code injection when embedding config values (URLs,
     client IDs, etc.) inside double-quoted f-string templates.
     """
-    return value.replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n").replace("\r", "\\r")
+    return _escape_source_controls(
+        value.replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n").replace("\r", "\\r")
+    )
+
+
+def _escape_source_controls(text: str) -> str:
+    """Preserve accepted text without placing invalid bytes in Python source."""
+    escaped = []
+    for char in text:
+        codepoint = ord(char)
+        if char != "\n" and (codepoint < 32 or 127 <= codepoint < 160):
+            escaped.append(f"\\x{codepoint:02x}")
+        elif 0xD800 <= codepoint <= 0xDFFF:
+            # A lone UTF-16 surrogate cannot be encoded in the generated file.
+            escaped.append(f"\\u{codepoint:04x}")
+        else:
+            escaped.append(char)
+    return "".join(escaped)
 
 
 def _as_triple_quoted_body(text: str) -> str:
@@ -418,7 +436,7 @@ def _as_triple_quoted_body(text: str) -> str:
     that ``_sanitize_string_literal`` above, used for values interpolated into the
     same templates, has never touched braces.
     '''
-    return text.replace("\\", "\\\\").replace('"', '\\"')
+    return _escape_source_controls(text.replace("\\", "\\\\").replace('"', '\\"'))
 
 
 def _extract_gateway_credentials(gateway_config: dict | None) -> dict:
@@ -520,6 +538,7 @@ import urllib.request
 import urllib.parse
 {local_imports_src}
 {provider_key_helper}
+{_PINNED_HTTPS_TRANSPORT_BLOCK}
 
 app = BedrockAgentCoreApp()
 
@@ -700,10 +719,18 @@ def _get_gateway_token():
         data = urllib.parse.urlencode(form).encode()
         req = urllib.request.Request(COGNITO_TOKEN_ENDPOINT, data=data,
                                       headers={{"Content-Type": "application/x-www-form-urlencoded"}})
-        with urllib.request.urlopen(req, timeout=10) as resp:
-            return json.loads(resp.read().decode())["access_token"]
+        with no_redirect_urlopen(req, timeout=10) as resp:
+            if resp.status != 200:
+                raise RuntimeError("Token endpoint did not return HTTP 200")
+            payload = json.loads(read_bounded_response(resp).decode("utf-8"))
+        token = payload.get("access_token") if isinstance(payload, dict) else None
+        if not isinstance(token, str) or not token.strip():
+            raise RuntimeError("Token response did not contain a valid access token")
+        return token
     except Exception as e:
-        print(f"Warning: Failed to get gateway token: {{e}}")
+        if isinstance(e, urllib.error.HTTPError):
+            e.close()
+        print(f"Warning: Failed to get gateway token ({{type(e).__name__}})")
         return ""
 
 
@@ -1977,10 +2004,18 @@ def _get_gateway_token():
         data = urllib.parse.urlencode(form).encode()
         req = urllib.request.Request(COGNITO_TOKEN_ENDPOINT, data=data,
                                       headers={"Content-Type": "application/x-www-form-urlencoded"})
-        with urllib.request.urlopen(req, timeout=10) as resp:
-            return json.loads(resp.read().decode())["access_token"]
+        with no_redirect_urlopen(req, timeout=10) as resp:
+            if resp.status != 200:
+                raise RuntimeError("Token endpoint did not return HTTP 200")
+            payload = json.loads(read_bounded_response(resp).decode("utf-8"))
+        token = payload.get("access_token") if isinstance(payload, dict) else None
+        if not isinstance(token, str) or not token.strip():
+            raise RuntimeError("Token response did not contain a valid access token")
+        return token
     except Exception as e:
-        print(f"Warning: Failed to get gateway token: {e}")
+        if isinstance(e, urllib.error.HTTPError):
+            e.close()
+        print(f"Warning: Failed to get gateway token ({type(e).__name__})")
         return ""
 
 
@@ -2237,6 +2272,7 @@ import urllib.parse
 {gateway_imports}
 {local_imports_src}
 {provider_key_helper}
+{_PINNED_HTTPS_TRANSPORT_BLOCK if has_gateway and creds else ""}
 
 app = BedrockAgentCoreApp()
 
@@ -4047,111 +4083,104 @@ invoke = app.entrypoint(_otel_invoke_wrap)
     return code
 
 
-def _maybe_inject_hitl(code: str) -> str:
-    """Append a self-contained human_approval @tool and register it on every
-    Strands Agent(...) in the generated code (Phase 2 Gap 2D).
+def _expression_contains_addend(expression: ast.expr, wanted: ast.expr) -> bool:
+    """Recognize an actual additive component, never text or a nested call."""
+    if ast.dump(expression) == ast.dump(wanted):
+        return True
+    return (
+        isinstance(expression, ast.BinOp)
+        and isinstance(expression.op, ast.Add)
+        and (
+            _expression_contains_addend(expression.left, wanted)
+            or _expression_contains_addend(expression.right, wanted)
+        )
+    )
 
-    The tool reads HITL_REQUESTS_TABLE_NAME / HITL_RUNTIME_ID / RUNTIME_OWNER_SUB
-    (injected by runtime_configure_step) and writes a PENDING row keyed on the
-    AgentCore runtime NAME. It imports stdlib+boto3 locally and reads region
-    from env, so it has NO dependency on any module-level REGION/MODEL_ID symbol
-    (works on templates that don't define REGION).
+
+def _maybe_inject_hitl(code: str, *, include_tool: bool = True) -> str:
+    """Install mandatory organization approval hooks on real Agent calls.
+
+    The optional canvas tool only controls whether human_approval is exposed to
+    the model. Organization policies apply independently. AST locations avoid
+    rewriting user prompts or comments that happen to contain ``Agent(...)``.
     """
-    import re as _re
+    import ast
 
-    if "def human_approval" in code:
-        return code  # idempotent — already injected
+    tree = ast.parse(code)
+    definitions_present = any(
+        isinstance(node, ast.FunctionDef) and node.name == "_hitl_load_policies" for node in ast.walk(tree)
+    )
+    approval_hooks = ast.Name(id="_APPROVAL_HOOKS", ctx=ast.Load())
 
-    # 1. Ensure the `tool` decorator is importable. Upgrade an existing
-    #    `from strands import ...` line; else add a standalone import. Anchored
-    #    to line start so we never touch the word inside a docstring/comment.
-    if _re.search(r"(?m)^from strands import\b.*\btool\b", code) is None:
-        m = _re.search(r"(?m)^from strands import ([^\n]*)$", code)
-        if m:
-            names = [n.strip() for n in m.group(1).split(",")]
-            if "tool" not in names:
-                code = code[: m.start()] + "from strands import " + m.group(1).rstrip() + ", tool" + code[m.end() :]
+    def approval_tool_present(expression: ast.expr) -> bool:
+        if isinstance(expression, ast.List):
+            return any(isinstance(item, ast.Name) and item.id == "human_approval" for item in expression.elts)
+        return (
+            isinstance(expression, ast.BinOp)
+            and isinstance(expression.op, ast.Add)
+            and (approval_tool_present(expression.left) or approval_tool_present(expression.right))
+        )
+
+    lines = code.splitlines(keepends=True)
+    starts = [0]
+    for line in lines:
+        starts.append(starts[-1] + len(line))
+
+    def position(line: int, column: int) -> int:
+        # Python AST columns count UTF-8 bytes, while string slices count chars.
+        return starts[line - 1] + len(lines[line - 1].encode("utf-8")[:column].decode("utf-8"))
+
+    edits = []
+    for call in ast.walk(tree):
+        if not (isinstance(call, ast.Call) and isinstance(call.func, ast.Name) and call.func.id == "Agent"):
+            continue
+        additions = []
+        keywords = {keyword.arg: keyword for keyword in call.keywords}
+        if "hooks" in keywords:
+            value = keywords["hooks"].value
+            start = position(value.lineno, value.col_offset)
+            end = position(value.end_lineno, value.end_col_offset)
+            if not _expression_contains_addend(value, approval_hooks):
+                edits.append((start, end, "(" + code[start:end] + ") + _APPROVAL_HOOKS"))
         else:
-            code = code.rstrip("\n") + "\nfrom strands import tool\n"
-
-    # 2. Insert the tool definition + _HITL_TOOLS list BEFORE the first usage
-    #    point so there is no forward reference at module-import time. The
-    #    previous version appended at EOF (after `if __name__ == "__main__"`),
-    #    which left `_HITL_TOOLS` undefined when invoke() ran first — verified
-    #    live via a NameError on a HITL-only deploy. See lessons.md Bug 125.
-    #    Anchor on the @app.entrypoint decorator (every BedrockAgentCoreApp
-    #    template has it); fall back to the first `def invoke`; else EOF.
-    anchor_pat = _re.compile(r"(?m)^@app\.entrypoint\b")
-    am = anchor_pat.search(code)
-    if not am:
-        am = _re.search(r"(?m)^def invoke\b", code)
-    if am:
-        code = code[: am.start()] + _HITL_TOOL_SRC.strip("\n") + "\n\n\n" + code[am.start() :]
-    else:
-        code = code.rstrip("\n") + "\n" + _HITL_TOOL_SRC + "\n"
-
-    # 3. Register human_approval into every Agent(...) constructor via a
-    #    paren-balanced scan (so tools=[] inside comments/docstrings is safe).
-    #    Always inline `human_approval` (a real symbol now defined above) —
-    #    never reference _HITL_TOOLS in a constructor (avoids forward refs).
-    out = []
-    i = 0
-    pat = _re.compile(r"\bAgent\(")
-    while True:
-        mm = pat.search(code, i)
-        if not mm:
-            out.append(code[i:])
-            break
-        out.append(code[i : mm.end()])
-        start = mm.end()
-        depth = 1
-        j = start
-        while j < len(code) and depth:
-            c = code[j]
-            if c == "(":
-                depth += 1
-            elif c == ")":
-                depth -= 1
-            j += 1
-        args = code[start : j - 1]
-        if "human_approval" in args:
-            new_args = args  # idempotent
-        elif "tools=[" in args:
-            # Splice "human_approval" into the FIRST tools=[...] list. Done with a
-            # linear str.find scan rather than a regex: the previous
-            # r"tools=\[([^\]]*)\]" backtracks polynomially on adversarial input
-            # (many "tools=[" with long non-"]" runs) — py/polynomial-redos, and
-            # `args` is derived from user-influenced generated code. find() is O(n).
-            _ts = args.find("tools=[")
-            _open = _ts + len("tools=[")
-            _close = args.find("]", _open)
-            if _close == -1:
-                # No closing bracket (shouldn't happen for valid code) — leave as-is.
-                new_args = args
+            additions.append("hooks=_APPROVAL_HOOKS")
+        if include_tool:
+            if "tools" in keywords:
+                value = keywords["tools"].value
+                if not approval_tool_present(value):
+                    start = position(value.lineno, value.col_offset)
+                    end = position(value.end_lineno, value.end_col_offset)
+                    if isinstance(value, ast.List):
+                        inner = code[start + 1 : end - 1].strip().rstrip(",")
+                        updated = "[" + (inner + ", " if inner else "") + "human_approval]"
+                    else:
+                        updated = "list(" + code[start:end] + ") + [human_approval]"
+                    edits.append((start, end, updated))
             else:
-                _inner = args[_open:_close].strip().rstrip(",")
-                _replacement = "tools=[%s]" % (_inner + ", human_approval" if _inner else "human_approval")
-                new_args = args[:_ts] + _replacement + args[_close + 1 :]
-        elif _re.search(r"tools=\S", args):
-            # Existing tools=<expr> (a var/list-comp) → concat with our list.
-            new_args = _re.sub(r"(tools=)([^,\n]+)", r"\1list(\2) + [human_approval]", args, count=1)
+                additions.append("tools=[human_approval]")
+        if additions:
+            close = position(call.end_lineno, call.end_col_offset) - 1
+            body_start = position(call.func.end_lineno, call.func.end_col_offset) + 1
+            body = code[body_start:close].rstrip()
+            separator = ", " if body and not body.endswith(",") else " " if body else ""
+            edits.append((close, close, separator + ", ".join(additions)))
+    for start, end, replacement in sorted(edits, reverse=True):
+        code = code[:start] + replacement + code[end:]
+
+    if definitions_present:
+        return code
+
+    # Define the hook before module-level agent construction, preserving the
+    # module docstring and Python's required placement of future imports.
+    insertion = 0
+    for node in tree.body:
+        if (
+            isinstance(node, ast.Expr) and isinstance(node.value, ast.Constant) and isinstance(node.value.value, str)
+        ) or (isinstance(node, ast.ImportFrom) and node.module == "__future__"):
+            insertion = starts[node.end_lineno]
         else:
-            new_args = "tools=[human_approval], " + args
-        # Register the GUARANTEED approval hook (2.1) on every Agent. Idempotent;
-        # only add when not already present. _APPROVAL_HOOKS is [] when strands
-        # hooks are unavailable, so this is a safe no-op there.
-        guardrail_hooks = 'hooks=globals().get("_GUARDRAIL_HOOKS", [])'
-        if guardrail_hooks in new_args and "_APPROVAL_HOOKS" not in new_args:
-            new_args = new_args.replace(
-                guardrail_hooks,
-                guardrail_hooks + " + _APPROVAL_HOOKS",
-                1,
-            )
-        elif "hooks=" not in new_args:
-            new_args = "hooks=_APPROVAL_HOOKS, " + new_args
-        out.append(new_args + ")")
-        i = j
-    return "".join(out)
+            break
+    return code[:insertion] + "from strands import tool\n" + _HITL_TOOL_SRC + "\n" + code[insertion:]
 
 
 # Self-contained human_approval @tool source appended by _maybe_inject_hitl.
@@ -4246,16 +4275,28 @@ try:
         if not raw:
             return []
         try:
-            return _hitl_json.loads(raw)
-        except Exception:  # noqa: BLE001
-            return []
+            policies = _hitl_json.loads(raw)
+        except Exception as exc:  # noqa: BLE001
+            raise RuntimeError("Organization approval policies are invalid.") from exc
+        if not isinstance(policies, list):
+            raise RuntimeError("Organization approval policies must be a list.")
+        for policy in policies:
+            if not isinstance(policy, dict) or policy.get("mode", "require") not in ("require", "notify"):
+                raise RuntimeError("Organization approval policy has an invalid mode.")
+            patterns = policy.get("tool_match")
+            if not isinstance(patterns, list) or any(not isinstance(p, str) or not p for p in patterns):
+                raise RuntimeError("Organization approval policy has invalid tool matches.")
+        return policies
 
     def _hitl_matches(tool_name, policies):
+        notification = None
         for p in policies:
             for pat in p.get("tool_match", []):
                 if _hitl_fnmatch.fnmatch(tool_name or "", pat):
-                    return p
-        return None
+                    if p.get("mode", "require") == "require":
+                        return p
+                    notification = p
+        return notification
 
     class _ApprovalHook(_HookProvider):
         """Blocks policy-matched tools by replacing the selected tool with a
@@ -4307,11 +4348,14 @@ try:
                     return _a.get_event_loop().run_until_complete(self.invoke(tool_use, *a, **k))
             try:
                 event.selected_tool = _DenyStub()
-            except Exception:  # noqa: BLE001
-                pass
+            except Exception as exc:  # noqa: BLE001
+                raise RuntimeError("Required tool approval could not block tool execution.") from exc
 
+    _hitl_load_policies()  # Reject invalid configured policies at startup as well.
     _APPROVAL_HOOKS = [_ApprovalHook()]
-except Exception:  # noqa: BLE001 — strands hooks unavailable → no guaranteed gate
+except Exception as _hitl_error:  # noqa: BLE001
+    if _hitl_os.environ.get("LOOM_APPROVAL_POLICIES", ""):
+        raise RuntimeError("Organization approval enforcement is unavailable.") from _hitl_error
     _APPROVAL_HOOKS = []
 
 
@@ -4492,7 +4536,7 @@ def _append_kwarg_to_calls(code: str, call_prefix: str, kwarg: str) -> str:
         return offsets[row - 1] + len(lines[row - 1].encode()[:byte_column].decode())
 
     ignored = {tokenize.NL, tokenize.NEWLINE, tokenize.COMMENT, tokenize.INDENT, tokenize.DEDENT}
-    edits: list[tuple[int, str]] = []
+    edits: list[tuple[int, int, str]] = []
     callee = call_prefix.removesuffix("(")
     for node in ast.walk(tree):
         if not isinstance(node, ast.Call):
@@ -4506,6 +4550,17 @@ def _append_kwarg_to_calls(code: str, call_prefix: str, kwarg: str) -> str:
             continue
         if any(ast.dump(keyword) == ast.dump(wanted) for keyword in node.keywords):
             continue
+        existing = [keyword for keyword in node.keywords if wanted.arg is not None and keyword.arg == wanted.arg]
+        if existing:
+            if len(existing) != 1 or wanted.arg != "hooks":
+                raise CodeGenerationUnsupportedError("Generated Python has conflicting security constructor keywords.")
+            value = existing[0].value
+            if _expression_contains_addend(value, wanted.value):
+                continue
+            start = ast_offset(value.lineno, value.col_offset)
+            end = ast_offset(value.end_lineno, value.end_col_offset)
+            edits.append((start, end, "(" + code[start:end] + ") + " + ast.unparse(wanted.value)))
+            continue
         start = ast_offset(node.func.end_lineno, node.func.end_col_offset)
         close = ast_offset(node.end_lineno, node.end_col_offset) - 1
         call_tokens = [
@@ -4514,10 +4569,11 @@ def _append_kwarg_to_calls(code: str, call_prefix: str, kwarg: str) -> str:
         # The first token is the constructor's opening parenthesis.
         last = call_tokens[-1]
         separator = "" if len(call_tokens) == 1 else (" " if last.string == "," else ", ")
-        edits.append((token_offset(last.end), separator + kwarg))
+        position = token_offset(last.end)
+        edits.append((position, position, separator + kwarg))
 
-    for position, insertion in sorted(edits, reverse=True):
-        code = code[:position] + insertion + code[position:]
+    for start, end, replacement in sorted(edits, reverse=True):
+        code = code[:start] + replacement + code[end:]
     return code
 
 
@@ -4652,7 +4708,7 @@ def generate_agent_code(
     provider = getattr(config, "model_provider", "bedrock") or "bedrock"
 
     model_id = _get_model_id(config)
-    system_prompt = _as_triple_quoted_body(config.system_prompt)
+    system_prompt = config.system_prompt
     region = _get_region()
     tools = tools or []
     gateway_tools = gateway_tools or []
@@ -4746,6 +4802,10 @@ def generate_agent_code(
     # Gap 2C: append the prompt-injection hardening line when guardrails are on.
     if has_guardrails:
         system_prompt += _INJECTION_DEFENSE
+    if "browser" in composable_tools:
+        system_prompt += _BROWSER_GUIDANCE
+    # Serialize the complete prompt once, including all caller-owned metadata.
+    system_prompt = _as_triple_quoted_body(system_prompt)
 
     # Helper to apply post-processors (guardrails + OTEL + HITL) when connected.
     # Order matters: guardrails injection mutates SYSTEM_PROMPT/MODEL_ID region;
@@ -4759,8 +4819,8 @@ def generate_agent_code(
         # HITL last: appends a self-contained human_approval @tool and wires it
         # into every Agent(...) constructor. Guard on Strands so non-Strands
         # templates (langchain web-search, mcp-server) are left untouched.
-        if has_hitl and "from strands import" in code:
-            code = _maybe_inject_hitl(code)
+        if "from strands import" in code:
+            code = _maybe_inject_hitl(code, include_tool=has_hitl)
         # Multimodal last: prepend an image-normalization block to invoke so
         # payload['prompt'] carries content blocks when images are attached.
         # Inert for text-only; skips multi-agent code.
@@ -4819,10 +4879,6 @@ def generate_agent_code(
     has_gateway = "gateway" in tools and bool(gateway_config or portable or template_implies_gateway)
     has_memory = "memory" in tools
     has_kb = "knowledge_base" in tools or "knowledgeBase" in tools
-
-    # Inject browser guidance into system prompt when browser tool is connected
-    if has_browser:
-        system_prompt = system_prompt + _BROWSER_GUIDANCE
 
     # Multi-agent pattern routing
     if multi_agent_pattern != "none" and multi_agent_config_data:

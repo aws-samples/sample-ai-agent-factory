@@ -17,7 +17,8 @@ Built-in evaluators run on service-managed capacity, so they need no model permi
 
 :::code{showCopyAction=true showLineNumbers=false language=bash}
 source ~/.workshop-omni.env
-REGION=$(aws configure get region)
+REGION="${AWS_REGION:-${AWS_DEFAULT_REGION:-$(aws configure get region 2>/dev/null || true)}}"
+[ -n "$REGION" ] || { echo "Set AWS_REGION or configure a default AWS Region" >&2; exit 1; }
 
 aws bedrock-agentcore-control list-evaluators --region $REGION \
   --query "evaluators[?evaluatorType=='Builtin'].[evaluatorId,level]" --output table
@@ -38,8 +39,13 @@ region, session_id = sys.argv[1], sys.argv[2]
 logs = boto3.client("logs", region_name=region)
 evaluations = boto3.client("bedrock-agentcore", region_name=region)
 
-runtime_groups = [g["logGroupName"] for g in logs.describe_log_groups(
-    logGroupNamePrefix="/aws/bedrock-agentcore/runtimes/FAST_stack_FASTAgent")["logGroups"]]
+sys.path.insert(0, "/workshop/scripts")
+from module5_binding import current_fast_runtime
+_, current_group = current_fast_runtime(
+    boto3.client("cloudformation", region_name=region), boto3.client("ssm", region_name=region),
+    account=boto3.client("sts", region_name=region).get_caller_identity()["Account"], region=region,
+)
+runtime_groups = [current_group]
 groups = ["aws/spans"] + runtime_groups
 
 query = (f'fields @message | filter attributes.session.id = "{session_id}"'
@@ -91,13 +97,15 @@ On-demand `Evaluate` with `traceIds` accepts `TRACE`-level evaluators only; a `T
 An online evaluation samples live traffic for an agent (selected by its service name), runs the evaluators you choose, and writes every score to a results log group and to CloudWatch metrics. `sessionTimeoutMinutes` decides when a conversation counts as finished: a session is scored once it has been idle that long. One minute suits a workshop; production sessions use the real gap between turns.
 
 :::code{showCopyAction=true showLineNumbers=false language=bash}
-RUNTIME_LOG_GROUP=$(aws logs describe-log-groups --region $REGION \
-  --log-group-name-prefix /aws/bedrock-agentcore/runtimes/FAST_stack_FASTAgent \
-  --query 'logGroups[0].logGroupName' --output text)
+RUNTIME_ARN=$(aws cloudformation describe-stacks --stack-name FAST-stack --region $REGION \
+  --query "Stacks[0].Outputs[?OutputKey=='RuntimeArn'].OutputValue" --output text)
+[ -n "$RUNTIME_ARN" ] && [ "$RUNTIME_ARN" != "None" ] || { echo "Current FAST Runtime output missing" >&2; exit 1; }
+RUNTIME_LOG_GROUP="/aws/bedrock-agentcore/runtimes/${RUNTIME_ARN##*/}-DEFAULT"
+OMNI_EVAL_CONFIG_NAME="${WORKSHOP_ONLINE_EVALUATION_CONFIG_NAME:-workshop_travel_agent}"
 
 cat > /tmp/online-eval.json <<EOF
 {
-  "onlineEvaluationConfigName": "workshop_travel_agent",
+  "onlineEvaluationConfigName": "$OMNI_EVAL_CONFIG_NAME",
   "description": "Module 5: continuous quality scores for the FAST travel agent",
   "rule": {
     "samplingConfig": {"samplingPercentage": 100},
@@ -120,16 +128,45 @@ cat > /tmp/online-eval.json <<EOF
 }
 EOF
 
-aws bedrock-agentcore-control create-online-evaluation-config \
-  --cli-input-json file:///tmp/online-eval.json --region $REGION \
-  --query '{id:onlineEvaluationConfigId,status:status,execution:executionStatus}' --output table
+python3 - "$REGION" <<'PYEOF'
+import json, sys, time
+import boto3
+sys.path.insert(0, "/workshop/scripts")
+from module5_binding import require_matching_online_evaluation, online_evaluation_name
+control = boto3.client("bedrock-agentcore-control", region_name=sys.argv[1])
+config = json.load(open("/tmp/online-eval.json"))
+config["onlineEvaluationConfigName"] = online_evaluation_name(config["onlineEvaluationConfigName"])
+existing, token = [], None
+while True:
+    page = control.list_online_evaluation_configs(**({"nextToken": token} if token else {}))
+    existing.extend(c for c in page.get("onlineEvaluationConfigs", [])
+                    if c["onlineEvaluationConfigName"] == config["onlineEvaluationConfigName"])
+    token = page.get("nextToken")
+    if not token:
+        break
+if len(existing) > 1:
+    raise RuntimeError("Evaluation config name is ambiguous")
+identifier = (existing[0]["onlineEvaluationConfigId"] if existing else
+              control.create_online_evaluation_config(**config)["onlineEvaluationConfigId"])
+expected = config["dataSourceConfig"]["cloudWatchLogs"]
+for attempt in range(60):
+    details = control.get_online_evaluation_config(onlineEvaluationConfigId=identifier)
+    require_matching_online_evaluation(details, role_arn=config["evaluationExecutionRoleArn"],
+                                       log_groups=expected["logGroupNames"], service_names=expected["serviceNames"])
+    if details["status"] == "ACTIVE":
+        break
+    time.sleep(5)
+else:
+    raise RuntimeError(f"Evaluation config {identifier} did not become ACTIVE within five minutes")
+print(f"Current deployment evaluation config {identifier}: ACTIVE/ENABLED")
+PYEOF
 :::
 
 Status `ACTIVE` (or `CREATING` for a few seconds) with execution `ENABLED`. Save the ID for cleanup:
 
 :::code{showCopyAction=true showLineNumbers=false language=bash}
 EVAL_CONFIG_ID=$(aws bedrock-agentcore-control list-online-evaluation-configs --region $REGION \
-  --query "onlineEvaluationConfigs[?onlineEvaluationConfigName=='workshop_travel_agent'].onlineEvaluationConfigId | [0]" \
+  --query "onlineEvaluationConfigs[?onlineEvaluationConfigName=='${OMNI_EVAL_CONFIG_NAME}'].onlineEvaluationConfigId | [0]" \
   --output text)
 echo "export OMNI_EVAL_CONFIG_ID=$EVAL_CONFIG_ID" >> ~/.workshop-omni.env
 echo "Online evaluation config: $EVAL_CONFIG_ID"

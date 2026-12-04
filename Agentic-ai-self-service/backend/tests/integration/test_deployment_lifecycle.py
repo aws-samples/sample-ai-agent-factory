@@ -33,7 +33,7 @@ def _build_strands_config(name_token: str) -> dict[str, Any]:
         "model": {
             "modelId": os.environ.get(
                 "INTEGRATION_MODEL_ID",
-                "us.anthropic.claude-sonnet-5",
+                "global.anthropic.claude-sonnet-4-6",
             )
         },
         "systemPrompt": "Follow the integration test request exactly.",

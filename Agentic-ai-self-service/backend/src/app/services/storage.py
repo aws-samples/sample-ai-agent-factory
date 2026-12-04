@@ -109,7 +109,7 @@ class WorkflowStorage:
             workflow: The updated workflow data
             expected_revision: The ``revision`` the caller built this save on; when given and
                 different from the stored row's, nothing is written. ``None`` (a client that
-                sends no revision) saves against whatever is stored.
+                sends no revision) is fenced on the supplied model's revision.
 
         Returns:
             The updated workflow if found, None otherwise
@@ -121,8 +121,17 @@ class WorkflowStorage:
             return None
 
         existing = self._workflows[workflow_id]
-        if expected_revision is not None and existing.revision != expected_revision:
+        if expected_revision is None:
+            expected_revision = workflow.revision
+        if (
+            existing.revision != expected_revision
+            or existing.owner_sub != workflow.owner_sub
+            or existing.created_at != workflow.created_at
+        ):
             raise WorkflowRevisionConflict(workflow_id, expected_revision, existing)
+        # model_copy skips validators; revalidate the persisted/returned canvas
+        # to scrub historical identity literals as well as new raw node updates.
+        workflow = WorkflowDefinition.model_validate(workflow.model_dump())
         updated = workflow.model_copy(
             update={
                 "id": workflow_id,

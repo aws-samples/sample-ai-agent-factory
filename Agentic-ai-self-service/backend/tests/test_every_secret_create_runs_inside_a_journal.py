@@ -19,6 +19,7 @@ APP = Path(__file__).resolve().parents[1] / "src" / "app"
 ENTRY_POINTS = {
     "bind_connector_secret_for_deployment",
     "stage_customer_secret_for_deployment",
+    "stage_external_idp_secret",
     "stage_runtime_secret_for_deployment",
     "deploy_gateway",
     "deploy_litellm_gateway",
@@ -29,6 +30,10 @@ ENTRY_POINTS = {
 REVIEWED_SERVICE_CALLERS = {
     ("services/gateway_deployer.py", "bind_connector_secret_for_deployment"),
     ("services/gateway_deployer.py", "deploy_gateway"),
+    # External IdP staging is reached through deploy_gateway's journaled call
+    # sites and delegates to the already journaled customer-secret copy.
+    ("services/gateway_deployer.py", "stage_external_idp_secret"),
+    ("services/gateway_deployer.py", "stage_customer_secret_for_deployment"),
     ("services/litellm_gateway_deployer.py", "bind_connector_secret_for_deployment"),
 }
 

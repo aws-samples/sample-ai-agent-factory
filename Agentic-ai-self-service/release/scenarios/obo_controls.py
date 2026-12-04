@@ -156,7 +156,7 @@ def _runtime_config(runtime_name: str) -> dict[str, Any]:
         "name": runtime_name,
         "entrypoint": "agent.py",
         "framework": "strands_agents",
-        "model": {"modelId": "us.anthropic.claude-sonnet-5"},
+        "model": {"modelId": "global.anthropic.claude-sonnet-4-6"},
         "systemPrompt": (
             "You are an identity certification agent. For every user request, call exactly the "
             "available whoami tool once with no arguments, then return only its principal field. "

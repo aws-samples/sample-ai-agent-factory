@@ -86,7 +86,7 @@ from app.services.deployment_state_store import DeploymentStateStore
 from app.services.harness_deployer import invoke_harness
 from app.services.invocation_identity import InvocationIdentityError, memory_invocation_identity
 from app.services.production_safety import is_production_like_environment
-from app.services.runtime_invocation import parse_tool_receipts
+from app.services.runtime_invocation import parse_tool_receipts, runtime_deployment_is_owned
 
 logger = logging.getLogger(__name__)
 
@@ -435,11 +435,9 @@ def _stream_invoke(write, body: dict, caller_sub: str | None) -> None:
     if not deployment_state:
         write(_sse({"type": "error", "error": "Runtime not found"}))
         return
-    if not is_iam_caller:
-        owner = deployment_state.get("user_id")
-        if owner and owner != caller_sub:
-            write(_sse({"type": "error", "error": "Runtime not found"}))
-            return
+    if not is_iam_caller and not runtime_deployment_is_owned(deployment_state, caller_sub):
+        write(_sse({"type": "error", "error": "Runtime not found"}))
+        return
 
     if deployment_requires_obo(deployment_state):
         write(
@@ -531,6 +529,14 @@ def _stream_invoke(write, body: dict, caller_sub: str | None) -> None:
     except Exception:  # noqa: BLE001
         logger.exception("stream: cannot resolve runtime ARN for %s", runtime_id)
         write(_sse({"type": "error", "error": "Cannot resolve runtime ARN"}))
+        return
+
+    try:
+        from app.services.runtime_adoption import require_imported_runtime_authorization
+
+        require_imported_runtime_authorization(deployment_state, runtime_arn, target_session, region)
+    except Exception:  # noqa: BLE001 — ownership cannot be inferred from an imported row
+        write(_sse({"type": "error", "error": "Runtime not found"}))
         return
 
     try:

@@ -226,8 +226,12 @@ def _agent_runtime_invoke_factory(
             retries={"max_attempts": 0},
         ),
     )
+    invocation_number = 0
 
     def invoke(prompt: str) -> dict:
+        nonlocal invocation_number
+        invocation_number += 1
+        observation_started = time.monotonic()
         started = time.time()
         session_id = f"evaluation-{uuid.uuid4()}-{int(started)}"
         try:
@@ -248,6 +252,13 @@ def _agent_runtime_invoke_factory(
                 f"InvokeAgentRuntime failed with {error_code}",
                 file=sys.stderr,
             )
+            print(json.dumps({
+                "event": "evaluation_runtime_timing",
+                "invocation": invocation_number,
+                "runtime_valid": False,
+                "error_type": error_code,
+                "total_ms": int((time.monotonic() - observation_started) * 1000),
+            }), flush=True)
             return {
                 "text": "",
                 "latency_ms": int((time.time() - started) * 1000),
@@ -293,6 +304,20 @@ def _agent_runtime_invoke_factory(
         tool_calls = body.get("toolCalls")
         tool_calls = tool_calls if isinstance(tool_calls, list) else []
         reply = body.get("reply")
+        # Numeric observations make the native evaluation diagnosable without
+        # logging prompts, responses, actor IDs or credentials. Scoring below
+        # continues to use the Runtime's original first-token measurement.
+        print(json.dumps({
+            "event": "evaluation_runtime_timing",
+            "invocation": invocation_number,
+            "runtime_valid": runtime_valid,
+            "guardrail_intervened": guardrail_intervened,
+            "first_token_ms": measured_first_token,
+            "total_ms": int((time.monotonic() - observation_started) * 1000),
+            "input_tokens": input_tokens,
+            "output_tokens": output_tokens,
+            "tool_calls": len(tool_calls),
+        }), flush=True)
         return {
             "text": reply if runtime_valid and isinstance(reply, str) else "",
             "latency_ms": 0 if guardrail_intervened else measured_first_token,
