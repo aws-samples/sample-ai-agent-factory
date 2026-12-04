@@ -441,8 +441,8 @@ describe('Phase 9 — isolated inference Gateway role boundary', () => {
   const feature = 'agenticai/inferenceGatewayRoleBoundary';
   const sharedBoundary = 'CodexTest-us-west-2-RoleBoundary';
   const context = {
-    'agenticai/bootstrapQualifier': 'secfix26',
-    '@aws-cdk/core:bootstrapQualifier': 'secfix26',
+    'agenticai/bootstrapQualifier': 'isolated1',
+    '@aws-cdk/core:bootstrapQualifier': 'isolated1',
     'agenticai/workloadRoleBoundaryName': sharedBoundary,
     '@aws-cdk/core:permissionsBoundary': { name: sharedBoundary },
   };

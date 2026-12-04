@@ -11,9 +11,9 @@ const KEY = "agenticai/artifactCleanupRoleBoundaryName";
 
 function context(extra: Record<string, unknown> = {}) {
   return {
-    "@aws-cdk/core:bootstrapQualifier": "secfix26",
+    "@aws-cdk/core:bootstrapQualifier": "isolated1",
     "@aws-cdk/core:permissionsBoundary": { name: DEFAULT },
-    "agenticai/bootstrapQualifier": "secfix26",
+    "agenticai/bootstrapQualifier": "isolated1",
     "agenticai/workloadRoleBoundaryName": DEFAULT,
     "agenticai/pipelineRoleBoundaryName": PIPELINE,
     ...extra,
@@ -84,7 +84,7 @@ test.each([
   ["ARN instead of name", { [KEY]: "arn:aws:iam::111111111111:policy/" + CLEANUP }],
   ["default bootstrap", { [KEY]: CLEANUP, "agenticai/bootstrapQualifier": "hnb659fds" }],
   ["missing bootstrap", { [KEY]: CLEANUP, "agenticai/bootstrapQualifier": undefined }],
-  ["invalid bootstrap", { [KEY]: CLEANUP, "agenticai/bootstrapQualifier": "secfix26!" }],
+  ["invalid bootstrap", { [KEY]: CLEANUP, "agenticai/bootstrapQualifier": "isolated1!" }],
   ["missing default", { [KEY]: CLEANUP, "agenticai/workloadRoleBoundaryName": undefined }],
   ["foreign pipeline", { [KEY]: CLEANUP, "agenticai/pipelineRoleBoundaryName": "Foreign-PipelineBoundary" }],
 ])("fails closed for %s context", (_name, invalid) => {

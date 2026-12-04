@@ -1752,8 +1752,8 @@ describe("Phase 23 — isolated GatewayAdmin boundary", () => {
   const feature = "agenticai/gatewayAdminBoundary";
   const boundaryName = "AgenticAI-demo-primary-nonprod-GatewayAdminBoundary";
   const context = {
-    "agenticai/bootstrapQualifier": "secfix26",
-    "@aws-cdk/core:bootstrapQualifier": "secfix26",
+    "agenticai/bootstrapQualifier": "isolated1",
+    "@aws-cdk/core:bootstrapQualifier": "isolated1",
     "agenticai/workloadRoleBoundaryName": sharedBoundary,
     "@aws-cdk/core:permissionsBoundary": { name: sharedBoundary },
   };
