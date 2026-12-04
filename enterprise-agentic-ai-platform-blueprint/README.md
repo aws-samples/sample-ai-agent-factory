@@ -580,6 +580,19 @@ Run the Platform pipeline and verify each Lambda alias policy names its matching
 
 The Workload pipeline deploys nonproduction, invokes the deployed Runtime through the evaluation gate, and pauses before production. Review evaluation and adversarial evidence before approving production.
 
+With `agenticai/enablePipelineRuntimeMemory=true` and `agenticai/agentImageVariant=generated-agent` the pipeline pauses at four more manual approvals, six in all. In the order an execution meets them:
+
+| Stage           | Manual approval                                                 | What is reviewed before it is approved                                                                           |
+| --------------- | --------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------- |
+| `Assets`        | `AssetsQualifiedBeforeRegistryRoles`                            | The published image and file assets. An assets-only qualification stops the execution here and does not approve. |
+| `RegistryRoles` | `<production RegistryRoles stack>.ProdRegistryRolesPlanReview`  | The prepared production change set of the roles stack, before it is executed.                                    |
+| `RegistryRoles` | `GatewayPermissionReady`                                        | The Platform pipeline granted every tool alias to both Gateway service roles, as above.                          |
+| `Prod`          | `ProdGatewayApproval`                                           | The evaluation gate's evidence. This is the production approval; the canary follows it.                          |
+| `Prod`          | `<production ToolGateway stack>.ProdToolGatewayPlanReview`      | The prepared production change set of the Tool Gateway stack, before it is executed.                             |
+| `Prod`          | `<production RuntimeMemory stack>.ProdRuntimeMemoryPlanReview`  | The prepared production change set of the Runtime and Memory stack, before it is executed.                       |
+
+AWS CodePipeline shows each change-set review with its stack's name and a dot before it, for example `AgenticAI-<TENANT_ID>-<AGENT_ID>-prod-ToolGateway.ProdToolGatewayPlanReview`. An approval is for one execution and does not carry over to the next. With `agenticai/runtimeCanary`, `ProdGatewayApproval` counts only when the IAM user named in `approverArn` gives it, once, with the pointer to the publication receipt as its summary ([Runtime canary routing](docs/RUNTIME_CANARY.md)). An approval by anybody else, or with another summary, makes the canary step fail, and a second approval of the same execution is refused as well, so that execution cannot be released.
+
 For the next cell, automate these same inputs through your account-vending and repository-bootstrap process. Do not fork the control model.
 
 ### 6.6 Validation

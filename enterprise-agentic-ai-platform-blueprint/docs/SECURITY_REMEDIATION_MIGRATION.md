@@ -162,3 +162,45 @@ Deleting the Workload pipeline stack still empties the bucket: the cleanup
 provider removes every version and delete marker. Offline tests verify the
 synthesized bucket, lifecycle rules and canary role grant; they do not
 establish the state of a deployed bucket.
+
+## Workload pipeline manual approvals
+
+A Workload pipeline that deploys Runtime and Memory with the generated agent
+image (`agenticai/enablePipelineRuntimeMemory=true` and
+`agenticai/agentImageVariant=generated-agent`) now pauses at four more manual
+approvals than before, six in all:
+
+- `AssetsQualifiedBeforeRegistryRoles`, in the stage `Assets`, after the image
+  and file assets were published and before the roles stage;
+- `ProdRegistryRolesPlanReview`, in the stage `RegistryRoles`, between the
+  preparation and the execution of the production roles stack's change set;
+- `GatewayPermissionReady`, in the stage `RegistryRoles`, as before;
+- `ProdGatewayApproval`, in the stage `Prod`, as before;
+- `ProdToolGatewayPlanReview` and `ProdRuntimeMemoryPlanReview`, in the stage
+  `Prod`, each between the preparation and the execution of its production
+  stack's change set.
+
+AWS CodePipeline names each of the three change-set reviews with its stack's
+name and a dot before it, for example
+`AgenticAI-<TENANT_ID>-<AGENT_ID>-prod-ToolGateway.ProdToolGatewayPlanReview`.
+`tests/conformance/phase-23-agentcore-runtime-memory.test.ts` holds the places
+and the names. A Workload pipeline of another configuration has the approvals
+it had.
+
+For an existing deployment the pipeline has the new approvals once its stack
+is updated, by a deployment of the pipeline root or by the pipeline's own
+`UpdatePipeline` stage, and the next execution stops first at
+`AssetsQualifiedBeforeRegistryRoles`. A release procedure, or an automation,
+that answered two approvals has six to answer. Each is answered for one
+execution: an approval does not carry over to the next execution.
+
+With `agenticai/runtimeCanary`, `ProdGatewayApproval` has two more conditions
+([Runtime canary routing](RUNTIME_CANARY.md)): the IAM user named in
+`approverArn` gives it, and its summary is the pointer to the publication
+receipt of that execution. The canary's start step reads the approval from the
+execution's own history and refuses an approval by another principal, an
+approval with another summary, and an execution that holds more than one
+attempt at that approval. Such an execution cannot be released, and the release
+starts again from a new one. So nothing else may answer that approval: no
+other person, no automation, and no tool that answers approvals with its own
+role and its own summary.
