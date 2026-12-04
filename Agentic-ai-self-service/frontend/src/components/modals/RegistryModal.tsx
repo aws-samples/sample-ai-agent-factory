@@ -137,11 +137,12 @@ export function RegistryModal({ isOpen, onClose, onClone }: RegistryModalProps) 
     }
   };
 
-  const handleApprove = async (slug: string) => {
+  const handleApprove = async (slug: string, reviewedDigest?: string) => {
     setApproving(slug);
     setError(null);
     try {
-      await approveRegistryApi(slug);
+      if (!reviewedDigest) throw new Error('Refresh and review this submission before approving it.');
+      await approveRegistryApi(slug, reviewedDigest);
       await load(); // refresh list
     } catch (e) {
       setError(getErrorMessage(e));
@@ -559,7 +560,7 @@ export function RegistryModal({ isOpen, onClose, onClone }: RegistryModalProps) 
                           <>
                             <button
                               type="button"
-                              onClick={() => void handleApprove(entry.agent_slug)}
+                              onClick={() => void handleApprove(entry.agent_slug, entry.content_digest)}
                               disabled={approving !== null}
                               className="px-3 py-1.5 text-xs font-semibold bg-emerald-600 text-white rounded-lg hover:bg-emerald-700 disabled:opacity-40 disabled:cursor-not-allowed transition-all duration-150 whitespace-nowrap"
                               title="Approve this submission"

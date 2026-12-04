@@ -518,10 +518,18 @@ def _get_oauth_token():
         data = urllib.parse.urlencode(form).encode()
         req = urllib.request.Request(COGNITO_TOKEN_ENDPOINT, data=data,
                                       headers={"Content-Type": "application/x-www-form-urlencoded"})
-        with urllib.request.urlopen(req, timeout=10) as resp:
-            return json.loads(resp.read().decode())["access_token"]
+        with no_redirect_urlopen(req, timeout=10) as resp:
+            if resp.status != 200:
+                raise RuntimeError("Token endpoint did not return HTTP 200")
+            payload = json.loads(read_bounded_response(resp).decode("utf-8"))
+        token = payload.get("access_token") if isinstance(payload, dict) else None
+        if not isinstance(token, str) or not token.strip():
+            raise RuntimeError("Token response did not contain a valid access token")
+        return token
     except Exception as e:
-        print(f"Warning: Failed to get gateway token: {e}")
+        if isinstance(e, urllib.error.HTTPError):
+            e.close()
+        print(f"Warning: Failed to get gateway token ({type(e).__name__})")
         return ""
 
 
@@ -691,6 +699,7 @@ def invoke(payload):
     # --- Assemble final code ---
     return f"""{tq}AgentCore Runtime Agent — unified component integration.{tq}
 {imports_str}
+{codegen_templates.pinned_https_transport_source() if has_gateway else ""}
 
 app = BedrockAgentCoreApp()
 

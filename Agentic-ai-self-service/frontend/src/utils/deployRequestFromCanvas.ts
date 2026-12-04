@@ -256,7 +256,7 @@ export function identityConfigForRequest(identityConfig: IdentityConfiguration |
     mode: identityConfig?.mode ?? 'shared',
     provider: identityConfig?.oauth2Config?.provider,
     clientId: identityConfig?.oauth2Config?.clientId,
-    clientSecretRef: identityConfig?.oauth2Config?.clientSecretRef,
+    clientSecretRef: identityConfig?.oauth2Config?.clientSecretRef || undefined,
     discoveryUrl: identityConfig?.oauth2Config?.discoveryUrl || '',
     scopes: identityConfig?.oauth2Config?.scopes || [],
     audience: identityConfig?.oauth2Config?.audience || undefined,

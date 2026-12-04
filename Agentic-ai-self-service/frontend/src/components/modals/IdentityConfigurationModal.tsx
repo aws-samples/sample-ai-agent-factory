@@ -8,6 +8,7 @@ import { ConfigurationModal, type ValidationError } from './ConfigurationModal';
 import { TextField, SelectField, FormSection } from './FormFields';
 import type { IdentityConfiguration, OAuth2Provider } from '../../types/components';
 import { createDefaultIdentityConfig } from '../../utils/identityConfig';
+import { isIdentitySecretReference } from '../../utils/credentialScrub';
 
 // ============================================================================
 // Props Interface
@@ -81,8 +82,8 @@ export function IdentityConfigurationModal({
         if (!config.oauth2Config.clientId) {
           errors.push({ field: 'clientId', message: 'Client ID is required' });
         }
-        if (!config.oauth2Config.clientSecretRef) {
-          errors.push({ field: 'clientSecretRef', message: 'Client secret reference is required' });
+        if (!isIdentitySecretReference(config.oauth2Config.clientSecretRef)) {
+          errors.push({ field: 'clientSecretRef', message: 'Enter the full Secrets Manager ARN, not the client secret' });
         }
         // Discovery URL required for external IDPs (except google/microsoft/github/salesforce/slack which are not gateway-relevant)
         const needsDiscovery = ['okta', 'azure_ad', 'auth0', 'custom'].includes(config.oauth2Config.provider);
@@ -262,17 +263,17 @@ export function IdentityConfigurationModal({
 
               <TextField
                 id="clientSecretRef"
-                label={config.oauth2Config.provider === 'cognito' ? 'Client Secret Reference' : 'Client Secret'}
+                label="Client Secret Reference (Secrets Manager ARN)"
                 value={config.oauth2Config.clientSecretRef}
                 onChange={(value) => setConfig((prev) => ({
                   ...prev,
                   oauth2Config: { ...prev.oauth2Config!, clientSecretRef: value },
                 }))}
-                placeholder={config.oauth2Config.provider === 'cognito' ? 'Auto-provisioned during deployment' : 'Enter client secret'}
+                placeholder={config.oauth2Config.provider === 'cognito' ? 'Auto-provisioned during deployment' : 'arn:aws:secretsmanager:region:account:secret:name'}
                 required={config.oauth2Config.provider !== 'cognito'}
                 disabled={config.oauth2Config.provider === 'cognito'}
                 error={getFieldError('clientSecretRef')}
-                helpText={config.oauth2Config.provider === 'cognito' ? 'Managed automatically via Cognito User Pool' : 'The client secret from your identity provider'}
+                helpText={config.oauth2Config.provider === 'cognito' ? 'Managed automatically via Cognito User Pool' : 'Store the secret in Secrets Manager and enter its full ARN. Never paste the secret value here.'}
               />
 
               {/* Audience for Auth0/Okta */}

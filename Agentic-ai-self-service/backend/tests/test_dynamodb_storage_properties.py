@@ -435,6 +435,11 @@ class TestUpdatePreservesIdentity:
             original_created_at = created.created_at
             original_updated_at = created.updated_at
 
+            # An update carries the authorized stored row's immutable authority,
+            # while the generated payload supplies only mutable canvas fields.
+            update_payload = created.model_copy(
+                update=update_payload.model_dump(exclude={"id", "owner_sub", "created_at", "updated_at", "revision"})
+            )
             updated = storage.update(original_id, update_payload)
 
             assert updated is not None

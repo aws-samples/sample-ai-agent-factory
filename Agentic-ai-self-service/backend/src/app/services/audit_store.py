@@ -63,6 +63,8 @@ ACTION_ROUTES: tuple[tuple[str, str, str], ...] = (
     ("WRITE", "/api/admin/deploy-targets", "deploy.target.write"),
     ("WRITE", "/api/workflows", "workflow.write"),
     ("WRITE", "/api/flows", "flow.write"),
+    ("WRITE", "/api/specs", "spec.write"),
+    ("WRITE", "/api/workspaces", "workspace.policy.write"),
     ("WRITE", "/api/provider-credentials", "provider.credential.write"),
     ("WRITE", "/api/observability", "observability.write"),
     ("WRITE", "/api/generate-tool", "tool.generate"),
@@ -89,7 +91,15 @@ def classify_action(method: str, path: str) -> str | None:
     best_len = -1
     for configured_method, prefix, action in ACTION_ROUTES:
         method_matches = configured_method == method or (configured_method == "WRITE" and is_write)
-        if method_matches and path.startswith(prefix) and len(prefix) > best_len:
+        # These route families are path segments, so a similarly named sibling
+        # must not receive their audit label. Other entries retain their existing
+        # prefix semantics (e.g. /api/test-runtime also covers its async variant).
+        path_matches = (
+            path == prefix or path.startswith(prefix + "/")
+            if prefix in {"/api/specs", "/api/workspaces"}
+            else path.startswith(prefix)
+        )
+        if method_matches and path_matches and len(prefix) > best_len:
             best, best_len = action, len(prefix)
     return best
 

@@ -6,6 +6,7 @@ federation is enabled. unapproved_integrations() returns the blocked identifiers
 
 from __future__ import annotations
 
+import json
 import sys
 
 sys.path.insert(0, "src")
@@ -62,16 +63,29 @@ def test_approved_by_name_passes(monkeypatch):
     assert reg.unapproved_integrations(["notion-mcp"]) == []
 
 
-def test_approved_by_url_substring_passes(monkeypatch):
+def test_approved_by_explicit_ga_endpoint_requires_exact_url(monkeypatch):
+    endpoint = "https://mcp.notion.com/mcp"
     _patch(
         monkeypatch,
         _FakeRegistry(
             [
-                {"name": "notion", "status": "APPROVED", "descriptors": {"mcp": {"url": "https://mcp.notion.com/mcp"}}},
+                {
+                    "name": "notion",
+                    "status": "APPROVED",
+                    "descriptors": {
+                        "mcpServer": {
+                            "data": json.dumps({"remotes": [{"type": "streamable-http", "url": endpoint}]}),
+                        }
+                    },
+                },
             ]
         ),
     )
-    assert reg.unapproved_integrations(["https://mcp.notion.com/mcp"]) == []
+    assert reg.unapproved_integrations([endpoint]) == []
+    assert reg.unapproved_integrations([endpoint + "/unapproved", endpoint + "?unapproved=true"]) == [
+        endpoint + "/unapproved",
+        endpoint + "?unapproved=true",
+    ]
 
 
 def test_unapproved_status_is_blocked(monkeypatch):

@@ -34,7 +34,7 @@ AGENT_GENERATOR_MODEL_ID = to_regional_model_id(
         "AGENT_GENERATOR_MODEL_ID",
         os.environ.get(
             "TOOL_GENERATOR_MODEL_ID",
-            "us.anthropic.claude-sonnet-5",
+            "global.anthropic.claude-sonnet-4-6",
         ),
     )
 )
@@ -76,7 +76,7 @@ GENERATION_PROMPT = """Generate an AgentCore canvas spec from the conversation. 
 
 - `runtime` (REQUIRED, exactly one): the agent itself. Configuration:
     {"name": "<snake_case>", "framework": "strands_agents", "modelProvider": "bedrock",
-     "model": {"modelId": "us.anthropic.claude-sonnet-5"},
+     "model": {"modelId": "global.anthropic.claude-sonnet-4-6"},
      "systemPrompt": "<the agent's role and instructions>",
      "protocol": "HTTP", "pythonRuntime": "PYTHON_3_13", "enableOtel": false}
 - `gateway` (OPTIONAL): MCP gateway with predefined tools. Configuration:

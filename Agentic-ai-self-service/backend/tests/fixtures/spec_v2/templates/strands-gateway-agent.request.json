@@ -34,7 +34,6 @@
     "mode": "shared",
     "provider": "cognito",
     "clientId": "",
-    "clientSecretRef": "",
     "discoveryUrl": "",
     "scopes": []
   }

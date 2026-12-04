@@ -63,7 +63,6 @@
         "oauth2_config": {
           "provider": "cognito",
           "client_id": "",
-          "client_secret_ref": "",
           "scopes": []
         },
         "component_type": "identity"

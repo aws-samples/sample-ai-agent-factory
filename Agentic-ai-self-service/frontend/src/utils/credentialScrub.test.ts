@@ -8,6 +8,8 @@ import { normalizeDeploymentGovernance } from '../types/workflow';
 // plaintext. Values never persist; references do.
 const SENTINEL = 'sk-matrix-sentinel-NEVER-PERSIST-0123456789';
 const CASES: Array<[string, Record<string, unknown>]> = [
+  ['identity secret reference literal', { oauth2Config: { clientSecretRef: SENTINEL, clientId: 'abc' } }],
+  ['identity secret reference aliases', { nested: [{ client_secret_ref: SENTINEL, clientSecretRef: 'arn:aws:secretsmanager:us-east-1:123456789012:secret:identity-AbCdEf' }] }], // pragma: allowlist secret — synthetic ARN fixture
   ['litellm key', { litellmApiKey: SENTINEL, litellmApiKeyRef: 'arn:aws:secretsmanager:us-east-1:123456789012:secret:llm-AbCdEf' }],
   ['mcp target apiKey', { targets: [{ targetType: 'mcp', targetConfig: { apiKey: SENTINEL, serverId: 'github' } }] }],
   ['oauth clientSecret', { oauth2Config: { clientId: 'abc', clientSecret: SENTINEL, tokenUrl: 'https://idp.example/token' } }],

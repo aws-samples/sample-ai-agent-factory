@@ -130,8 +130,8 @@ def test_store_put_get(store: PromptLibraryStore):
 
 def test_add_version_appends_distinct_ids(store: PromptLibraryStore):
     _seed(store, owner="alice", name="p", body="v1")
-    v2 = store.add_version(DEFAULT_ORG_ID, "p", "v2 body", "alice")
-    v3 = store.add_version(DEFAULT_ORG_ID, "p", "v3 body", "alice")
+    v2 = store.add_version(DEFAULT_ORG_ID, "p", "v2 body", "alice", expected_entry=store.get(DEFAULT_ORG_ID, "p"))
+    v3 = store.add_version(DEFAULT_ORG_ID, "p", "v3 body", "alice", expected_entry=store.get(DEFAULT_ORG_ID, "p"))
     assert v2 != v3
     entry = store.get(DEFAULT_ORG_ID, "p")
     assert len(entry.versions) == 3
@@ -140,24 +140,27 @@ def test_add_version_appends_distinct_ids(store: PromptLibraryStore):
 
 
 def test_add_version_missing_prompt_returns_none(store: PromptLibraryStore):
-    assert store.add_version(DEFAULT_ORG_ID, "nope", "x", "alice") is None
+    assert (
+        store.add_version(DEFAULT_ORG_ID, "nope", "x", "alice", expected_entry=store.get(DEFAULT_ORG_ID, "nope"))
+        is None
+    )
 
 
 def test_promote_flips_default(store: PromptLibraryStore):
     _seed(store, owner="alice", name="p", body="v1")
-    v2 = store.add_version(DEFAULT_ORG_ID, "p", "v2 body", "alice")
-    assert store.promote(DEFAULT_ORG_ID, "p", v2) is True
+    v2 = store.add_version(DEFAULT_ORG_ID, "p", "v2 body", "alice", expected_entry=store.get(DEFAULT_ORG_ID, "p"))
+    assert store.promote(DEFAULT_ORG_ID, "p", v2, expected_entry=store.get(DEFAULT_ORG_ID, "p")) is True
     assert store.get(DEFAULT_ORG_ID, "p").default_version_id == v2
 
 
 def test_promote_unknown_version_returns_false(store: PromptLibraryStore):
     _seed(store, owner="alice", name="p", body="v1")
-    assert store.promote(DEFAULT_ORG_ID, "p", "deadbeef") is False
+    assert store.promote(DEFAULT_ORG_ID, "p", "deadbeef", expected_entry=store.get(DEFAULT_ORG_ID, "p")) is False
 
 
 def test_resolve_body_default_vs_explicit(store: PromptLibraryStore):
     _seed(store, owner="alice", name="p", body="v1 body")
-    v2 = store.add_version(DEFAULT_ORG_ID, "p", "v2 body", "alice")
+    v2 = store.add_version(DEFAULT_ORG_ID, "p", "v2 body", "alice", expected_entry=store.get(DEFAULT_ORG_ID, "p"))
     # No version → default (v1).
     assert store.resolve_body(DEFAULT_ORG_ID, "p") == "v1 body"
     # Explicit version.

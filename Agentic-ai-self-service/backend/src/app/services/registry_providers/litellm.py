@@ -441,7 +441,7 @@ class LiteLLMRegistryProvider:
 
     # -- writes ----------------------------------------------------------
 
-    def put(self, entry: RegistryEntry) -> RegistryEntry:
+    def put(self, entry: RegistryEntry, *, expected_entry: RegistryEntry | None = None) -> RegistryEntry:
         if entry.agent_slug in self._projected():
             raise RegistryEntryConflict(
                 f"'{entry.agent_slug}' already names an MCP server in the LiteLLM catalog. "
@@ -449,21 +449,34 @@ class LiteLLMRegistryProvider:
                 "display name."
             )
         entry.source = SOURCE_PLATFORM
-        return get_registry_store().put(entry)
+        return get_registry_store().put(entry, expected_entry=expected_entry)
 
-    def update(self, org_id: str, agent_slug: str, updates: dict) -> RegistryEntry | None:
+    def update(
+        self,
+        org_id: str,
+        agent_slug: str,
+        updates: dict,
+        *,
+        expected_entry: RegistryEntry | None,
+        expected_content_digest: str | None = None,
+    ) -> RegistryEntry | None:
         self._assert_sidecar(org_id, agent_slug, "updated")
-        return get_registry_store().update(org_id, agent_slug, updates)
+        return get_registry_store().update(
+            org_id,
+            agent_slug,
+            updates,
+            expected_entry=expected_entry,
+            expected_content_digest=expected_content_digest,
+        )
 
-    def delete(self, org_id: str, agent_slug: str) -> bool:
+    def delete(self, org_id: str, agent_slug: str, *, expected_entry: RegistryEntry) -> bool:
         self._assert_sidecar(org_id, agent_slug, "deleted")
-        return get_registry_store().delete(org_id, agent_slug)
+        return get_registry_store().delete(org_id, agent_slug, expected_entry=expected_entry)
 
-    def increment_usage(self, org_id: str, agent_slug: str) -> None:
+    def increment_usage(self, org_id: str, agent_slug: str, *, expected_entry: RegistryEntry | None) -> None:
         # Telemetry only, and projections have no row to bump. Silently skipping is
         # right here: a missing usage count must never fail a clone.
-        if get_registry_store().get(org_id, agent_slug) is not None:
-            get_registry_store().increment_usage(org_id, agent_slug)
+        get_registry_store().increment_usage(org_id, agent_slug, expected_entry=expected_entry)
 
     def _assert_sidecar(self, org_id: str, agent_slug: str, verb: str) -> None:
         """Defence in depth behind the router's provenance check.
@@ -489,17 +502,11 @@ class LiteLLMRegistryProvider:
 def _identifier_matches(ident: str, server: dict, blob: str) -> bool:
     if not ident:
         return False
-    if ident == _server_name(server) or slugify(ident) == slugify(_server_name(server)):
+    if "://" not in ident and (ident == _server_name(server) or slugify(ident) == slugify(_server_name(server))):
         return True
-    # URL identifiers: an endpoint is approved when an enabled server points at it.
-    # `aws_agent_registry.unapproved_integrations` substring-matches EVERY identifier
-    # against its record blob; here the blob is a whole LiteLLM server object,
-    # tool names and descriptions included, so the same rule would let a short or
-    # generic name ("mcp", "search") match some unrelated field and be waved
-    # through. Restricting the blob match to URL-shaped identifiers costs nothing —
-    # names are already matched exactly and by slug above — and keeps a bare name
-    # from borrowing approval from a server it has nothing to do with.
-    return "://" in ident and ident in blob
+    from app.services.integration_inventory import declared_integration_endpoints
+
+    return "://" in ident and ident in declared_integration_endpoints(server)
 
 
 def litellm_unapproved_integrations(identifiers: list[str]) -> list[str]:

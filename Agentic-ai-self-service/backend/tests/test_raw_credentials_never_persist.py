@@ -93,6 +93,8 @@ def _workflow(config: dict, *, edge_data: dict | None = None) -> dict:
 
 
 CASES = {
+    "identity clientSecretRef literal": {"oauth2Config": {"clientSecretRef": SENTINEL, "clientId": "abc"}},
+    "identity reference alias literal": {"nested": [{"client_secret_ref": SENTINEL, "clientSecretRef": ARN}]},
     "litellm key": {"litellmApiKey": SENTINEL, "litellmApiKeyRef": ARN},
     "mcp target apiKey": {
         "targets": [{"targetType": "mcp", "targetConfig": {"apiKey": SENTINEL, "serverId": "github"}}]

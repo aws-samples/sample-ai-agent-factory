@@ -487,11 +487,19 @@ class DeploymentCleanupTracker:
                 f"Refusing to purge Runtime logs before deployment {record.deployment_id} is durably deleted"
             )
 
+        # Hosted MCP Gateway targets create a second synthetic Runtime. Its
+        # exact service-returned manifest identity has the same cleanup promise.
+        runtime_ids = {runtime_id}
+        for resource in record.last_status.get("created_resources", []):
+            if isinstance(resource, dict) and resource.get("type") == "agent_runtime":
+                identifier = resource.get("id")
+                if isinstance(identifier, str) and identifier:
+                    runtime_ids.add(identifier)
         deadline = time.monotonic() + 90
         stable_empty_reads = 0
         removed: set[str] = set()
         while time.monotonic() < deadline:
-            names = self._runtime_log_groups(runtime_id)
+            names = sorted({name for identifier in runtime_ids for name in self._runtime_log_groups(identifier)})
             if not names:
                 stable_empty_reads += 1
                 if stable_empty_reads >= 2:
@@ -515,7 +523,7 @@ class DeploymentCleanupTracker:
                         raise AssertionError(f"Could not delete synthetic Runtime log group {name} ({code})") from exc
             time.sleep(5)
 
-        remaining = self._runtime_log_groups(runtime_id)
+        remaining = sorted({name for identifier in runtime_ids for name in self._runtime_log_groups(identifier)})
         raise AssertionError(f"Synthetic Runtime log groups did not stay absent for {runtime_id}: {remaining}")
 
     def delete_and_verify(
@@ -536,6 +544,12 @@ class DeploymentCleanupTracker:
             record.runtime_id = runtime_id if isinstance(runtime_id, str) else None
         if not record.runtime_id:
             raise AssertionError(f"Deployment {record.deployment_id} has no runtime id to delete: {record.last_status}")
+        diagnostic = getattr(self._api_session, "before_fixture_cleanup", None)
+        if callable(diagnostic):
+            try:
+                diagnostic(record)
+            except Exception as exc:  # cleanup must still run after a collector failure
+                logger.warning("Synthetic diagnostic capture failed (%s)", type(exc).__name__)
         record.last_status = request_delete_and_verify(
             self._api_session,
             deployment_id=record.deployment_id,

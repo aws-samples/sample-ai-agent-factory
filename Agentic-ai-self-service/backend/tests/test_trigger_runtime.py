@@ -105,6 +105,7 @@ def make_trigger(
     eventbridge_rule_arn: str | None = None,
     webhook_secret_ref: str | None = None,
     webhook_out_url: str | None = None,
+    event_source_authorized: bool = False,
 ) -> Trigger:
     return Trigger(
         runtime_name=RUNTIME_NAME,
@@ -117,6 +118,7 @@ def make_trigger(
         status=status,
         schedule=schedule if trigger_type == TYPE_CRON else None,
         pattern=pattern,
+        event_source_authorized=event_source_authorized,
         eventbridge_rule_arn=eventbridge_rule_arn,
         webhook_secret_ref=webhook_secret_ref,
         webhook_out_url=webhook_out_url,
@@ -786,6 +788,7 @@ def test_event_patterns_are_canonical_json(
         schedule=None,
         pattern=pattern,
         provisioning_token="creator-token",
+        event_source_authorized=True,
     )
     events = MagicMock()
     prepare_rule_create(events)
@@ -795,6 +798,31 @@ def test_event_patterns_are_canonical_json(
     _, kwargs = events.put_rule.call_args
     assert json.loads(kwargs["EventPattern"]) == pattern
     assert "ScheduleExpression" not in kwargs
+
+
+@pytest.mark.parametrize("trigger_type", [TYPE_EVENTBRIDGE, TYPE_S3])
+def test_historical_shared_bus_rows_cannot_provision_or_dispatch(trigger_type, monkeypatch):
+    trigger = make_trigger(
+        trigger_type=trigger_type,
+        status=STATUS_PROVISIONING,
+        pattern={"source": ["foreign.application"]},
+        provisioning_token="creator",
+    )
+    events = MagicMock()
+    with pytest.raises(runtime.TriggerProvisioningError, match="administrator"):
+        runtime.provision_trigger(trigger, events_client=events)
+    assert not events.mock_calls
+    monkeypatch.setattr(
+        runtime,
+        "_deployment_for_trigger",
+        lambda *a: pytest.fail("No foreign event may reach a deployment lookup or invocation"),
+    )
+    with pytest.raises(runtime.TriggerDispatchError, match="administrator"):
+        runtime.invoke_trigger(trigger, {"id": "foreign-event"})
+    for forged in ("true", 1, None):
+        item = trigger.to_item()
+        item["event_source_authorized"] = forged
+        assert Trigger.from_item(item).event_source_authorized is False
 
 
 def test_webhook_provisioning_creates_only_a_static_path(trigger_env: None):

@@ -35,6 +35,32 @@ from urllib.parse import urlsplit
 
 logger = logging.getLogger(__name__)
 
+_IDENTITY_SECRET_ARN = re.compile(r"^arn:aws[a-z-]*:secretsmanager:[a-z0-9-]+:\d{12}:secret:[A-Za-z0-9/_+=.@-]+$")
+
+
+def strip_invalid_identity_secret_references(value: Any) -> Any:
+    """Scrub ambiguous client-secret literals from user-authored persisted canvases.
+
+    Names cannot be distinguished from passwords offline. These canvas fields
+    therefore require a full Secrets Manager ARN; trusted runtime client-info
+    records use their own owner-bound credential resolver.
+    """
+    from pydantic import BaseModel
+
+    if isinstance(value, BaseModel):
+        value = value.model_dump()
+    if isinstance(value, dict):
+        return {
+            key: strip_invalid_identity_secret_references(item)
+            for key, item in value.items()
+            if canonical_key(key) != "clientsecretref"
+            or (isinstance(item, str) and _IDENTITY_SECRET_ARN.fullmatch(item))
+        }
+    if isinstance(value, list):
+        return [strip_invalid_identity_secret_references(item) for item in value]
+    return value
+
+
 #: Canonical tokens (see module docstring) whose VALUE is a credential.
 WRITE_ONLY_CREDENTIAL_TOKENS: frozenset[str] = frozenset(
     {

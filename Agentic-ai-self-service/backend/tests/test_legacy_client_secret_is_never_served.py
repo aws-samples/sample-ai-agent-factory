@@ -7,7 +7,7 @@ gateway_result`` is the whole gateway step result, ``GET /api/deploy/{id}`` and
 explicit derived ``runtime_name``, and that exclusion names no ``gateway_result`` leaf. So a legacy
 row served ``client_secret`` +
 ``token_endpoint`` + ``client_id`` + ``scope`` -- a complete client-credentials grant -- to any
-``agent:read`` caller who knew the id (pre-tenancy rows are readable by design).
+``agent:read`` caller who knew the id before ownerless records were quarantined.
 
 ARCC cnt_dwzZ05hLnqhYXQ: a secret carried in an API response is the anti-pattern; the fix is a
 read-side scrub at the response boundary, so it no longer depends on whether such rows exist.
@@ -27,6 +27,7 @@ from datetime import UTC, datetime
 import pytest
 from app.models.deployment_models import DeploymentState, DeploymentStatusEnum
 from app.services.credential_scrub import is_write_only_credential_key, strip_credential_leaves
+from fastapi import HTTPException
 
 #: Obviously fake. The point is that this exact string never reaches a response body.
 LEGACY_SECRET = "FAKE-legacy-inline-client-secret-NEVER-SERVE-0000"
@@ -128,15 +129,22 @@ OWNER = "54381418-7021-708e-4f3b-30505a2b82ec"
 
 
 class TestTheLegacyRowIsServedWithoutItsSecret:
-    @pytest.mark.parametrize("user_id", [OWNER, None], ids=["owned", "pre-tenancy"])
-    def test_the_status_route_never_carries_the_inline_secret(self, monkeypatch, user_id):
-        one, _ = _serve(monkeypatch, _state(_legacy_gateway_result(), user_id=user_id), OWNER)
+    def test_the_status_route_never_carries_the_inline_secret(self, monkeypatch):
+        one, _ = _serve(monkeypatch, _state(_legacy_gateway_result(), user_id=OWNER), OWNER)
         body = json.dumps(one, default=str)
         assert LEGACY_SECRET not in body, body
         assert "FAKE-target-key-1111" not in body, body
         assert "ghp_FAKE2222" not in body, body
         assert _credential_leaves(one) == [], _credential_leaves(one)
         assert "client_secret" not in one["gateway_result"]["client_info"]
+
+    @pytest.mark.parametrize("user_id", [None, "", " \t"])
+    def test_ownerless_legacy_rows_expose_neither_metadata_nor_credentials(self, monkeypatch, user_id):
+        with pytest.raises(HTTPException) as denial:
+            _serve(monkeypatch, _state(_legacy_gateway_result(), user_id=user_id), OWNER)
+        assert denial.value.status_code == 404
+        assert LEGACY_SECRET not in str(denial.value.detail)
+        assert "gateway" not in str(denial.value.detail)
 
     def test_the_list_route_never_carries_the_inline_secret(self, monkeypatch):
         _, many = _serve(monkeypatch, _state(_legacy_gateway_result(), user_id=OWNER), OWNER)

@@ -529,19 +529,20 @@ def test_a_failed_token_mint_reports_its_status_and_not_the_response_body(monkey
     external IDP it comes from a third party -- and an OAuth error_description
     commonly echoes the request, which here carries client_secret in its form body.
     So the status is the diagnosis and the body must not travel."""
-    import urllib3
 
     class _Resp:
         status = 401
-        data = (
-            b'{"error":"invalid_client","error_description":"client_secret=notarealclientsecret-0000000000 rejected"}'
-        )
 
-    class _Http:
-        def request(self, *a, **kw):
-            return _Resp()
+        def __enter__(self):
+            return self
 
-    monkeypatch.setattr(urllib3, "PoolManager", lambda *a, **kw: _Http())
+        def __exit__(self, *_args):
+            pass
+
+        def read(self, *_args):
+            pytest.fail("A refused token response body must not be read")
+
+    monkeypatch.setattr(gateway_deployer, "no_redirect_urlopen", lambda *a, **kw: _Resp())
     monkeypatch.setattr(gateway_deployer, "resolve_client_secret", lambda ci: SECRET)
     # Hermetic: the real validator runs, over a public answer from a stubbed resolver.
     monkeypatch.setattr(socket, "getaddrinfo", _public_addrinfo)
@@ -564,13 +565,12 @@ def test_a_failed_token_mint_reports_its_status_and_not_the_response_body(monkey
 
 def test_an_unresolvable_token_endpoint_fails_closed_before_any_request(monkeypatch):
     """No DNS answer is not a pass: nothing is POSTed and the secret is never read."""
-    import urllib3
 
     def _gaierror(*_a, **_k):
         raise socket.gaierror(8, "nodename nor servname provided, or not known")
 
     monkeypatch.setattr(socket, "getaddrinfo", _gaierror)
-    monkeypatch.setattr(urllib3, "PoolManager", lambda *a, **kw: pytest.fail("a request was sent"))
+    monkeypatch.setattr(gateway_deployer, "no_redirect_urlopen", lambda *a, **kw: pytest.fail("a request was sent"))
     monkeypatch.setattr(gateway_deployer, "resolve_client_secret", lambda ci: pytest.fail("the secret was read"))
 
     with pytest.raises(ValueError, match="could not be resolved"):

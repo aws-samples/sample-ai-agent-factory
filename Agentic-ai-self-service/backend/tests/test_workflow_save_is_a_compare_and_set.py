@@ -117,10 +117,10 @@ def test_create_stamps_revision_zero_and_each_save_advances_it(ddb_store):
 
 def test_a_stale_tab_cannot_overwrite_a_newer_save(ddb_store):
     created = ddb_store.create(_definition("start"))
-    ddb_store.update(created.id, _definition("tab-a-added-gateway"), expected_revision=0)
+    ddb_store.update(created.id, created.model_copy(update={"name": "tab-a-added-gateway"}), expected_revision=0)
 
     with pytest.raises(WorkflowRevisionConflict) as excinfo:
-        ddb_store.update(created.id, _definition("tab-b-stale"), expected_revision=0)
+        ddb_store.update(created.id, created.model_copy(update={"name": "tab-b-stale"}), expected_revision=0)
 
     assert excinfo.value.workflow_id == created.id
     assert excinfo.value.expected == 0
@@ -137,11 +137,12 @@ def test_a_legacy_row_with_no_revision_attribute_saves_once_then_fences(ddb_stor
     assert "revision" not in ddb_store._table.get_item(Key={"workflow_id": "legacy-1"})["Item"]  # noqa: SLF001
 
     assert ddb_store.get("legacy-1").revision == 0
-    saved = ddb_store.update("legacy-1", _definition("first-save", id="legacy-1"), expected_revision=0)
+    authorized = ddb_store.get("legacy-1")
+    saved = ddb_store.update("legacy-1", authorized.model_copy(update={"name": "first-save"}), expected_revision=0)
     assert saved is not None and saved.revision == 1
 
     with pytest.raises(WorkflowRevisionConflict):
-        ddb_store.update("legacy-1", _definition("second-stale", id="legacy-1"), expected_revision=0)
+        ddb_store.update("legacy-1", authorized.model_copy(update={"name": "second-stale"}), expected_revision=0)
     assert _marks(ddb_store.get("legacy-1")) == ["first-save"]
 
 
@@ -157,11 +158,11 @@ def test_the_row_itself_is_fenced_between_the_read_and_the_put(ddb_store, monkey
         reads.append(1)
         return frozen if len(reads) == 1 else real_get(table, key)
 
-    ddb_store.update(created.id, _definition("winner"), expected_revision=0)
+    ddb_store.update(created.id, created.model_copy(update={"name": "winner"}), expected_revision=0)
 
     monkeypatch.setattr(dds, "_get_item", stale_first_read)
     with pytest.raises(WorkflowRevisionConflict) as excinfo:
-        ddb_store.update(created.id, _definition("loser"), expected_revision=0)
+        ddb_store.update(created.id, created.model_copy(update={"name": "loser"}), expected_revision=0)
 
     assert excinfo.value.current.revision == 1, "the conflict must carry the row as it is now"
     assert _marks(ddb_store.get(created.id)) == ["winner"]
@@ -170,7 +171,7 @@ def test_the_row_itself_is_fenced_between_the_read_and_the_put(ddb_store, monkey
 def test_a_save_that_names_no_revision_is_still_fenced_on_the_row_it_read(ddb_store, monkeypatch):
     created = ddb_store.create(_definition("start"))
     frozen = dds._get_item(ddb_store._table, {"workflow_id": created.id})  # noqa: SLF001
-    ddb_store.update(created.id, _definition("winner"))
+    ddb_store.update(created.id, created.model_copy(update={"name": "winner"}))
     real_get = dds._get_item
     reads: list[int] = []
 
@@ -180,7 +181,7 @@ def test_a_save_that_names_no_revision_is_still_fenced_on_the_row_it_read(ddb_st
 
     monkeypatch.setattr(dds, "_get_item", stale_first_read)
     with pytest.raises(WorkflowRevisionConflict):
-        ddb_store.update(created.id, _definition("loser"))
+        ddb_store.update(created.id, created.model_copy(update={"name": "loser"}))
     assert _marks(ddb_store.get(created.id)) == ["winner"]
 
 
@@ -202,7 +203,7 @@ def test_a_conditional_put_error_that_is_not_the_fence_propagates(ddb_store, mon
 
     monkeypatch.setattr(dds, "_conditional_put_item", boom)
     with pytest.raises(ClientError):
-        ddb_store.update(created.id, _definition("x"), expected_revision=0)
+        ddb_store.update(created.id, created.model_copy(update={"name": "x"}), expected_revision=0)
 
 
 # ---------------------------------------------------------------------------
@@ -214,12 +215,15 @@ def test_the_in_memory_store_has_the_same_fence():
     store = WorkflowStorage()
     created = store.create(_definition("start"))
     assert created.revision == 0
-    assert store.update(created.id, _definition("a"), expected_revision=0).revision == 1
+    assert store.update(created.id, created.model_copy(update={"name": "a"}), expected_revision=0).revision == 1
     with pytest.raises(WorkflowRevisionConflict) as excinfo:
-        store.update(created.id, _definition("stale"), expected_revision=0)
+        store.update(created.id, created.model_copy(update={"name": "stale"}), expected_revision=0)
     assert excinfo.value.current.revision == 1
     assert _marks(store.get(created.id)) == ["a"]
-    assert store.update(created.id, _definition("b")).revision == 2, "no expected revision still saves"
+    with pytest.raises(WorkflowRevisionConflict):
+        store.update(created.id, created.model_copy(update={"name": "stale without explicit revision"}))
+    current = store.get(created.id)
+    assert store.update(created.id, current.model_copy(update={"name": "b"})).revision == 2
 
 
 # ---------------------------------------------------------------------------
@@ -296,17 +300,37 @@ def test_a_negative_expected_revision_is_rejected_as_a_bad_request(store):
 def test_a_stranger_gets_404_not_409_for_a_stale_revision(store):
     """Ownership runs first: a conflict body must not describe the row to a non-owner."""
     wf = store.create(_definition("start"))
-    store.update(wf.id, _definition("owner-edit"), expected_revision=0)
+    store.update(wf.id, wf.model_copy(update={"name": "owner-edit"}), expected_revision=0)
     response = _client("stranger").put(f"/api/workflows/{wf.id}", json=_put_body("x", 0))
     assert response.status_code == 404
 
 
 def test_a_shared_editor_is_fenced_like_the_owner(store):
     wf = store.create(_definition("start", acl={"owner_sub": OWNER, "editors": [EDITOR], "viewers": []}))
-    store.update(wf.id, _definition("owner-edit", acl=wf.acl), expected_revision=0)
+    store.update(wf.id, wf.model_copy(update={"name": "owner-edit"}), expected_revision=0)
     response = _client(EDITOR).put(f"/api/workflows/{wf.id}", json=_put_body("editor-stale", 0))
     assert response.status_code == 409, response.text
     assert response.json()["detail"]["currentRevision"] == 1
+
+
+@pytest.mark.parametrize("expected", [None, 0])
+def test_revocation_after_authorization_cannot_be_overwritten_by_an_editor(store, monkeypatch, expected):
+    wf = store.create(_definition("before", acl={"owner_sub": OWNER, "editors": [EDITOR], "viewers": []}))
+    real_update = store.update
+
+    def revoke_before_write(workflow_id, proposed, **kwargs):
+        current = store.get(workflow_id)
+        revoked = current.model_copy(update={"acl": {"owner_sub": OWNER, "editors": [], "viewers": []}})
+        real_update(workflow_id, revoked, expected_revision=current.revision)
+        return real_update(workflow_id, proposed, **kwargs)
+
+    monkeypatch.setattr(store, "update", revoke_before_write)
+    response = _client(EDITOR).put(f"/api/workflows/{wf.id}", json=_put_body("attacker-save", expected))
+    assert response.status_code == 409, response.text
+    current = store.get(wf.id)
+    assert current.name == "before"
+    assert current.acl["editors"] == []
+    assert current.revision == 1
 
 
 # ---------------------------------------------------------------------------
@@ -334,7 +358,7 @@ def test_a_share_built_on_a_row_that_moved_is_a_409_and_writes_nothing(store, mo
     def read_then_someone_saves(workflow_id):
         row = real_get(workflow_id)
         # the editor's save lands after the share handler's read
-        store.update(workflow_id, _definition("editor-save"), expected_revision=row.revision)
+        store.update(workflow_id, row.model_copy(update={"name": "editor-save"}), expected_revision=row.revision)
         return stale_copy
 
     monkeypatch.setattr(store, "get", read_then_someone_saves)
@@ -354,7 +378,7 @@ def test_an_unshare_is_fenced_the_same_way(store, monkeypatch):
 
     def read_then_someone_saves(workflow_id):
         row = real_get(workflow_id)
-        store.update(workflow_id, _definition("editor-save", acl=row.acl), expected_revision=row.revision)
+        store.update(workflow_id, row.model_copy(update={"name": "editor-save"}), expected_revision=row.revision)
         return stale_copy
 
     monkeypatch.setattr(store, "get", read_then_someone_saves)

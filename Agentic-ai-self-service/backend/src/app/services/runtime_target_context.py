@@ -270,6 +270,13 @@ def _target_from_deployment(
     except Exception as exc:
         raise _unavailable("target session could not be established", exc) from exc
 
+    from app.services.runtime_adoption import require_imported_runtime_authorization
+
+    normalized = {
+        key: _field(deployment, key)
+        for key in ("imported", "workflow_id", "user_id", "import_authorization_owner_hash")
+    }
+    require_imported_runtime_authorization(normalized, runtime_arn, session, region)
     return OwnedRuntimeTarget(
         runtime_id=runtime_id,
         version_id=version_id,

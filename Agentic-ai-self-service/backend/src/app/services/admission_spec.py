@@ -22,6 +22,7 @@ from typing import Any
 
 from app.models.deployment_models import DeployRequest
 from app.schemas.agent_spec_v2 import AgentSpecV2, KnowledgeSpec, ToolSpec
+from app.services.integration_inventory import configuration_digest, gateway_targets
 from app.services.spec_compiler import CONNECTOR_TOOL_PREFIX
 from app.services.spec_service import KNOWLEDGE_GATEWAY_TOOLS, _merge_classified, _spec_safe_id
 
@@ -100,13 +101,30 @@ def _external_mcp(request: DeployRequest) -> list[ToolSpec]:
             continue
         ref = str(server.get("server_id") or server.get("serverId") or server.get("endpoint") or f"mcp-{index}")
         auth_type = server.get("auth_type") or server.get("authType")
-        endpoint = server.get("endpoint") or server.get("url")
+        endpoint = server.get("endpoint") or server.get("url") or server.get("server_url") or server.get("serverUrl")
         # The endpoint is part of the server's identity: a stable server_id pointed at a new host is a
         # different resource and must not inherit the old one's classification.
         auth: dict[str, Any] = {"type": auth_type} if auth_type else {}
         if endpoint:
             auth["endpoint"] = str(endpoint)
+        auth["configSha256"] = configuration_digest(server)
         tools.append(ToolSpec(id=_spec_safe_id(f"mcp-{index}-{ref}", f"mcp-{index}"), type="mcp", ref=ref, auth=auth))
+    return tools
+
+
+def _configured_gateway_targets(request: DeployRequest) -> list[ToolSpec]:
+    tools: list[ToolSpec] = []
+    for index, target in enumerate(gateway_targets(request.gateway_config)):
+        family = str(target.get("type") or target.get("target_type") or "unknown")
+        digest = configuration_digest(target)
+        tools.append(
+            ToolSpec(
+                id=f"gateway-target-{index}",
+                type="lambda" if family == "lambda" else "mcp",
+                ref=f"gateway-{family}:{digest}",
+                auth={"configSha256": digest, "targetType": family},
+            )
+        )
     return tools
 
 
@@ -193,6 +211,7 @@ def spec_for_deploy_request(
         + custom_tools
         + _connectors(request)
         + _external_mcp(request)
+        + _configured_gateway_targets(request)
         + _mcp_server_runtime(request)
         + _connected_tools(request)
     )

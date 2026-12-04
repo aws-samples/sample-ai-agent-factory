@@ -263,7 +263,14 @@ def test_the_default_strands_agent_returns_receipts():
     namespace = _lift(
         source,
         {"invoke"},
-        {**_helpers(), "app": _App, "Agent": lambda **_kwargs: agent, "load_model": lambda: None, "SYSTEM_PROMPT": "p"},
+        {
+            **_helpers(),
+            "app": _App,
+            "Agent": lambda **_kwargs: agent,
+            "load_model": lambda: None,
+            "SYSTEM_PROMPT": "p",
+            "_APPROVAL_HOOKS": [],
+        },
     )
 
     assert namespace["invoke"]({"prompt": "go"}) == {"response": "done", "tool_receipts": EXPECTED}

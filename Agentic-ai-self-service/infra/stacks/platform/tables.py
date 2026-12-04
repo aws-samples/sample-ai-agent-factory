@@ -92,12 +92,10 @@ def _create_gateway_name_claims_table(stack: cdk.Stack, cfg: PlatformConfig) -> 
             type=dynamodb.AttributeType.STRING,
         ),
         billing_mode=dynamodb.BillingMode.PAY_PER_REQUEST,
-        removal_policy=cfg.removal_policy,
-        # F-25: RETAIN alone does not stop an out-of-band DeleteTable (the
-        # AGENTCORE_ALLOW_DESTROY=true flip, a console click, a scripted sweep).
-        # Protection follows the same knob so destroy envs stay destroyable.
-        # ARCC cnt_h02wszR9St529D. Enforced by tests/test_f25_tables_are_deletion_protected.py.
-        deletion_protection=not cfg.allow_destroy,
+        removal_policy=cfg.table_removal_policy,
+        # Persistent records survive both CFN deletion and direct DeleteTable.
+        # Only explicit disposable fixtures disable these two protections.
+        deletion_protection=not cfg.allow_table_destroy,
         encryption=dynamodb.TableEncryption.AWS_MANAGED,
         point_in_time_recovery_specification=dynamodb.PointInTimeRecoverySpecification(
             point_in_time_recovery_enabled=True,
@@ -130,12 +128,10 @@ def _create_workflows_table(stack: cdk.Stack, cfg: PlatformConfig) -> dynamodb.T
         ),
         billing_mode=dynamodb.BillingMode.PAY_PER_REQUEST,
         # Audit #9: gated on env so prod doesn't lose data on teardown.
-        removal_policy=cfg.removal_policy,
-        # F-25: RETAIN alone does not stop an out-of-band DeleteTable (the
-        # AGENTCORE_ALLOW_DESTROY=true flip, a console click, a scripted sweep).
-        # Protection follows the same knob so destroy envs stay destroyable.
-        # ARCC cnt_h02wszR9St529D. Enforced by tests/test_f25_tables_are_deletion_protected.py.
-        deletion_protection=not cfg.allow_destroy,
+        removal_policy=cfg.table_removal_policy,
+        # Persistent records survive both CFN deletion and direct DeleteTable.
+        # Only explicit disposable fixtures disable these two protections.
+        deletion_protection=not cfg.allow_table_destroy,
         encryption=dynamodb.TableEncryption.AWS_MANAGED,
         point_in_time_recovery_specification=dynamodb.PointInTimeRecoverySpecification(
             point_in_time_recovery_enabled=True,
@@ -157,12 +153,10 @@ def _create_deployments_table(stack: cdk.Stack, cfg: PlatformConfig) -> dynamodb
             type=dynamodb.AttributeType.STRING,
         ),
         billing_mode=dynamodb.BillingMode.PAY_PER_REQUEST,
-        removal_policy=cfg.removal_policy,
-        # F-25: RETAIN alone does not stop an out-of-band DeleteTable (the
-        # AGENTCORE_ALLOW_DESTROY=true flip, a console click, a scripted sweep).
-        # Protection follows the same knob so destroy envs stay destroyable.
-        # ARCC cnt_h02wszR9St529D. Enforced by tests/test_f25_tables_are_deletion_protected.py.
-        deletion_protection=not cfg.allow_destroy,
+        removal_policy=cfg.table_removal_policy,
+        # Persistent records survive both CFN deletion and direct DeleteTable.
+        # Only explicit disposable fixtures disable these two protections.
+        deletion_protection=not cfg.allow_table_destroy,
         time_to_live_attribute="ttl",
         encryption=dynamodb.TableEncryption.AWS_MANAGED,
         point_in_time_recovery_specification=dynamodb.PointInTimeRecoverySpecification(
@@ -210,12 +204,10 @@ def _create_flows_table(stack: cdk.Stack, cfg: PlatformConfig) -> dynamodb.Table
             type=dynamodb.AttributeType.STRING,
         ),
         billing_mode=dynamodb.BillingMode.PAY_PER_REQUEST,
-        removal_policy=cfg.removal_policy,
-        # F-25: RETAIN alone does not stop an out-of-band DeleteTable (the
-        # AGENTCORE_ALLOW_DESTROY=true flip, a console click, a scripted sweep).
-        # Protection follows the same knob so destroy envs stay destroyable.
-        # ARCC cnt_h02wszR9St529D. Enforced by tests/test_f25_tables_are_deletion_protected.py.
-        deletion_protection=not cfg.allow_destroy,
+        removal_policy=cfg.table_removal_policy,
+        # Persistent records survive both CFN deletion and direct DeleteTable.
+        # Only explicit disposable fixtures disable these two protections.
+        deletion_protection=not cfg.allow_table_destroy,
         encryption=dynamodb.TableEncryption.AWS_MANAGED,
         point_in_time_recovery_specification=dynamodb.PointInTimeRecoverySpecification(
             point_in_time_recovery_enabled=True,
@@ -247,12 +239,10 @@ def _create_agent_versions_table(stack: cdk.Stack, cfg: PlatformConfig) -> dynam
             type=dynamodb.AttributeType.STRING,
         ),
         billing_mode=dynamodb.BillingMode.PAY_PER_REQUEST,
-        removal_policy=cfg.removal_policy,
-        # F-25: RETAIN alone does not stop an out-of-band DeleteTable (the
-        # AGENTCORE_ALLOW_DESTROY=true flip, a console click, a scripted sweep).
-        # Protection follows the same knob so destroy envs stay destroyable.
-        # ARCC cnt_h02wszR9St529D. Enforced by tests/test_f25_tables_are_deletion_protected.py.
-        deletion_protection=not cfg.allow_destroy,
+        removal_policy=cfg.table_removal_policy,
+        # Persistent records survive both CFN deletion and direct DeleteTable.
+        # Only explicit disposable fixtures disable these two protections.
+        deletion_protection=not cfg.allow_table_destroy,
         encryption=dynamodb.TableEncryption.AWS_MANAGED,
         point_in_time_recovery_specification=dynamodb.PointInTimeRecoverySpecification(
             point_in_time_recovery_enabled=True,
@@ -289,12 +279,10 @@ def _create_runtime_slots_table(stack: cdk.Stack, cfg: PlatformConfig) -> dynamo
             type=dynamodb.AttributeType.STRING,
         ),
         billing_mode=dynamodb.BillingMode.PAY_PER_REQUEST,
-        removal_policy=cfg.removal_policy,
-        # F-25: RETAIN alone does not stop an out-of-band DeleteTable (the
-        # AGENTCORE_ALLOW_DESTROY=true flip, a console click, a scripted sweep).
-        # Protection follows the same knob so destroy envs stay destroyable.
-        # ARCC cnt_h02wszR9St529D. Enforced by tests/test_f25_tables_are_deletion_protected.py.
-        deletion_protection=not cfg.allow_destroy,
+        removal_policy=cfg.table_removal_policy,
+        # Persistent records survive both CFN deletion and direct DeleteTable.
+        # Only explicit disposable fixtures disable these two protections.
+        deletion_protection=not cfg.allow_table_destroy,
         encryption=dynamodb.TableEncryption.AWS_MANAGED,
         point_in_time_recovery_specification=dynamodb.PointInTimeRecoverySpecification(
             point_in_time_recovery_enabled=True,
@@ -325,12 +313,10 @@ def _create_agent_registry_table(stack: cdk.Stack, cfg: PlatformConfig) -> dynam
             type=dynamodb.AttributeType.STRING,
         ),
         billing_mode=dynamodb.BillingMode.PAY_PER_REQUEST,
-        removal_policy=cfg.removal_policy,
-        # F-25: RETAIN alone does not stop an out-of-band DeleteTable (the
-        # AGENTCORE_ALLOW_DESTROY=true flip, a console click, a scripted sweep).
-        # Protection follows the same knob so destroy envs stay destroyable.
-        # ARCC cnt_h02wszR9St529D. Enforced by tests/test_f25_tables_are_deletion_protected.py.
-        deletion_protection=not cfg.allow_destroy,
+        removal_policy=cfg.table_removal_policy,
+        # Persistent records survive both CFN deletion and direct DeleteTable.
+        # Only explicit disposable fixtures disable these two protections.
+        deletion_protection=not cfg.allow_table_destroy,
         encryption=dynamodb.TableEncryption.AWS_MANAGED,
         point_in_time_recovery_specification=dynamodb.PointInTimeRecoverySpecification(
             point_in_time_recovery_enabled=True,
@@ -382,12 +368,10 @@ def _create_hitl_requests_table(stack: cdk.Stack, cfg: PlatformConfig) -> dynamo
             type=dynamodb.AttributeType.STRING,
         ),
         billing_mode=dynamodb.BillingMode.PAY_PER_REQUEST,
-        removal_policy=cfg.removal_policy,
-        # F-25: RETAIN alone does not stop an out-of-band DeleteTable (the
-        # AGENTCORE_ALLOW_DESTROY=true flip, a console click, a scripted sweep).
-        # Protection follows the same knob so destroy envs stay destroyable.
-        # ARCC cnt_h02wszR9St529D. Enforced by tests/test_f25_tables_are_deletion_protected.py.
-        deletion_protection=not cfg.allow_destroy,
+        removal_policy=cfg.table_removal_policy,
+        # Persistent records survive both CFN deletion and direct DeleteTable.
+        # Only explicit disposable fixtures disable these two protections.
+        deletion_protection=not cfg.allow_table_destroy,
         encryption=dynamodb.TableEncryption.AWS_MANAGED,
         time_to_live_attribute="ttl",
         point_in_time_recovery_specification=dynamodb.PointInTimeRecoverySpecification(
@@ -430,12 +414,10 @@ def _create_permission_requests_table(stack: cdk.Stack, cfg: PlatformConfig) -> 
             type=dynamodb.AttributeType.STRING,
         ),
         billing_mode=dynamodb.BillingMode.PAY_PER_REQUEST,
-        removal_policy=cfg.removal_policy,
-        # F-25: RETAIN alone does not stop an out-of-band DeleteTable (the
-        # AGENTCORE_ALLOW_DESTROY=true flip, a console click, a scripted sweep).
-        # Protection follows the same knob so destroy envs stay destroyable.
-        # ARCC cnt_h02wszR9St529D. Enforced by tests/test_f25_tables_are_deletion_protected.py.
-        deletion_protection=not cfg.allow_destroy,
+        removal_policy=cfg.table_removal_policy,
+        # Persistent records survive both CFN deletion and direct DeleteTable.
+        # Only explicit disposable fixtures disable these two protections.
+        deletion_protection=not cfg.allow_table_destroy,
         encryption=dynamodb.TableEncryption.AWS_MANAGED,
         point_in_time_recovery_specification=dynamodb.PointInTimeRecoverySpecification(
             point_in_time_recovery_enabled=True,
@@ -479,12 +461,10 @@ def _create_triggers_table(stack: cdk.Stack, cfg: PlatformConfig) -> dynamodb.Ta
             type=dynamodb.AttributeType.STRING,
         ),
         billing_mode=dynamodb.BillingMode.PAY_PER_REQUEST,
-        removal_policy=cfg.removal_policy,
-        # F-25: RETAIN alone does not stop an out-of-band DeleteTable (the
-        # AGENTCORE_ALLOW_DESTROY=true flip, a console click, a scripted sweep).
-        # Protection follows the same knob so destroy envs stay destroyable.
-        # ARCC cnt_h02wszR9St529D. Enforced by tests/test_f25_tables_are_deletion_protected.py.
-        deletion_protection=not cfg.allow_destroy,
+        removal_policy=cfg.table_removal_policy,
+        # Persistent records survive both CFN deletion and direct DeleteTable.
+        # Only explicit disposable fixtures disable these two protections.
+        deletion_protection=not cfg.allow_table_destroy,
         encryption=dynamodb.TableEncryption.AWS_MANAGED,
         point_in_time_recovery_specification=dynamodb.PointInTimeRecoverySpecification(
             point_in_time_recovery_enabled=True,
@@ -526,12 +506,10 @@ def _create_prompt_library_table(stack: cdk.Stack, cfg: PlatformConfig) -> dynam
             type=dynamodb.AttributeType.STRING,
         ),
         billing_mode=dynamodb.BillingMode.PAY_PER_REQUEST,
-        removal_policy=cfg.removal_policy,
-        # F-25: RETAIN alone does not stop an out-of-band DeleteTable (the
-        # AGENTCORE_ALLOW_DESTROY=true flip, a console click, a scripted sweep).
-        # Protection follows the same knob so destroy envs stay destroyable.
-        # ARCC cnt_h02wszR9St529D. Enforced by tests/test_f25_tables_are_deletion_protected.py.
-        deletion_protection=not cfg.allow_destroy,
+        removal_policy=cfg.table_removal_policy,
+        # Persistent records survive both CFN deletion and direct DeleteTable.
+        # Only explicit disposable fixtures disable these two protections.
+        deletion_protection=not cfg.allow_table_destroy,
         encryption=dynamodb.TableEncryption.AWS_MANAGED,
         point_in_time_recovery_specification=dynamodb.PointInTimeRecoverySpecification(
             point_in_time_recovery_enabled=True,
@@ -571,12 +549,10 @@ def _create_tag_policy_table(stack: cdk.Stack, cfg: PlatformConfig) -> dynamodb.
             type=dynamodb.AttributeType.STRING,
         ),
         billing_mode=dynamodb.BillingMode.PAY_PER_REQUEST,
-        removal_policy=cfg.removal_policy,
-        # F-25: RETAIN alone does not stop an out-of-band DeleteTable (the
-        # AGENTCORE_ALLOW_DESTROY=true flip, a console click, a scripted sweep).
-        # Protection follows the same knob so destroy envs stay destroyable.
-        # ARCC cnt_h02wszR9St529D. Enforced by tests/test_f25_tables_are_deletion_protected.py.
-        deletion_protection=not cfg.allow_destroy,
+        removal_policy=cfg.table_removal_policy,
+        # Persistent records survive both CFN deletion and direct DeleteTable.
+        # Only explicit disposable fixtures disable these two protections.
+        deletion_protection=not cfg.allow_table_destroy,
         encryption=dynamodb.TableEncryption.AWS_MANAGED,
         point_in_time_recovery_specification=dynamodb.PointInTimeRecoverySpecification(
             point_in_time_recovery_enabled=True,
@@ -603,12 +579,10 @@ def _create_budget_table(stack: cdk.Stack, cfg: PlatformConfig) -> dynamodb.Tabl
             type=dynamodb.AttributeType.STRING,
         ),
         billing_mode=dynamodb.BillingMode.PAY_PER_REQUEST,
-        removal_policy=cfg.removal_policy,
-        # F-25: RETAIN alone does not stop an out-of-band DeleteTable (the
-        # AGENTCORE_ALLOW_DESTROY=true flip, a console click, a scripted sweep).
-        # Protection follows the same knob so destroy envs stay destroyable.
-        # ARCC cnt_h02wszR9St529D. Enforced by tests/test_f25_tables_are_deletion_protected.py.
-        deletion_protection=not cfg.allow_destroy,
+        removal_policy=cfg.table_removal_policy,
+        # Persistent records survive both CFN deletion and direct DeleteTable.
+        # Only explicit disposable fixtures disable these two protections.
+        deletion_protection=not cfg.allow_table_destroy,
         encryption=dynamodb.TableEncryption.AWS_MANAGED,
         time_to_live_attribute="ttl",
         point_in_time_recovery_specification=dynamodb.PointInTimeRecoverySpecification(
@@ -648,12 +622,10 @@ def _create_audit_table(stack: cdk.Stack, cfg: PlatformConfig) -> dynamodb.Table
             type=dynamodb.AttributeType.STRING,
         ),
         billing_mode=dynamodb.BillingMode.PAY_PER_REQUEST,
-        removal_policy=cfg.removal_policy,
-        # F-25: RETAIN alone does not stop an out-of-band DeleteTable (the
-        # AGENTCORE_ALLOW_DESTROY=true flip, a console click, a scripted sweep).
-        # Protection follows the same knob so destroy envs stay destroyable.
-        # ARCC cnt_h02wszR9St529D. Enforced by tests/test_f25_tables_are_deletion_protected.py.
-        deletion_protection=not cfg.allow_destroy,
+        removal_policy=cfg.table_removal_policy,
+        # Persistent records survive both CFN deletion and direct DeleteTable.
+        # Only explicit disposable fixtures disable these two protections.
+        deletion_protection=not cfg.allow_table_destroy,
         encryption=dynamodb.TableEncryption.AWS_MANAGED,
         time_to_live_attribute="ttl",
         point_in_time_recovery_specification=dynamodb.PointInTimeRecoverySpecification(
@@ -687,12 +659,10 @@ def _create_usage_events_table(stack: cdk.Stack, cfg: PlatformConfig) -> dynamod
             type=dynamodb.AttributeType.STRING,
         ),
         billing_mode=dynamodb.BillingMode.PAY_PER_REQUEST,
-        removal_policy=cfg.removal_policy,
-        # F-25: RETAIN alone does not stop an out-of-band DeleteTable (the
-        # AGENTCORE_ALLOW_DESTROY=true flip, a console click, a scripted sweep).
-        # Protection follows the same knob so destroy envs stay destroyable.
-        # ARCC cnt_h02wszR9St529D. Enforced by tests/test_f25_tables_are_deletion_protected.py.
-        deletion_protection=not cfg.allow_destroy,
+        removal_policy=cfg.table_removal_policy,
+        # Persistent records survive both CFN deletion and direct DeleteTable.
+        # Only explicit disposable fixtures disable these two protections.
+        deletion_protection=not cfg.allow_table_destroy,
         encryption=dynamodb.TableEncryption.AWS_MANAGED,
         time_to_live_attribute="ttl",
         point_in_time_recovery_specification=dynamodb.PointInTimeRecoverySpecification(

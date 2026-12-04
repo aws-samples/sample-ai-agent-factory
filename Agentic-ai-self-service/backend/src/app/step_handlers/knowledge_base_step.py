@@ -1730,7 +1730,7 @@ def handler(event: dict, context) -> dict:  # noqa: ARG001
         # and CreateKnowledgeBase params are built. Otherwise cross-account
         # deploys grant/use the platform account's bucket from Lambda env.
         kb_config["bdaSupplementalS3Uri"] = f"s3://{artifact_bucket}"
-    foundation_model_id = kb_config.get("foundationModelId", "us.anthropic.claude-sonnet-5")
+    foundation_model_id = kb_config.get("foundationModelId", "global.anthropic.claude-sonnet-4-6")
     # Resolved once: the default above and every other model id in this step are
     # geography-prefixed, so their ARNs are inference profiles and carry the account.
     account_id = _get_account_id(event)
@@ -2203,7 +2203,7 @@ def handler(event: dict, context) -> dict:  # noqa: ARG001
             # rejects unknown keys on vectorIngestionConfiguration, so do not
             # add anything BDA-related here.
         elif parsing_strategy == "bedrock_foundation_model":
-            parsing_model_id = kb_config.get("parsingModelId", "us.anthropic.claude-sonnet-5")
+            parsing_model_id = kb_config.get("parsingModelId", "global.anthropic.claude-sonnet-4-6")
             fm_config: dict = {
                 "modelArn": _build_model_arn(region, parsing_model_id, account_id),
                 "parsingModality": "MULTIMODAL",

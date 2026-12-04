@@ -30,7 +30,7 @@ def _ddb_error() -> ClientError:
 
 
 def test_the_registry_store_raises_instead_of_returning_false():
-    from app.services.registry_store import RegistryStore
+    from app.services.registry_store import RegistryEntry, RegistryStore
 
     store = object.__new__(RegistryStore)
 
@@ -40,11 +40,15 @@ def test_the_registry_store_raises_instead_of_returning_false():
 
     store._table = _Table()
     with pytest.raises(ClientError):
-        store.delete("default", "slug")
+        store.delete(
+            "default",
+            "slug",
+            expected_entry=RegistryEntry(org_id="default", agent_slug="slug", owner_sub=CALLER, display_name="Slug"),
+        )
 
 
 def test_the_prompt_store_raises_instead_of_returning_false():
-    from app.services.prompt_library_store import PromptLibraryStore
+    from app.services.prompt_library_store import PromptEntry, PromptLibraryStore
 
     store = object.__new__(PromptLibraryStore)
 
@@ -54,7 +58,11 @@ def test_the_prompt_store_raises_instead_of_returning_false():
 
     store._table = _Table()
     with pytest.raises(ClientError):
-        store.delete("default", "p")
+        store.delete(
+            "default",
+            "p",
+            expected_entry=PromptEntry(org_id="default", prompt_name="p", owner_sub=CALLER, display_name="Prompt"),
+        )
 
 
 # --------------------------------------------------------------------------- the routers answer 503
@@ -78,7 +86,8 @@ class _FailingRegistry:
     def get(self, org_id, slug):
         return self._entry
 
-    def delete(self, org_id, slug):
+    def delete(self, org_id, slug, *, expected_entry):
+        assert expected_entry is self._entry
         raise _ddb_error()
 
 
@@ -89,7 +98,8 @@ class _FailingPrompts:
     def get(self, org_id, name):
         return self._entry
 
-    def delete(self, org_id, name):
+    def delete(self, org_id, name, *, expected_entry):
+        assert expected_entry is self._entry
         raise _ddb_error()
 
 
@@ -129,7 +139,8 @@ def test_a_successful_delete_is_still_a_200_with_success_true(monkeypatch):
     from app.services.prompt_library_store import PromptEntry
 
     class _Ok(_FailingPrompts):
-        def delete(self, org_id, name):
+        def delete(self, org_id, name, *, expected_entry):
+            assert expected_entry is self._entry
             return True
 
     entry = PromptEntry(prompt_name="p", owner_sub=CALLER, display_name="P")

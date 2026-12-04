@@ -26,6 +26,7 @@ from constructs import Construct
 from source_identity import SourceIdentity, derive_source_identity
 
 from .platform.api import add_cloudfront_cors_origin, build_api_gateway
+from .platform.backups import build_data_backups
 from .platform.buckets import build_artifacts_bucket, build_logging_bucket, upload_agentcore_deps
 from .platform.cloudfront_waf import build_cloudfront_distribution, build_frontend_bucket, build_waf_web_acl
 from .platform.cognito_auth import build_cognito
@@ -67,6 +68,7 @@ class PlatformStack(cdk.Stack):
         otel_sample_rate: str = "1.0",
         otel_service_name_prefix: str = "",
         source_identity: SourceIdentity | None = None,
+        disposable_tables: bool = False,
         **kwargs,
     ) -> None:
         super().__init__(scope, construct_id, **kwargs)
@@ -93,11 +95,14 @@ class PlatformStack(cdk.Stack):
         _allow_destroy = (environment_name or "").lower() in _destroy_envs or os.environ.get(
             "AGENTCORE_ALLOW_DESTROY", "false"
         ).lower() == "true"
+        if disposable_tables and (environment_name or "").lower() not in _destroy_envs:
+            raise ValueError("disposable_tables is restricted to dev/test/sandbox/preview/ephemeral fixtures")
         cfg = PlatformConfig(
             env=environment_name,
             project=project_name,
             removal_policy=RemovalPolicy.DESTROY if _allow_destroy else RemovalPolicy.RETAIN_ON_UPDATE_OR_DELETE,
             allow_destroy=_allow_destroy,
+            allow_table_destroy=disposable_tables,
         )
         # Platform OTEL defaults — feature is enabled iff both endpoint and
         # secret ARN are provided. Lambdas + agents inherit these.
@@ -322,6 +327,7 @@ class PlatformStack(cdk.Stack):
             state_machine=self.state_machine,
             trigger_dead_letter_queue=self.trigger_dispatch_dead_letter_queue,
         )
+        self.data_backups = build_data_backups(self, cfg, tables=tables, alarm_topic=self.alarm_topic)
 
         # --- Update SSM with runtime URLs ---
         build_runtime_ssm_parameters(self, cfg, self.api)

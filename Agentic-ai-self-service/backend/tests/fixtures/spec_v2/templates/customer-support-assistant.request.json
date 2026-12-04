@@ -36,7 +36,6 @@
     "mode": "shared",
     "provider": "cognito",
     "clientId": "",
-    "clientSecretRef": "",
     "discoveryUrl": "",
     "scopes": []
   },
@@ -48,6 +47,11 @@
         "type": "semantic",
         "name": "support_semantic",
         "description": "Long-term facts about the customer and their orders, recalled across sessions"
+      },
+      {
+        "type": "user_preferences",
+        "name": "support_preferences",
+        "description": "Preferred delivery update channels and weekdays, recalled across sessions"
       }
     ]
   },

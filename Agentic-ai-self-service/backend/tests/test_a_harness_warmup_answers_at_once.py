@@ -22,6 +22,7 @@ from app.services.runtime_invocation import invoke_verified_http_runtime
 
 HARNESS_ARN = "arn:aws:bedrock-agentcore:eu-west-1:123456789012:harness/mx_harness_ab12-AbCdEf1234"
 STATE = {
+    "user_id": "sub-1",
     "deployment_mode": "harness",
     "harness_arn": HARNESS_ARN,
     "target_account_id": "123456789012",

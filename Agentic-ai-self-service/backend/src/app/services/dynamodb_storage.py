@@ -224,11 +224,11 @@ def _serialize_workflow(workflow: WorkflowDefinition) -> dict:
     Returns:
         Dict suitable for DynamoDB put_item
     """
-    from app.services.credential_scrub import scrub_write_only_credentials
+    from app.services.credential_scrub import scrub_write_only_credentials, strip_invalid_identity_secret_references
 
     # The typed model already excludes its declared credential fields; this catches any dict-shaped
     # configuration that a future model widens, so storage never holds a raw credential.
-    item = scrub_write_only_credentials(workflow.model_dump(mode="json"))
+    item = strip_invalid_identity_secret_references(scrub_write_only_credentials(workflow.model_dump(mode="json")))
     # Ensure workflow_id is set as the partition key
     item["workflow_id"] = item.pop("id")
     # DynamoDB requires Decimal instead of float
@@ -381,7 +381,8 @@ class DynamoDBWorkflowStorage:
         advances ``revision``. The write is conditioned on the row still being at the revision
         this method READ: the in-Python ``expected_revision`` check catches a client whose copy
         is stale, and the DynamoDB condition catches the other writer that landed between this
-        read and this put. A client that names no revision is still fenced on the row it read.
+        read and this put. Without an explicit revision, the supplied model's revision is fenced;
+        a newer storage read never authorizes overwriting a model built from an older ACL.
 
         Args:
             workflow_id: The ID of the workflow to update
@@ -401,8 +402,15 @@ class DynamoDBWorkflowStorage:
             return None
 
         existing = _deserialize_workflow(existing_item)
-        if expected_revision is not None and existing.revision != expected_revision:
+        if expected_revision is None:
+            expected_revision = workflow.revision
+        if (
+            existing.revision != expected_revision
+            or existing.owner_sub != workflow.owner_sub
+            or existing.created_at != workflow.created_at
+        ):
             raise WorkflowRevisionConflict(workflow_id, expected_revision, existing)
+        workflow = WorkflowDefinition.model_validate(workflow.model_dump())
         updated = workflow.model_copy(
             update={
                 "id": workflow_id,
@@ -414,6 +422,15 @@ class DynamoDBWorkflowStorage:
 
         item = _serialize_workflow(updated)
         condition, values = _revision_fence(existing.revision)
+        # Revision zero can recur after delete/reimport. Bind the write to the
+        # authorized row's owner and server-created incarnation as well.
+        condition = f"attribute_exists(workflow_id) AND ({condition}) AND created_at = :created_at"
+        values[":created_at"] = existing_item["created_at"]
+        if "owner_sub" in existing_item:
+            condition += " AND owner_sub = :owner_sub"
+            values[":owner_sub"] = existing_item["owner_sub"]
+        else:
+            condition += " AND attribute_not_exists(owner_sub)"
         try:
             _conditional_put_item(
                 self._table,

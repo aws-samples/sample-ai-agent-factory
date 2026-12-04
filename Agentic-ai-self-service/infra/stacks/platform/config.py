@@ -171,6 +171,18 @@ class PlatformConfig:
     project: str
     removal_policy: RemovalPolicy
     allow_destroy: bool
+    # Persistent data is independent of an environment's name. A deployment
+    # called "dev" can contain real records; only explicit disposable fixtures
+    # opt out of table protection and scheduled backups.
+    allow_table_destroy: bool = False
+
+    @property
+    def table_removal_policy(self) -> RemovalPolicy:
+        return (
+            RemovalPolicy.DESTROY
+            if self.allow_table_destroy
+            else RemovalPolicy.RETAIN_ON_UPDATE_OR_DELETE
+        )
 
     def global_resource_name(self, stack: cdk.Stack, suffix: str) -> str:
         """Name an ACCOUNT-GLOBAL resource so two regions can coexist in one account.

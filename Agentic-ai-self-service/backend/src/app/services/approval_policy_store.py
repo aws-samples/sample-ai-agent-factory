@@ -13,6 +13,8 @@ BeforeToolInvocation hook (services/code_generator) reads to gate tools.
 from __future__ import annotations
 
 import json
+import os
+from typing import Literal
 
 import boto3
 from pydantic import BaseModel, Field
@@ -31,7 +33,7 @@ class ApprovalPolicy(BaseModel):
 
     name: str = Field(min_length=1, max_length=128)
     tool_match: list[str] = Field(default_factory=list, max_length=50)
-    mode: str = Field(default="require")  # require | notify
+    mode: Literal["require", "notify"] = "require"
     timeout_seconds: int = Field(default=3600, ge=0, le=86400)
     enabled: bool = True
 
@@ -57,17 +59,24 @@ class ApprovalPolicyStore:
         return True
 
     def list(self, org_id: str) -> list[ApprovalPolicy]:
-        resp = self._table.query(
-            KeyConditionExpression="org_id = :o AND begins_with(sk, :p)",
-            ExpressionAttributeValues={":o": org_id, ":p": _APPROVAL_PREFIX},
-        )
-        return [_to_policy(i) for i in resp.get("Items", [])]
+        kwargs = {
+            "KeyConditionExpression": "org_id = :o AND begins_with(sk, :p)",
+            "ExpressionAttributeValues": {":o": org_id, ":p": _APPROVAL_PREFIX},
+            "ConsistentRead": True,
+        }
+        policies = []
+        while True:
+            resp = self._table.query(**kwargs)
+            policies.extend(_to_policy(item) for item in resp.get("Items", []))
+            if not resp.get("LastEvaluatedKey"):
+                return policies
+            kwargs["ExclusiveStartKey"] = resp["LastEvaluatedKey"]
 
 
 def _to_policy(item: dict) -> ApprovalPolicy:
     return ApprovalPolicy(
         name=item.get("name", (item.get("sk", "") or "").replace(_APPROVAL_PREFIX, "")),
-        tool_match=list(item.get("tool_match", [])),
+        tool_match=item.get("tool_match", []),
         mode=item.get("mode", "require"),
         timeout_seconds=int(item.get("timeout_seconds", 3600)),
         enabled=bool(item.get("enabled", True)),
@@ -84,3 +93,10 @@ def serialize_for_agent(policies: list[ApprovalPolicy]) -> str:
         {"name": p.name, "tool_match": p.tool_match, "mode": p.mode} for p in policies if p.enabled and p.tool_match
     ]
     return json.dumps(payload) if payload else ""
+
+
+def load_enabled_approval_policies(region: str, org_id: str = "default") -> list[ApprovalPolicy]:
+    table_name = os.environ.get("TAG_POLICY_TABLE_NAME", "")
+    if not table_name:
+        return []  # Explicitly unconfigured organization policy feature.
+    return [policy for policy in ApprovalPolicyStore(table_name, region).list(org_id) if policy.enabled]

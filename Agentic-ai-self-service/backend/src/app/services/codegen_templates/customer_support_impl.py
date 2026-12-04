@@ -6,6 +6,7 @@ Lambda and the CFN-exported customer-support tools Lambda.
 """
 
 import json
+import math as _support_math
 
 CUSTOMERS = {
     "CUST-001": {
@@ -71,8 +72,34 @@ ORDERS = {
 REFUNDS = {}
 
 
+class ToolInputError(ValueError):
+    """A caller-safe validation failure; never includes the supplied value."""
+
+    def __init__(self, field, detail):
+        self.field = field
+        self.detail = detail
+        super().__init__(detail)
+
+
+def _support_object(event):
+    if not isinstance(event, dict):
+        raise ToolInputError("input", "Tool input must be a JSON object")
+
+
+def _support_string(event, field, maximum=64):
+    _support_object(event)
+    value = event.get(field)
+    if not isinstance(value, str) or not value.strip() or len(value) > maximum:
+        raise ToolInputError(field, f"{field} must be a non-empty string of at most {maximum} characters")
+    return value
+
+
+def _support_validation_body(error):
+    return json.dumps({"error": "invalid_tool_input", "field": error.field, "detail": error.detail})
+
+
 def _do_get_order(event):
-    order_id = event.get("order_id", "")
+    order_id = _support_string(event, "order_id")
     order = ORDERS.get(order_id)
     if not order:
         return json.dumps({"error": f"Order {order_id} not found. Valid IDs: {', '.join(ORDERS.keys())}"})
@@ -80,7 +107,7 @@ def _do_get_order(event):
 
 
 def _do_get_customer(event):
-    customer_id = event.get("customer_id", "")
+    customer_id = _support_string(event, "customer_id")
     customer = CUSTOMERS.get(customer_id)
     if not customer:
         return json.dumps({"error": f"Customer {customer_id} not found. Valid IDs: {', '.join(CUSTOMERS.keys())}"})
@@ -97,8 +124,11 @@ def _do_get_customer(event):
 
 
 def _do_list_orders(event):
-    customer_id = event.get("customer_id", "")
+    customer_id = _support_string(event, "customer_id")
     limit = event.get("limit", 10)
+    # bool is an int subclass; accepting it silently changes the requested limit.
+    if type(limit) is not int or not 1 <= limit <= 100:
+        raise ToolInputError("limit", "limit must be an integer from 1 to 100")
     if customer_id not in CUSTOMERS:
         return json.dumps({"error": f"Customer {customer_id} not found"})
     orders = [
@@ -113,14 +143,19 @@ def _do_list_orders(event):
 def _do_process_refund(event):
     import uuid as _uuid
 
-    order_id = event.get("order_id", "")
+    order_id = _support_string(event, "order_id")
     amount = event.get("amount")
-    reason = event.get("reason", "")
+    reason = _support_string(event, "reason", maximum=500)
+    if (
+        isinstance(amount, bool)
+        or not isinstance(amount, (int, float))
+        or (isinstance(amount, float) and not _support_math.isfinite(amount))
+        or amount <= 0
+    ):
+        raise ToolInputError("amount", "amount must be a finite positive number")
     order = ORDERS.get(order_id)
     if not order:
         return json.dumps({"error": f"Order {order_id} not found"})
-    if amount is None or amount <= 0:
-        return json.dumps({"error": "Refund amount must be positive"})
     if amount > order["total"]:
         return json.dumps({"error": f"Refund amount ${amount} exceeds order total ${order['total']}"})
     refund_id = f"REF-{_uuid.uuid4().hex[:5].upper()}"

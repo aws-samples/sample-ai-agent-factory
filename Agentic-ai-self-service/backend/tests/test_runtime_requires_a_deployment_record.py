@@ -40,9 +40,11 @@ what it rejects is compatible with rejecting everything.
 from __future__ import annotations
 
 import sys
+from contextlib import nullcontext
 from unittest.mock import MagicMock, patch
 
 import pytest
+from fastapi import HTTPException
 from fastapi.testclient import TestClient
 
 sys.path.insert(0, "src")
@@ -50,6 +52,7 @@ sys.path.insert(0, "src")
 import app.deployment_handler as dh  # noqa: E402
 import app.stream_handler as sh  # noqa: E402
 from app.services import step_clients  # noqa: E402
+from app.services.runtime_invocation import invoke_verified_http_runtime  # noqa: E402
 
 RUNTIME = "victim_runtime_abc123"
 OWNER = "owner-sub-1111"
@@ -197,12 +200,32 @@ def test_the_owner_can_still_invoke_a_record_that_has_an_arn(invoker, monkeypatc
     assert invoker._invokes[0]["agentRuntimeArn"] == arn
 
 
-def test_a_legacy_record_with_no_owner_is_still_usable(invoker, monkeypatch):
-    """Pre-tenancy records carry user_id=None and must keep working -- that carve-out
-    is deliberate and documented at the call site. It is the *absence of a record*
-    that stops being a free pass, not the absence of an owner on one."""
-    monkeypatch.setattr(dh, "_scan_for_runtime", lambda table, rid: _record(user_id=None))
-    assert _post(invoker, ATTACKER).status_code == 200
+@pytest.mark.parametrize("owner", [None, "", " ", False, 0])
+@pytest.mark.parametrize("caller", [ATTACKER, OWNER, None, ""])
+def test_an_unattributable_record_cannot_be_invoked(invoker, monkeypatch, owner, caller):
+    monkeypatch.setattr(dh, "_scan_for_runtime", lambda table, rid: _record(user_id=owner))
+    response = _post(invoker, caller)
+    assert response.status_code == 404, response.text
+    assert response.json() == {"detail": "Runtime not found"}
+    assert invoker._invokes == []
+
+
+def test_an_absent_owner_is_not_inferred_from_the_request(invoker, monkeypatch):
+    record = _record()
+    del record["user_id"]
+    monkeypatch.setattr(dh, "_scan_for_runtime", lambda table, rid: dict(record))
+    assert _post(invoker, OWNER).status_code == 404
+    assert invoker._invokes == []
+
+
+def test_a_trusted_backfill_restores_only_the_assigned_owners_access(invoker, monkeypatch):
+    record = _record(user_id=None)
+    monkeypatch.setattr(dh, "_scan_for_runtime", lambda table, rid: dict(record))
+    assert _post(invoker, OWNER).status_code == 404
+    record["user_id"] = OWNER
+    assert _post(invoker, ATTACKER).status_code == 404
+    assert _post(invoker, OWNER).json()["success"] is True
+    assert len(invoker._invokes) == 1
 
 
 # ---------------------------------------------------------------------------
@@ -281,6 +304,48 @@ def test_the_stream_route_still_serves_the_owner(monkeypatch):
     out, calls = _stream(OWNER, _record(), monkeypatch)
     assert len(calls) == 1, out
     assert calls[0]["agentRuntimeArn"].endswith(f"runtime/{RUNTIME}")
+
+
+@pytest.mark.parametrize("owner", [None, "", " ", False, 0])
+def test_the_function_url_rejects_unattributable_records_for_tenant_callers(monkeypatch, owner):
+    out, calls = _stream(ATTACKER, _record(user_id=owner), monkeypatch)
+    assert "Runtime not found" in out
+    assert calls == []
+
+
+def test_the_function_url_preserves_the_explicit_iam_operator_boundary(monkeypatch):
+    out, calls = _stream("iam:AIDAEXAMPLE", _record(), monkeypatch)
+    assert len(calls) == 1, out
+
+
+@pytest.mark.parametrize("owner", [None, "", " ", False, 0, ATTACKER])
+def test_shared_invocation_cannot_promote_or_dispatch_an_unowned_target(owner):
+    session = MagicMock()
+    promote = MagicMock()
+    harness = MagicMock()
+    dispatch = MagicMock()
+    with pytest.raises(HTTPException) as denial:
+        invoke_verified_http_runtime(
+            dh.TestRequest(runtimeId=RUNTIME, input="hi"),
+            caller_sub=OWNER,
+            deployment_state=_record(user_id=owner, deployment_mode="harness"),
+            runtime_id=RUNTIME,
+            runtime_arn=SYNTHESIZED_ARN,
+            region=REGION,
+            target_session=session,
+            promote_policy=promote,
+            invoke_harness=harness,
+            resolve_memory_identity=MagicMock(),
+            gateway_session=lambda _: nullcontext(),
+            get_gateway_token=MagicMock(),
+            on_dispatch=dispatch,
+        )
+    assert denial.value.status_code == 404
+    assert denial.value.detail == "Runtime not found"
+    session.client.assert_not_called()
+    promote.assert_not_called()
+    harness.assert_not_called()
+    dispatch.assert_not_called()
 
 
 # ---------------------------------------------------------------------------
@@ -398,6 +463,112 @@ def test_the_owner_can_still_delete(deleter, monkeypatch):
     assert deleter._destroyed == [RUNTIME]
 
 
+@pytest.mark.parametrize("owner", [None, "", " \t", False, 0])
+@pytest.mark.parametrize("imported", [False, True])
+@pytest.mark.parametrize("slow", [False, True])
+def test_ownerless_delete_cannot_forget_claim_or_dispatch(deleter, monkeypatch, owner, imported, slow):
+    record = _record(user_id=owner, imported=imported)
+    claim = MagicMock(return_value=True)
+    forget = MagicMock()
+    classify = MagicMock(return_value=slow)
+    monkeypatch.setattr(dh, "_lookup_deployment_record", lambda rid: record)
+    monkeypatch.setattr(dh, "_scan_for_runtime", lambda table, rid: record)
+    monkeypatch.setattr(dh, "_claim_delete_status", claim)
+    monkeypatch.setattr(dh, "_forget_imported_runtime", forget)
+    monkeypatch.setattr(dh, "_is_slow_delete", classify)
+    monkeypatch.setattr(dh, "_set_delete_status", MagicMock())
+
+    response = _delete(deleter, ATTACKER)
+
+    assert response.status_code == 404, response.text
+    assert response.json()["detail"] == "Runtime not found"
+    claim.assert_not_called()
+    forget.assert_not_called()
+    classify.assert_not_called()
+    assert deleter._destroyed == []
+
+
+@pytest.mark.parametrize(
+    ("owner", "caller"),
+    [(None, ATTACKER), ("", ATTACKER), (" \t", ATTACKER), (False, ATTACKER), (0, ATTACKER), (None, None), (" ", " ")],
+)
+@pytest.mark.parametrize("imported", [False, True])
+def test_shared_cleanup_cannot_destroy_or_forget_an_unattributable_record(
+    deleter, monkeypatch, owner, caller, imported
+):
+    record = _record(user_id=owner, imported=imported)
+    forget = MagicMock()
+    monkeypatch.setattr(dh, "_scan_for_runtime", lambda table, rid: record)
+    monkeypatch.setattr(dh, "_forget_imported_runtime", forget)
+
+    with pytest.raises(HTTPException) as denial:
+        dh._run_delete_cleanup(RUNTIME, caller)
+
+    assert denial.value.status_code == 404
+    assert denial.value.detail == "Runtime not found"
+    forget.assert_not_called()
+    assert deleter._destroyed == []
+
+
+@pytest.mark.parametrize("owner", [None, "", " \t", False, 0, ATTACKER])
+def test_background_delete_cannot_mutate_an_unowned_record(monkeypatch, owner):
+    record = _record(user_id=owner)
+    cleanup = MagicMock(return_value=dh.DeleteResponse(success=True, message="deleted"))
+    status = MagicMock()
+    continue_delete = MagicMock()
+    monkeypatch.setattr(dh, "_lookup_deployment_record", lambda rid: record)
+    monkeypatch.setattr(dh, "_run_delete_cleanup", cleanup)
+    monkeypatch.setattr(dh, "_set_delete_status", status)
+    monkeypatch.setattr(dh, "_continue_async_delete", continue_delete)
+
+    assert dh._run_async_delete({"runtime_id": RUNTIME, "caller_sub": OWNER}) == {"success": False}
+
+    cleanup.assert_not_called()
+    status.assert_not_called()
+    continue_delete.assert_not_called()
+
+
+def test_background_delete_still_serves_the_exact_owner(monkeypatch):
+    cleanup = MagicMock(return_value=dh.DeleteResponse(success=True, message="deleted"))
+    status = MagicMock()
+    monkeypatch.setattr(dh, "_lookup_deployment_record", lambda rid: _record())
+    monkeypatch.setattr(dh, "_run_delete_cleanup", cleanup)
+    monkeypatch.setattr(dh, "_set_delete_status", status)
+
+    assert dh._run_async_delete({"runtime_id": RUNTIME, "caller_sub": OWNER}) == {"success": True}
+
+    cleanup.assert_called_once_with(RUNTIME, OWNER, allow_imported_destroy=False)
+    status.assert_called_once_with("dep-1", "deleted", "deleted")
+
+
+def test_dispatcher_does_not_write_failed_after_cleanup_rejects_ownership(deleter, monkeypatch):
+    status = MagicMock()
+    monkeypatch.setattr(dh, "_lookup_deployment_record", lambda rid: _record())
+    monkeypatch.setattr(dh, "_set_delete_status", status)
+    monkeypatch.setattr(
+        dh, "_run_delete_cleanup", MagicMock(side_effect=HTTPException(status_code=404, detail="Runtime not found"))
+    )
+
+    response = _delete(deleter, OWNER)
+
+    assert response.status_code == 404, response.text
+    status.assert_not_called()
+    assert deleter._destroyed == []
+
+
+def test_background_delete_does_not_write_failed_after_cleanup_rejects_ownership(monkeypatch):
+    status = MagicMock()
+    monkeypatch.setattr(dh, "_lookup_deployment_record", lambda rid: _record())
+    monkeypatch.setattr(dh, "_set_delete_status", status)
+    monkeypatch.setattr(
+        dh, "_run_delete_cleanup", MagicMock(side_effect=HTTPException(status_code=404, detail="Runtime not found"))
+    )
+
+    assert dh._run_async_delete({"runtime_id": RUNTIME, "caller_sub": OWNER}) == {"success": False}
+
+    status.assert_not_called()
+
+
 # ---------------------------------------------------------------------------
 # Imported runtimes — the opt-in the docstring promised
 # ---------------------------------------------------------------------------
@@ -433,7 +604,10 @@ def test_a_legacy_imported_record_is_recognised_by_its_workflow_id(deleter, monk
 
 
 def test_import_marks_the_record_so_delete_can_see_it(monkeypatch):
+    from app.services.resource_ownership import OWNER_SUB_HASH_TAG_KEY, owner_sub_hash
+
     created = {}
+    arn = f"arn:aws:bedrock-agentcore:{REGION}:{ACCOUNT}:runtime/{RUNTIME}"
 
     class _ImportStore(_Store):
         def create(self, state):
@@ -442,14 +616,19 @@ def test_import_marks_the_record_so_delete_can_see_it(monkeypatch):
 
     class _Ctrl:
         def get_agent_runtime(self, agentRuntimeId):  # noqa: N803
-            return {"agentRuntimeName": agentRuntimeId, "status": "READY"}
+            assert agentRuntimeId == RUNTIME
+            return {"agentRuntimeName": agentRuntimeId, "agentRuntimeArn": arn, "status": "READY"}
+
+        def list_tags_for_resource(self, resourceArn):  # noqa: N803
+            assert resourceArn == arn
+            return {"tags": {OWNER_SUB_HASH_TAG_KEY: owner_sub_hash(OWNER)}}
 
     monkeypatch.setattr(dh, "_get_state_store", lambda: _ImportStore())
     monkeypatch.setattr(dh, "_scan_for_runtime", lambda table, rid: None)
     monkeypatch.setattr(dh.boto3, "client", lambda *a, **k: _Ctrl())
     monkeypatch.setattr(dh, "_get_user_id", lambda req: OWNER)
     c = TestClient(dh.deployment_app)
-    arn = f"arn:aws:bedrock-agentcore:{REGION}:{ACCOUNT}:runtime/{RUNTIME}"
     r = c.post("/api/runtime/import", json={"runtimeArn": arn})
     assert r.status_code == 201, r.text
     assert created["state"].imported is True
+    assert created["state"].import_authorization_owner_hash == owner_sub_hash(OWNER)

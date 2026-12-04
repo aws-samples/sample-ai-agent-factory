@@ -256,7 +256,7 @@ def test_create_external_oauth_config_rejects_imds_rebound_url() -> None:
         return_value=_addrinfo_for("169.254.169.254"),
     ):
         with pytest.raises(_DiscoveryUrlBlocked):
-            _create_external_oauth_config(identity_config, region="us-east-1")
+            _create_external_oauth_config(identity_config, region="us-east-1", authorizer_preview_only=True)
 
 
 def test_create_external_oauth_config_rejects_http_scheme() -> None:
@@ -269,7 +269,7 @@ def test_create_external_oauth_config_rejects_http_scheme() -> None:
         "discovery_url": "http://login.example/.well-known/openid-configuration",
     }
     with pytest.raises(_DiscoveryUrlInvalid):
-        _create_external_oauth_config(identity_config, region="us-east-1")
+        _create_external_oauth_config(identity_config, region="us-east-1", authorizer_preview_only=True)
 
 
 def test_create_external_oauth_config_no_url_skips_validation() -> None:
@@ -282,7 +282,7 @@ def test_create_external_oauth_config_no_url_skips_validation() -> None:
         "client_secret": "shh",
         # discovery_url intentionally omitted
     }
-    out = _create_external_oauth_config(identity_config, region="us-east-1")
+    out = _create_external_oauth_config(identity_config, region="us-east-1", authorizer_preview_only=True)
     assert out["client_info"]["token_endpoint"] == ""
     assert out["authorizer_config"]["customJWTAuthorizer"]["discoveryUrl"] == ""
 

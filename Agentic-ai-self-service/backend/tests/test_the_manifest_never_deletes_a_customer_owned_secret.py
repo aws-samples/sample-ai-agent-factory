@@ -107,9 +107,8 @@ def test_a_secret_row_cannot_delete_without_exact_deployment_proof():
 # ---------------------------------------------------------------------------
 
 
-def test_an_external_provider_ref_is_not_marked_as_ours():
-    """The live case. The reference is carried (the runtime has to resolve it) but it is
-    NOT marked as something this deploy minted."""
+def test_an_external_provider_marks_only_its_authorized_deployment_copy_as_ours():
+    """The original customer credential never becomes a teardown member."""
     doc = MagicMock()
     doc.read.return_value = b'{"token_endpoint": "https://acme.okta.com/oauth2/v1/token"}'
     doc.__enter__ = lambda s: s
@@ -122,12 +121,17 @@ def test_an_external_provider_ref_is_not_marked_as_ours():
     }
     with (
         patch("socket.getaddrinfo", return_value=[(2, 1, 0, "", ("52.94.236.248", 443))]),
-        patch("urllib.request.urlopen", return_value=doc),
+        patch.object(gd, "no_redirect_urlopen", return_value=doc),
+        patch.object(gd, "stage_external_idp_secret", return_value=MINTED) as stage,
     ):
-        ci = gd._create_external_oauth_config(identity_config, region="us-east-1")["client_info"]
+        ci = gd._create_external_oauth_config(
+            identity_config, region="us-east-1", owner_sub="owner", deployment_id="deployment"
+        )["client_info"]
 
-    assert ci["client_secret_ref"] == CUSTOMER
-    assert "minted_client_secret_ref" not in ci
+    assert stage.call_args.kwargs["secret_ref"] == CUSTOMER
+    assert ci["client_secret_ref"] == MINTED
+    assert ci["minted_client_secret_ref"] == MINTED
+    assert CUSTOMER not in ci.values()
 
 
 def test_a_dedicated_pool_marks_its_own_copy():

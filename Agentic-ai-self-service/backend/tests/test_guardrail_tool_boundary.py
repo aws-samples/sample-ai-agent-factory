@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ast
 import json
 from types import SimpleNamespace
 from unittest.mock import MagicMock
@@ -147,9 +148,30 @@ def _config():
 def _assert_tool_boundary(code):
     assert "class _ToolGuardrailHook" in code
     assert "apply_guardrail(" in code
-    assert 'hooks=globals().get("_GUARDRAIL_HOOKS", [])' in code
     assert "event.cancel_tool" in code
     assert "event.result = _guardrail_error_result" in code
+    tree = ast.parse(code)
+    calls = [node for node in ast.walk(tree) if isinstance(node, ast.Call)]
+    agents = [call for call in calls if isinstance(call.func, ast.Name) and call.func.id == "Agent"]
+    # Every authenticated, delegated and fallback constructor must compose both
+    # boundaries once, screening the tool before its approval hook can allow it.
+    assert len(agents) == 4
+    expected_hooks = ast.parse("globals().get('_GUARDRAIL_HOOKS', []) + _APPROVAL_HOOKS", mode="eval").body
+    for call in agents:
+        hooks = [keyword for keyword in call.keywords if keyword.arg == "hooks"]
+        assert len(hooks) == 1
+        assert ast.dump(hooks[0].value) == ast.dump(expected_hooks)
+        models = [keyword for keyword in call.keywords if keyword.arg == "model"]
+        assert len(models) == 1
+        assert ast.dump(models[0].value) == ast.dump(ast.Name(id="model", ctx=ast.Load()))
+    models = [call for call in calls if isinstance(call.func, ast.Name) and call.func.id == "BedrockModel"]
+    assert len(models) == 2
+    for call in models:
+        splats = [keyword for keyword in call.keywords if keyword.arg is None]
+        assert len(splats) == 1
+        assert ast.dump(splats[0].value) == ast.dump(ast.Name(id="_GUARDRAIL_KWARGS", ctx=ast.Load()))
+        assert not any(keyword.arg in {"hooks", "guardrail_config", "guardrailConfig"} for keyword in call.keywords)
+    assert not any(isinstance(call.func, ast.Attribute) and call.func.attr == "converse" for call in calls)
 
 
 def test_generated_strands_gateway_has_pre_and_post_tool_guardrails():
@@ -173,7 +195,7 @@ def test_guardrail_and_hitl_hooks_compose_guardrail_first():
     )
 
     compile(code, "guarded-hitl.py", "exec")
-    assert 'hooks=globals().get("_GUARDRAIL_HOOKS", []) + _APPROVAL_HOOKS' in code
+    _assert_tool_boundary(code)
     assert 'if getattr(event, "cancel_tool", False):' in code
 
 
@@ -200,17 +222,60 @@ def test_forced_code_interpreter_path_uses_guarded_wrapper():
     assert "stdout = execute_python(code)" not in code
 
 
-def test_mutation_removing_tool_hooks_is_detected():
+@pytest.mark.parametrize(
+    "mutation",
+    [
+        "missing",
+        "reversed",
+        "duplicated",
+        "nested_decoy",
+        "duplicate_keyword",
+        "model_misuse",
+        "converse_splat",
+        "converse_call",
+    ],
+)
+def test_mutation_removing_tool_hooks_is_detected(mutation):
     code = generate_agent_code(
         _config(),
         tools=["gateway", "guardrails"],
         template_id="strands-gateway-agent",
         portable=True,
     )
-    mutant = code.replace(
-        'hooks=globals().get("_GUARDRAIL_HOOKS", [])',
-        "",
+    tree = ast.parse(code)
+    _assert_tool_boundary(ast.unparse(tree))
+    agent = next(
+        node
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "Agent"
     )
+    keyword = next(keyword for keyword in agent.keywords if keyword.arg == "hooks")
+    if mutation == "missing":
+        agent.keywords.remove(keyword)
+    elif mutation == "reversed":
+        keyword.value.left, keyword.value.right = keyword.value.right, keyword.value.left
+    elif mutation == "duplicated":
+        keyword.value = ast.BinOp(
+            left=keyword.value, op=ast.Add(), right=ast.Name(id="_APPROVAL_HOOKS", ctx=ast.Load())
+        )
+    elif mutation == "nested_decoy":
+        keyword.value = ast.Call(func=ast.Name(id="describe", ctx=ast.Load()), args=[keyword.value], keywords=[])
+    elif mutation == "duplicate_keyword":
+        agent.keywords.append(ast.keyword(arg="hooks", value=keyword.value))
+    elif mutation == "converse_call":
+        tree.body.append(ast.parse("client.converse(modelId='model')").body[0])
+    else:
+        model = next(
+            node
+            for node in ast.walk(tree)
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "BedrockModel"
+        )
+        if mutation == "model_misuse":
+            model.keywords.append(ast.keyword(arg="hooks", value=keyword.value))
+        elif mutation == "converse_splat":
+            splat = next(keyword for keyword in model.keywords if keyword.arg is None)
+            splat.value = ast.parse("{'guardrailConfig': {'guardrailIdentifier': GUARDRAIL_ID}}", mode="eval").body
+    mutant = ast.unparse(ast.fix_missing_locations(tree))
 
     with pytest.raises(AssertionError):
         _assert_tool_boundary(mutant)

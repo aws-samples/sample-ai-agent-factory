@@ -1298,6 +1298,11 @@ def _parse(argv: list[str] | None) -> argparse.Namespace:
         )
         p.add_argument("--smoke-prompt", default=None)
         p.add_argument("--tag", action="append", default=[], help="key=value resource tag (repeatable)")
+        p.add_argument(
+            "--platform-owner-sub",
+            default=None,
+            help="platform caller sub; stamps OwnerSubHash to authorize adoption of this runtime",
+        )
         p.add_argument("--result-json", type=Path, default=None, help="also write the deploy result to this file")
     t = sub.add_parser(
         "teardown", help="release from the platform, delete the runtime (confirmed), its role and its ZIP"
@@ -1345,6 +1350,14 @@ def main(argv: list[str] | None = None) -> int:
         session = _session(args.region, args.profile)
         account_id = _account_id(session)
         tags = importer_tags(args.tag)
+        if args.platform_url:
+            owner_sub = str(args.platform_owner_sub or "").strip()
+            if not owner_sub:
+                raise ValueError("--platform-owner-sub is required when adopting into the platform")
+            expected_owner = hashlib.sha256(owner_sub.encode("utf-8")).hexdigest()[:32]
+            if tags.get("OwnerSubHash") and tags["OwnerSubHash"] != expected_owner:
+                raise ValueError("OwnerSubHash conflicts with --platform-owner-sub")
+            tags["OwnerSubHash"] = expected_owner
         role_name = f"ImportedAgentRuntime-{args.runtime_name}"[:64]
         key = f"imports/openai-agents-sdk/{args.runtime_name}/{digest[:16]}.zip"
         role_arn = ensure_execution_role(

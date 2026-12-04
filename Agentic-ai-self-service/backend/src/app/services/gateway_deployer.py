@@ -61,6 +61,7 @@ from app.services.naming import (
     scoped_function_name,
     scoped_role_name,
 )
+from app.services.outbound_http import no_redirect_urlopen, read_bounded_response
 from app.services.region_capabilities import require_gateway_guardrails_region
 from app.services.resource_ownership import (
     ACCESS_TAG_KEY,
@@ -72,6 +73,7 @@ from app.services.resource_ownership import (
     ResourceDeletionRefused,
     assert_agentcore_resource_owned,
     assert_resource_access_allowed,
+    assert_resource_bound_to_deployment,
     assert_this_deployment_may_mutate,
     can_this_deployment_mutate,
     delete_owned_credential_provider,
@@ -248,12 +250,10 @@ def _validate_discovery_url(
     ``_DiscoveryUrlBlocked`` if any resolved IP falls in a disallowed network or the
     host is not on the operator-configured allowlist.
 
-    Returns the validated URL on success (caller should use this verbatim with
-    ``urlopen``). Note: a residual race remains where DNS could re-resolve to a
-    private IP between this validation and the actual ``urlopen`` call; we mitigate
-    by requiring a strict urlopen timeout in the caller. To eliminate the race
-    entirely, one would have to issue the HTTP request against a pinned IP with
-    SNI/Host overrides — out of scope here.
+    Returns the validated URL on success. URL validation alone does not bind the
+    later connection: callers fetching the document must use
+    ``no_redirect_urlopen``, which validates its public address records and pins
+    the connection while retaining the original TLS hostname and Host header.
 
     *label* names the thing being validated in the raised messages. It defaults to
     the original wording so every pre-existing caller's message is unchanged. It
@@ -1774,6 +1774,8 @@ def _ensure_oauth2_credential_provider(
     """
     from app.services.connectors import vendor_config_key
 
+    if not client_secret_arn:
+        raise ValueError("OAuth credential provider requires a valid client secret reference.")
     # ``scope`` (the gateway id) namespaces the provider for the reason spelled out
     # in _scoped_provider_name — and it matters more here than for an API key,
     # since the shared credential would be an OAuth *client secret*.
@@ -1935,6 +1937,9 @@ CUSTOMER_SUPPORT_TOOLS_SCHEMA = {
 # handlers + dispatcher). Managed full-web search is a connector target.
 DYNAMIC_TOOLS_LAMBDA_CODE = codegen_templates.dynamic_tools_lambda_source()
 
+# AgentCore's inline schema SDK accepts type/properties/required/items/description
+# only. Publish bounds in descriptions; shared customer_support_impl enforces
+# them before any lookup or refund, including direct Lambda calls.
 GATEWAY_TOOL_SCHEMAS: dict[str, dict] = {
     "wikipedia_search": {
         "name": "wikipedia_search",
@@ -1972,7 +1977,7 @@ GATEWAY_TOOL_SCHEMAS: dict[str, dict] = {
             "properties": {
                 "order_id": {
                     "type": "string",
-                    "description": "The order ID (e.g. ORD-12345)",
+                    "description": "Nonblank order ID, 1 to 64 characters (e.g. ORD-12345)",
                 }
             },
             "required": ["order_id"],
@@ -1986,7 +1991,7 @@ GATEWAY_TOOL_SCHEMAS: dict[str, dict] = {
             "properties": {
                 "customer_id": {
                     "type": "string",
-                    "description": "The customer ID (e.g. CUST-001)",
+                    "description": "Nonblank customer ID, 1 to 64 characters (e.g. CUST-001)",
                 }
             },
             "required": ["customer_id"],
@@ -1998,10 +2003,10 @@ GATEWAY_TOOL_SCHEMAS: dict[str, dict] = {
         "inputSchema": {
             "type": "object",
             "properties": {
-                "customer_id": {"type": "string", "description": "The customer ID"},
+                "customer_id": {"type": "string", "description": "Nonblank customer ID, 1 to 64 characters"},
                 "limit": {
                     "type": "integer",
-                    "description": "Max orders to return (default 10)",
+                    "description": "Max orders to return: integer from 1 to 100 (default 10)",
                 },
             },
             "required": ["customer_id"],
@@ -2013,9 +2018,9 @@ GATEWAY_TOOL_SCHEMAS: dict[str, dict] = {
         "inputSchema": {
             "type": "object",
             "properties": {
-                "order_id": {"type": "string", "description": "The order ID to refund"},
-                "amount": {"type": "number", "description": "Refund amount in dollars"},
-                "reason": {"type": "string", "description": "Reason for the refund"},
+                "order_id": {"type": "string", "description": "Nonblank order ID to refund, 1 to 64 characters"},
+                "amount": {"type": "number", "description": "Finite positive refund amount in dollars, up to the order total"},
+                "reason": {"type": "string", "description": "Nonblank refund reason, 1 to 500 characters"},
             },
             "required": ["order_id", "amount", "reason"],
         },
@@ -2373,6 +2378,7 @@ def _ensure_lambda_role(
     region: str | None = None,
     extra_tags: dict[str, str] | None = None,
     resource_tags: dict | None = None,
+    function_name: str | None = None,
 ) -> str:
     """Create or reuse an IAM role for a Lambda function. Returns the role ARN.
 
@@ -2391,7 +2397,17 @@ def _ensure_lambda_role(
     foreign untagged function+role pair passed. Shared tool roles are now stack-scoped by
     name (``naming.scoped_role_name``), so a legacy unowned singleton is never this
     stack's role and there is nothing left to reuse.
+
+    ``function_name`` is set only for user-supplied custom tools. Their role keeps
+    its existing grants, but an explicit deny limits every Logs operation to the
+    exact function group. Apply it to new roles and proven-owned reuse before
+    returning a role to executable code; the temporary sandbox is a different path.
     """
+    if function_name is not None:
+        if not isinstance(function_name, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", function_name):
+            raise ValueError("A valid custom-tool function name is required for logging scope")
+        if not isinstance(region, str) or not re.fullmatch(r"[a-z]{2}(?:-[a-z0-9]+)+-\d+", region):
+            raise ValueError("An explicit valid target region is required for custom-tool logging scope")
     if outcome is not None:
         outcome.clear()
         outcome["created"] = False
@@ -2424,14 +2440,16 @@ def _ensure_lambda_role(
             **create_role_kwargs(),
         )
         role_arn = resp["Role"]["Arn"]
+        # CreateRole has confirmed the role; retain that fact even if an
+        # attachment or the custom-tool logging deny fails afterward.
+        if outcome is not None:
+            outcome["created"] = True
+            outcome["owned"] = True
         iam_client.attach_role_policy(
             RoleName=role_name,
             PolicyArn="arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole",
         )
         logger.info("Created IAM role: %s", role_arn)
-        if outcome is not None:
-            outcome["created"] = True
-            outcome["owned"] = True
         time.sleep(10)
     except iam_client.exceptions.EntityAlreadyExistsException:
         # Already exists: reuse ONLY a role whose tags prove it is this stack's (and, when
@@ -2466,6 +2484,37 @@ def _ensure_lambda_role(
                 _existing_role.get("Tags"),
                 region,
             )
+    if function_name is not None:
+        # IAM is global: use the target role ARN's partition/account, not ambient
+        # STS credentials or AWS_REGION (which can belong to the platform account).
+        arn_match = re.fullmatch(
+            r"arn:([a-z][a-z0-9-]*):iam::([0-9]{12}):role/([A-Za-z0-9_+=,.@/-]+)",
+            role_arn,
+        )
+        if arn_match is None or arn_match.group(3).rsplit("/", 1)[-1] != role_name:
+            raise ValueError("IAM returned an invalid or mismatched custom-tool role ARN")
+        partition, account = arn_match.group(1), arn_match.group(2)
+        group_arn = f"arn:{partition}:logs:{region}:{account}:log-group:/aws/lambda/{function_name}"
+        # A deny also constrains legacy BasicExecution/other broad attachments.
+        # Keep both group and stream forms; the colon before the wildcard is an
+        # exact group boundary, not a prefix grant to similarly named functions.
+        iam_client.put_role_policy(
+            RoleName=role_name,
+            PolicyName="AgentCoreCustomToolOwnLogGroup",
+            PolicyDocument=json.dumps(
+                {
+                    "Version": "2012-10-17",
+                    "Statement": [
+                        {
+                            "Sid": "DenyLogsOutsideOwnFunctionGroup",
+                            "Effect": "Deny",
+                            "Action": "logs:*",
+                            "NotResource": [group_arn, f"{group_arn}:*"],
+                        }
+                    ],
+                }
+            ),
+        )
     return role_arn
 
 
@@ -3792,11 +3841,22 @@ def _populate_dedicated_cognito_pool(
 # ---------------------------------------------------------------------------
 
 
-def _create_external_oauth_config(identity_config: dict, region: str) -> dict:
+def _create_external_oauth_config(
+    identity_config: dict,
+    region: str,
+    *,
+    owner_sub: str = "",
+    deployment_id: str = "",
+    secrets_client=None,
+    resource_tags: dict | None = None,
+    authorizer_preview_only: bool = False,
+) -> dict:
     """Create authorizer config for external IDP (Okta, Azure AD, Auth0, custom OIDC).
 
     No Cognito resources are created. Uses the user-provided discovery URL and credentials.
     Returns dict with authorizer_config and client_info.
+    A metadata-only preview may explicitly omit credentials; deployment callers
+    never enable that mode and must provide a reference before the discovery GET.
     """
     provider = identity_config.get("provider", "custom")
     client_id = identity_config.get("clientId", identity_config.get("client_id", ""))
@@ -3806,6 +3866,8 @@ def _create_external_oauth_config(identity_config: dict, region: str) -> dict:
     # authenticated with the string "my/okta/secret" and could never get a token.
     # Keeping the name honest is what lets resolve_client_secret() dereference it.
     client_secret_ref = identity_config.get("clientSecretRef", identity_config.get("client_secret_ref", ""))
+    if not client_secret_ref and not (authorizer_preview_only and not owner_sub and not deployment_id):
+        raise ValueError("External OAuth deployment requires a valid client secret reference.")
     discovery_url = identity_config.get("discoveryUrl", identity_config.get("discovery_url", ""))
     scopes = identity_config.get("scopes", [])
     audience = identity_config.get("audience", "")
@@ -3831,7 +3893,7 @@ def _create_external_oauth_config(identity_config: dict, region: str) -> dict:
             # the actual fetch. The host has been validated above; the residual
             # DNS-rebinding race window is bounded by this timeout.
             with (
-                urllib.request.urlopen(req, timeout=10) as resp  # nosec B310
+                no_redirect_urlopen(req, timeout=10) as resp
             ):  # nosemgrep: dynamic-urllib-use-detected -- URL validated by _validate_discovery_url (scheme=https + IP denylist + optional allowlist)
                 discovery_doc = json.loads(resp.read().decode())
                 token_endpoint = discovery_doc.get("token_endpoint", "")
@@ -3871,19 +3933,18 @@ def _create_external_oauth_config(identity_config: dict, region: str) -> dict:
         # IdP could never deploy at all.
         authorizer_config["customJWTAuthorizer"]["allowedAudience"] = [audience]
 
-    # NOTE the deliberate absence of `minted_client_secret_ref`. On this path
-    # `client_secret_ref` is the CUSTOMER's OAuth client secret: it arrives in
-    # identity_config (read above from clientSecretRef) and lives in their Secrets
-    # Manager, usually shared by every agent that authenticates against this identity
-    # provider. The platform created nothing here, so nothing here may be deleted.
-    #
-    # Measured live on 2026-09-21: the manifest recorded
-    # {"type": "secret", "id": "<the customer's ref>"} from `client_secret_ref` alone,
-    # and the teardown arm for a `secret` row is
-    # delete_secret(..., ForceDeleteWithoutRecovery=True) with no ownership check. So
-    # deleting ONE agent would have irrecoverably destroyed the IDP credential shared
-    # by all of them — no 7-day recovery window, and the customer would have to
-    # re-issue it in their IDP. See gateway_step._record_gateway_resources.
+    # Customer references never reach the runtime. Prove a live owner/opt-in
+    # grant before reading bytes, then copy into this deployment's lifecycle.
+    # Only the copy may be recorded as teardown-owned.
+    if client_secret_ref:
+        client_secret_ref = stage_external_idp_secret(
+            secret_ref=str(client_secret_ref),
+            owner_sub=owner_sub,
+            deployment_id=deployment_id,
+            region=region,
+            secrets_client=secrets_client,
+            resource_tags=resource_tags,
+        )
     client_info = {
         "provider": provider,
         "client_id": client_id,
@@ -3895,11 +3956,67 @@ def _create_external_oauth_config(identity_config: dict, region: str) -> dict:
         # binds the same audience instead of silently accepting any.
         "audience": audience,
     }
+    if client_secret_ref:
+        client_info.update(
+            {
+                "minted_client_secret_ref": client_secret_ref,
+                "_credential_owner_sub": owner_sub,
+                "_credential_deployment_id": deployment_id,
+            }
+        )
 
     return {
         "authorizer_config": authorizer_config,
         "client_info": client_info,
     }
+
+
+def stage_external_idp_secret(
+    *,
+    secret_ref: str,
+    owner_sub: str,
+    deployment_id: str,
+    region: str,
+    secrets_client=None,
+    resource_tags: dict | None = None,
+) -> str:
+    if not owner_sub or not deployment_id:
+        raise ConnectorSecretBindingError("External IdP credentials require a caller and deployment binding.")
+    source_region = _region_from_client_info({"client_secret_ref": secret_ref})
+    if not secret_ref.startswith("arn:"):
+        source_region = region
+    source = secrets_client or _create_secrets_client(source_region)
+    described = source.describe_secret(SecretId=secret_ref)
+    canonical = described.get("ARN")
+    if not isinstance(canonical, str) or not canonical:
+        raise ConnectorSecretBindingError("The external IdP secret has no canonical ARN.")
+    _account, canonical_region, _name = secrets_manager_arn_location(canonical)
+    if canonical_region != source_region or (secret_ref.startswith("arn:") and canonical != secret_ref):
+        raise ConnectorSecretBindingError("The external IdP secret does not match the requested resource.")
+    try:
+        assert_resource_bound_to_deployment(
+            "external IdP credential",
+            described.get("Tags"),
+            owner_sub=owner_sub,
+            deployment_id=deployment_id,
+            region=region,
+        )
+        if canonical_region == region and _is_platform_connector_secret(canonical):
+            return canonical
+    except ResourceAccessRefused:
+        pass
+    # An explicit resource-owner opt-in may authorize a customer-owned shared
+    # credential; a conflicting tenant tag always refuses it.
+    return stage_customer_secret_for_deployment(
+        source_secret_ref=canonical,
+        purpose="external-idp-credential",
+        owner_sub=owner_sub,
+        deployment_id=deployment_id,
+        target_region=region,
+        source_secrets_client=source,
+        target_secrets_client=secrets_client or _create_secrets_client(region),
+        resource_tags=resource_tags,
+    )
 
 
 def _region_from_client_info(client_info: dict) -> str:
@@ -3972,14 +4089,33 @@ def resolve_client_secret(
     var.
     """
     inline = client_info.get("client_secret", "")
+    external = bool(client_info.get("provider") and client_info.get("provider") != "cognito")
     if inline:
+        if external:
+            raise ConnectorSecretBindingError("External IdP credentials require a verified secret reference.")
         return inline
 
     region = _region_from_client_info(client_info)
 
     ref = client_info.get("client_secret_ref") or client_info.get("clientSecretRef") or ""
     if ref:
-        resp = (secrets_client or _create_secrets_client(region)).get_secret_value(SecretId=ref)
+        sm = secrets_client or _create_secrets_client(region)
+        if external:
+            owner_sub = client_info.get("_credential_owner_sub")
+            deployment_id = client_info.get("_credential_deployment_id")
+            if not owner_sub or not deployment_id or not _is_platform_connector_secret(str(ref)):
+                raise ConnectorSecretBindingError("External IdP secret ownership has not been verified.")
+            described = sm.describe_secret(SecretId=ref)
+            if described.get("ARN") != ref:
+                raise ConnectorSecretBindingError("External IdP secret identity could not be verified.")
+            assert_resource_bound_to_deployment(
+                "external IdP credential",
+                described.get("Tags"),
+                owner_sub=owner_sub,
+                deployment_id=deployment_id,
+                region=region,
+            )
+        resp = sm.get_secret_value(SecretId=ref)
         raw = resp.get("SecretString") or ""
         try:
             parsed = json.loads(raw)
@@ -4022,9 +4158,9 @@ class TokenRequestError(RuntimeError):
 
 def get_cognito_token(client_info: dict) -> str:
     """Get OAuth access token using client_credentials grant. Supports Cognito and external IDPs."""
+    import urllib.error
     import urllib.parse
-
-    import urllib3
+    import urllib.request
 
     client_id = client_info.get("client_id", "")
     token_endpoint = client_info.get("token_endpoint", "")
@@ -4047,13 +4183,6 @@ def get_cognito_token(client_info: dict) -> str:
     # Resolved here and held only in this frame — see resolve_client_secret.
     client_secret = resolve_client_secret(client_info)
 
-    try:
-        import certifi
-
-        http = urllib3.PoolManager(ca_certs=certifi.where())
-    except ImportError:
-        http = urllib3.PoolManager()
-
     form_data = urllib.parse.urlencode(
         {
             "grant_type": "client_credentials",
@@ -4063,26 +4192,34 @@ def get_cognito_token(client_info: dict) -> str:
         }
     )
 
-    resp = http.request(
-        "POST",
+    request = urllib.request.Request(
         token_endpoint,
-        body=form_data,
+        data=form_data.encode("utf-8"),
         headers={"Content-Type": "application/x-www-form-urlencoded"},
-        timeout=10.0,
+        method="POST",
     )
+    try:
+        # Bind the actual socket to a freshly validated public address. The
+        # initial validator alone cannot constrain a redirect or later DNS answer.
+        with no_redirect_urlopen(request, timeout=10.0) as response:
+            if response.status != 200:
+                raise TokenRequestError(response.status)
+            body = read_bounded_response(response)
+    except urllib.error.HTTPError as exc:
+        # Includes redirects. Never propagate the remote body, URL or headers;
+        # callers report only the status of a refused token request.
+        status = exc.code
+        exc.close()
+        raise TokenRequestError(status) from None
 
-    if resp.status == 200:
-        return json.loads(resp.data.decode())["access_token"]
-    # Status ONLY, never the body. This exception is the one thing a caller can
-    # report about a failed token mint, so it gets logged and wrapped — and the
-    # body is an uncontrolled response from a token endpoint that, for an external
-    # IDP (_create_external_oauth_config), is a third party we do not govern. An
-    # OAuth error_description commonly echoes the request, and this request carries
-    # client_secret in its form body. Per ARCC cnt_rHmO501l15qr2W (log only the
-    # minimum) and cnt_4t7ISjfmXuDOav (logged data must not include credentials),
-    # the status is the diagnosis and the body is the risk. The status is carried
-    # as an attribute so callers can report it without parsing the message.
-    raise TokenRequestError(resp.status)
+    try:
+        payload = json.loads(body.decode("utf-8"))
+    except (ValueError, UnicodeError):
+        raise RuntimeError("Token response was not valid JSON") from None
+    token = payload.get("access_token") if isinstance(payload, dict) else None
+    if not isinstance(token, str) or not token.strip():
+        raise RuntimeError("Token response did not contain a valid access token")
+    return token
 
 
 def _count_served_tools(gateway_url: str, client_info: dict) -> int:
@@ -5464,9 +5601,9 @@ def _fetch_openapi_spec(spec_url: str, allowlist_hosts: list | None = None) -> s
     validated = _validate_outbound_url(spec_url, tuple(allowlist_hosts) if allowlist_hosts else None)
     req = urllib.request.Request(validated, headers={"Accept": "application/json, application/yaml, text/yaml"})
     with (
-        urllib.request.urlopen(req, timeout=30) as resp  # nosec B310
+        no_redirect_urlopen(req, timeout=30) as resp
     ):  # nosemgrep: dynamic-urllib-use-detected -- URL validated by _validate_outbound_url (https + IP denylist + host allowlist)
-        return resp.read().decode("utf-8", errors="replace")
+        return read_bounded_response(resp).decode("utf-8", errors="replace")
 
 
 # AgentCore CreateGatewayTarget caps the inline openApiSchema payload (the API
@@ -6290,6 +6427,14 @@ def deploy_gateway(
         custom_tools = custom_tools or []
         connectors = connectors or []
         external_mcp_servers = external_mcp_servers or []
+        if identity_config and identity_config.get("provider", "cognito") != "cognito":
+            if not (identity_config.get("client_secret_ref") or identity_config.get("clientSecretRef")):
+                raise ValueError("External identity requires a valid client secret reference.")
+        oauth_credentials = gateway_config.get("oauth2_credentials") or gateway_config.get("oauth2Credentials")
+        if oauth_credentials and not (
+            oauth_credentials.get("client_secret_ref") or oauth_credentials.get("clientSecretRef")
+        ):
+            raise ValueError("Gateway OAuth requires a valid client secret reference.")
         managed_web_search = managed_web_search_requested(template_id, gateway_tools)
         if managed_web_search:
             require_managed_web_search_region(region)
@@ -6408,7 +6553,13 @@ def deploy_gateway(
                     provider,
                     gateway_name,
                 )
-                cognito_response = _create_external_oauth_config(identity_config, region)
+                cognito_response = _create_external_oauth_config(
+                    identity_config,
+                    region,
+                    owner_sub=owner_sub,
+                    deployment_id=deployment_id or "",
+                    resource_tags=resource_tags,
+                )
             else:
                 logger.info("Creating Cognito authorizer for gateway '%s'", gateway_name)
                 # owner_sub + deployment_id are passed so the minted client-secret
@@ -7143,15 +7294,23 @@ def deploy_gateway(
             try:
                 iam_client_ct = _create_iam_client()
                 ct_role_outcome: dict[str, bool] = {}
-                role_arn_ct = _ensure_lambda_role(
-                    iam_client_ct,
-                    role_name_ct,
-                    f"Role for custom tool {tool_name}",
-                    ct_role_outcome,
-                    region=region,
-                    extra_tags=scope_tags,
-                    resource_tags=resource_tags,
-                )
+                try:
+                    role_arn_ct = _ensure_lambda_role(
+                        iam_client_ct,
+                        role_name_ct,
+                        f"Role for custom tool {tool_name}",
+                        ct_role_outcome,
+                        region=region,
+                        extra_tags=scope_tags,
+                        resource_tags=resource_tags,
+                        function_name=fn_name,
+                    )
+                except Exception:
+                    # Only a confirmed new role belongs in abort inventory.
+                    # Reuse, ownership refusal, and pre-create errors do not.
+                    if ct_role_outcome.get("created") is True:
+                        custom_tool_roles.append(role_name_ct)
+                    raise
                 # Record as soon as IAM confirms it. CreateFunction can fail after
                 # this line; delaying the append until after Lambda creation left
                 # the role absent from both abort inventory and the durable manifest.
@@ -7328,7 +7487,9 @@ def deploy_gateway(
         # external_mcp_servers above, and the rest flow here. Each gets a unique
         # name. mcp_server entries present in `targets` are skipped by the helper
         # (already handled) to avoid double-deploy.
-        config_targets = gateway_config.get("targets") or []
+        from app.services.integration_inventory import gateway_targets
+
+        config_targets = gateway_targets(gateway_config)
         if config_targets:
             _deploy_config_targets(
                 agentcore_ctrl,
@@ -9135,6 +9296,10 @@ def deploy_external_mcp_target(
     so the resulting ``<target>___<tool>`` qualified names stay under 64 chars).
     """
     ep = endpoint or catalog_entry.get("endpoint")
+    from app.services.aws_agent_registry import unapproved_integrations
+
+    if not ep or unapproved_integrations([str(ep)]):
+        raise RuntimeError("The external MCP endpoint is not APPROVED in the active registry.")
     name = target_name or _sanitize_provider_name(f"mcp-{catalog_entry.get('id', 'ext')}")[:48]
     params = build_external_mcp_target_params(
         agentcore_ctrl,
@@ -9277,7 +9442,12 @@ def _deploy_external_mcp_targets(
     try:
         for sel in external_mcp_servers:
             server_id = (sel or {}).get("server_id") or (sel or {}).get("serverId")
-            raw_endpoint = (sel or {}).get("endpoint") or (sel or {}).get("server_url") or (sel or {}).get("serverUrl")
+            raw_endpoint = (
+                (sel or {}).get("endpoint")
+                or (sel or {}).get("url")
+                or (sel or {}).get("server_url")
+                or (sel or {}).get("serverUrl")
+            )
 
             # CUSTOM endpoint path: the caller supplied a raw https MCP endpoint
             # not in the curated catalog. Synthesize an in-memory catalog entry
@@ -9328,9 +9498,16 @@ def _deploy_external_mcp_targets(
                         entry.get("endpoint"),
                     )
 
-            endpoint = _fill_endpoint_placeholders(
-                entry.get("endpoint") or "", sel.get("endpoint_vars") or sel.get("endpointVars") or {}
-            )
+            from app.services.aws_agent_registry import unapproved_integrations
+            from app.services.integration_inventory import external_mcp_endpoint
+
+            endpoint = external_mcp_endpoint(sel)
+            if unapproved_integrations([endpoint]):
+                raise RuntimeError("The external MCP endpoint is not APPROVED in the active registry.")
+            # Check after interpolation and immediately before any credential
+            # resolution/provider creation. The async/direct path shares this
+            # gate, so API preflight cannot be bypassed by a stale selection.
+            endpoint = _validate_outbound_url(endpoint)
             auth_type = entry.get("auth_type", "none")
 
             secret_arn = sel.get("secret_arn") or sel.get("secretArn")

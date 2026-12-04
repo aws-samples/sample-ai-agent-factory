@@ -58,7 +58,7 @@ def test_the_catalogue_is_actually_being_read():
         f"drifted from the file's shape, so this suite is no longer checking anything"
     )
     # Anchor on one id that must be present for the parse to be believable.
-    assert any("claude-sonnet-5" in i for i in ids), ids
+    assert "global.anthropic.claude-sonnet-4-6" in ids, ids
 
 
 @pytest.mark.parametrize("model_id", _bedrock_ids())

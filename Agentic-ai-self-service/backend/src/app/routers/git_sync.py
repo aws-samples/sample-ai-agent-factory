@@ -45,7 +45,7 @@ from app.services import git_sync
 from app.services.auth import get_caller_sub
 from app.services.error_sanitizer import redact_secrets
 from app.services.rbac import require_scopes
-from app.services.storage import get_workflow_storage
+from app.services.storage import WorkflowRevisionConflict, get_workflow_storage
 from app.services.workspace_acl import Acl, can_edit
 
 logger = logging.getLogger(__name__)
@@ -134,7 +134,12 @@ async def set_git_token(
 
     normalized["token_ref"] = token_ref
     updated = workflow.model_copy(update={"git_source": normalized})
-    result = get_workflow_storage().update(workflow_id, updated)
+    try:
+        result = get_workflow_storage().update(workflow_id, updated, expected_revision=workflow.revision)
+    except WorkflowRevisionConflict as exc:
+        from app.routers.workflows import _revision_conflict
+
+        raise _revision_conflict(workflow_id, exc) from exc
     if result is None:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
@@ -227,7 +232,12 @@ async def git_sync_workflow(
     if carry:
         updated = updated.model_copy(update=carry)
 
-    result = get_workflow_storage().update(workflow_id, updated)
+    try:
+        result = get_workflow_storage().update(workflow_id, updated, expected_revision=workflow.revision)
+    except WorkflowRevisionConflict as exc:
+        from app.routers.workflows import _revision_conflict
+
+        raise _revision_conflict(workflow_id, exc) from exc
     if result is None:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,

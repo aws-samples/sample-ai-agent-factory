@@ -845,6 +845,32 @@ def invoke_harness(
     one (caller-supplied or minted here) and hand it back as ``trace_id``. See
     ``services/memory_trace_lookup.py`` for the log -> span -> trace join.
     """
+    # Managed execution offers no verified pre-tool hook. Do not dispatch a
+    # turn that could run required-policy tools and record approval afterward.
+    try:
+        from app.services.approval_policy_store import load_enabled_approval_policies
+
+        policy_region = os.environ.get("APP_AWS_REGION", os.environ.get("AWS_REGION", region))
+        policies = load_enabled_approval_policies(policy_region)
+        if any(policy.mode == "require" and policy.tool_match for policy in policies):
+            return {
+                "success": False,
+                "error": "This managed harness cannot enforce required organization approval before tool execution.",
+                "output": "",
+                "stop_reason": "",
+                "tool_calls": [],
+                "approval_required": [policy.name for policy in policies if policy.mode == "require"],
+                "trace_id": normalize_trace_id(trace_id),
+            }
+    except Exception:  # noqa: BLE001 — unreadable required policy cannot authorize a turn
+        return {
+            "success": False,
+            "error": "Organization approval policy is unavailable; harness execution was refused.",
+            "output": "",
+            "stop_reason": "",
+            "tool_calls": [],
+            "trace_id": normalize_trace_id(trace_id),
+        }
     data = agentcore_data_client or _create_agentcore_client(region)
     trace_id = normalize_trace_id(trace_id)
     params: dict = {
@@ -904,14 +930,8 @@ def invoke_harness(
             "trace_id": trace_id,
         }
 
-    # Loom-study 2.4 — HITL for MANAGED (harness) agents. Direct-code agents get
-    # a guaranteed BeforeToolInvocation gate (2.1), but a managed harness runs the
-    # tool inside AWS's loop where we can't inject a hook. Our leverage is the
-    # invoke boundary: inspect the streamed toolUse names against the org's
-    # approval policies and, for a policy-matched "require" tool, RECORD a PENDING
-    # approval + surface approval_required so an operator reviews it. (True mid-loop
-    # blocking of a managed tool needs a gateway-side interceptor — noted in the
-    # plan.) Best-effort; never fails the invoke.
+    # Informational audit matching only. Required policies already refuse this
+    # managed turn before dispatch; post-execution records cannot authorize it.
     approval_required = _harness_approval_check(region, tool_calls, session_id)
 
     return {
@@ -940,7 +960,8 @@ def _harness_approval_check(region: str, tool_calls: list, session_id: str) -> l
     try:
         from app.services.approval_policy_store import ApprovalPolicyStore
 
-        policies = ApprovalPolicyStore(pol_table, region).list("default")
+        policy_region = os.environ.get("APP_AWS_REGION", os.environ.get("AWS_REGION", region))
+        policies = ApprovalPolicyStore(pol_table, policy_region).list("default")
     except Exception:  # noqa: BLE001
         return []
     matched: list = []
@@ -951,7 +972,7 @@ def _harness_approval_check(region: str, tool_calls: list, session_id: str) -> l
             if any(fnmatch.fnmatch(name or "", pat) for pat in p.tool_match):
                 matched.append(name)
                 if p.mode == "require" and hitl_table:
-                    _record_harness_pending(region, hitl_table, name, session_id)
+                    _record_harness_pending(policy_region, hitl_table, name, session_id)
                 break
     return matched
 

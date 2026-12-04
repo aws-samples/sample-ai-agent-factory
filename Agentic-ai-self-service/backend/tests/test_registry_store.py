@@ -128,8 +128,8 @@ def test_store_put_get(store: RegistryStore):
 
 def test_increment_usage(store: RegistryStore):
     store.put(RegistryEntry(agent_slug="a", owner_sub="alice", display_name="A"))
-    store.increment_usage(DEFAULT_ORG_ID, "a")
-    store.increment_usage(DEFAULT_ORG_ID, "a")
+    store.increment_usage(DEFAULT_ORG_ID, "a", expected_entry=store.get(DEFAULT_ORG_ID, "a"))
+    store.increment_usage(DEFAULT_ORG_ID, "a", expected_entry=store.get(DEFAULT_ORG_ID, "a"))
     assert store.get(DEFAULT_ORG_ID, "a").usage_count == 2
 
 
@@ -212,7 +212,13 @@ def test_org_entry_visible_to_same_org(store: RegistryStore):
     )
     # Publishing now creates a 'pending' entry (approval workflow). An admin
     # must approve it before non-owners in the org can see it.
-    store.update(DEFAULT_ORG_ID, "shared-bot", {"status": "approved"})
+    store.update(
+        DEFAULT_ORG_ID,
+        "shared-bot",
+        {"status": "approved"},
+        expected_content_digest=store.get(DEFAULT_ORG_ID, "shared-bot").content_digest,
+        expected_entry=store.get(DEFAULT_ORG_ID, "shared-bot"),
+    )
     bob = _client("bob")
     # Same default org → Bob sees it.
     assert bob.get("/api/registry/shared-bot").status_code == 200
@@ -234,7 +240,13 @@ def test_clone_increments_usage_and_returns_snapshot(store: RegistryStore):
     )
     # Publishing now creates a 'pending' entry; approve it so a non-owner can
     # clone it (approval gates reuse).
-    store.update(DEFAULT_ORG_ID, "clonable", {"status": "approved"})
+    store.update(
+        DEFAULT_ORG_ID,
+        "clonable",
+        {"status": "approved"},
+        expected_content_digest=store.get(DEFAULT_ORG_ID, "clonable").content_digest,
+        expected_entry=store.get(DEFAULT_ORG_ID, "clonable"),
+    )
     bob = _client("bob")
     resp = bob.post("/api/registry/clonable/clone")
     assert resp.status_code == 200

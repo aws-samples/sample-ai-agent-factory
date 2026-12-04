@@ -512,7 +512,7 @@ class TestAUserFacingValidatorMessageNamesNoInternals:
 
         with pytest.raises(ValueError) as exc:
             _validate_bedrock_model_id("totally.made-up-model-v9:0")
-        assert "claude-sonnet-5" in str(exc.value)
+        assert "global.anthropic.claude-sonnet-4-6" in str(exc.value)
 
 
 def _the_real_byo_lambda_refusal(function_arn: str) -> str:

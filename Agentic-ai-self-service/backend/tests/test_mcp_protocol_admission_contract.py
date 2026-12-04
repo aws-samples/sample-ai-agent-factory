@@ -111,7 +111,13 @@ def test_http_agent_templates_still_require_a_model():
         )
 
 
-def test_the_step_functions_payload_contains_no_inert_model_fields(spy):  # noqa: F811
+def test_the_step_functions_payload_contains_no_inert_model_fields(spy, monkeypatch):  # noqa: F811
+    from app.services import observability
+
+    # This positive control assumes a readable platform with no OTEL default.
+    # The real cached SSM reader depends on prior process/service context, which
+    # is unrelated to the payload shape this test exercises.
+    monkeypatch.setattr(observability, "get_platform_observability_defaults", lambda: None)
     response = _client().post(
         "/api/deploy",
         json={
@@ -134,3 +140,31 @@ def test_the_step_functions_payload_contains_no_inert_model_fields(spy):  # noqa
         "multiAgentPattern",
         "multiAgentConfig",
     }.isdisjoint(sent["config"])
+
+
+@pytest.mark.parametrize(("policy_state", "expected_status"), [("unreadable", 503), ("enabled", 409)])
+def test_platform_otel_policy_refuses_mcp_before_effects(spy, monkeypatch, policy_state, expected_status):  # noqa: F811
+    from app.services import observability
+
+    policy_reads = []
+
+    def read_policy():
+        policy_reads.append(policy_state)
+        if policy_state == "unreadable":
+            raise observability.PlatformObservabilityUnavailable("synthetic offline policy outage")
+        return {"enabled": True}
+
+    monkeypatch.setattr(observability, "get_platform_observability_defaults", read_policy)
+    response = _client().post(
+        "/api/deploy",
+        json={
+            "nodeId": "model-free-mcp",
+            "config": _runtime_config(),
+            "templateId": "mcp-server-runtime",
+        },
+    )
+
+    assert response.status_code == expected_status, response.text
+    assert policy_reads == [policy_state]
+    assert spy.side_effects == []
+    assert "synthetic offline policy outage" not in response.text

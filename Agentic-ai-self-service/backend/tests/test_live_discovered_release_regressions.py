@@ -94,6 +94,8 @@ def test_tool_wiring_sessions_are_isolated_but_memory_pair_is_shared(
         return "{}"
 
     monkeypatch.setattr(gallery, "_invoke_http", invoke)
+    persistent_checks: list[dict[str, Any]] = []
+    monkeypatch.setattr(gallery, "_verify_persistent_memory", lambda _api_session, **kwargs: persistent_checks.append(kwargs))
     case = gallery.TemplateCase(
         template_id="customer-support-assistant",
         name_token="support",
@@ -117,6 +119,9 @@ def test_tool_wiring_sessions_are_isolated_but_memory_pair_is_shared(
     assert "text message" in memory_calls[0]["prompt"]
     assert "blue orchard" not in memory_calls[0]["prompt"]
     assert "verification phrase" not in memory_calls[0]["prompt"]
+    assert len(persistent_checks) == 1
+    assert persistent_checks[0]["write_session"] == memory_calls[0]["session_id"]
+    assert persistent_checks[0]["case"] is case
 
 
 @pytest.mark.parametrize(

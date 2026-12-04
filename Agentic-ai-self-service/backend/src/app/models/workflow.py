@@ -339,6 +339,13 @@ class WorkflowDefinition(BaseModel):
     # does the structural validation server-side before any fetch.
     git_source: dict | None = None
 
+    @model_validator(mode="before")
+    @classmethod
+    def scrub_identity_reference_literals(cls, value):
+        from app.services.credential_scrub import strip_invalid_identity_secret_references
+
+        return strip_invalid_identity_secret_references(value)
+
     @model_validator(mode="after")
     def validate_edge_references(self) -> "WorkflowDefinition":
         """Ensure all edge source/target references exist in nodes."""

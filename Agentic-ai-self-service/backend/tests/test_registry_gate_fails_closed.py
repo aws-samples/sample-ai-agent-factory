@@ -128,6 +128,30 @@ def test_a_genuine_denial_is_still_403(harness):
     assert "not APPROVED" in str(ei.value.detail)
 
 
+@pytest.mark.parametrize("alias", ["endpoint", "url", "server_url", "serverUrl"])
+def test_external_mcp_only_requests_cannot_skip_the_real_deploy_gate(harness, monkeypatch, alias):
+    import sys
+
+    request = DeployRequest(
+        nodeId="node-1",
+        config=RuntimeConfig(name="Gate Test", model={"modelId": MODEL_ID}),
+        externalMcpServers=[{alias: "https://unreviewed.example/mcp", "authType": "none"}],
+    )
+    monkeypatch.setattr(sys.modules[__name__], "_request", lambda: request)
+    observed = []
+
+    def deny(identifiers):
+        observed.extend(identifiers)
+        return identifiers
+
+    with pytest.raises(HTTPException) as exc:
+        harness(deny)
+    assert exc.value.status_code == 403
+    assert observed == ["https://unreviewed.example/mcp"]
+    with pytest.raises(_Proceeded):
+        harness(lambda _: [])
+
+
 def test_federation_not_configured_is_the_only_skip(harness, monkeypatch):
     """The documented skip: ``unapproved_integrations`` answers ``[]`` when no registry is
     configured. It is a real verdict from the real function, not an exception path."""

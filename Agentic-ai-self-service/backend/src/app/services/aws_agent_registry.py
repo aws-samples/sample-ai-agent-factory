@@ -918,8 +918,8 @@ def unapproved_integrations(identifiers: list[str]) -> list[str]:
     describes the AWS Agent Registry path, which is what runs by default.
 
     No-op ([]) when federation is disabled — gating only applies once an org
-    opts into registry governance. Matching is by record name OR by a URL
-    substring within any descriptor, so a connected server is considered
+    opts into registry governance. Matching is by record name OR an exact URL
+    field within a descriptor, so a connected server is considered
     approved when an APPROVED record names it or points at it. An identifier
     with NO matching record at all is treated as UNAPPROVED (fail-closed: an
     unreviewed integration must not ship into a governed deployment).
@@ -961,7 +961,9 @@ def unapproved_integrations(identifiers: list[str]) -> list[str]:
 
     records = reg.list_records_strict(filters=[{"name": "status", "values": ["APPROVED"]}])
     approved_names: set[str] = set()
-    approved_blobs: list[str] = []
+    approved_values: set[str] = set()
+    from app.services.integration_inventory import declared_integration_endpoints
+
     for r in records:
         # Defence in depth: the filter already narrows to APPROVED, but a stubbed
         # or older control plane that ignores `filters` must not widen the gate.
@@ -971,16 +973,15 @@ def unapproved_integrations(identifiers: list[str]) -> list[str]:
             nm = r.get(key)
             if nm:
                 approved_names.add(str(nm))
-        # keep a coarse text blob per record for URL substring matching
-        approved_blobs.append(json.dumps(r, default=str))
+        approved_values.update(declared_integration_endpoints(r))
 
     unapproved: list[str] = []
     for ident in identifiers:
         if not ident:
             continue
-        if ident in approved_names:
+        if "://" not in ident and ident in approved_names:
             continue
-        if any(ident in blob for blob in approved_blobs):
+        if ident in approved_values:
             continue
         unapproved.append(ident)
     return unapproved
