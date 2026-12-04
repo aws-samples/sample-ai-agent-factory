@@ -58,8 +58,18 @@ modify an existing shared `CDKToolkit`. An isolated bootstrap whose
 CloudFormation execution policy is narrower than the rendered `workstream`
 document must still allow the calls listed under "Bootstrap with scoped
 policies" in the README (section 6.3); the repository does not produce that
-bootstrap or its policies. `agenticai/gatewayAdminBoundary=true` gives the
-existing GatewayAdmin role a compact permissions boundary of its own and is
-accepted only with an isolated bootstrap. Changing the boundary of an existing
-role is `iam:PutRolePermissionsBoundary`, which that policy must then allow on
-the role; the rendered `workstream` document does not allow it.
+bootstrap or its policies. Three options each give one role a permissions
+boundary of its own in place of the one it shares with other roles, and each is
+accepted only with an isolated bootstrap: `agenticai/gatewayAdminBoundary=true`
+for the role `AgenticAI-D03-<env>-GatewayAdmin`,
+`agenticai/inferenceGatewayRoleBoundary=true` for the role
+`AgenticAI-InferenceGateway-<env>` (`AgenticAI-InferenceGateway-workload-<env>`
+in the `workload-inference` stage), and
+`agenticai/artifactCleanupRoleBoundaryName` for the artifact cleanup role of
+the Workload pipeline stack, which has no name in the source, so CloudFormation
+generates one. Each of these roles exists without its option, so switching the
+option on in a deployment that is already there changes the boundary of an
+existing role. That call is `iam:PutRolePermissionsBoundary`, which a hand-made
+execution policy must then allow on that role. The rendered `workstream` and
+`platform` documents allow it on no resource, and
+`tests/bootstrap/test_workstream_covers_release_repairs.py` pins that.
