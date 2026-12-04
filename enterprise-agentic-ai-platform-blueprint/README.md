@@ -517,6 +517,14 @@ bash pipelines/bootstrap/bootstrap-cross-account.sh
 
 Do not use `AdministratorAccess` as the CloudFormation execution policy. Validate effective allow and deny decisions with IAM simulation after propagation.
 
+A hand-made execution policy that is narrower than the rendered `workstream` document must still allow three sets of calls that CloudFormation makes for the Workload stages. The rendered document allows all of them, and `tests/bootstrap/test_workstream_covers_release_repairs.py` pins that.
+
+- `bedrock-agentcore:CreateAgentRuntimeEndpoint`, `bedrock-agentcore:TagResource`, `bedrock-agentcore:UntagResource` and `bedrock-agentcore:ListTagsForResource` on `arn:aws:bedrock-agentcore:<REGION>:<WORKSTREAM_ACCOUNT>:runtime/*`. AgentCore authorizes the endpoint and the tags of a new Runtime against the resource family as written, so a statement that names only the blueprint's own Runtimes does not cover them.
+- `bedrock-agentcore:DeleteWorkloadIdentity` and the same three tag actions on `arn:aws:bedrock-agentcore:<REGION>:<WORKSTREAM_ACCOUNT>:workload-identity-directory/default`. AgentCore authorizes the tags of a new Runtime's workload identity against the directory, and deleting a Runtime, which a rollback does, removes the identity from it.
+- For production with `agenticai/bootstrapQualifier` set, the lifecycle of the image scan role `AgenticAI-D03-prod-<tenant>-<agent>-imgscan`: `iam:CreateRole`, `iam:DeleteRole`, `iam:PutRolePolicy`, `iam:DeleteRolePolicy`, `iam:UpdateRole`, `iam:UpdateRoleDescription` and `iam:UpdateAssumeRolePolicy`, and `iam:AttachRolePolicy` and `iam:DetachRolePolicy` for `AWSLambdaBasicExecutionRole`. The role is created with the permissions boundary `AgenticAI-<tenant>-<agent>-prod-ImageScanBoundary` that the same stack creates, so a policy that conditions role creation on `iam:PermissionsBoundary` must admit that boundary.
+
+Of these, the endpoint call and the two `TagResource` calls were refused in a deployment that used a narrower policy. The other calls are the ones the Runtime resource type and the service authorization reference declare for the same operations.
+
 ### 6.4 Deploy the Platform control plane
 
 Create or update `AgenticAI-PlatformPipelineStack` with Gateway invoke permissions disabled:

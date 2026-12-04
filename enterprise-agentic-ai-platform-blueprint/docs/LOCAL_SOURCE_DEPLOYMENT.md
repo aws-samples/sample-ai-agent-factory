@@ -54,4 +54,8 @@ qualifier and supply both `agenticai/workloadRoleBoundaryName` and
 boundary; nested workload stages receive the application boundary. The latter
 must not allow bootstrap role assumption or IAM policy administration. Create
 and review the isolated bootstrap before deployment. These contexts do not
-modify an existing shared `CDKToolkit`.
+modify an existing shared `CDKToolkit`. An isolated bootstrap whose
+CloudFormation execution policy is narrower than the rendered `workstream`
+document must still allow the calls listed under "Bootstrap with scoped
+policies" in the README (section 6.3); the repository does not produce that
+bootstrap or its policies.
