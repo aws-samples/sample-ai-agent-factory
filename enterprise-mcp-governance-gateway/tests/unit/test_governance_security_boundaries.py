@@ -276,6 +276,16 @@ def test_atlassian_legitimate_response_preserved(atlassian, monkeypatch):
     assert atlassian._request("GET", "https://api.atlassian.com/search", "token") == {"values": [{"key": "PUBLIC"}]}
 
 
+def service_principals(trust_policy):
+    """Service principals a trust policy names; IAM allows one name or a list per statement."""
+    names = []
+    for statement in trust_policy["Statement"]:
+        principal = statement.get("Principal")
+        service = principal.get("Service", []) if isinstance(principal, dict) else []
+        names.extend([service] if isinstance(service, str) else service)
+    return names
+
+
 def test_consent_template_authorizer_and_secret_role_boundary(monkeypatch, tmp_path):
     from aws_cdk import App, Environment, aws_lambda
     from aws_cdk.assertions import Template
@@ -302,9 +312,11 @@ def test_consent_template_authorizer_and_secret_role_boundary(monkeypatch, tmp_p
         statements = resource["Properties"]["PolicyDocument"]["Statement"]
         if any("secretsmanager:GetSecretValue" in s["Action"] for s in statements):
             for role in resource["Properties"]["Roles"]:
-                principals = json.dumps(roles[role["Ref"]]["AssumeRolePolicyDocument"])
-                assert "lambda.amazonaws.com" in principals
-                assert "Federated" not in principals
+                trust = roles[role["Ref"]]["AssumeRolePolicyDocument"]
+                # The parsed principal, compared exactly: a substring of the serialized
+                # document would also match the name inside any other value.
+                assert any(name == "lambda.amazonaws.com" for name in service_principals(trust))
+                assert "Federated" not in json.dumps(trust)
 
 
 def shell_fixture(tmp_path):
