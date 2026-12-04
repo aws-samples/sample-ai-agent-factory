@@ -35,11 +35,12 @@ WORKDIR /app
 
 # Install exact-pinned runtime dependencies first for layer caching.
 COPY requirements.txt /app/requirements.txt
-RUN pip install --no-cache-dir --requirement /app/requirements.txt \
+COPY requirements.lock /app/requirements.lock
+RUN pip install --no-cache-dir --only-binary=:all: --require-hashes --requirement /app/requirements.lock \
     && pip check
 
-# Copy only the agent entrypoint.
-COPY agent.py /app/agent.py
+# Copy the agent and its Gateway model adapter.
+COPY agent.py gateway_model.py /app/
 
 # Drop to a numeric, unprivileged user.
 USER 10001

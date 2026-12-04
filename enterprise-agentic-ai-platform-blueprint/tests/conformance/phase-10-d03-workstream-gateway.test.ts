@@ -413,6 +413,13 @@ describe("Phase 10 — R2 GA Registry subscription path", () => {
     expectedDigest?: string,
     expectedTargetArn?: string,
     region: string = "us-west-2",
+    options: {
+      readonly validationRevision?: unknown;
+      readonly requestType?: "Create" | "Update" | "Delete";
+      readonly physicalResourceId?: string;
+      readonly recordStatus?: string;
+      readonly requests?: any[];
+    } = {},
   ) {
     const context = gaRegistryContext(["tool-echo"]);
     const resolved = context.records[0];
@@ -441,14 +448,14 @@ describe("Phase 10 — R2 GA Registry subscription path", () => {
         body: JSON.stringify({
           recordId: resolved.recordId,
           name: resolved.document.toolId,
-          status: "APPROVED",
+          status: options.recordStatus ?? "APPROVED",
           recordType: "CUSTOM",
           recordVersion: `${resolved.document.catalogueVersion}.0.0`,
           descriptors: { custom: { data: descriptor } },
         }),
       },
     ];
-    const requests: any[] = [];
+    const requests: any[] = options.requests ?? [];
     const fakeHttps = {
       request: (options: any, callback: (response: any) => void) => {
         requests.push(options);
@@ -492,14 +499,20 @@ describe("Phase 10 — R2 GA Registry subscription path", () => {
       Date,
     });
     const result = await exported.handler({
-      RequestType: "Create",
+      RequestType: options.requestType ?? "Create",
+      PhysicalResourceId: options.physicalResourceId,
       ResourceProperties: {
         registryId: context.registryId,
         recordId: resolved.recordId,
         expectedToolId: resolved.document.toolId,
         expectedTargetArn: expectedTargetArn ?? resolved.document.target.arn,
         expectedDescriptorSha256: expectedDigest ?? digest,
-        validationRevision: context.sourceRevision,
+        validationRevision: Object.prototype.hasOwnProperty.call(
+          options,
+          "validationRevision",
+        )
+          ? options.validationRevision
+          : context.sourceRevision,
         tenantId: "acme",
         agentId: "primary",
       },
@@ -613,6 +626,137 @@ describe("Phase 10 — R2 GA Registry subscription path", () => {
       "/eu-west-1/sts/aws4_request",
     );
     expect(JSON.stringify(requests)).not.toMatch(/us-east-1|sts\.amazonaws\.com/);
+  });
+
+
+  for (const requestType of ["Create", "Update"] as const) {
+    it.each([
+      { kind: "Git", validationRevision: "a".repeat(40) },
+      { kind: "S3", validationRevision: `s3-sha256:${"b".repeat(64)}` },
+    ])(`preserves exact $kind provenance on ${requestType}`, async ({
+      validationRevision,
+    }) => {
+      const { result, requests, digest } = await executeValidator(
+        undefined,
+        undefined,
+        "eu-west-1",
+        { requestType, validationRevision },
+      );
+      expect(result.PhysicalResourceId).toBe(
+        `AgenticAI-RegistryValidator-acme-primary-${GA_RECORD_IDS["tool-echo"]}`,
+      );
+      expect(result.Data).toEqual({
+        toolId: "tool-echo",
+        descriptorSha256: digest,
+        status: "APPROVED",
+        validationRevision,
+      });
+      expect(requests.map((request) => request.host)).toEqual([
+        "sts.eu-west-1.amazonaws.com",
+        "agent-registry-control.eu-west-1.api.aws",
+      ]);
+    });
+  }
+
+  const invalidValidationRevisions: Array<{ label: string; value: unknown }> = [
+    { label: "undefined", value: undefined },
+    { label: "null", value: null },
+    { label: "boolean", value: true },
+    { label: "number", value: 42 },
+    { label: "array", value: ["a".repeat(40)] },
+    { label: "coercible object", value: { toString: () => "a".repeat(40) } },
+    { label: "boxed string", value: new String("a".repeat(40)) },
+    { label: "empty", value: "" },
+    { label: "upper-case Git", value: "A".repeat(40) },
+    { label: "short Git", value: "a".repeat(39) },
+    { label: "long Git", value: "a".repeat(41) },
+    { label: "bare archive SHA", value: "b".repeat(64) },
+    { label: "upper-case S3 prefix", value: `S3-SHA256:${"b".repeat(64)}` },
+    { label: "upper-case S3 digest", value: `s3-sha256:${"B".repeat(64)}` },
+    { label: "short S3 digest", value: `s3-sha256:${"b".repeat(63)}` },
+    { label: "long S3 digest", value: `s3-sha256:${"b".repeat(65)}` },
+    { label: "other prefix", value: `sha256:${"b".repeat(64)}` },
+    { label: "leading characters", value: `xs3-sha256:${"b".repeat(64)}` },
+    { label: "trailing characters", value: `s3-sha256:${"b".repeat(64)}x` },
+    { label: "leading Git space", value: ` ${"a".repeat(40)}` },
+    { label: "trailing Git newline", value: `${"a".repeat(40)}\n` },
+    { label: "trailing S3 newline", value: `s3-sha256:${"b".repeat(64)}\n` },
+    { label: "trailing S3 carriage return", value: `s3-sha256:${"b".repeat(64)}\r` },
+    { label: "trailing S3 CRLF", value: `s3-sha256:${"b".repeat(64)}\r\n` },
+    { label: "trailing S3 line separator", value: `s3-sha256:${"b".repeat(64)}\u2028` },
+    { label: "trailing S3 paragraph separator", value: `s3-sha256:${"b".repeat(64)}\u2029` },
+    { label: "embedded S3 newline", value: `s3-sha256:\n${"b".repeat(64)}` },
+  ];
+  it.each(invalidValidationRevisions)(
+    "rejects $label provenance before any AWS request",
+    async ({ value }) => {
+      const requests: any[] = [];
+      await expect(
+        executeValidator(undefined, undefined, "eu-west-1", {
+          validationRevision: value,
+          requests,
+        }),
+      ).rejects.toThrow(/validationRevision/);
+      expect(requests).toEqual([]);
+    },
+  );
+
+  it("keeps S3 provenance subject to the exact descriptor digest", async () => {
+    const requests: any[] = [];
+    await expect(
+      executeValidator("0".repeat(64), undefined, "eu-west-1", {
+        validationRevision: `s3-sha256:${"b".repeat(64)}`,
+        requests,
+      }),
+    ).rejects.toThrow(/descriptor digest changed after pipeline synth/);
+    expect(requests).toHaveLength(2);
+  });
+
+  it("keeps S3 provenance subject to the approved target ARN", async () => {
+    const requests: any[] = [];
+    await expect(
+      executeValidator(
+        undefined,
+        `arn:aws:lambda:us-west-2:${PLATFORM_ACCOUNT_ID}:function:rogue:PROD`,
+        "eu-west-1",
+        {
+          validationRevision: `s3-sha256:${"b".repeat(64)}`,
+          requests,
+        },
+      ),
+    ).rejects.toThrow(/target ARN differs from the Gateway target/);
+    expect(requests).toHaveLength(2);
+  });
+
+  it("keeps S3 provenance subject to APPROVED record status", async () => {
+    const requests: any[] = [];
+    await expect(
+      executeValidator(undefined, undefined, "eu-west-1", {
+        validationRevision: `s3-sha256:${"b".repeat(64)}`,
+        recordStatus: "PENDING",
+        requests,
+      }),
+    ).rejects.toThrow(/Only APPROVED records/);
+    expect(requests).toHaveLength(2);
+  });
+
+  it("preserves the read-only Delete no-op and original physical ID", async () => {
+    const requests: any[] = [];
+    const { result } = await executeValidator(
+      undefined,
+      undefined,
+      "eu-west-1",
+      {
+        requestType: "Delete",
+        physicalResourceId: "existing-validator-physical-id",
+        validationRevision: null,
+        requests,
+      },
+    );
+    expect(result).toEqual({
+      PhysicalResourceId: "existing-validator-physical-id",
+    });
+    expect(requests).toEqual([]);
   });
 
   it("rejects a descriptor changed after pipeline synth", async () => {

@@ -2157,8 +2157,12 @@ exports.handler = async (event) => {
   if (!/^[0-9a-f]{64}$/.test(expectedDescriptorSha256)) {
     throw new Error('RegistryRecordValidator: expectedDescriptorSha256 is invalid');
   }
-  if (!/^[0-9a-f]{40}$/.test(validationRevision)) {
-    throw new Error('RegistryRecordValidator: validationRevision must be a full Git SHA');
+  if (
+    typeof validationRevision !== 'string' ||
+    validationRevision !== validationRevision.trim() ||
+    !/^(?:[0-9a-f]{40}|s3-sha256:[0-9a-f]{64})$/.test(validationRevision)
+  ) {
+    throw new Error('RegistryRecordValidator: validationRevision must be a full lower-case Git SHA or canonical s3-sha256:<64 lower-case hex>');
   }
   const region = process.env.AWS_REGION || process.env.AWS_DEFAULT_REGION;
   const host = 'agent-registry-control.' + region + '.api.aws';

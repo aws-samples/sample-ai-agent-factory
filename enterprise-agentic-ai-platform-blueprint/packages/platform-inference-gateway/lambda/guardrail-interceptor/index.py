@@ -30,6 +30,9 @@ Contract (HTTP/inference interceptor payload, ``interceptorInputVersion`` 1.0)
 * Body is not a JSON object         -> short-circuit HTTP 400
 * No evaluable text (GET, models)   -> pass through unchanged
 * Guardrail returned NONE           -> pass through unchanged
+  An explicitly configured nonproduction exact-model HTTP adapter may then
+  append absent reasoning_effort/service_tier defaults; it never rewrites
+  existing request fields and never runs before a successful guardrail allow.
 * MCP-shaped payloads               -> pass through unchanged
 
 The interceptor never logs or returns request text; decisions are logged with
@@ -41,6 +44,7 @@ the guardrail assessment types only. The JSON error body (``error.code``,
 from __future__ import annotations
 
 import base64
+import codecs
 import hashlib
 import json
 import logging
@@ -65,6 +69,9 @@ BLOCK_CHARACTERS = 20_000
 INPUT_FIELDS = ("messages", "input", "prompt")
 SYSTEM_FIELDS = ("system", "instructions")
 TEXT_PART_TYPES = {"text", "input_text", "output_text"}
+REQUEST_DEFAULTS_MODEL = "agenticai-workload-test-nonprod-bedrock/openai.gpt-oss-120b"
+REQUEST_DEFAULTS_PATH = "/v1/chat/completions"
+REQUEST_DEFAULTS = {"reasoning_effort": "low", "service_tier": "priority"}
 
 _BEDROCK = None
 
@@ -163,6 +170,78 @@ def decode_body(encoded: str | None) -> Any:
     if not raw.strip():
         return None
     return json.loads(raw)
+
+
+def _unique_default_settings(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    """Reject duplicate server configuration keys instead of accepting last-wins."""
+    values: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in values:
+            raise ValueError("duplicate request-default configuration key")
+        values[key] = value
+    return values
+
+
+def _append_json_object_fields(encoded: str, values: dict[str, str]) -> str:
+    """Append only new top-level members while preserving every existing wire byte.
+
+    Match json.loads' encoding detection, retaining original BOM/endian choice.
+    This avoids reserializing text, numeric spellings, whitespace, duplicate
+    unrelated keys, nested objects, or caller-supplied security fields.
+    """
+    raw = base64.b64decode(encoded, validate=True)
+    encoding, prefix = json.detect_encoding(raw), b""
+    for bom, explicit_encoding in (
+        (codecs.BOM_UTF32_BE, "utf-32-be"), (codecs.BOM_UTF32_LE, "utf-32-le"),
+        (codecs.BOM_UTF16_BE, "utf-16-be"), (codecs.BOM_UTF16_LE, "utf-16-le"),
+        (codecs.BOM_UTF8, "utf-8"),
+    ):
+        if raw.startswith(bom):
+            encoding, prefix = explicit_encoding, bom
+            break
+    text = raw[len(prefix):].decode(encoding, "surrogatepass")
+    end = len(text.rstrip(" \t\r\n")) - 1
+    if end < 0 or text[end] != "}":
+        raise GuardrailUnavailable("Invalid request-default body envelope")
+    additions = "," + ",".join(
+        json.dumps(key) + ":" + json.dumps(value) for key, value in values.items())
+    transformed = prefix + (text[:end] + additions + text[end:]).encode(encoding, "surrogatepass")
+    return base64.b64encode(transformed).decode("ascii")
+
+
+def allowed_request_defaults(
+    request: dict[str, Any], payload: dict[str, Any], request_id: str = "",
+) -> dict[str, Any]:
+    """Opt-in defaults for one nonproduction route/model AFTER guardrail allow."""
+    if (request.get("httpMethod") != "POST" or request.get("path") != REQUEST_DEFAULTS_PATH
+            or payload.get("model") != REQUEST_DEFAULTS_MODEL):
+        return passthrough()
+    model = os.environ.get("INFERENCE_REQUEST_DEFAULTS_MODEL")
+    configured = os.environ.get("INFERENCE_REQUEST_DEFAULTS_JSON")
+    if model is None and configured is None:
+        return passthrough()
+    try:
+        defaults = json.loads(configured, object_pairs_hook=_unique_default_settings)
+        if model != REQUEST_DEFAULTS_MODEL or defaults != REQUEST_DEFAULTS:
+            raise ValueError("unsupported request-default configuration")
+        raw = base64.b64decode(request["body"], validate=True)
+        pairs = json.loads(raw, object_pairs_hook=lambda items: items)
+        # A repeated model has ambiguous upstream routing semantics: leave it
+        # unchanged for the existing upstream request validator.
+        if sum(key == "model" for key, _ in pairs) != 1:
+            return passthrough()
+        absent = {key: value for key, value in REQUEST_DEFAULTS.items() if key not in payload}
+        if not absent:
+            return passthrough()
+        body = _append_json_object_fields(request["body"], absent)
+    except (ValueError, TypeError, KeyError, UnicodeError) as exc:
+        raise GuardrailUnavailable("Invalid server request-default configuration") from exc
+    _log("request_defaults_applied", path=request.get("path"), requestId=request_id,
+         parameterCount=len(absent))
+    return {
+        "interceptorOutputVersion": OUTPUT_VERSION,
+        "http": {"transformedGatewayRequest": {"body": body}},
+    }
 
 
 # --------------------------------------------------------------------------- #
@@ -424,5 +503,11 @@ def handler(event: dict[str, Any], context: Any) -> dict[str, Any]:
                 "tripped": tripped,
             },
         )
+    try:
+        result = allowed_request_defaults(request, payload, rid)
+    except GuardrailUnavailable:
+        _log("fail_closed_request_defaults_configuration", path=path, requestId=rid)
+        return short_circuit(
+            503, "request_defaults_unavailable", "Inference request defaults are not configured correctly.")
     _log("allowed", path=path, requestId=rid, characters=total, turns=len(turns))
-    return passthrough()
+    return result

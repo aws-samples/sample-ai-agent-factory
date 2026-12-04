@@ -8,8 +8,10 @@ import { App, DefaultStackSynthesizer, PermissionsBoundary as StagePermissionsBo
 import { Template } from "aws-cdk-lib/assertions";
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
+import { resolve } from "node:path";
 
 import type { GaRegistryConsumerContext } from "@agenticai/agent-registry";
+import type { GatewayModelServiceTier } from "@agenticai/platform-baselines";
 import { D03WorkstreamRegistryRolesStack } from "../../apps/workload-account/lib/d03-workstream-registry-roles-stack";
 import { D03WorkstreamRuntimeMemoryStack } from "../../apps/workload-account/lib/d03-workstream-runtime-memory-stack";
 import {
@@ -30,14 +32,14 @@ const REQUIRED_TAGS = {
   environment: "nonprod",
 };
 
-function gaContext(environment: "nonprod" | "prod"): GaRegistryConsumerContext {
+function gaContext(environment: "nonprod" | "prod", region = REGION): GaRegistryConsumerContext {
   const registryId =
     environment === "nonprod" ? "ABCDEFGHIJKLMNOP" : "QRSTUVWXYZABCDEF";
-  const registryArn = `arn:aws:agent-registry:${REGION}:${PLATFORM_ACCOUNT}:registry/${registryId}`;
+  const registryArn = `arn:aws:agent-registry:${region}:${PLATFORM_ACCOUNT}:registry/${registryId}`;
   return {
     schemaVersion: "agenticai.ga-registry-consumer-context/1.0",
     environment,
-    region: REGION,
+    region,
     platformAccountId: PLATFORM_ACCOUNT,
     sourceRevision: "a".repeat(40),
     registryId,
@@ -57,7 +59,7 @@ function gaContext(environment: "nonprod" | "prod"): GaRegistryConsumerContext {
           desiredApprovalStatus: "approved",
           target: {
             type: "lambda",
-            arn: `arn:aws:lambda:${REGION}:${PLATFORM_ACCOUNT}:function:agenticai-platform-${environment}-tool-echo:PROD`,
+            arn: `arn:aws:lambda:${region}:${PLATFORM_ACCOUNT}:function:agenticai-platform-${environment}-tool-echo:PROD`,
           },
           mcp: {
             toolName: "tool-echo",
@@ -114,6 +116,7 @@ function runtimeMemoryTemplate(
   agentImageVariant?: "compatibility" | "generated-agent",
   region: string = REGION,
   withEvaluationRole = false,
+  serviceTier?: GatewayModelServiceTier,
 ): Template {
   const app = new App({ context: agentImageVariant === "generated-agent" ? brokerContext(region) : {} });
   const account = envName === "nonprod" ? NONPROD_ACCOUNT : PROD_ACCOUNT;
@@ -137,6 +140,7 @@ function runtimeMemoryTemplate(
               mcpGatewayUrl: `https://gw-${envName}.gateway.bedrock-agentcore.${region}.amazonaws.com/mcp`,
               inferenceGatewayUrl: `https://inf-${envName}.gateway.bedrock-agentcore.${region}.amazonaws.com/mcp`,
               modelId: `agenticai-inference-${envName}-bedrock/openai.gpt-oss-120b`,
+              serviceTier,
               guardrailId: `arn:aws:bedrock:${region}:${PLATFORM_ACCOUNT}:guardrail/example`,
               subscribedTools: [
                 "target-tool-echo___echo",
@@ -192,27 +196,29 @@ function roleTemplateWithGrants(): Template {
 function pipeline(
   enabled: boolean,
   generated = false,
+  serviceTier?: GatewayModelServiceTier,
+  region = REGION,
 ): {
   readonly stack: WorkloadPipelineStack;
   readonly template: Template;
 } {
-  const app = new App({ context: generated ? brokerContext() : {} });
+  const app = new App({ context: generated ? brokerContext(region) : {} });
   const stack = new WorkloadPipelineStack(app, `Pipeline-${enabled}`, {
-    env: { account: PLATFORM_ACCOUNT, region: REGION },
+    env: { account: PLATFORM_ACCOUNT, region },
     githubRepo: "aws-samples/sample-ai-agent-factory",
-    githubConnectionArn: `arn:aws:codestar-connections:${REGION}:${PLATFORM_ACCOUNT}:connection/example`,
+    githubConnectionArn: `arn:aws:codestar-connections:${region}:${PLATFORM_ACCOUNT}:connection/example`,
     tenantId: "demo",
     agentId: "primary",
     applicationId: "demo",
     costCentre: "engineering",
-    workloadNonprodEnv: { account: NONPROD_ACCOUNT, region: REGION },
-    workloadProdEnv: { account: PROD_ACCOUNT, region: REGION },
-    workloadNonprodAvailabilityZones: ["us-west-2a", "us-west-2b"],
-    workloadProdAvailabilityZones: ["us-west-2a", "us-west-2b"],
+    workloadNonprodEnv: { account: NONPROD_ACCOUNT, region },
+    workloadProdEnv: { account: PROD_ACCOUNT, region },
+    workloadNonprodAvailabilityZones: [`${region}a`, `${region}b`],
+    workloadProdAvailabilityZones: [`${region}a`, `${region}b`],
     gaRegistry: {
-      nonprod: gaContext("nonprod"),
-      prod: gaContext("prod"),
-      gatewayRegion: REGION,
+      nonprod: gaContext("nonprod", region),
+      prod: gaContext("prod", region),
+      gatewayRegion: region,
     },
     enablePipelineRuntimeMemory: enabled,
     identityProvisionerPermissionsBoundaryName: generated ? "Isolated-IdentityProvisionerBoundary" : undefined,
@@ -220,18 +226,19 @@ function pipeline(
     generatedAgentInference: generated
       ? {
           nonprod: {
-            inferenceGatewayUrl: `https://inf-nonprod.gateway.bedrock-agentcore.${REGION}.amazonaws.com/mcp`,
+            inferenceGatewayUrl: `https://inf-nonprod.gateway.bedrock-agentcore.${region}.amazonaws.com/mcp`,
             inferenceScope: "agenticai-inference-nonprod-api/invoke",
             modelId: "agenticai-inference-nonprod-bedrock/openai.gpt-oss-120b",
-            guardrailId: `arn:aws:bedrock:${REGION}:${PLATFORM_ACCOUNT}:guardrail/nonprod`,
-            m2mSecretArn: `arn:aws:secretsmanager:${REGION}:${PLATFORM_ACCOUNT}:secret:agenticai/inference-m2m/nonprod`,
+            serviceTier,
+            guardrailId: `arn:aws:bedrock:${region}:${PLATFORM_ACCOUNT}:guardrail/nonprod`,
+            m2mSecretArn: `arn:aws:secretsmanager:${region}:${PLATFORM_ACCOUNT}:secret:agenticai/inference-m2m/nonprod`,
           },
           prod: {
-            inferenceGatewayUrl: `https://inf-prod.gateway.bedrock-agentcore.${REGION}.amazonaws.com/mcp`,
+            inferenceGatewayUrl: `https://inf-prod.gateway.bedrock-agentcore.${region}.amazonaws.com/mcp`,
             inferenceScope: "agenticai-inference-prod-api/invoke",
             modelId: "agenticai-inference-prod-bedrock/openai.gpt-oss-120b",
-            guardrailId: `arn:aws:bedrock:${REGION}:${PLATFORM_ACCOUNT}:guardrail/prod`,
-            m2mSecretArn: `arn:aws:secretsmanager:${REGION}:${PLATFORM_ACCOUNT}:secret:agenticai/inference-m2m/prod`,
+            guardrailId: `arn:aws:bedrock:${region}:${PLATFORM_ACCOUNT}:guardrail/prod`,
+            m2mSecretArn: `arn:aws:secretsmanager:${region}:${PLATFORM_ACCOUNT}:secret:agenticai/inference-m2m/prod`,
           },
         }
       : undefined,
@@ -332,6 +339,7 @@ describe("Phase 23 — native Runtime and Memory resources", () => {
       "AGENTCORE_REGION",
       "AGENTCORE_GUARDRAIL_ID",
       "AGENTCORE_MODEL_ID",
+      "AGENTCORE_INFERENCE_SERVICE_TIER",
       "AGENTCORE_GATEWAY_URL",
       "AGENTCORE_INFERENCE_GATEWAY_URL",
       "AGENTCORE_SUBSCRIBED_TOOLS",
@@ -343,6 +351,7 @@ describe("Phase 23 — native Runtime and Memory resources", () => {
     expect(env.AGENTCORE_AGENT_ID).toBe("primary");
     expect(env.AGENTCORE_ENV_NAME).toBe("nonprod");
     expect(env.AGENTCORE_REGION).toBe(REGION);
+    expect(env.AGENTCORE_INFERENCE_SERVICE_TIER).toBe("standard");
     // MCP (tools) and inference URLs are distinct Gateways, not the same value.
     expect(env.AGENTCORE_GATEWAY_URL).not.toEqual(
       env.AGENTCORE_INFERENCE_GATEWAY_URL,
@@ -360,6 +369,27 @@ describe("Phase 23 — native Runtime and Memory resources", () => {
     const rendered = JSON.stringify(template.toJSON());
     expect(rendered).toContain("InvokeExactImmutableBroker");
     expect(rendered).toContain("brokerOwnsCreatorReceipts");
+  });
+
+  it("changes only the requested tier in the generated Runtime template", () => {
+    const standard = runtimeMemoryTemplate(
+      "nonprod", "generated-agent", "eu-west-1",
+    ).toJSON();
+    const priority = runtimeMemoryTemplate(
+      "nonprod", "generated-agent", "eu-west-1", false, "priority",
+    ).toJSON();
+    const runtime = Object.values(standard.Resources).find(
+      (resource: any) => resource.Type === "AWS::BedrockAgentCore::Runtime",
+    ) as any;
+    runtime.Properties.EnvironmentVariables.AGENTCORE_INFERENCE_SERVICE_TIER = "priority";
+    expect(priority).toEqual(standard);
+  });
+
+  it.each(["economy", "PRIORITY", "", null])("rejects an invalid Runtime tier %s", (tier) => {
+    expect(() => runtimeMemoryTemplate(
+      "nonprod", "generated-agent", "eu-west-1", false,
+      tier as GatewayModelServiceTier,
+    )).toThrow(/serviceTier must be standard or priority/);
   });
 
   it("generated-agent Region follows the deploy Region, not the reference one", () => {
@@ -623,6 +653,236 @@ describe("Phase 23 — fail-closed image scan preflight gate", () => {
     return sources[0];
   }
 
+  let executableGate: { source: string; environment: Record<string, string> };
+  function runGate(scenario: Record<string, unknown>) {
+    if (!executableGate) {
+      const template = runtimeMemoryTemplate();
+      const onEvent = Object.values(template.findResources("AWS::Lambda::Function"))
+        .find((fn: any) => fn.Properties.Handler === "index.on_event") as any;
+      executableGate = {
+        source: gateHandlerSource(template),
+        environment: onEvent.Properties.Environment.Variables,
+      };
+    }
+    const result = spawnSync("python3", ["-c", `
+import json, os, sys, types
+from datetime import datetime, timedelta, timezone
+payload = json.load(sys.stdin)
+scenario = payload["scenario"]
+calls, clients = [], []
+registry, repository = "444444444444", "bootstrap-assets"
+tag, digest = "a" * 64, "sha256:" + "b" * 64
+class ClientError(Exception):
+    def __init__(self, code):
+        self.response = {"Error": {"Code": code}}
+        super().__init__(code)
+def response(status):
+    value = {"registryId": registry, "repositoryName": repository,
+             "imageId": {"imageDigest": digest}}
+    if status is not None:
+        value["imageScanStatus"] = {"status": status}
+    return value
+class Ecr:
+    def describe_images(self, **kwargs):
+        calls.append({"operation": "describe_images", "arguments": kwargs})
+        detail = {"registryId": registry, "repositoryName": repository,
+                  "imageTags": [tag], "imageDigest": digest}
+        if scenario.get("metadataStatus") is not None:
+            detail["imageScanStatus"] = {"status": scenario["metadataStatus"]}
+        return {"imageDetails": [detail]}
+    def describe_image_scan_findings(self, **kwargs):
+        calls.append({"operation": "describe_image_scan_findings", "arguments": kwargs})
+        if scenario.get("findingsError"):
+            raise ClientError(scenario["findingsError"])
+        value = response(scenario.get("findingsStatus"))
+        counts = scenario.get("counts", {})
+        rows = [{"findingArn": "arn:test:" + str(index) + ":" + severity, "severity": severity}
+                for severity, count in counts.items() if type(count) is int and count > 0
+                for index in range(count)]
+        value["imageScanFindings"] = {
+            "findingSeverityCounts": counts, "enhancedFindings": rows,
+            "imageScanCompletedAt": datetime.now(timezone.utc) - timedelta(minutes=1)}
+        if scenario.get("missingCounts"):
+            value["imageScanFindings"].pop("findingSeverityCounts")
+        if scenario.get("missingPayload"):
+            value.pop("imageScanFindings")
+        return value
+    def get_paginator(self, name):
+        assert name == "describe_image_scan_findings"
+        owner = self
+        class Paginator:
+            def paginate(self, PaginationConfig, **kwargs):
+                assert PaginationConfig == {"PageSize": 1000}
+                value = owner.describe_image_scan_findings(maxResults=1000, **kwargs)
+                if scenario.get("emptyTerminal"):
+                    value["nextToken"] = "page-2"
+                    yield value
+                    calls.append({"operation": "describe_image_scan_findings",
+                                  "arguments": dict(kwargs, maxResults=1000, nextToken="page-2")})
+                    last = response(scenario.get("findingsStatus"))
+                    last["imageScanFindings"] = {
+                        "findings": [],
+                        "imageScanCompletedAt": value["imageScanFindings"]["imageScanCompletedAt"]}
+                    yield last
+                else:
+                    yield value
+        return Paginator()
+    def start_image_scan(self, **kwargs):
+        calls.append({"operation": "start_image_scan", "arguments": kwargs})
+        return response(scenario.get("startStatus", "IN_PROGRESS"))
+def client(*args, **kwargs):
+    clients.append(args[0])
+    return Ecr()
+boto3 = types.ModuleType("boto3")
+boto3.client = client
+config = types.ModuleType("botocore.config")
+config.Config = lambda **kwargs: kwargs
+errors = types.ModuleType("botocore.exceptions")
+errors.ClientError = ClientError
+sys.modules.update({"boto3": boto3, "botocore": types.ModuleType("botocore"),
+                    "botocore.config": config, "botocore.exceptions": errors})
+os.environ.update(payload["environment"])
+module = {}
+exec(compile(payload["source"], "synthesized_scan_gate.py", "exec"), module)
+event = {"RequestType": scenario.get("requestType", "Create"),
+         "PhysicalResourceId": "existing-gate",
+         "ResourceProperties": {"RegistryId": registry, "RepositoryName": repository,
+             "ImageTag": tag, "AssetHash": tag, "GateContractSha256": "c" * 64},
+         "Data": {"RegistryId": registry, "RepositoryName": repository, "ImageDigest": digest}}
+try:
+    output = {"result": module[scenario.get("phase", "on_event")](event, None)}
+except Exception as error:
+    output = {"error": str(error)}
+print(json.dumps(dict(output, calls=calls, clients=clients)))
+`], {
+      input: JSON.stringify({ ...executableGate, scenario }),
+      encoding: "utf8",
+      timeout: 10_000,
+    });
+    expect(result.error).toBeUndefined();
+    expect(result.stderr).toBe("");
+    expect(result.status).toBe(0);
+    return JSON.parse(result.stdout);
+  }
+
+  it.each(["ACTIVE", "COMPLETE", "PENDING", "IN_PROGRESS"])(
+    "uses existing %s findings when DescribeImages has no scan metadata",
+    (findingsStatus) => {
+      const observed = runGate({ findingsStatus });
+      expect(observed.error).toBeUndefined();
+      expect(observed.result.Data.ScanStatus).toBe(findingsStatus);
+      expect(observed.calls.map((call: any) => call.operation))
+        .toEqual(["describe_images", "describe_image_scan_findings"]);
+      expect(observed.calls[1].arguments).toEqual({
+        registryId: NONPROD_ACCOUNT,
+        repositoryName: "bootstrap-assets",
+        imageId: { imageDigest: `sha256:${"b".repeat(64)}` },
+        maxResults: 1000,
+      });
+    },
+  );
+
+  it("starts one exact-digest basic scan only after typed ScanNotFound", () => {
+    const observed = runGate({ findingsError: "ScanNotFoundException" });
+    expect(observed.error).toBeUndefined();
+    expect(observed.result.Data.ScanStatus).toBe("IN_PROGRESS");
+    expect(observed.calls.map((call: any) => call.operation))
+      .toEqual(["describe_images", "describe_image_scan_findings", "start_image_scan"]);
+    expect(observed.calls[2].arguments).toEqual({
+      registryId: NONPROD_ACCOUNT,
+      repositoryName: "bootstrap-assets",
+      imageId: { imageDigest: `sha256:${"b".repeat(64)}` },
+    });
+  });
+
+  it.each(["", "UNRECOGNIZED_STATUS", "FINDINGS_UNAVAILABLE"])(
+    "fails closed without starting when digest findings status is %j",
+    (findingsStatus) => {
+      const observed = runGate({ findingsStatus });
+      expect(observed.error).toMatch(/refusing non-converging scan status/);
+      expect(observed.calls.map((call: any) => call.operation))
+        .toEqual(["describe_images", "describe_image_scan_findings"]);
+    },
+  );
+
+  it.each(["AccessDeniedException", "ServerException"])(
+    "propagates %s from findings without starting a scan",
+    (findingsError) => {
+      const observed = runGate({ findingsError });
+      expect(observed.error).toBe(findingsError);
+      expect(observed.calls.map((call: any) => call.operation))
+        .toEqual(["describe_images", "describe_image_scan_findings"]);
+    },
+  );
+
+  it.each([["ACTIVE", "HIGH"], ["COMPLETE", "CRITICAL"]])(
+    "still blocks %s scans with one %s finding in is_complete",
+    (findingsStatus, severity) => {
+      const observed = runGate({ phase: "is_complete", findingsStatus, counts: { [severity]: 1 } });
+      expect(observed.error).toMatch(/refusing Runtime creation.*blocking findings/);
+      expect(observed.error).toContain(`"${severity}": 1`);
+      expect(observed.result).toBeUndefined();
+      expect(observed.calls.map((call: any) => call.operation))
+        .toEqual(["describe_image_scan_findings"]);
+    },
+  );
+
+  it("completes an ACTIVE scan with zero blocking findings", () => {
+    const observed = runGate({
+      phase: "is_complete", findingsStatus: "ACTIVE", counts: { HIGH: 0, CRITICAL: 0, MEDIUM: 2 },
+    });
+    expect(observed.error).toBeUndefined();
+    expect(observed.result.IsComplete).toBe(true);
+    expect(observed.result.Data.ScanStatus).toBe("ACTIVE");
+    expect(observed.calls.map((call: any) => call.operation))
+      .toEqual(["describe_image_scan_findings"]);
+  });
+
+  it.each(["missingCounts", "missingPayload"])(
+    "refuses usable scans with %s", (missing) => {
+      const observed = runGate({ phase: "is_complete", findingsStatus: "ACTIVE", [missing]: true });
+      expect(observed.error).toMatch(/missing|invalid/);
+      expect(observed.result).toBeUndefined();
+    },
+  );
+
+  it.each([-1, true, "0"])("refuses malformed HIGH count %j", (count) => {
+    const observed = runGate({ phase: "is_complete", findingsStatus: "COMPLETE", counts: { HIGH: count } });
+    expect(observed.error).toMatch(/invalid scan severity counts/);
+    expect(observed.result).toBeUndefined();
+  });
+
+  it("refuses an unknown severity even when its counter is zero", () => {
+    const observed = runGate({ phase: "is_complete", findingsStatus: "ACTIVE", counts: { UNDEFINED: 0 } });
+    expect(observed.error).toMatch(/invalid scan severity counts/);
+  });
+
+  it("accepts sparse zero-blocking counters after complete-list reconciliation", () => {
+    const observed = runGate({ phase: "is_complete", findingsStatus: "ACTIVE", counts: { MEDIUM: 2 } });
+    expect(observed.error).toBeUndefined();
+    expect(observed.result.IsComplete).toBe(true);
+  });
+
+  it("accepts only an anchored empty final page after complete sparse counters", () => {
+    const observed = runGate({
+      phase: "is_complete", findingsStatus: "ACTIVE", counts: { MEDIUM: 2 }, emptyTerminal: true,
+    });
+    expect(observed.error).toBeUndefined();
+    expect(observed.result.IsComplete).toBe(true);
+    expect(observed.calls.map((call: any) => call.operation))
+      .toEqual(["describe_image_scan_findings", "describe_image_scan_findings"]);
+    expect(observed.calls[1].arguments.nextToken).toBe("page-2");
+  });
+
+  it.each(["on_event", "is_complete"])("Delete makes no client or API calls in %s", (phase) => {
+    const observed = runGate({ phase, requestType: "Delete" });
+    expect(observed.error).toBeUndefined();
+    expect(observed.clients).toEqual([]);
+    expect(observed.calls).toEqual([]);
+    expect(observed.result).toEqual(phase === "on_event"
+      ? { PhysicalResourceId: "existing-gate" } : { IsComplete: true });
+  });
+
   it("synthesizes valid Python and hashes the full handler policy into the gate", () => {
     const template = runtimeMemoryTemplate();
     const handler = gateHandlerSource(template);
@@ -785,7 +1045,7 @@ describe("Phase 23 — fail-closed image scan preflight gate", () => {
     expect(definition).toContain("framework-onTimeout-task");
 
     // Each invocation is also individually bounded on the SDK side. The
-    // onEvent handler can make two sequential ECR calls, while isComplete
+    // onEvent handler can make three sequential ECR calls, while isComplete
     // makes one; both Lambda timeouts enclose those budgets.
     const gateFunctions = Object.values(
       template.findResources("AWS::Lambda::Function"),
@@ -838,12 +1098,12 @@ describe("Phase 23 — fail-closed image scan preflight gate", () => {
     const handler = gateHandlerSource(runtimeMemoryTemplate());
     // The count is read from the exact modeled response path.
     expect(handler).toContain(
-      'counts = (response.get("imageScanFindings") or {}).get("findingSeverityCounts") or {}',
+      'counts = payload.get("findingSeverityCounts")',
     );
     expect(handler).toContain(
       'for severity in sorted(_status_set("BLOCKING_SCAN_SEVERITIES")):',
     );
-    expect(handler).toContain("observed = int(counts.get(severity) or 0)");
+    expect(handler).toContain("observed = counts.get(severity, 0)");
     expect(handler).toContain("if observed > 0:");
     // ...and any nonzero count raises BEFORE IsComplete can ever be returned.
     expect(handler).toContain(
@@ -878,9 +1138,13 @@ describe("Phase 23 — fail-closed image scan preflight gate", () => {
 
   it("starts at most one basic scan and then polls only that digest", () => {
     const handler = gateHandlerSource(runtimeMemoryTemplate());
-    // A scan is started ONLY when the image carries no scan status at all.
+    // Missing DescribeImages metadata first reads the exact digest findings.
     expect(handler).toContain(
-      '    if state == "ABSENT":\n        status = start_basic_scan(client, registry_id, repository_name, digest)',
+      'status = _scan_status(describe_digest_findings(\n                client, registry_id, repository_name, digest\n            ))',
+    );
+    // Only a typed missing scan permits one basic scan start.
+    expect(handler).toContain(
+      'if error.response.get("Error", {}).get("Code", "") != "ScanNotFoundException":\n                raise\n            status = start_basic_scan(client, registry_id, repository_name, digest)',
     );
     expect(handler).toContain(
       '        response = client.start_image_scan(\n            registryId=registry_id,\n            repositoryName=repository_name,\n            imageId={"imageDigest": digest},\n        )',
@@ -889,7 +1153,7 @@ describe("Phase 23 — fail-closed image scan preflight gate", () => {
     expect(handler).toContain('if code == "LimitExceededException":');
     // Polling is digest-addressed only; the mutable tag is never re-used.
     expect(handler).toContain(
-      '    response = client.describe_image_scan_findings(\n        registryId=registry_id,\n        repositoryName=repository_name,\n        imageId={"imageDigest": digest},\n        maxResults=1,\n    )',
+      'client.get_paginator("describe_image_scan_findings").paginate(\n        registryId=registry_id,\n        repositoryName=repository_name,\n        imageId={"imageDigest": digest},\n        PaginationConfig={"PageSize": 1000},',
     );
     expect(handler).not.toContain(
       'describe_image_scan_findings(\n        repositoryName=repository_name,\n        imageId={"imageTag"',
@@ -1342,6 +1606,59 @@ describe("Phase 23 — opt-in pipeline graph", () => {
     expect(JSON.stringify(template.toJSON())).not.toContain("EvaluationGate");
   });
 
+  it("binds Priority evaluation pricing to the same nonproduction Runtime allocation", () => {
+    const standard = pipeline(true, true, "standard", "eu-west-1");
+    const priority = pipeline(true, true, "priority", "eu-west-1");
+    const nonprod = priority.stack.node.findChild("Nonprod") as WorkloadDeploymentStage;
+    const prod = priority.stack.node.findChild("Prod") as WorkloadDeploymentStage;
+    expect(singleResource(
+      Template.fromStack(nonprod.runtimeMemoryStack!), "AWS::BedrockAgentCore::Runtime",
+    ).Properties.EnvironmentVariables.AGENTCORE_INFERENCE_SERVICE_TIER).toBe("priority");
+    expect(singleResource(
+      Template.fromStack(prod.runtimeMemoryStack!), "AWS::BedrockAgentCore::Runtime",
+    ).Properties.EnvironmentVariables.AGENTCORE_INFERENCE_SERVICE_TIER).toBe("standard");
+    const projects = Object.values(
+      priority.template.findResources("AWS::CodeBuild::Project"),
+    ) as any[];
+    const evaluation = projects.find((project) =>
+      String(project.Properties.Source.BuildSpec).includes("scripts/evaluation_gate.py"),
+    );
+    const buildSpec = JSON.parse(evaluation.Properties.Source.BuildSpec);
+    expect(buildSpec.env.variables).toMatchObject({
+      EVAL_REGION: "eu-west-1",
+      EVAL_PRICE_IN_PER_1K: "0.000315",
+      EVAL_PRICE_OUT_PER_1K: "0.001225",
+      EVAL_REGRESSION_PASS_MIN_PCT: "95",
+      EVAL_GUARDRAIL_VIOLATION_MAX_PCT: "1",
+      EVAL_QUALITY_MIN_PCT: "85",
+      EVAL_TOOL_SUCCESS_MIN_PCT: "98",
+      EVAL_FIRST_TOKEN_P99_MAX_MS: "1500",
+      EVAL_REFUSAL_RATE_MIN_PCT: "99",
+      EVAL_COST_PER_PROMPT_MAX_USD: "0.05",
+    });
+    expect(projects.some((project) =>
+      String(project.Properties.Source.BuildSpec).includes('\\"serviceTier\\":\\"priority\\"'),
+    )).toBe(true);
+    for (const type of ["AWS::IAM::Role", "AWS::IAM::Policy"]) {
+      expect(priority.template.findResources(type)).toEqual(
+        standard.template.findResources(type),
+      );
+    }
+    const actions = (template: Template) => Object.values(
+      template.findResources("AWS::CodePipeline::Pipeline"),
+    ).flatMap((resource: any) => resource.Properties.Stages.map((stage: any) => ({
+      Name: stage.Name,
+      Actions: stage.Actions.map((action: any) => ({
+        Name: action.Name,
+        ActionTypeId: action.ActionTypeId,
+        RunOrder: action.RunOrder,
+        RoleArn: action.RoleArn,
+        Region: action.Region,
+      })),
+    })));
+    expect(actions(priority.template)).toEqual(actions(standard.template));
+  });
+
   it("rejects Runtime/Memory pipeline configuration without GA Registry mode", () => {
     const app = new App();
     expect(
@@ -1365,6 +1682,22 @@ describe("Phase 23 — opt-in pipeline graph", () => {
 
 
 describe("isolated immutable identity-broker handoff", () => {
+  test("holds scheduled secret cleanup on drift, deadline or native budget exhaustion", () => {
+    const result = spawnSync(
+      "python3",
+      [
+        "-m", "unittest", "discover",
+        "-s", resolve(__dirname, "../../scripts/owned-identity-broker"),
+        "-p", "test_scheduled_secret_wait.py", "-v",
+      ],
+      { encoding: "utf8", timeout: 30_000 },
+    );
+    expect(result.error).toBeUndefined();
+    expect(result.status).toBe(0);
+    expect(result.stderr).toMatch(/Ran 7 tests/);
+    expect(result.stderr).toMatch(/\nOK\n/);
+  });
+
   function templates(envName: "nonprod" | "prod", override: Record<string, unknown> = {},
                      boundary = "Isolated-IdentityProvisionerBoundary") {
     const account = envName === "nonprod" ? NONPROD_ACCOUNT : PROD_ACCOUNT;
@@ -1410,5 +1743,309 @@ describe("isolated immutable identity-broker handoff", () => {
   });
   test("refuses a missing source boundary", () => {
     expect(() => templates("nonprod", {}, "")).toThrow(/reviewed owned provisioner boundary/);
+  });
+});
+
+
+describe("Phase 23 — isolated GatewayAdmin boundary", () => {
+  const sharedBoundary = "CodexTest-us-west-2-RoleBoundary";
+  const feature = "agenticai/gatewayAdminBoundary";
+  const boundaryName = "AgenticAI-demo-primary-nonprod-GatewayAdminBoundary";
+  const context = {
+    "agenticai/bootstrapQualifier": "secfix26",
+    "@aws-cdk/core:bootstrapQualifier": "secfix26",
+    "agenticai/workloadRoleBoundaryName": sharedBoundary,
+    "@aws-cdk/core:permissionsBoundary": { name: sharedBoundary },
+  };
+  function render(
+    extra: Record<string, unknown> = {}, isolated = true, stackBoundary = true,
+    envName: "nonprod" | "prod" = "nonprod",
+  ) {
+    const app = new App({ context: { ...(isolated ? context : {}), ...extra } });
+    const stack = new D03WorkstreamRegistryRolesStack(app, "BoundaryRoles", {
+      env: { account: envName === "nonprod" ? NONPROD_ACCOUNT : PROD_ACCOUNT, region: REGION },
+      envName, tenantId: "demo", agentId: "primary",
+      applicationId: "demo", costCentre: "engineering",
+      registryContext: gaContext(envName),
+      permissionsBoundary: isolated && stackBoundary ? StagePermissionsBoundary.fromName(sharedBoundary) : undefined,
+      enablePipelineRuntimeMemory: true,
+    });
+    return Template.fromStack(stack).toJSON();
+  }
+  function policy(template: any) {
+    const entries = Object.entries(template.Resources).filter(
+      ([, resource]: [string, any]) => resource.Type === "AWS::IAM::ManagedPolicy",
+    );
+    expect(entries).toHaveLength(1);
+    return entries[0] as [string, any];
+  }
+
+  it("keeps ordinary and isolated callers unchanged unless explicitly enabled", () => {
+    expect(JSON.stringify(render({}, false))).not.toContain("GatewayAdminBoundary");
+    expect(render({ [feature]: false })).toEqual(render());
+    expect(render({ [feature]: "true" })).toEqual(render({ [feature]: true }));
+    expect(JSON.stringify(render())).not.toContain("GatewayAdminBoundary");
+  });
+
+  it("adds only the owned policy and changes only the existing admin boundary", () => {
+    const before = render();
+    const after = render({ [feature]: true });
+    const [policyId, managedPolicy] = policy(after);
+    expect(managedPolicy.Properties.ManagedPolicyName).toBe(boundaryName);
+    const roles = Object.entries(after.Resources).filter(
+      ([, resource]: [string, any]) => resource.Type === "AWS::IAM::Role",
+    ) as Array<[string, any]>;
+    expect(roles).toHaveLength(4);
+    const [adminId, admin] = roles.find(([, role]) =>
+      role.Properties.RoleName === "AgenticAI-D03-nonprod-GatewayAdmin")!;
+    expect(admin.Properties.PermissionsBoundary).toEqual({ Ref: policyId });
+    for (const [id, role] of roles.filter(([id]) => id !== adminId)) {
+      expect(role).toEqual(before.Resources[id]);
+      expect(JSON.stringify(role.Properties.PermissionsBoundary)).toContain(sharedBoundary);
+    }
+    // This also proves trust, inline/attached policies, names, logical IDs,
+    // outputs and every peer resource are conserved by the opt-in feature.
+    admin.Properties.PermissionsBoundary = before.Resources[adminId].Properties.PermissionsBoundary;
+    delete after.Resources[policyId];
+    expect(after).toEqual(before);
+  });
+
+  it("uses a cycle-free exact principal and one fully constrained tagging allow", () => {
+    const [, managedPolicy] = policy(render({ [feature]: true }));
+    const statements = managedPolicy.Properties.PolicyDocument.Statement;
+    const tagging = statements.filter((statement: any) =>
+      [statement.Action].flat().includes("bedrock-agentcore:TagResource"));
+    expect(tagging).toHaveLength(1);
+    const statement = tagging[0];
+    expect(statement.Resource).not.toEqual("*");
+    expect(JSON.stringify(statement.Resource)).toContain(`:${REGION}:${NONPROD_ACCOUNT}:gateway/*`);
+    expect(JSON.stringify(statement.Condition.ArnEquals["aws:PrincipalArn"]))
+      .toContain(`iam::${NONPROD_ACCOUNT}:role/AgenticAI-D03-nonprod-GatewayAdmin`);
+    expect(JSON.stringify(statement.Condition.ArnEquals)).not.toContain("Fn::GetAtt");
+    expect(statement.Condition.StringEquals).toEqual({
+      "aws:RequestTag/deployment-scope": "fresh-security-remediation",
+      "aws:RequestTag/deviation": "D-03",
+      "aws:RequestTag/application-id": "demo",
+      "aws:RequestTag/tenant-id": "demo",
+      "aws:RequestTag/agent-id": "primary",
+      "aws:RequestTag/cost-centre": "engineering",
+      "aws:RequestTag/workload-account-id": NONPROD_ACCOUNT,
+      "aws:RequestTag/environment": "nonprod",
+    });
+    expect(statement.Condition["ForAllValues:StringEquals"]["aws:TagKeys"])
+      .toEqual(Object.keys(statement.Condition.StringEquals)
+        .map(key => key.replace("aws:RequestTag/", "")).sort());
+    expect(statement.Condition.Null).toEqual({ "aws:TagKeys": "false" });
+    const lifecycle = statements.find((entry: any) => entry.Sid === "OwnedGatewayLifecycle");
+    expect([lifecycle.Action].flat()).toEqual([
+      "bedrock-agentcore:GetGateway", "bedrock-agentcore:UpdateGateway",
+      "bedrock-agentcore:DeleteGateway", "bedrock-agentcore:CreateGatewayTarget",
+      "bedrock-agentcore:GetGatewayTarget", "bedrock-agentcore:UpdateGatewayTarget",
+      "bedrock-agentcore:DeleteGatewayTarget", "bedrock-agentcore:ListGatewayTargets",
+    ]);
+    expect(JSON.stringify(lifecycle.Resource)).toContain(`:${REGION}:${NONPROD_ACCOUNT}:gateway/*`);
+    expect(lifecycle.Condition.StringEquals).toEqual(Object.fromEntries(
+      Object.entries(statement.Condition.StringEquals).map(([key, value]) => [
+        key.replace("aws:RequestTag/", "aws:ResourceTag/"), value,
+      ]),
+    ));
+    const create = statements.find((entry: any) => entry.Sid === "DeploymentTaggedGatewayCreation");
+    expect([create.Action].flat()).toEqual([
+      "bedrock-agentcore:CreateGateway", "bedrock-agentcore:CreatePolicyEngine",
+    ]);
+    expect(create.Condition.StringEquals).toEqual({
+      "aws:RequestTag/deployment-scope": "fresh-security-remediation",
+    });
+    // The new document fits independently; the existing shared policy is not
+    // imported, extended, set as a default, attached or version-deleted here.
+    expect(JSON.stringify(managedPolicy.Properties.PolicyDocument).length).toBeLessThan(6144);
+    expect(managedPolicy.Properties.Roles).toBeUndefined();
+  });
+
+  it.each([
+    ["nonprod", NONPROD_ACCOUNT],
+    ["prod", PROD_ACCOUNT],
+  ] as const)("scopes dependent synchronization to the exact %s admin and regional gateway family", (envName, account) => {
+    const [, managedPolicy] = policy(render({ [feature]: true }, true, true, envName));
+    const statements = managedPolicy.Properties.PolicyDocument.Statement;
+    expect(statements).toHaveLength(8);
+    const synchronize = statements.filter((statement: any) =>
+      [statement.Action].flat().includes("bedrock-agentcore:SynchronizeGatewayTargets"));
+    expect(synchronize).toHaveLength(1);
+    const statement = synchronize[0];
+    expect(statement.Sid).toBe("SynchronizeGatewayTargetsByOwnedAdmin");
+    expect(statement.Effect).toBe("Allow");
+    expect([statement.Action].flat()).toEqual(["bedrock-agentcore:SynchronizeGatewayTargets"]);
+    const lifecycle = statements.find((entry: any) => entry.Sid === "OwnedGatewayLifecycle");
+    const tagging = statements.find((entry: any) => entry.Sid === "AllowD03FreshGatewayTaggingByOwnedAdmin");
+    expect(statement.Resource).toEqual(lifecycle.Resource);
+    expect(statement.Resource).not.toEqual("*");
+    expect(JSON.stringify(statement.Resource)).toContain(`:${REGION}:${account}:gateway/*`);
+    const allocationResourceTags = Object.fromEntries(
+      Object.entries(tagging.Condition.StringEquals).map(([key, value]) => [
+        key.replace("aws:RequestTag/", "aws:ResourceTag/"), value,
+      ]),
+    );
+    expect(statement.Condition).toEqual({
+      ArnEquals: { "aws:PrincipalArn": tagging.Condition.ArnEquals["aws:PrincipalArn"] },
+      StringEqualsIfExists: allocationResourceTags,
+    });
+    expect(Object.keys(statement.Condition.StringEqualsIfExists)).toHaveLength(8);
+    expect(JSON.stringify(statement.Condition.ArnEquals["aws:PrincipalArn"]))
+      .toContain(`iam::${account}:role/AgenticAI-D03-${envName}-GatewayAdmin`);
+    expect(JSON.stringify(statement.Condition)).not.toContain("Fn::GetAtt");
+    // IfExists permits absent keys during pre-create dependent authorization.
+    // Every present allocation tag must match. Untagged or partially matching
+    // gateways can still match, so this does not prove resource ownership.
+    expect(lifecycle.Condition.StringEquals).toEqual(allocationResourceTags);
+    expect(Object.keys(lifecycle.Condition.StringEquals)).toHaveLength(8);
+    expect([lifecycle.Action].flat()).not.toContain("bedrock-agentcore:SynchronizeGatewayTargets");
+    const actions = statements.flatMap((entry: any) => [entry.Action].flat());
+    expect(actions).not.toContain("bedrock-agentcore:InvokeGateway");
+    expect(actions.some((action: string) => action.includes("*"))).toBe(false);
+    expect(JSON.stringify(managedPolicy.Properties.PolicyDocument).length).toBeLessThan(6144);
+  });
+
+  it.each([
+    ["nonprod", NONPROD_ACCOUNT, "Create", "GatewayNamedWorkloadIdentityByOwnedAdmin"],
+    ["prod", PROD_ACCOUNT, "Create", "GatewayNamedWorkloadIdentityByOwnedAdmin"],
+    ["nonprod", NONPROD_ACCOUNT, "Delete", "GatewayNamedWorkloadIdentityDeletionByOwnedAdmin"],
+    ["prod", PROD_ACCOUNT, "Delete", "GatewayNamedWorkloadIdentityDeletionByOwnedAdmin"],
+  ] as const)("limits %s Gateway-linked identity %s/%s to the exact admin and named family", (envName, account, operation, sid) => {
+    const [, managedPolicy] = policy(render({ [feature]: true }, true, true, envName));
+    const statements = managedPolicy.Properties.PolicyDocument.Statement;
+    expect(statements).toHaveLength(8);
+    const creators = statements.filter((statement: any) =>
+      [statement.Action].flat().includes(`bedrock-agentcore:${operation}WorkloadIdentity`));
+    expect(creators).toHaveLength(1);
+    const statement = creators[0];
+    expect(statement.Sid).toBe(sid);
+    expect(statement.Effect).toBe("Allow");
+    expect([statement.Action].flat()).toEqual([`bedrock-agentcore:${operation}WorkloadIdentity`]);
+    const resource = (suffix: string) => ({
+      "Fn::Join": ["", ["arn:", { Ref: "AWS::Partition" },
+        `:bedrock-agentcore:${REGION}:${account}:${suffix}`]],
+    });
+    expect([statement.Resource].flat()).toEqual([
+      resource("workload-identity-directory/default"),
+      resource(`workload-identity-directory/default/workload-identity/agenticai-d03-${envName}-demo-primary-gw-*`),
+    ]);
+    const tagging = statements.find((entry: any) => entry.Sid === "AllowD03FreshGatewayTaggingByOwnedAdmin");
+    expect(statement.Condition).toEqual({
+      ArnEquals: { "aws:PrincipalArn": tagging.Condition.ArnEquals["aws:PrincipalArn"] },
+    });
+    expect(JSON.stringify(statement.Condition.ArnEquals["aws:PrincipalArn"]))
+      .toContain(`iam::${account}:role/AgenticAI-D03-${envName}-GatewayAdmin`);
+    expect(JSON.stringify(statement.Condition)).not.toContain("Fn::GetAtt");
+    // The service chooses the suffix. This is a named family, not ownership proof;
+    // no request tags are invented for the untagged dependent identity request.
+    const actions = statements.flatMap((entry: any) => [entry.Action].flat());
+    expect(actions.filter((action: string) =>
+      /WorkloadIdentity|Oauth2CredentialProvider|Token/.test(action)))
+      .toEqual([
+        "bedrock-agentcore:CreateWorkloadIdentity",
+        "bedrock-agentcore:DeleteWorkloadIdentity",
+      ]);
+    expect(actions).not.toContain("bedrock-agentcore:InvokeGateway");
+    expect(actions.some((action: string) => action.includes("*"))).toBe(false);
+    expect(JSON.stringify(managedPolicy.Properties.PolicyDocument).length).toBeLessThan(6144);
+  });
+
+  it.each([
+    { [feature]: "false" },
+    { [feature]: "yes" },
+    { [feature]: true, "agenticai/bootstrapQualifier": "hnb659fds" },
+    { [feature]: true, "agenticai/bootstrapQualifier": undefined },
+    { [feature]: true, "agenticai/bootstrapQualifier": "invalid!" },
+    { [feature]: true, "agenticai/workloadRoleBoundaryName": undefined },
+    { [feature]: true, "agenticai/workloadRoleBoundaryName": "Foreign" },
+    { [feature]: true, "@aws-cdk/core:permissionsBoundary": { name: "Foreign-RoleBoundary" } },
+    { [feature]: true, "@aws-cdk/core:permissionsBoundary": undefined },
+  ])("rejects incomplete or foreign isolation contexts %j", extra => {
+    expect(() => render(extra, true, false)).toThrow(/dedicated GatewayAdmin boundary requires/);
+  });
+});
+
+
+describe("Phase 23 — persisted Assets-only qualification hold", () => {
+  it("holds after both asset publishers and before every RegistryRoles action", () => {
+    const { stack, template } = pipeline(true, true);
+    const native = singleResource(template, "AWS::CodePipeline::Pipeline");
+    const stages = native.Properties.Stages;
+    const assetsIndex = stages.findIndex((stage: any) => stage.Name === "Assets");
+    const rolesIndex = stages.findIndex((stage: any) => stage.Name === "RegistryRoles");
+    const selfMutateIndex = stages.findIndex((stage: any) => stage.Name === "UpdatePipeline");
+    expect(selfMutateIndex).toBeLessThan(assetsIndex);
+    expect(rolesIndex).toBeGreaterThan(assetsIndex);
+    const assets = stages[assetsIndex];
+    const publishers = assets.Actions.filter((action: any) =>
+      ["DockerAssets", "FileAssets"].includes(action.Name));
+    expect(publishers.map((action: any) => action.Name).sort()).toEqual([
+      "DockerAssets", "FileAssets",
+    ]);
+    expect(publishers.every((action: any) => action.RunOrder === 1)).toBe(true);
+    const hold = assets.Actions.filter((action: any) =>
+      action.Name === "AssetsQualifiedBeforeRegistryRoles");
+    expect(hold).toHaveLength(1);
+    expect(hold[0]).toMatchObject({
+      ActionTypeId: { Category: "Approval", Owner: "AWS", Provider: "Manual", Version: "1" },
+      RunOrder: 2,
+    });
+    expect(hold[0].InputArtifacts ?? []).toEqual([]);
+    expect(hold[0].OutputArtifacts ?? []).toEqual([]);
+    expect(hold[0].Configuration.CustomData).toContain("Do not approve in that phase");
+    expect(stages[rolesIndex].Actions.some((action: any) =>
+      action.Name === "GatewayPermissionReady" &&
+      action.ActionTypeId.Provider === "Manual")).toBe(true);
+    const prod = stages.find((stage: any) => stage.Name === "Prod");
+    expect(prod.Actions.some((action: any) => action.Name === "ProdGatewayApproval" &&
+      action.ActionTypeId.Provider === "Manual")).toBe(true);
+    expect(native.Properties.RestartExecutionOnUpdate).toBe(true);
+    // A second native rendering retains the source-owned action without any
+    // imperative stage-disable call or new synth-context switch.
+    const rerendered = singleResource(Template.fromStack(stack), "AWS::CodePipeline::Pipeline");
+    expect(rerendered.Properties.Stages).toEqual(stages);
+  });
+
+  it.each([false, true])("does not add a generated-agent hold to compatibility Runtime=%s", (enabled) => {
+    const { template } = pipeline(enabled);
+    const native = singleResource(template, "AWS::CodePipeline::Pipeline");
+    expect(JSON.stringify(native)).not.toContain("AssetsQualifiedBeforeRegistryRoles");
+  });
+});
+
+
+describe("Phase 23 — production native change-set review holds", () => {
+  it("holds each exact production native plan after Prepare and before Deploy", () => {
+    const { template } = pipeline(true, true);
+    const native = singleResource(template, "AWS::CodePipeline::Pipeline");
+    for (const [stageName, stackName, reviewName] of [
+      ["RegistryRoles", "AgenticAI-demo-primary-prod-RegistryRoles", "ProdRegistryRolesPlanReview"],
+      ["Prod", "AgenticAI-demo-primary-prod-ToolGateway", "ProdToolGatewayPlanReview"],
+      ["Prod", "AgenticAI-demo-primary-prod-RuntimeMemory", "ProdRuntimeMemoryPlanReview"],
+    ]) {
+      const stage = native.Properties.Stages.find((row: any) => row.Name === stageName);
+      const prepare = stage.Actions.find((row: any) =>
+        row.Configuration?.StackName === stackName && row.Configuration.ActionMode === "CHANGE_SET_REPLACE");
+      const deploy = stage.Actions.find((row: any) =>
+        row.Configuration?.StackName === stackName && row.Configuration.ActionMode === "CHANGE_SET_EXECUTE");
+      const reviews = stage.Actions.filter((row: any) => row.Name.endsWith(reviewName));
+      expect(prepare).toBeDefined();
+      expect(deploy).toBeDefined();
+      expect(reviews).toHaveLength(1);
+      expect(reviews[0].ActionTypeId).toEqual({ Category: "Approval", Owner: "AWS", Provider: "Manual", Version: "1" });
+      expect(reviews[0].RunOrder).toBeGreaterThan(prepare.RunOrder);
+      expect(deploy.RunOrder).toBeGreaterThan(reviews[0].RunOrder);
+      expect(reviews[0].Configuration.CustomData).toContain("Prior execution approvals do not transfer");
+      expect(prepare.Configuration.ChangeSetName).toEqual(deploy.Configuration.ChangeSetName);
+    }
+  });
+
+  it.each([false, true])("keeps compatibility Runtime=%s graphs free of generated-agent plan holds", (enabled) => {
+    const { template } = pipeline(enabled);
+    const rendered = JSON.stringify(singleResource(template, "AWS::CodePipeline::Pipeline"));
+    for (const name of ["ProdRegistryRolesPlanReview", "ProdToolGatewayPlanReview", "ProdRuntimeMemoryPlanReview"]) {
+      expect(rendered).not.toContain(name);
+    }
   });
 });

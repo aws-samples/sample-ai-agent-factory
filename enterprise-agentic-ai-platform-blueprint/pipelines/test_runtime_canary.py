@@ -6,7 +6,7 @@ from pathlib import Path
 import pytest
 
 sys.path.insert(0, str(Path(__file__).parent))
-from runtime_canary import CanaryError, StateJournal, run_canary
+from runtime_canary import CanaryError, StateJournal, run_canary, reviewed_publication_verifier
 
 ALIAS = "arn:aws:lambda:eu-west-1:111111111111:function:owned-runtime-router:live"
 RUNTIME = "arn:aws:bedrock-agentcore:eu-west-1:111111111111:runtime/owned_runtime-abcdefghij"
@@ -60,6 +60,69 @@ def test_real_weight_then_soak_promotes_exact_candidate():
     assert sleeps == [30, 30]
     assert lambdas.state["FunctionVersion"] == "2"
     assert lambdas.state["RoutingConfig"] == {"AdditionalVersionWeights": {}}
+
+
+def test_ready_endpoint_without_optional_target_can_start_and_promote(monkeypatch):
+    original = AgentCore.get_agent_runtime_endpoint
+    def settled(self, **kwargs):
+        response = original(self, **kwargs)
+        del response["targetVersion"]
+        return response
+    monkeypatch.setattr(AgentCore, "get_agent_runtime_endpoint", settled)
+    lambdas, cw = Lambda(), CloudWatch()
+    run(lambdas, cw, "start")
+    assert lambdas.state["RoutingConfig"] == {"AdditionalVersionWeights": {"2": .05}}
+    run(lambdas, cw, "soak", sleep=lambda _: None)
+    assert lambdas.state["FunctionVersion"] == "2"
+    assert lambdas.state["RoutingConfig"] == {"AdditionalVersionWeights": {}}
+    assert [row["RevisionId"] for row in lambdas.updates] == ["r1", "r1n"]
+
+
+@pytest.mark.parametrize("response", [
+    {"status": "READY", "liveVersion": "3"},
+    {"status": "READY", "liveVersion": "2", "targetVersion": "3"},
+    {"status": "READY", "liveVersion": "2", "targetVersion": None},
+    {"status": "READY", "liveVersion": "2", "targetVersion": ""},
+    {"status": "READY", "liveVersion": "2", "targetVersion": 2},
+    {"status": "READY", "liveVersion": "2", "targetVersion": False},
+    {"status": "UPDATING", "liveVersion": "2", "targetVersion": "2"},
+    {"status": "FAILED", "liveVersion": "2"},
+    {"status": "READY"},
+])
+def test_invalid_endpoint_response_refuses_before_mutation(monkeypatch, response):
+    original = AgentCore.get_agent_runtime_endpoint
+    def invalid_candidate(self, **kwargs):
+        if kwargs["endpointName"] == "pinned_v2":
+            return copy.deepcopy(response)
+        return original(self, **kwargs)
+    monkeypatch.setattr(AgentCore, "get_agent_runtime_endpoint", invalid_candidate)
+    lambdas, cw = Lambda(), CloudWatch()
+    with pytest.raises(CanaryError, match="reviewed ready runtime version"):
+        run(lambdas, cw, "start")
+    assert not lambdas.updates
+    assert lambdas.state["FunctionVersion"] == "1"
+    assert lambdas.state["RoutingConfig"] == {}
+
+
+@pytest.mark.parametrize("response", [
+    {"status": "READY", "liveVersion": "3"},
+    {"status": "READY", "liveVersion": "2", "targetVersion": "3"},
+    {"status": "UPDATING", "liveVersion": "2"},
+])
+def test_endpoint_response_drift_during_soak_restores_owned_baseline(monkeypatch, response):
+    lambdas, cw = Lambda(), CloudWatch()
+    run(lambdas, cw, "start")
+    original = AgentCore.get_agent_runtime_endpoint
+    def drift(self, **kwargs):
+        if kwargs["endpointName"] == "pinned_v2":
+            return copy.deepcopy(response)
+        return original(self, **kwargs)
+    monkeypatch.setattr(AgentCore, "get_agent_runtime_endpoint", drift)
+    with pytest.raises(CanaryError, match="reviewed ready runtime version"):
+        run(lambdas, cw, "soak", sleep=lambda _: None)
+    assert lambdas.state["FunctionVersion"] == "1"
+    assert lambdas.state["RoutingConfig"] == {"AdditionalVersionWeights": {}}
+    assert [row["RevisionId"] for row in lambdas.updates] == ["r1", "r1n"]
 
 
 @pytest.mark.parametrize("state", ["ALARM", "INSUFFICIENT_DATA"])
@@ -301,10 +364,81 @@ def test_existing_cli_journal_refuses_before_sdk_factory(tmp_path, monkeypatch):
     with pytest.raises(FileExistsError):
         runtime_canary.main([
             "--action", "start", "--alias-arn", ALIAS,
-            "--baseline-version", "1", "--candidate-version", "2",
+            "--baseline-version", "1", "--baseline-runtime-version", "1",
+            "--source-revision", "s3-sha256:" + "a" * 64,
+            "--source-version-id", "synthetic-source-version",
+            "--source-bucket", "synthetic-source-bucket", "--source-key", "sources/" + "a" * 64 + ".zip",
+            "--router-stack-arn", "arn:aws:cloudformation:eu-west-1:111111111111:stack/Router/11111111-1111-1111-1111-111111111111",
+            "--runtime-stack-arn", "arn:aws:cloudformation:eu-west-1:111111111111:stack/Runtime/22222222-2222-2222-2222-222222222222",
+            "--minimum-runtime-exclusive", "15", "--pipeline-name", "synthetic-pipeline",
+            "--pipeline-execution-id", "11111111-2222-3333-4444-555555555555",
+            "--approver-arn", "arn:aws:iam::222222222222:user/SyntheticReviewer",
+            "--receipt-bucket", "synthetic-artifact-bucket", "--receipt-prefix", "canary-publications/",
+            "--receipt-bucket-owner", "222222222222",
+            "--receipt-kms-key-arn", "arn:aws:kms:eu-west-1:222222222222:key/aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa",
             "--percent", "50", "--minutes", "1",
             "--alarm", "owned-evaluation-alarm",
             "--assume-role-arn", "arn:aws:iam::111111111111:role/owned-routing",
             "--state-file", str(path),
         ])
     assert path.read_text() == '{"status":"AMBIGUOUS_ALIAS_UPDATE"}\n'
+
+
+def failing_publication_verifier(error, *, load=None):
+    def unavailable():
+        raise error
+    return reviewed_publication_verifier({}, {}, load=load or unavailable,
+        verify=lambda _: pytest.fail("failed publication must not reach Runtime verification"),
+        expected_candidate="2")
+
+
+def test_soak_publication_load_failure_restores_only_exact_owned_baseline():
+    lambdas, cw = Lambda(), CloudWatch()
+    run(lambdas, cw, "start")
+    with pytest.raises(OSError, match="receipt unavailable"):
+        run(lambdas, cw, "soak", sleep=lambda _: None, publication={},
+            verify_publication=failing_publication_verifier(OSError("receipt unavailable")))
+    assert [row["RevisionId"] for row in lambdas.updates] == ["r1", "r1n"]
+    assert lambdas.state["FunctionVersion"] == "1"
+    assert lambdas.state["RoutingConfig"] == {"AdditionalVersionWeights": {}}
+
+
+def test_soak_publication_failure_never_overwrites_lost_ownership():
+    lambdas, cw = Lambda(), CloudWatch()
+    run(lambdas, cw, "start")
+    def fail_after_ownership_change():
+        lambdas.state["RevisionId"] = "foreign-owner"
+        raise OSError("receipt unavailable")
+    with pytest.raises(OSError):
+        run(lambdas, cw, "soak", sleep=lambda _: None, publication={},
+            verify_publication=failing_publication_verifier(
+                OSError(), load=fail_after_ownership_change))
+    assert len(lambdas.updates) == 1
+    assert lambdas.state["RevisionId"] == "foreign-owner"
+
+
+def test_soak_unavailable_receipt_rollback_response_loss_never_replays():
+    lambdas, cw = Lambda(), CloudWatch()
+    run(lambdas, cw, "start")
+    original = lambdas.update_alias
+    def response_loss(**kwargs):
+        original(**kwargs)
+        raise TimeoutError("rollback response lost")
+    lambdas.update_alias = response_loss
+    with pytest.raises(CanaryError, match="reconciliation"):
+        run(lambdas, cw, "soak", sleep=lambda _: None, publication={},
+            verify_publication=failing_publication_verifier(OSError("receipt unavailable")))
+    assert len(lambdas.updates) == 2
+    assert lambdas.state["FunctionVersion"] == "1"
+
+
+def test_soak_changed_reviewed_candidate_is_rejected_and_owned_start_weights_recovered():
+    lambdas, cw = Lambda(), CloudWatch()
+    run(lambdas, cw, "start")
+    verifier = failing_publication_verifier(OSError(),
+        load=lambda: ({"candidateVersion": "3"}, {"publicationBindingSha256": "changed"}))
+    with pytest.raises(CanaryError, match="Start's exact owned candidate"):
+        run(lambdas, cw, "soak", sleep=lambda _: None, publication={}, verify_publication=verifier)
+    assert len(lambdas.updates) == 2
+    assert all(row["FunctionVersion"] == "1" for row in lambdas.updates)
+    assert lambdas.state["RoutingConfig"] == {"AdditionalVersionWeights": {}}

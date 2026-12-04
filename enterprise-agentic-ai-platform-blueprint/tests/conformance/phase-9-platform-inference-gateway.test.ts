@@ -1,4 +1,4 @@
-import { App, Stack } from 'aws-cdk-lib';
+import { App, PermissionsBoundary as StagePermissionsBoundary, Stack } from 'aws-cdk-lib';
 import { Template } from 'aws-cdk-lib/assertions';
 
 import { InferenceGatewayStack } from '../../apps/platform-account/lib/inference-gateway-stack';
@@ -434,6 +434,163 @@ describe('Phase 9 — Gateway IAM boundary and lifecycle ordering', () => {
     );
     const dependencies = rateLimit.DependsOn as string[];
     expect(dependencies).toContain(targetLogicalId);
+  });
+});
+
+describe('Phase 9 — isolated inference Gateway role boundary', () => {
+  const feature = 'agenticai/inferenceGatewayRoleBoundary';
+  const sharedBoundary = 'CodexTest-us-west-2-RoleBoundary';
+  const context = {
+    'agenticai/bootstrapQualifier': 'secfix26',
+    '@aws-cdk/core:bootstrapQualifier': 'secfix26',
+    'agenticai/workloadRoleBoundaryName': sharedBoundary,
+    '@aws-cdk/core:permissionsBoundary': { name: sharedBoundary },
+  };
+  function render(
+    extra: Record<string, unknown> = {},
+    isolated = true,
+    modelRateLimits: readonly InferenceModelRateLimit[] = MODEL_LIMITS,
+    stackBoundary = true,
+  ): any {
+    const app = new App({ context: { ...(isolated ? context : {}), ...extra } });
+    const stack = new Stack(app, 'InferenceBoundary', {
+      env: { account: '123456789012', region: 'us-west-2' },
+      permissionsBoundary: isolated && stackBoundary
+        ? StagePermissionsBoundary.fromName(sharedBoundary)
+        : undefined,
+    });
+    new PlatformInferenceGatewayConstruct(stack, 'InferenceGateway', {
+      envName: 'workload-nonprod',
+      applicationId: 'platform-inference',
+      agentId: 'shared',
+      tenantId: 'shared',
+      costCentre: 'platform',
+      modelRateLimits,
+      inputGuardrail: GUARDRAIL,
+      m2mSecretReaderAccountIds: ['111111111111'],
+    });
+    return Template.fromStack(stack).toJSON();
+  }
+  function boundary(template: any): [string, any] {
+    const policies = Object.entries(template.Resources).filter(
+      ([, resource]: [string, any]) => resource.Type === 'AWS::IAM::ManagedPolicy',
+    );
+    expect(policies).toHaveLength(1);
+    return policies[0];
+  }
+
+  it('preserves ordinary/default output unless explicitly enabled', () => {
+    expect(JSON.stringify(render({}, false))).not.toContain('GatewayRoleBoundary');
+    expect(render({ [feature]: false })).toEqual(render());
+    expect(JSON.stringify(render())).not.toContain('GatewayRoleBoundary');
+    expect(render({ [feature]: 'true' })).toEqual(render({ [feature]: true }));
+  });
+
+  it('adds only the boundary and overrides only the existing Gateway role', () => {
+    const before = render();
+    const after = render({ [feature]: true });
+    const [policyId, policy] = boundary(after);
+    expect(policy.Properties.ManagedPolicyName).toBe(
+      'AgenticAI-Workload-InferenceGateway-workload-nonprod-Boundary',
+    );
+    const roles = Object.entries(after.Resources).filter(
+      ([, resource]: [string, any]) => resource.Type === 'AWS::IAM::Role',
+    ) as Array<[string, any]>;
+    expect(roles.length).toBeGreaterThan(2);
+    const [gatewayId, gateway] = roles.find(([, role]) =>
+      role.Properties.RoleName === 'AgenticAI-InferenceGateway-workload-nonprod')!;
+    expect(gateway.Properties.PermissionsBoundary).toEqual({ Ref: policyId });
+    for (const [id, role] of roles.filter(([id]) => id !== gatewayId)) {
+      expect(role).toEqual(before.Resources[id]);
+      expect(JSON.stringify(role.Properties.PermissionsBoundary)).toContain(sharedBoundary);
+    }
+    expect(JSON.stringify(policy)).not.toContain(gatewayId);
+    gateway.Properties.PermissionsBoundary = before.Resources[gatewayId].Properties.PermissionsBoundary;
+    delete after.Resources[policyId];
+    expect(after).toEqual(before);
+  });
+
+  it('allows only the exact regional Mantle project and existing guardrail function', () => {
+    const template = render({ [feature]: true });
+    const [, policy] = boundary(template);
+    const interceptorId = Object.entries(template.Resources).find(
+      ([, resource]: [string, any]) => resource.Type === 'AWS::Lambda::Function' &&
+        resource.Properties.FunctionName === 'agenticai-inference-guardrail-workload-nonprod',
+    )![0];
+    const project = {
+      'Fn::Join': ['', [
+        'arn:', { Ref: 'AWS::Partition' },
+        ':bedrock-mantle:us-west-2:123456789012:project/default',
+      ]],
+    };
+    expect(policy.Properties.PolicyDocument).toEqual({
+      Version: '2012-10-17',
+      Statement: [
+        {
+          Sid: 'ListBedrockMantleModels',
+          Effect: 'Allow',
+          Action: 'bedrock-mantle:ListModels',
+          Resource: project,
+          Condition: { StringEquals: { 'aws:RequestedRegion': 'us-west-2' } },
+        },
+        {
+          Sid: 'InvokeAllocatedBedrockMantleModels',
+          Effect: 'Allow',
+          Action: 'bedrock-mantle:CreateInference',
+          Resource: project,
+          Condition: {
+            StringEquals: {
+              'aws:RequestedRegion': 'us-west-2',
+              'bedrock-mantle:Model': [
+                'anthropic.claude-sonnet-4-5-20250929-v1:0',
+                'claude-sonnet-4-5-20250929-v1:0',
+                'gpt-oss-120b',
+                'openai.gpt-oss-120b',
+              ],
+            },
+          },
+        },
+        {
+          Sid: 'InvokeGuardrailInterceptor',
+          Effect: 'Allow',
+          Action: 'lambda:InvokeFunction',
+          Resource: { 'Fn::GetAtt': [interceptorId, 'Arn'] },
+        },
+      ],
+    });
+  });
+
+  it('derives the complete model allowlist from the current allocations', () => {
+    const modelRateLimits = [
+      MODEL_LIMITS[0],
+      { qualifiedModelId: 'openai.gpt-oss-20b', requestsPerMinute: 30, tokensPerMinute: 5000 },
+    ];
+    const [, policy] = boundary(render({ [feature]: true }, true, modelRateLimits));
+    expect(policy.Properties.PolicyDocument.Statement[1].Condition.StringEquals)
+      .toEqual({
+        'aws:RequestedRegion': 'us-west-2',
+        'bedrock-mantle:Model': [
+          'gpt-oss-120b', 'gpt-oss-20b', 'openai.gpt-oss-120b', 'openai.gpt-oss-20b',
+        ],
+      });
+  });
+
+  it.each(['false', 'yes', 0, 1, null, {}, []])('rejects invalid opt-in %p', (value) => {
+    expect(() => render({ [feature]: value })).toThrow(/inferenceGatewayRoleBoundary/);
+  });
+
+  it('requires the isolated bootstrap and exact matching global boundary', () => {
+    expect(() => render({ [feature]: true }, false)).toThrow(/isolated bootstrap/);
+    for (const extra of [
+      { 'agenticai/bootstrapQualifier': 'hnb659fds' },
+      { 'agenticai/bootstrapQualifier': 'invalid-qualifier' },
+      { 'agenticai/workloadRoleBoundaryName': 'UnownedBoundary' },
+      { '@aws-cdk/core:permissionsBoundary': { name: 'Other-RoleBoundary' } },
+      { '@aws-cdk/core:permissionsBoundary': null },
+    ]) {
+      expect(() => render({ [feature]: true, ...extra }, true, MODEL_LIMITS, false))
+        .toThrow(/matching global workload boundary/);
+    }
   });
 });
 
