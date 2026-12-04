@@ -831,7 +831,7 @@ endpoint and configuration variable.
 ## Cleanup
 
 ```bash
-# Tear down all resources (prompts for confirmation)
+# Tear down the dev environment (prompts for confirmation)
 ./scripts/cleanup.sh
 
 # Tear down a specific environment
@@ -847,7 +847,9 @@ CLEANUP_INCLUDE_UNTAGGED=1 ./scripts/cleanup.sh
 The cleanup script validates credentials, deletes every AgentCore resource the
 platform created (runtimes, gateways, memories, KBs, vector stores, Cognito
 pools, secrets, IAM roles), empties the S3 buckets, runs `cdk destroy` on the
-stack, and verifies all resources are removed.
+stack, and verifies that the stack is absent. The platform tables, the backup
+vault and its encryption key are retained by default; see
+[`docs/data-recovery.md`](docs/data-recovery.md).
 
 Registered target evaluation keys are customer-owned prerequisites, not
 platform-created resources. `cleanup.sh` does not schedule or delete them.
