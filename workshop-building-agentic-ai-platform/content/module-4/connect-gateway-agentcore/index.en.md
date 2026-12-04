@@ -86,47 +86,83 @@ echo "Gateway URL: $GATEWAY_URL"
 
 ## Update the gateway client
 
-Replace the agent's `gateway.py` so it reads the credential provider from SSM:
+Replace the agent's `gateway.py`. The new file reads the credential provider name from `/FAST-stack/gateway_credential_provider` in SSM each time it fetches a token, and accepts only `workshop-tools-gateway-auth` there (when the parameter does not exist it uses FAST's own provider, `FAST-stack-runtime-gateway-auth`). It then checks that the provider is `READY` and that its ARN and client secret ARN match this Region and provider name. If a check fails, it raises a `ValueError` instead of requesting a token:
 
 :::code{showCopyAction=true showLineNumbers=false language=bash}
 cd /workshop/fast-agent
 
 cat > patterns/strands-travel-agent/tools/gateway.py << 'PYEOF'
-"""AgentCore Gateway MCP client with OAuth2 authentication."""
-
+"""AgentCore Gateway MCP client with deployment-bound OAuth2 authentication."""
 import logging
 import os
+import re
 
+import boto3
 from bedrock_agentcore.identity.auth import requires_access_token
 from mcp.client.streamable_http import streamablehttp_client
 from strands.tools.mcp import MCPClient
 from utils.ssm import get_ssm_parameter
 
 logger = logging.getLogger(__name__)
-
-_stack_name = os.environ.get("STACK_NAME", "")
-try:
-    _provider_name = get_ssm_parameter(f"/{_stack_name}/gateway_credential_provider")
-    logger.info("[GATEWAY] Using credential provider from SSM: %s", _provider_name)
-except Exception:
-    _provider_name = os.environ.get("GATEWAY_CREDENTIAL_PROVIDER_NAME", "")
-    logger.info("[GATEWAY] Using credential provider from env: %s", _provider_name)
+_INTEGRATION_PROVIDER_NAME = "workshop-tools-gateway-auth"
 
 
-@requires_access_token(provider_name=_provider_name, auth_flow="M2M", scopes=[])
-def _fetch_gateway_token(access_token: str) -> str:
-    """Fetch OAuth2 token via AgentCore Identity Token Vault."""
-    return access_token
+def _stack_name():
+    name = os.environ.get("STACK_NAME", "")
+    if not re.fullmatch(r"[A-Za-z][A-Za-z0-9-]{0,34}", name):
+        raise ValueError("Invalid STACK_NAME configuration")
+    return name
+
+
+def _gateway_provider_name():
+    """Read current configuration for each token use; never cache at import."""
+    stack = _stack_name()
+    region = os.environ.get("AWS_REGION") or os.environ.get("AWS_DEFAULT_REGION")
+    if not region:
+        raise ValueError("AWS Region configuration is required")
+    baseline = f"{stack}-runtime-gateway-auth"
+    if os.environ.get("GATEWAY_CREDENTIAL_PROVIDER_NAME") != baseline:
+        raise ValueError("Initial Gateway provider is not bound to this stack")
+    ssm = boto3.client("ssm", region_name=region)
+    path = f"/{stack}/gateway_credential_provider"
+    try:
+        parameter = ssm.get_parameter(Name=path, WithDecryption=True)["Parameter"]
+    except ssm.exceptions.ParameterNotFound:
+        # The tutorial's initial native FAST Gateway phase owns this provider.
+        provider = baseline
+    else:
+        if (parameter.get("Name") != path or parameter.get("Type") != "String"
+                or parameter.get("Value") != _INTEGRATION_PROVIDER_NAME):
+            raise ValueError("Current Gateway provider does not match this deployment")
+        provider = parameter["Value"]
+    # Name lookup uses the caller's account and the configured Region. The
+    # metadata and secret ARN must belong to that exact provider and account.
+    metadata = boto3.client("bedrock-agentcore-control", region_name=region).get_oauth2_credential_provider(name=provider)
+    arn = metadata.get("credentialProviderArn", "")
+    match = re.fullmatch(rf"arn:aws:bedrock-agentcore:{re.escape(region)}:([0-9]{{12}}):token-vault/default/oauth2credentialprovider/{re.escape(provider)}", arn)
+    if (not match or metadata.get("name") != provider or metadata.get("status") != "READY"
+            or metadata.get("credentialProviderVendor") != "CustomOauth2"):
+        raise ValueError("Gateway provider metadata is not bound to this deployment")
+    prefix = f"arn:aws:secretsmanager:{region}:{match.group(1)}:secret:bedrock-agentcore-identity!default/oauth2/{provider}-"
+    secret = metadata.get("clientSecretArn", {}).get("secretArn", "")
+    if not isinstance(secret, str) or not secret.startswith(prefix) or secret == prefix:
+        raise ValueError("Gateway provider secret belongs to another provider")
+    return provider
+
+
+def _fetch_gateway_token():
+    provider = _gateway_provider_name()
+
+    @requires_access_token(provider_name=provider, auth_flow="M2M", scopes=[])
+    def token(access_token: str) -> str:
+        return access_token
+
+    return token()
 
 
 def create_gateway_mcp_client() -> MCPClient:
-    """Create MCP client for AgentCore Gateway."""
-    stack_name = os.environ.get("STACK_NAME")
-    if not stack_name:
-        raise ValueError("STACK_NAME environment variable is required")
-    if not stack_name.replace("-", "").replace("_", "").isalnum():
-        raise ValueError("Invalid STACK_NAME format")
-    gateway_url = get_ssm_parameter(f"/{stack_name}/gateway_url")
+    stack = _stack_name()
+    gateway_url = get_ssm_parameter(f"/{stack}/gateway_url")
     logger.info("[GATEWAY] URL: %s", gateway_url)
     return MCPClient(
         lambda: streamablehttp_client(

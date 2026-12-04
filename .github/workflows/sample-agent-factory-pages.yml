@@ -17,6 +17,7 @@ on:
       - 'workshop-building-agentic-ai-platform/source/**/*.ipynb'
       - 'workshop-building-agentic-ai-platform/source/module-3a-mcp-registry/deploy-registry.sh'
       - 'workshop-building-agentic-ai-platform/scripts/verify-s3-owner-guards.py'
+      - 'workshop-building-agentic-ai-platform/scripts/verify-walkthrough-parity.py'
       - 'workshop-building-agentic-ai-platform/scripts/live-test-s3-owner-guards.sh'
       - 'workshop-building-agentic-ai-platform/content/**'
       - 'workshop-building-agentic-ai-platform/static/img/**'
@@ -39,6 +40,7 @@ on:
       - 'workshop-building-agentic-ai-platform/source/**/*.ipynb'
       - 'workshop-building-agentic-ai-platform/source/module-3a-mcp-registry/deploy-registry.sh'
       - 'workshop-building-agentic-ai-platform/scripts/verify-s3-owner-guards.py'
+      - 'workshop-building-agentic-ai-platform/scripts/verify-walkthrough-parity.py'
       - 'workshop-building-agentic-ai-platform/scripts/live-test-s3-owner-guards.sh'
       - 'workshop-building-agentic-ai-platform/content/**'
       - 'workshop-building-agentic-ai-platform/static/img/**'
@@ -78,6 +80,12 @@ jobs:
           bash -n source/module-3a-mcp-registry/deploy-registry.sh
           bash -n scripts/live-test-s3-owner-guards.sh
           python3 scripts/verify-s3-owner-guards.py
+
+      # A module's terminal walkthrough (content/) and its notebook (source/) write the same files.
+      # This fails when one of the two was changed and the other was not.
+      - name: Verify walkthrough parity
+        working-directory: workshop-building-agentic-ai-platform
+        run: python3 scripts/verify-walkthrough-parity.py
 
       - name: Setup Node.js
         # actions/setup-node v7.1.0
