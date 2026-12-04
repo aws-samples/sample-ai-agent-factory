@@ -21,21 +21,25 @@ Path A (NGINX) passes everything through unfiltered. Path B's response intercept
 
 :::code{showCopyAction=true showLineNumbers=false language=python}
 # In handlers/interceptors.py (response_interceptor_handler)
-if BEDROCK_GUARDRAIL_ID and "content" in result:
-    guardrail_resp = bedrock.apply_guardrail(
-        guardrailIdentifier=BEDROCK_GUARDRAIL_ID,
-        guardrailVersion=BEDROCK_GUARDRAIL_VERSION,
-        source="OUTPUT",
-        content=[{"text": {"text": combined_text}}],
-    )
-    if guardrail_resp["action"] == "GUARDRAIL_INTERVENED":
-        # Replace tool output with filtered version
-        item["text"] = guardrail_resp["outputs"][0]["text"]
+# Empty ID is explicit workshop mode. Configured screening never fails open.
+if BEDROCK_GUARDRAIL_ID:
+    started = time.perf_counter()
+    try:
+        _screen_output(body, context, request_method)
+    except Exception as exc:
+        logger.warning("Guardrail response withheld: %s", type(exc).__name__)
+        details = getattr(exc, "response", {})
+        service_code = details.get("Error", {}).get("Code", "") if isinstance(details, dict) else ""
+        body = _screening_error(
+            body, context, type(exc).__name__,
+            round((time.perf_counter() - started) * 1000), service_code,
+            is_failure=not isinstance(exc, GuardrailPolicyDenied),
+        )
 :::
 
-## Fail-open design
+## Fail-closed design
 
-The guardrail check is fail-open: if Bedrock is unavailable or the guardrail call fails, the original tool output passes through unchanged. This prevents guardrail outages from blocking all tool calls.
+The guardrail check is fail-closed once a guardrail ID is configured: if Bedrock is unavailable, the guardrail call fails or its decision cannot be validated, the response is withheld and the caller receives the JSON-RPC error `Response withheld by guardrail screening.` instead of the tool output. A blocked intervention withholds the response in the same way; only a valid anonymization of a single text item replaces the text with the masked output. While `BEDROCK_GUARDRAIL_ID` is empty, the interceptor does not screen tool output.
 
 ::alert[This is the **enterprise guardrail** applied to all tool output. Module 4 adds a separate **per-agent guardrail** for domain-specific rules (e.g., "no financial advice"). Both layers apply.]{type="info"}
 

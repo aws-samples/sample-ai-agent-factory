@@ -17,7 +17,7 @@ These are the safety rails that demonstrate enterprise governance patterns. For 
 
 ## Part A: Bedrock Guardrails on tool output
 
-The response interceptor Lambda (`ac-gateway-response-interceptor`) screens every tool response through Bedrock Guardrails before returning it to the caller. If the guardrail detects PII or harmful content, the output is replaced with a sanitized version.
+The response interceptor Lambda (`ac-gateway-response-interceptor`) screens every tool response through Bedrock Guardrails before returning it to the caller. If the guardrail anonymizes PII, the output is replaced with the masked version; if it blocks the content, the response is withheld.
 
 ::alert[**Compliance note.** This part demonstrates PII/PCI screening patterns on tool output. Bedrock Guardrails is one control, not a compliance certification. If your application processes payment card data (PCI-DSS), protected health information (HIPAA/PHI), or EU personal data (GDPR), additional controls and attestations are required. See [AWS Compliance Programs](https://aws.amazon.com/compliance/programs/).]{type="info"}
 
@@ -171,16 +171,16 @@ The response should show `"action": "GUARDRAIL_INTERVENED"` with:
 
 ### Fail-open vs. fail-closed
 
-The response interceptor uses a **fail-open** design: if the Bedrock Guardrails API call fails (timeout, service error, throttle), the original tool output passes through unchanged. This prevents guardrail outages from blocking all tool calls.
+The response interceptor uses a **fail-closed** design once a guardrail is attached: if the Bedrock Guardrails API call fails (timeout, service error, throttle) or its decision cannot be validated, the tool output is withheld and the caller receives the JSON-RPC error `Response withheld by guardrail screening.` instead. A blocked intervention withholds the response in the same way; only a valid anonymization of a single text item replaces the text with the masked output.
 
-In production, you may prefer **fail-closed** — if the guardrail check fails, return an error instead of unscreened content. The choice depends on your risk tolerance:
+A **fail-open** design would instead return the original tool output when the guardrail check fails. The choice depends on your risk tolerance:
 
 | Design | Behavior on Guardrail Failure | Best For |
 |--------|-------------------------------|----------|
 | **Fail-open** | Tool output passes through unscreened | Availability-first workloads |
 | **Fail-closed** | Tool call returns an error | Compliance-first workloads |
 
-::alert[For this workshop, fail-open is the default. To switch to fail-closed, update the interceptor code to raise an exception when the guardrail call fails instead of returning the original output.]{type="warning"}
+::alert[For this workshop, fail-closed applies as soon as Step 2 sets `BEDROCK_GUARDRAIL_ID`. While that variable is empty, as the CloudFormation stack deploys it, the interceptor does not screen tool output.]{type="warning"}
 
 ---
 
