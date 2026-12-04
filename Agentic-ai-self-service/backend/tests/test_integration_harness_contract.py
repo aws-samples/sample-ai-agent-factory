@@ -328,7 +328,12 @@ def test_live_requests_match_the_frontend_composition_boundary() -> None:
                 "type": "semantic",
                 "name": "support_semantic",
                 "description": "Long-term facts about the customer and their orders, recalled across sessions",
-            }
+            },
+            {
+                "type": "user_preferences",
+                "name": "support_preferences",
+                "description": "Preferred delivery update channels and weekdays, recalled across sessions",
+            },
         ],
     }
     assert payloads["customer-support-assistant"]["observabilityConfig"] == {
@@ -343,7 +348,12 @@ def test_live_requests_match_the_frontend_composition_boundary() -> None:
                 "type": "semantic",
                 "name": "support_semantic",
                 "description": "Long-term facts about the customer and their orders, recalled across sessions",
-            }
+            },
+            {
+                "type": "user_preferences",
+                "name": "support_preferences",
+                "description": "Preferred delivery update channels and weekdays, recalled across sessions",
+            },
         ],
     }
     assert payloads["mcp-server-gateway-target"]["mcpServerConfig"]["tools"] == []
@@ -451,7 +461,9 @@ def test_web_oracle_failure_retains_only_allowlisted_shape_counters(monkeypatch)
     captured = []
     session = SimpleNamespace(capture_failure_metadata=captured.append)
     case = matrix.TemplateCase(
-        template_id="web-search-agent", name_token="synthetic", protocol="HTTP",
+        template_id="web-search-agent",
+        name_token="synthetic",
+        protocol="HTTP",
         invocations=(matrix._DYNAMIC_WEB_INVOCATIONS[0],),
     )
 

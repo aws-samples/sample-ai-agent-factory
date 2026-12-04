@@ -1,6 +1,8 @@
 """Independent registry approval race and generated enforcement regressions."""
 
 import ast
+import socket
+import ssl
 import threading
 import urllib.error
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -8,7 +10,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import boto3
 import pytest
 from app.models.deployment_models import RuntimeConfig
-from app.services import code_generator, litellm_gateway_deployer
+from app.services import code_generator, litellm_gateway_deployer, outbound_http
 from app.services.owned_slug import EntryOwnershipConflict
 from app.services.registry_store import DEFAULT_ORG_ID, RegistryEntry, RegistryStore
 from moto import mock_aws
@@ -233,11 +235,29 @@ def test_litellm_redirect_never_contacts_second_authority_or_forwards_bearer(mon
             ]
             for thread in threads:
                 thread.start()
-            initial_url = f"http://127.0.0.1:{initial.server_port}/approved"
+            initial_url = f"https://127.0.0.1:{initial.server_port}/approved"
             validated = []
             monkeypatch.setattr(
                 litellm_gateway_deployer, "_validate_outbound_url", lambda url, *_a, **_k: validated.append(url) or url
             )
+            # The transport accepts HTTPS only and pins a validated public peer. The first
+            # loopback listener stands in for the approved hop, so only the resolver and
+            # the TLS layer are substituted here; public-address validation and certificate
+            # checks have their own tests. The redirect still names a plain-HTTP listener:
+            # a transport that followed it would leave the pinned peer and hand the
+            # bearer to that second authority, which is what this test must see.
+            monkeypatch.setattr(
+                outbound_http,
+                "_resolve_public_addresses",
+                lambda host, port: [(socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, "", ("127.0.0.1", port))],
+            )
+
+            class LocalTls:
+                def wrap_socket(self, connection, *, server_hostname):
+                    assert server_hostname == "127.0.0.1"
+                    return connection
+
+            monkeypatch.setattr(ssl, "create_default_context", LocalTls)
             try:
                 with pytest.raises(urllib.error.HTTPError):
                     litellm_gateway_deployer._get_json(initial_url, "independent-fake-control")
