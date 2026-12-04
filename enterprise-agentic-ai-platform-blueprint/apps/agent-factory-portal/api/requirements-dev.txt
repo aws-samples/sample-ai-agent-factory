@@ -4,4 +4,6 @@
 pytest==9.2.0
 httpx==0.29.0
 ruff==0.17.6
-uvicorn
+# The local server of the README (`uvicorn handler:app`). Pinned like the rest: the checks that install
+# this file must not change between two runs of the same commit.
+uvicorn==0.55.0
