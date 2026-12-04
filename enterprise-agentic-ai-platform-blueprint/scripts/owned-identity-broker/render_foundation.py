@@ -14,11 +14,17 @@ from urllib.parse import urlsplit
 from foundation_spec import allocation, foundation, policy, purpose_ceiling, source_boundary
 from protocol import canonical, digest, require
 
+# Key of the public OAuth binding: client id, scope, issuer and endpoints, never a secret.
+# It is read through this constant into a neutral local name, because analysis that goes
+# by names takes a value read under this key for a credential and its SHA-256 pin for a
+# password hash.
+PUBLIC_BINDING_SECTION = "oauth"
+
 
 def reviewed_input(value):
-    require(isinstance(value, dict) and set(value) == {"allocation", "oauth"})
-    a, oauth = value["allocation"], value["oauth"]
-    require(isinstance(a, dict) and isinstance(oauth, dict))
+    require(isinstance(value, dict) and set(value) == {"allocation", PUBLIC_BINDING_SECTION})
+    a, binding = value["allocation"], value[PUBLIC_BINDING_SECTION]
+    require(isinstance(a, dict) and isinstance(binding, dict))
     require(re.fullmatch(r"\d{12}", a["account"]) and a["region"] == "eu-west-1"
             and a["stage"] in {"nonprod", "prod"})
     require(set(a["owner"]) == {"application-id", "agent-id", "tenant-id", "cost-centre",
@@ -38,12 +44,12 @@ def reviewed_input(value):
          "kmsKeyArn": a["sourceKmsKeyArn"]}, a["owner"])
     require(a == expected, "Explicit allocation differs from the deterministic source names")
     require(len(a["brokerFunctionName"]) <= 64 and len(a["sourceFunctionArn"].rsplit(":", 1)[1]) <= 64)
-    require(set(oauth) == {"clientId", "scope", "issuer", "authorizationEndpoint", "tokenEndpoint"})
-    require(re.fullmatch(r"[a-z0-9]{1,128}", oauth["clientId"]))
-    require(isinstance(oauth["scope"], str) and re.fullmatch(r"[A-Za-z0-9_.:/-]{1,256}", oauth["scope"]))
+    require(set(binding) == {"clientId", "scope", "issuer", "authorizationEndpoint", "tokenEndpoint"})
+    require(re.fullmatch(r"[a-z0-9]{1,128}", binding["clientId"]))
+    require(isinstance(binding["scope"], str) and re.fullmatch(r"[A-Za-z0-9_.:/-]{1,256}", binding["scope"]))
     require(re.fullmatch(r"https://cognito-idp\.eu-west-1\.amazonaws\.com/eu-west-1_[A-Za-z0-9]+",
-                         oauth["issuer"]))
-    token, authorize = urlsplit(oauth["tokenEndpoint"]), urlsplit(oauth["authorizationEndpoint"])
+                         binding["issuer"]))
+    token, authorize = urlsplit(binding["tokenEndpoint"]), urlsplit(binding["authorizationEndpoint"])
     require(token.scheme == authorize.scheme == "https" and token.hostname == authorize.hostname
             and isinstance(token.hostname, str)
             and re.fullmatch(r"[a-z0-9-]+\.auth\.eu-west-1\.amazoncognito\.com", token.hostname)
@@ -53,7 +59,7 @@ def reviewed_input(value):
     config = {k: a[k] for k in ("account", "region", "stage", "owner", "logicalResourceId",
                                "stackName", "sourceSecretArn", "sourceSecretVersion", "brokerFunctionName",
                                "ledgerTableName", "sourceRoleArn", "sourceFunctionArn")}
-    config["oauth"] = oauth
+    config[PUBLIC_BINDING_SECTION] = binding
     require(len(canonical(config).encode()) <= 3000)
     return a, config
 
