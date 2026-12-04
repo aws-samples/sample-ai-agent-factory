@@ -95,7 +95,9 @@ def test_tool_wiring_sessions_are_isolated_but_memory_pair_is_shared(
 
     monkeypatch.setattr(gallery, "_invoke_http", invoke)
     persistent_checks: list[dict[str, Any]] = []
-    monkeypatch.setattr(gallery, "_verify_persistent_memory", lambda _api_session, **kwargs: persistent_checks.append(kwargs))
+    monkeypatch.setattr(
+        gallery, "_verify_persistent_memory", lambda _api_session, **kwargs: persistent_checks.append(kwargs)
+    )
     case = gallery.TemplateCase(
         template_id="customer-support-assistant",
         name_token="support",

@@ -53,17 +53,18 @@ def lambda_handler(event, context):
         # error so the agent + tests can tell "tool failed" from "no results".
         return {
             "statusCode": 200,
-            "body": json.dumps({
-                "error": "tool_unavailable",
-                "detail": f"The read-only dependency returned HTTP {e.__cause__.code}"
-                if isinstance(e.__cause__, urllib.error.HTTPError)
-                else "The read-only dependency is unavailable",
-                "tool": tool_name.rsplit("___", 1)[-1]
-                if tool_name.rsplit("___", 1)[-1] in {
-                    "wikipedia_search", "weather_api", "get_weather", "web_page_fetcher", "fetch_webpage"
+            "body": json.dumps(
+                {
+                    "error": "tool_unavailable",
+                    "detail": f"The read-only dependency returned HTTP {e.__cause__.code}"
+                    if isinstance(e.__cause__, urllib.error.HTTPError)
+                    else "The read-only dependency is unavailable",
+                    "tool": tool_name.rsplit("___", 1)[-1]
+                    if tool_name.rsplit("___", 1)[-1]
+                    in {"wikipedia_search", "weather_api", "get_weather", "web_page_fetcher", "fetch_webpage"}
+                    else "read_only_tool",
                 }
-                else "read_only_tool",
-            }),
+            ),
         }
     except Exception:
         return {"statusCode": 200, "body": json.dumps({"error": "tool_execution_failed"})}

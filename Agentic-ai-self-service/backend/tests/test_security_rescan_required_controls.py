@@ -502,13 +502,17 @@ def test_security_fetches_never_follow_a_redirect_to_an_unvalidated_destination(
     import socket
     import ssl
 
-    monkeypatch.setattr(outbound, "_resolve_public_addresses", lambda host, port: [
-        (socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, "", ("127.0.0.1", port))
-    ])
+    monkeypatch.setattr(
+        outbound,
+        "_resolve_public_addresses",
+        lambda host, port: [(socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, "", ("127.0.0.1", port))],
+    )
+
     class LocalTls:
         def wrap_socket(self, connection, *, server_hostname):
             assert server_hostname == "127.0.0.1"
             return connection
+
     monkeypatch.setattr(ssl, "create_default_context", LocalTls)
     try:
 

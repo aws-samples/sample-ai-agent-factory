@@ -15,8 +15,8 @@ refuse the MCP runtime without leaving a trigger row.
 
 from __future__ import annotations
 
-import json
 import base64
+import json
 import os
 import re
 import time
@@ -25,11 +25,11 @@ from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from typing import Any, Literal
 
+import boto3
 import pytest
 import requests
-import boto3
-from app.services.runtime_mcp import MCP_PROTOCOL_VERSION
 from app.services.resource_ownership import owner_sub_hash
+from app.services.runtime_mcp import MCP_PROTOCOL_VERSION
 
 from tests.integration.conftest import (
     DeploymentCleanupTracker,
@@ -69,8 +69,7 @@ def _is_web_search_payload(value: Any) -> bool:
             and item.get("text", "").strip()
             # AWS's managed connector requires text only. Its source metadata
             # fields are optional strings, including knowledge-graph results.
-            and all(field not in item or isinstance(item[field], str)
-                    for field in ("title", "url", "publishedDate"))
+            and all(field not in item or isinstance(item[field], str) for field in ("title", "url", "publishedDate"))
             for item in results
         )
     )
@@ -531,7 +530,7 @@ def _template_request_payload(
                             "type": "user_preferences",
                             "name": "support_preferences",
                             "description": "Preferred delivery update channels and weekdays, recalled across sessions",
-                        }
+                        },
                     ],
                 },
                 "observabilityConfig": {
@@ -566,7 +565,7 @@ def _template_request_payload(
                             "type": "user_preferences",
                             "name": "support_preferences",
                             "description": "Preferred delivery update channels and weekdays, recalled across sessions",
-                        }
+                        },
                     ],
                 },
             }
@@ -991,12 +990,21 @@ def _verify_persistent_memory(api_session, *, case: TemplateCase, status: dict[s
     denied = requests.post(
         f"{api_session.base_url}/api/test-runtime-async",
         headers={"Authorization": f"Bearer {foreign_token}"},
-        json={"endpoint": status["runtime_endpoint"], "runtimeId": status["runtime_id"], "sessionId": write_session, "input": query},
+        json={
+            "endpoint": status["runtime_endpoint"],
+            "runtimeId": status["runtime_id"],
+            "sessionId": write_session,
+            "input": query,
+        },
         timeout=30,
     )
-    assert denied.status_code == 404, f"Foreign user invocation must fail before dispatch, got HTTP {denied.status_code}"
+    assert denied.status_code == 404, (
+        f"Foreign user invocation must fail before dispatch, got HTTP {denied.status_code}"
+    )
     recall = _invoke_http(
-        api_session, case=case, status=status,
+        api_session,
+        case=case,
+        status=status,
         prompt="What delivery update channel and weekday does this customer prefer? Use remembered customer facts.",
         session_id=f"integration-memory-new-{case.name_token}-{uuid.uuid4().hex}",
         label="new-session persistent recall",
@@ -1006,9 +1014,17 @@ def _verify_persistent_memory(api_session, *, case: TemplateCase, status: dict[s
     )
     record_proof = getattr(api_session, "record_memory_proof", None)
     if callable(record_proof):
-        record_proof({"templateId": case.template_id, "memoryId": memory_id, "ownerExtraction": True,
-                      "newSessionRecall": True, "foreignNamespaceEmpty": True, "foreignSessionEmpty": True,
-                      "foreignInvokeHttpStatus": denied.status_code})
+        record_proof(
+            {
+                "templateId": case.template_id,
+                "memoryId": memory_id,
+                "ownerExtraction": True,
+                "newSessionRecall": True,
+                "foreignNamespaceEmpty": True,
+                "foreignSessionEmpty": True,
+                "foreignInvokeHttpStatus": denied.status_code,
+            }
+        )
 
 
 def _invoke_http_template(
@@ -1041,22 +1057,25 @@ def _invoke_http_template(
             )
         except AssertionError:
             diagnostic = {
-                "event": "gallery_tool_oracle_failure", "templateId": case.template_id,
-                "runtimeId": status.get("runtime_id"), "tool": invocation.tool_name,
-                "failureClass": "AssertionError", "asyncState": "completed", "attempt": 1,
+                "event": "gallery_tool_oracle_failure",
+                "templateId": case.template_id,
+                "runtimeId": status.get("runtime_id"),
+                "tool": invocation.tool_name,
+                "failureClass": "AssertionError",
+                "asyncState": "completed",
+                "attempt": 1,
             }
             values = list(_json_values(text))
             diagnostic["jsonPayloadCount"] = min(len(values), 50)
             diagnostic["oracleReason"] = (
-                "no_json_payload" if not values else
-                "structured_tool_error" if any(_structured_error(value) for value in values) else
-                "json_payload_schema_mismatch"
+                "no_json_payload"
+                if not values
+                else "structured_tool_error"
+                if any(_structured_error(value) for value in values)
+                else "json_payload_schema_mismatch"
             )
             if invocation.tool_name == "WebSearch":
-                candidates = [
-                    value.get("results") if isinstance(value, dict) else value
-                    for value in values
-                ]
+                candidates = [value.get("results") if isinstance(value, dict) else value for value in values]
                 result_lists = [value for value in candidates if isinstance(value, list)]
                 items = [item for value in result_lists for item in value[:50] if isinstance(item, dict)]
                 diagnostic.update(
@@ -1071,7 +1090,11 @@ def _invoke_http_template(
                 if not isinstance(value, dict):
                     continue
                 error = value.get("error")
-                if isinstance(error, str) and error in {"tool_unavailable", "invalid_tool_input", "tool_execution_failed"}:
+                if isinstance(error, str) and error in {
+                    "tool_unavailable",
+                    "invalid_tool_input",
+                    "tool_execution_failed",
+                }:
                     diagnostic["toolError"] = error
                 http_status = value.get("httpStatus")
                 if type(http_status) is int and 100 <= http_status <= 599:

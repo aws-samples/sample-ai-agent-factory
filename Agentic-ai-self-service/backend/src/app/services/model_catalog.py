@@ -40,7 +40,12 @@ _CURATED: dict[str, dict] = {
 # exist in eu-central-1, so serving this list verbatim there would offer the
 # picker three models that fail on every invoke.
 _FALLBACK: list[dict] = [
-    {"provider": "bedrock", "modelId": "global.anthropic.claude-sonnet-4-6", "label": "Claude Sonnet 4.6", "maxTokens": 200000},
+    {
+        "provider": "bedrock",
+        "modelId": "global.anthropic.claude-sonnet-4-6",
+        "label": "Claude Sonnet 4.6",
+        "maxTokens": 200000,
+    },
     {"provider": "bedrock", "modelId": "us.anthropic.claude-opus-4-8", "label": "Claude Opus 4.8", "maxTokens": 200000},
     {
         "provider": "bedrock",

@@ -178,11 +178,7 @@ class PlatformConfig:
 
     @property
     def table_removal_policy(self) -> RemovalPolicy:
-        return (
-            RemovalPolicy.DESTROY
-            if self.allow_table_destroy
-            else RemovalPolicy.RETAIN_ON_UPDATE_OR_DELETE
-        )
+        return RemovalPolicy.DESTROY if self.allow_table_destroy else RemovalPolicy.RETAIN_ON_UPDATE_OR_DELETE
 
     def global_resource_name(self, stack: cdk.Stack, suffix: str) -> str:
         """Name an ACCOUNT-GLOBAL resource so two regions can coexist in one account.

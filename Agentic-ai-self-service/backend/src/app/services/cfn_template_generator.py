@@ -8373,7 +8373,9 @@ def handler(event, context):
             # reached through its inference profile, which is why this needs both the
             # profile ARN and the foundation-model family the profile routes to — the
             # same reason _bedrock_model_resources wildcards the region there.
-            parsing_model = repoint_regional_prefix(kb_config.get("parsingModelId", "global.anthropic.claude-sonnet-4-6"))
+            parsing_model = repoint_regional_prefix(
+                kb_config.get("parsingModelId", "global.anthropic.claude-sonnet-4-6")
+            )
             parsing_resources = [_bedrock_model_arn(parsing_model)]
             if is_inference_profile_id(parsing_model):
                 base_model = parsing_model.split(".", 1)[1]
@@ -8575,7 +8577,9 @@ def handler(event, context):
                 "BedrockDataAutomationConfiguration": {"ParsingModality": "MULTIMODAL"},
             }
         elif parsing_strategy == "bedrock_foundation_model":
-            parsing_model_id = repoint_regional_prefix(kb_config.get("parsingModelId", "global.anthropic.claude-sonnet-4-6"))
+            parsing_model_id = repoint_regional_prefix(
+                kb_config.get("parsingModelId", "global.anthropic.claude-sonnet-4-6")
+            )
             fm_cfg: dict = {
                 # The parsing model default IS geography-prefixed, so this is the same
                 # profile-vs-foundation-model trap as the KB tool's summarising model.
