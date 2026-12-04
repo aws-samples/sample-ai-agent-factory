@@ -130,3 +130,35 @@ policy hashes and repeat both attack and legitimate deployment twins in
 Sandbox before Workloads promotion. Those live cloud operations are separate
 operator acceptance; local source tests do not certify a customer's installed
 organization policy.
+
+## Workload pipeline artifact versions
+
+This change comes from releasing the remediation, not from the source review.
+The Workload pipeline's artifact bucket now declares S3 Versioning and a second
+lifecycle rule, `ExpireNoncurrentVersions`. The managed runtime canary reads
+its approved publication receipt by exact VersionId
+([Runtime canary routing](RUNTIME_CANARY.md)), and an unversioned bucket gives
+an object no such id. The rule that expires a current object after 30 days is
+unchanged. In a versioned bucket it only leaves the object behind a delete
+marker, so the new rule removes each version 30 days after it stopped being
+current, and the delete marker once no version is left behind it. The Platform
+pipeline's artifact bucket is unchanged.
+
+For an existing deployment the next update of the Workload pipeline stack
+changes the bucket in place. The bucket is not replaced, and the update itself
+removes no object. The CloudFormation execution role of the pipeline's account
+needs `s3:PutBucketVersioning` and `s3:PutLifecycleConfiguration` on that
+bucket; the rendered `platform` and `workstream` execution policies allow
+both, and a narrower hand-made policy must be checked. Where versioning
+was already switched on by hand, the update records it, and versions that have
+been noncurrent for more than 30 days are removed once the new rule takes
+effect. Where it was off, wait 15 minutes after the update before a receipt is
+uploaded, as Amazon S3 recommends after versioning is first enabled; an object
+written before the change has the id `null`, which the canary refuses.
+
+The `NIST.800.53.R5-S3BucketVersioningEnabled` suppression (SEC-022) is removed
+from the Workload pipeline stack and remains on the Platform pipeline stack.
+Deleting the Workload pipeline stack still empties the bucket: the cleanup
+provider removes every version and delete marker. Offline tests verify the
+synthesized bucket, lifecycle rules and canary role grant; they do not
+establish the state of a deployed bucket.

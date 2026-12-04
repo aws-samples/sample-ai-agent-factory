@@ -46,6 +46,7 @@ import {
   LinuxBuildImage,
 } from "aws-cdk-lib/aws-codebuild";
 import { CfnRole, ManagedPolicy, PermissionsBoundary as RolePermissionsBoundary, PolicyDocument, PolicyStatement, Role, ServicePrincipal } from "aws-cdk-lib/aws-iam";
+import { CfnBucket } from "aws-cdk-lib/aws-s3";
 import {
   CodeBuildStep,
   CodePipeline,
@@ -85,6 +86,13 @@ import {
   type PipelineSourceProps,
 } from "./pipeline-source";
 import { preserveArtifactCleanupPhysicalId } from "./artifact-cleanup-provider";
+
+/**
+ * Days a version in the Workload pipeline's artifact bucket is kept after it
+ * stopped being current: the same number as the shared rule that expires
+ * current objects (pipeline-artifacts.ts).
+ */
+const ARTIFACT_NONCURRENT_VERSION_DAYS = 30;
 
 export interface WorkloadGaRegistryConfig {
   readonly nonprod: GaRegistryConsumerContext;
@@ -893,6 +901,28 @@ export class WorkloadPipelineStack extends Stack {
       "WorkloadPipelineArtifacts",
       resourceTags,
     );
+    // The managed runtime canary reads its reviewed publication receipt by its
+    // exact S3 VersionId and refuses the "null" id of an unversioned bucket
+    // (pipelines/runtime_canary_publication.py). This stack lets the CanaryRole
+    // read this bucket under its key and grants it no other bucket, so this is
+    // where a receipt needs no further grant, and the bucket keeps object
+    // versions. The shared rule expires a current object after 30 days, which
+    // in a versioned bucket only makes it noncurrent behind a delete marker;
+    // the rule added here removes a version for good the same number of days
+    // after it stopped being current, and the delete marker once nothing is
+    // left behind it, so storage stays bounded. A receipt version is read only
+    // by the execution whose approval names it, and a manual approval waits
+    // seven days at most (the service default; no action here sets another).
+    const artifactBucketResource = artifactBucket.node.defaultChild;
+    if (!artifactBucketResource || !CfnBucket.isCfnBucket(artifactBucketResource)) {
+      throw new Error("WorkloadPipelineStack: the exact artifact bucket resource is required.");
+    }
+    artifactBucketResource.versioningConfiguration = { status: "Enabled" };
+    artifactBucket.addLifecycleRule({
+      id: "ExpireNoncurrentVersions",
+      noncurrentVersionExpiration: Duration.days(ARTIFACT_NONCURRENT_VERSION_DAYS),
+      expiredObjectDeleteMarker: true,
+    });
     const cleanupProvider = this.node.tryFindChild("Custom::S3AutoDeleteObjectsCustomResourceProvider");
     if (!cleanupProvider) {
       throw new Error("WorkloadPipelineStack: the exact artifact auto-delete provider is required.");
@@ -1572,11 +1602,8 @@ export class WorkloadPipelineStack extends Stack {
           reason:
             "SEC-009: Pipeline Lambdas call AWS control planes via managed endpoints.",
         },
-        {
-          id: "NIST.800.53.R5-S3BucketVersioningEnabled",
-          reason:
-            "SEC-022: Pipeline artifacts are immutable per execution, expire after 30 days, and are automatically removed with the stack.",
-        },
+        // No NIST.800.53.R5-S3BucketVersioningEnabled suppression (SEC-022 in
+        // the Platform pipeline): this pipeline's artifact bucket is versioned.
       ],
       true,
     );

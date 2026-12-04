@@ -569,6 +569,51 @@ describe("Phase 7 — pipeline artifact stores", () => {
       environment: "pipeline",
     });
   });
+
+  it("keeps object versions in the Workload artifact store and removes the ones that are no longer current", () => {
+    const template = synthWorkload();
+    const [bucketId, bucket] = Object.entries(template.findResources("AWS::S3::Bucket"))[0] as [string, any];
+    // The runtime canary reads its publication receipt by an exact S3
+    // VersionId and refuses "null", the id every object of an unversioned
+    // bucket has (pipelines/runtime_canary_publication.py).
+    expect(bucket.Properties.VersioningConfiguration).toEqual({ Status: "Enabled" });
+    // In a versioned bucket the 30-day expiration only makes an object
+    // noncurrent behind a delete marker. The second rule removes the version
+    // 30 days after that, and the delete marker once nothing is left behind
+    // it; without it every version would be kept for ever. Exactly these two
+    // rules: a third could shorten the life of a receipt version.
+    expect(bucket.Properties.LifecycleConfiguration.Rules).toEqual([
+      {
+        AbortIncompleteMultipartUpload: { DaysAfterInitiation: 7 },
+        ExpirationInDays: 30,
+        Status: "Enabled",
+      },
+      {
+        ExpiredObjectDeleteMarker: true,
+        Id: "ExpireNoncurrentVersions",
+        NoncurrentVersionExpiration: { NoncurrentDays: 30 },
+        Status: "Enabled",
+      },
+    ]);
+    // Amazon S3 refuses ExpiredObjectDeleteMarker in a rule that also expires
+    // by age, so the two stay separate rules.
+    for (const rule of bucket.Properties.LifecycleConfiguration.Rules) {
+      expect(rule.ExpiredObjectDeleteMarker === true && rule.ExpirationInDays !== undefined).toBe(false);
+    }
+    // The stack still removes the bucket with its contents: the cleanup role
+    // may list and delete object versions (the wildcards cover
+    // s3:ListBucketVersions and s3:DeleteObjectVersion).
+    const cleanupStatements = (Object.values(template.findResources("AWS::S3::BucketPolicy")) as any[])
+      .flatMap(policy => policy.Properties.PolicyDocument.Statement)
+      .filter((statement: any) => JSON.stringify(statement.Principal ?? {}).includes("AutoDeleteObjects"));
+    expect(cleanupStatements).toHaveLength(1);
+    expect(cleanupStatements[0].Effect).toBe("Allow");
+    expect(cleanupStatements[0].Action).toEqual(expect.arrayContaining(["s3:DeleteObject*", "s3:List*"]));
+    expect(JSON.stringify(cleanupStatements[0].Resource)).toContain(bucketId);
+    // Versioning is a control this bucket meets, so the stack no longer
+    // carries a suppression that waives it.
+    expect(JSON.stringify(template.toJSON().Metadata ?? {})).not.toContain("S3BucketVersioningEnabled");
+  });
 });
 
 describe("Phase 7 — cross-account bootstrap role contract", () => {
@@ -1023,6 +1068,25 @@ describe("Phase 7 — R2 GA Registry Workload pipeline", () => {
     template.hasResourceProperties("AWS::IAM::Role", {
       RoleName: "AgenticAI-WLP-demo-primary-Canary",
     });
+    // The controller reads the receipt by its S3 VersionId with the canary
+    // role, and the one bucket that role may read is the pipeline's artifact
+    // store: that bucket has to keep object versions.
+    const [artifactBucketId, artifactBucket] =
+      Object.entries(template.findResources("AWS::S3::Bucket"))[0] as [string, any];
+    expect(artifactBucket.Properties.VersioningConfiguration).toEqual({ Status: "Enabled" });
+    const [canaryRoleId, canaryRole] = (Object.entries(template.findResources("AWS::IAM::Role")) as [string, any][])
+      .find(([, role]) => role.Properties.RoleName === "AgenticAI-WLP-demo-primary-Canary")!;
+    const canaryStatements = [
+      ...(canaryRole.Properties.Policies ?? []).flatMap((policy: any) => policy.PolicyDocument.Statement),
+      ...(Object.values(template.findResources("AWS::IAM::Policy")) as any[])
+        .filter(policy => JSON.stringify(policy.Properties.Roles).includes(canaryRoleId))
+        .flatMap(policy => policy.Properties.PolicyDocument.Statement),
+    ];
+    const canaryBucketReads = canaryStatements.filter((statement: any) =>
+      [statement.Action].flat().some((action: string) => action.startsWith("s3:")));
+    expect(canaryBucketReads).toHaveLength(1);
+    expect(canaryBucketReads[0].Action).toContain("s3:GetObject*");
+    expect(JSON.stringify(canaryBucketReads[0].Resource)).toContain(artifactBucketId);
   });
 
   describe("normal CanaryRole bootstrap before Router publication", () => {

@@ -52,6 +52,20 @@ duplicate keys. Optional native source revision `created` values are compared
 as aware UTC instants; every other source revision field is preserved exactly.
 The canonical publication digest uses sorted compact UTF-8 JSON.
 
+The Workload pipeline's artifact bucket keeps object versions, so a receipt
+uploaded there under `receiptKeyPrefix` has the immutable VersionId the summary
+must name. A bucket without versioning gives every object the id `null`, which
+the controller refuses. The pipeline stack lets the canary role read that
+bucket under the bucket's own KMS key and grants it no other bucket; a receipt
+bucket of your own needs versioning, the configured key and its own read grant
+for that role. In the artifact bucket a current object expires after 30 days,
+and a version is removed for good 30 days after it stopped being current, as is
+a delete marker with no version left behind it. A receipt is read only by the
+execution its key names, in CanaryDeploy and CanarySoak, and a pending manual
+approval times out after seven days by default, so that period does not cut a
+running promotion short. Copy a receipt you must keep as evidence to your own
+store before it expires.
+
 The router does not accept runtime targets or credentials from invocation
 payloads. Only trusted service invokers should receive `lambda:InvokeFunction`;
 the calling application must bind actor/session identity before invoking it.
