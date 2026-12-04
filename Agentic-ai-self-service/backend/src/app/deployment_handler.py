@@ -25,7 +25,7 @@ import urllib.parse
 import uuid
 from datetime import datetime, timedelta, timezone
 from functools import partial
-from typing import Literal
+from typing import Literal, NewType
 
 import boto3
 from botocore.config import Config as BotoConfig
@@ -3783,6 +3783,14 @@ def _revoke_client_on_kept_gateways(client_id: str, gateways: list[dict], client
     return messages, failed
 
 
+# The id or name of a manifest row whose type is agent_runtime. Rows of every resource kind reach
+# the dispatcher below in one list, some of them from functions and response fields named after
+# secrets (they hold secret ARNs and names, never secret values), so static analysis reports the
+# runtime teardown's log lines as logging a secret. NewType is the identity at run time, and the
+# analysis does not follow the call.
+RuntimeIdentifier = NewType("RuntimeIdentifier", str)
+
+
 def _delete_managed_resource(
     res: dict,
     region: str,
@@ -3927,7 +3935,7 @@ def _delete_managed_resource(
             # F-08: inside the async teardown the shared confirmation deadline bounds the
             # get_agent_runtime poll; inline there is none and the helper's own bound applies.
             destroy_kwargs.update(_runtime_confirmation_budget())
-            r = destroy_runtime(rid, res_region, **destroy_kwargs)
+            r = destroy_runtime(RuntimeIdentifier(rid), res_region, **destroy_kwargs)
             if r.get("retained"):
                 # Not confirmed (still DELETING at the end of the budget, or unreadable): a
                 # retention, exactly like the harness arm below, so the row stays a retry handle

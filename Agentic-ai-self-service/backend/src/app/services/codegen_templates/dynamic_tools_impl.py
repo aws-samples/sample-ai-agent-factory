@@ -17,20 +17,21 @@ This file is read as TEXT and embedded into:
 Edit here once; every deploy surface picks it up.
 """
 
-import http.client
-import errno as _web_errno
 import email.utils as _web_email_utils
-from datetime import datetime as _web_datetime, timezone as _web_timezone
+import errno as _web_errno
+import http.client
 import io
 import ipaddress
 import json
+import random as _web_random
 import socket
 import ssl
 import time
-import random as _web_random
 import urllib.error
 import urllib.parse
 import urllib.request
+from datetime import datetime as _web_datetime
+from datetime import timezone as _web_timezone
 
 UA = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0"
 _WIKIPEDIA_UA = "SampleAIAgentFactoryBot/1.0 (https://github.com/aws-samples/sample-ai-agent-factory)"
@@ -154,7 +155,11 @@ class _PinnedHTTPSConnection(_PinnedHTTPConnection):
         try:
             connection = self.sock._connection
             connection.settimeout(_remaining(self._deadline))
-            secure = ssl.create_default_context().wrap_socket(connection, server_hostname=self.host)
+            tls_context = ssl.create_default_context()
+            # State the floor instead of inheriting it: TLS 1.0 and 1.1 are refused
+            # whatever the interpreter or OpenSSL build would otherwise permit.
+            tls_context.minimum_version = ssl.TLSVersion.TLSv1_2
+            secure = tls_context.wrap_socket(connection, server_hostname=self.host)
             self.sock = _DeadlineSocket(secure, self._deadline)
         except Exception:
             self.sock.close()
@@ -255,8 +260,12 @@ def _http_get(url, timeout=10, retries=2, address_records=None, max_bytes=_MAX_R
             # validated IPv4 address works. Preserve that fallback without
             # retrying TLS validation, parser errors or arbitrary OS failures.
             retryable = e.errno in {
-                _web_errno.ENETUNREACH, _web_errno.EHOSTUNREACH, _web_errno.ENETDOWN,
-                _web_errno.ECONNREFUSED, _web_errno.ECONNRESET, _web_errno.ETIMEDOUT,
+                _web_errno.ENETUNREACH,
+                _web_errno.EHOSTUNREACH,
+                _web_errno.ENETDOWN,
+                _web_errno.ECONNREFUSED,
+                _web_errno.ECONNRESET,
+                _web_errno.ETIMEDOUT,
             } or (isinstance(e, socket.gaierror) and e.errno == socket.EAI_AGAIN)
             if isinstance(e, ssl.SSLError) or not retryable:
                 break

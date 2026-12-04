@@ -85,8 +85,12 @@ def test_dns_change_after_the_openapi_precheck_is_rejected_before_connect(monkey
 
 def test_public_ipv6_custom_port_keeps_the_original_host_header_and_tls_name(monkeypatch):
     peer = record("2606:4700:4700::1111", 8443)
-    sock, names, lookups = install_peer(monkeypatch, b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}", addresses=[peer])
-    with outbound.no_redirect_urlopen(urllib.request.Request("https://public.example:8443/spec"), timeout=3) as response:
+    sock, names, lookups = install_peer(
+        monkeypatch, b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}", addresses=[peer]
+    )
+    with outbound.no_redirect_urlopen(
+        urllib.request.Request("https://public.example:8443/spec"), timeout=3
+    ) as response:
         assert response.read() == b"{}"
     assert sock.connected == peer[4]
     assert names == ["public.example"]
@@ -94,10 +98,19 @@ def test_public_ipv6_custom_port_keeps_the_original_host_header_and_tls_name(mon
     assert b"Host: public.example:8443\r\n" in sock.sent
 
 
-@pytest.mark.parametrize("address", [
-    "127.0.0.1", "10.0.0.1", "169.254.169.254", "224.0.0.1",
-    "::1", "fd00::1", "::ffff:10.0.0.1", "2001:db8::1",
-])
+@pytest.mark.parametrize(
+    "address",
+    [
+        "127.0.0.1",
+        "10.0.0.1",
+        "169.254.169.254",
+        "224.0.0.1",
+        "::1",
+        "fd00::1",
+        "::ffff:10.0.0.1",
+        "2001:db8::1",
+    ],
+)
 def test_any_nonpublic_answer_blocks_the_entire_record_set(monkeypatch, address):
     monkeypatch.setattr(socket, "getaddrinfo", lambda *args: [record(), record(address)])
     monkeypatch.setattr(socket, "socket", lambda *args: pytest.fail("Mixed private DNS answer must not connect"))
@@ -105,7 +118,13 @@ def test_any_nonpublic_answer_blocks_the_entire_record_set(monkeypatch, address)
         outbound.no_redirect_urlopen(urllib.request.Request("https://public.example/"), timeout=3)
 
 
-@pytest.mark.parametrize("url", ["http://public.example/", "https://user:password@public.example/"])
+@pytest.mark.parametrize(
+    "url",
+    [
+        "http://public.example/",
+        "https://user:password@public.example/",  # pragma: allowlist secret
+    ],
+)
 def test_scheme_and_embedded_credentials_fail_before_dns(monkeypatch, url):
     monkeypatch.setattr(socket, "getaddrinfo", lambda *args: pytest.fail("Rejected URL must not resolve"))
     with pytest.raises(urllib.error.URLError, match="HTTPS"):
@@ -212,11 +231,13 @@ def test_trickling_body_cannot_keep_resetting_the_socket_timeout(monkeypatch):
     clock = [0.0]
     headers = b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\n"
     sock, _, _ = install_peer(monkeypatch, headers + b"hello")
+
     class BodyTrickler(io.BytesIO):
         def readinto(self, buffer):
             if self.tell() >= len(headers):
                 clock[0] += 1
             return super().readinto(memoryview(buffer)[:1])
+
     monkeypatch.setattr(sock, "makefile", lambda *args, **kwargs: BodyTrickler(sock.wire))
     monkeypatch.setattr(outbound.time, "monotonic", lambda: clock[0])
     with outbound.no_redirect_urlopen(urllib.request.Request("https://public.example/"), timeout=3) as response:
@@ -228,15 +249,19 @@ def test_trickling_body_cannot_keep_resetting_the_socket_timeout(monkeypatch):
 
 def test_public_dual_stack_fallback_never_resolves_again(monkeypatch):
     sockets = [Socket(b""), Socket(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}")]
+
     def no_route(address):
         raise OSError(errno.ENETUNREACH, "synthetic IPv6 route unavailable")
+
     sockets[0].connect = no_route
     first, second = sockets
     monkeypatch.setattr(socket, "getaddrinfo", lambda *args: [record("2606:4700:4700::1111"), record()])
     monkeypatch.setattr(socket, "socket", lambda *args: sockets.pop(0))
+
     class Tls:
         def wrap_socket(self, connection, *, server_hostname):
             return connection
+
     monkeypatch.setattr(ssl, "create_default_context", Tls)
     with outbound.no_redirect_urlopen(urllib.request.Request("https://public.example/"), timeout=3) as response:
         assert json.loads(response.read()) == {}
@@ -245,14 +270,32 @@ def test_public_dual_stack_fallback_never_resolves_again(monkeypatch):
 
 def test_certificate_failure_does_not_try_an_alternate_peer(monkeypatch):
     sock, _, _ = install_peer(monkeypatch, b"", addresses=[record(), record("8.8.8.8")])
+
     class InvalidCertificate:
         def wrap_socket(self, connection, *, server_hostname):
             raise ssl.SSLCertVerificationError("synthetic certificate mismatch")
+
     monkeypatch.setattr(ssl, "create_default_context", InvalidCertificate)
     with pytest.raises(urllib.error.URLError):
         outbound.no_redirect_urlopen(urllib.request.Request("https://public.example/"), timeout=3)
     assert sock.connected == ("93.184.216.34", 443)
     assert sock.closed
+
+
+def test_pinned_https_states_a_tls_1_2_floor_on_the_context_it_handshakes_with(monkeypatch):
+    floors = []
+    install_peer(monkeypatch, b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}")
+
+    class Tls:
+        def wrap_socket(self, connection, *, server_hostname):
+            # Read at the handshake: only what the transport itself set on this context.
+            floors.append(getattr(self, "minimum_version", None))
+            return connection
+
+    monkeypatch.setattr(ssl, "create_default_context", Tls)
+    with outbound.no_redirect_urlopen(urllib.request.Request("https://public.example/"), timeout=3) as response:
+        assert json.loads(response.read()) == {}
+    assert floors == [ssl.TLSVersion.TLSv1_2]
 
 
 def test_real_default_tls_context_checks_hostname_and_certificate():
