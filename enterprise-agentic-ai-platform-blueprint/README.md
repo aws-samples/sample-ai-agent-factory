@@ -596,6 +596,27 @@ python3 -m pytest tests/adversarial/unit -q
 python3 -m pytest scripts/test_final_teardown.py scripts/test_residue_inventory.py -q
 ```
 
+The same gates run on every pull request that touches this directory: `.github/workflows/enterprise-blueprint-ci.yml` (Node.js 22, Python 3.13, no AWS credentials). To run what it runs, from this directory:
+
+```bash
+npm ci
+npx tsc --noEmit -p .
+npm run lint
+npx jest -w 2                 # the workflow runs it in two halves: --shard=1/2 and --shard=2/2
+npm run scrub
+
+python3 -m venv .venv && . .venv/bin/activate
+python -m pip install -r requirements-test.txt
+python -m pytest -rs pipelines scripts packages blueprints \
+  tests/adversarial tests/bootstrap tests/integration tests/scripts tests/smoke \
+  --ignore=scripts/live-agentcore-gateway-spike --ignore=scripts/live-agentcore-runtime-memory-spike \
+  --ignore=scripts/live-agentcore-generated-agent-spike --ignore=scripts/omni
+```
+
+Four folders under `scripts/` pin another AWS SDK version or bring an agent framework of their own, so each runs in its own virtual environment; the `python` job of the workflow gives the install line and the folders of each. The tests that need a deployed stack skip themselves without credentials, and `-rs` lists each with its reason.
+
+The Agent Factory Portal has its own checks. In `apps/agent-factory-portal/api`: `python -m pip install -r requirements-dev.txt`, `python -m pytest`, `python -m ruff check .` (one test runs the Blueprint's permit compiler and needs Node.js 22.6 or later; it skips itself on an older one). In `apps/agent-factory-portal/web`: `npm ci`, `npx vitest run`, `npx tsc -b --noEmit`, `npx eslint .`, `npm run build`.
+
 For infrastructure changes, synthesize the exact account and Region topology with `npx cdk synth --strict`, review the generated templates, and require clean cdk-nag reports.
 
 A behavior-changing revision is complete only after:
