@@ -215,7 +215,7 @@ PYEOF
 grep -n 'bedrock-agentcore-identity!default/oauth2/\*' infra-cdk/lib/backend-stack.ts
 :::
 
-Force a container rebuild and deploy. FAST's CDK owns `/FAST-stack/gateway_url` and `/FAST-stack/gateway_credential_provider` and resets them on every deploy, so re-apply the overrides afterwards.
+Force a container rebuild and deploy. FAST's CDK owns `/FAST-stack/gateway_url` and resets it on every deploy, so re-apply the overrides afterwards (`/FAST-stack/gateway_credential_provider` is not part of FAST's stack: you created it above).
 
 :::code{showCopyAction=true showLineNumbers=false language=bash}
 # Re-derive REGION and GATEWAY_URL in case you are running this section on its own

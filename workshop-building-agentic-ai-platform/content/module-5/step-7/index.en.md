@@ -5,9 +5,9 @@ weight: 87
 
 ::alert[This step provides both a CLI walkthrough and a Jupyter notebook walkthrough. You can follow either approach, both achieve the same result.]{type="info"}
 
-Delete what this module created: the online evaluation configuration (it holds a reference to the space's evaluation role and keeps scoring until it is gone), then the local state files. The domain, the space, the Dataset integration, the access grants, the roles and Transaction Search belong to `workshop-agentcore-stack` (the instance-role grant to `code-editor`) and are removed with those stacks.
+Delete what this module created: the online evaluation configuration (it holds a reference to the space's evaluation role and keeps scoring until it is gone), then the local state files. The domain, the space, the Dataset integration, the access grants, the roles and Transaction Search belong to `workshop-agentcore-stack` (the instance-role grant to `code-editor`) and are removed with those stacks, except a Transaction Search configuration that was already active before you deployed in your own account: the stack reused it without owning it, so it stays.
 
-::alert[At an AWS event, Workshop Studio recycles the whole account when the event ends, so this page is optional there. In your own account, run it, then finish with `./deploy-cfn.sh destroy`: the online evaluation configuration bills while it exists, and the space's Dataset and Transaction Search indexing bill until the stack that owns them is deleted.]{type="warning"}
+::alert[At an AWS event, Workshop Studio recycles the whole account when the event ends, so this page is optional there. In your own account, run it, then finish with `./deploy-cfn.sh destroy`: the online evaluation configuration bills while it exists, and the space's Dataset and Transaction Search indexing bill until the stack that owns them is deleted (a Transaction Search configuration that the deploy reused has no such stack and stays).]{type="warning"}
 
 ## CLI walkthrough
 
@@ -55,7 +55,7 @@ The evaluation count is `0` (the delete completes a few seconds after the call r
 | Left behind | Why | Action |
 |-------------|-----|--------|
 | `AWSServiceRoleForCloudWatch_Omni` service-linked role | Created by the service on first use; the service recreates it when needed | Leave it. Deleting it can fail with an internal error while Omni still references it |
-| Domain, space, Dataset integration, the two access grants, Transaction Search (`CloudWatchLogs` destination, 100 % indexing) and the three roles | Owned by `workshop-agentcore-stack` (the instance-role grant by `code-editor`) | Removed when the stacks are deleted (self-paced: `./deploy-cfn.sh destroy`) |
+| Domain, space, Dataset integration, the two access grants, Transaction Search (`CloudWatchLogs` destination, 100 % indexing) and the three roles | Owned by `workshop-agentcore-stack` (the instance-role grant by `code-editor`) | Removed when the stacks are deleted (self-paced: `./deploy-cfn.sh destroy`). The exception is a Transaction Search configuration that was already active before you deployed: the stack reused it without owning it, so it stays, with the indexing percentage it had |
 | Spans and logs in `aws/spans` and the runtime log groups | Retention is set on the log groups, not by Omni | Expire on their own, or delete the groups |
 
 Continue to the [workshop cleanup](/cleanup) page to remove the rest of the platform.

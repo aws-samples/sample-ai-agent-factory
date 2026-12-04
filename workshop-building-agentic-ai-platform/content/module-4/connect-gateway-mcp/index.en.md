@@ -204,7 +204,7 @@ grep -n 'bedrock-agentcore-identity!default/oauth2/\*' infra-cdk/lib/backend-sta
 
 ## Redeploy
 
-FAST's CDK owns the `/FAST-stack/gateway_url` and `/FAST-stack/gateway_credential_provider` SSM parameters and resets them to FAST's built-in gateway on every `cdk deploy`. Run the deploy first, then re-apply the overrides so the runtime keeps pointing at Module 3a's gateway.
+FAST's CDK owns the `/FAST-stack/gateway_url` SSM parameter and resets it to FAST's built-in gateway on every `cdk deploy` (`/FAST-stack/gateway_credential_provider` is not part of FAST's stack: you created it above). Run the deploy first, then re-apply the overrides so the runtime keeps pointing at Module 3a's gateway.
 
 :::code{showCopyAction=true showLineNumbers=false language=bash}
 cd /workshop/fast-agent/infra-cdk

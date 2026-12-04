@@ -33,7 +33,7 @@ Amazon CloudWatch provides a GenAI Observability dashboard (generative AI observ
 
 :button[Open GenAI Observability]{target="_blank" href="https://console.aws.amazon.com/cloudwatch/home#gen-ai-observability" variant="primary" iconName="external" iconAlign="right"}
 
-::alert[Traces appear here only because CloudWatch Transaction Search is on for the account. `workshop-agentcore-stack` enabled it during provisioning (it takes about 10 minutes to apply). If the dashboard is empty, confirm `aws xray get-trace-segment-destination` reports `CloudWatchLogs`, and that you applied the *Keep prompts and responses on the spans* patch on the deploy page before `cdk deploy`.]{type="info"}
+::alert[Traces appear here only because CloudWatch Transaction Search is on for the account. `workshop-agentcore-stack` enabled it during provisioning (it takes about 10 minutes to apply), unless it was already active in your own account: the deployer then reuses that configuration as it is. If the dashboard is empty, confirm `aws xray get-trace-segment-destination` reports `CloudWatchLogs`, and that you applied the *Keep prompts and responses on the spans* patch on the deploy page before `cdk deploy`.]{type="info"}
 
 Select a trace to see the full request flow — from the user's prompt through model calls, tool invocations, and the final response. Each span shows latency, status, and metadata.
 

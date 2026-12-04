@@ -37,7 +37,7 @@ Workshop Studio provisioned three things for this module when it deployed `works
 
 | Resource | Why it matters |
 |----------|----------------|
-| CloudWatch Transaction Search, 100 % indexing | The one-time prerequisite for any AgentCore span (Runtime, Gateway, Memory) to reach CloudWatch. It takes about 10 minutes to take effect after it is enabled, so it was enabled during provisioning |
+| CloudWatch Transaction Search, 100 % indexing (in your own account, a configuration that was already active is reused with the indexing percentage it had) | The one-time prerequisite for any AgentCore span (Runtime, Gateway, Memory) to reach CloudWatch. It takes about 10 minutes to take effect after it is enabled, so it was enabled during provisioning |
 | `CloudWatchOmniSpaceAccessRole-workshop` and `CloudWatchOmniDatasetIntegrationRole-workshop` | The roles Omni and CloudWatch Logs assume for your space and its Dataset. You pass them in; you never create roles in this module |
 | `AgentCoreEvaluationRole-workshop` | The execution role AgentCore Evaluations uses to read spans and write scores |
 
