@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import inspect
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -1203,6 +1204,10 @@ def test_run_rejects_invalid_config_before_touching_aws(
     assert run(argv, aws_factory=factory) == 2
 
 
+@pytest.mark.skipif(
+    hasattr(os, "geteuid") and os.geteuid() == 0,
+    reason="root writes into a directory whatever its mode, so no path is unwritable",
+)
 def test_run_rejects_unwritable_evidence_path_without_traceback(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
