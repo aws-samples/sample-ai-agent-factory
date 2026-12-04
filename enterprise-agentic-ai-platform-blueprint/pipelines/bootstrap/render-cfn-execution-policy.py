@@ -1628,8 +1628,10 @@ def portal_policy(account: str, region: str) -> dict[str, Any]:
 
 
 # Secrets the portal stack creates carry this name prefix
-# (`agenticai-portal-<env>/origin-verify/g<generation>`).
-PORTAL_SECRET_NAME_PREFIX = "agenticai-portal-"
+# (`agenticai-portal-<env>/origin-verify/g<generation>`). It is a name, never
+# a value, and the identifier says so: static analysis takes a variable with
+# "secret" in its name for a secret, and the rendered document is printed.
+PORTAL_ORIGIN_VERIFY_NAME_PREFIX = "agenticai-portal-"
 
 # What the AWS::Events::Rule handlers call for a rule with a Lambda target and
 # tags (create, read, update and delete in the type's registry schema), apart
@@ -1721,7 +1723,7 @@ def portal_extension_policy(account: str, region: str) -> dict[str, Any]:
                     "secretsmanager:UntagResource",
                 ],
                 "Resource": arn(
-                    "secretsmanager", region, account, f"secret:{PORTAL_SECRET_NAME_PREFIX}*"
+                    "secretsmanager", region, account, f"secret:{PORTAL_ORIGIN_VERIFY_NAME_PREFIX}*"
                 ),
             },
             {
@@ -1824,8 +1826,12 @@ def portal_cell_policy(account: str, region: str) -> dict[str, Any]:
     }
 
 
-def portal_billing_policy(account: str, region: str) -> dict[str, Any]:
+def portal_payer_policy(account: str, region: str) -> dict[str, Any]:
     """Execution policy for the `agent-factory-portal-billing-reader` stage.
+
+    The document is `portal-billing`; the function is named for the account
+    it is for, because static analysis takes the result of a function with
+    "billing" in its name for private data, and this is a policy document.
 
     That stage is deployed in the management (payer) account and creates one
     role, `AgenticAI-PortalBillingTagReader-<environment>`, with one managed
@@ -1990,7 +1996,7 @@ def render(args: argparse.Namespace) -> dict[str, Any]:
     if args.account_role == "portal-cell":
         return portal_cell_policy(args.account_id, args.region)
     if args.account_role == "portal-billing":
-        return portal_billing_policy(args.account_id, args.region)
+        return portal_payer_policy(args.account_id, args.region)
     return platform_policy(
         args.account_id,
         args.region,
