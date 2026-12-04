@@ -58,4 +58,8 @@ modify an existing shared `CDKToolkit`. An isolated bootstrap whose
 CloudFormation execution policy is narrower than the rendered `workstream`
 document must still allow the calls listed under "Bootstrap with scoped
 policies" in the README (section 6.3); the repository does not produce that
-bootstrap or its policies.
+bootstrap or its policies. `agenticai/gatewayAdminBoundary=true` gives the
+existing GatewayAdmin role a compact permissions boundary of its own and is
+accepted only with an isolated bootstrap. Changing the boundary of an existing
+role is `iam:PutRolePermissionsBoundary`, which that policy must then allow on
+the role; the rendered `workstream` document does not allow it.
