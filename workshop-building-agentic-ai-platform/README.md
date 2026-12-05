@@ -95,6 +95,9 @@ works identically.
 > Aurora PostgreSQL, ECS Fargate, NAT Gateways, Application Load Balancers, CloudFront, Lambda,
 > and Amazon Bedrock model invocations) in **your chosen region**. Tear everything down with
 > `./deploy-cfn.sh destroy` when you finish to stop charges.
+> That teardown also deletes the Registry's DocumentDB cluster, which CloudFormation alone retains,
+> with its records and automated backups, and so does `./deploy-cfn.sh cleanup` for a Registry stack
+> that is in a failed state; see [`docs/data-recovery.md`](docs/data-recovery.md).
 
 ### Quick start (self-paced)
 
@@ -164,6 +167,15 @@ that otherwise blocks VPC deletion).
 # When finished, tear everything down to stop charges
 ./deploy-cfn.sh destroy
 ```
+
+`destroy` removes the five stacks and, with the Registry stack, what CloudFormation alone retains of
+it: the DocumentDB cluster with its records and automated backups, its two credential secrets and,
+after a 30-day waiting period, its encryption key. To keep the records, take a manual snapshot first;
+the "Teardown" section of [`docs/data-recovery.md`](docs/data-recovery.md) says how and why.
+`./deploy-cfn.sh cleanup` deletes the stacks that are in a failed state, a stack whose delete is
+already running, and a stack that holds nothing but a change set that was never executed. It leaves
+a healthy stack alone, and one that CloudFormation is still creating, updating or rolling back. It
+deletes a failed Registry stack as `destroy` does, with its cluster and its records.
 
 ## Repository structure
 
