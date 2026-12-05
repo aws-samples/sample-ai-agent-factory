@@ -5,7 +5,8 @@
  * exists in the repository, every `quote` is a verbatim substring of that file
  * (20 to 120 characters), and every `heading` is a real Markdown heading.
  * Also asserts that no content file contains an em-dash or any of the banned
- * phrases.
+ * phrases, and that the workflow that builds the site starts for every file
+ * the site cites or renders.
  */
 import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
@@ -13,6 +14,7 @@ import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
 
 import * as data from './data';
+import { docs } from './docs';
 import * as facts from './facts';
 import * as faq from './faq';
 import * as glossary from './glossary';
@@ -140,6 +142,56 @@ function markdownHeadings(text: string): string[] {
   return headings;
 }
 
+const PAGES_WORKFLOW = '.github/workflows/sample-agent-factory-pages.yml';
+
+/** Every content module, the per-project ones that projects/projects.test.ts checks included. */
+const EVERY_CONTENT_MODULE = import.meta.glob(['./*.ts', './projects/*.ts', '!./**/*.test.ts'], { eager: true });
+
+/** The `paths:` list of one trigger of a workflow, read as text: the items under its `    paths:` key. */
+function workflowPaths(workflow: string, trigger: 'push' | 'pull_request'): string[] {
+  const lines = workflow.split(/\r?\n/);
+  const start = lines.indexOf(`  ${trigger}:`);
+  const paths: string[] = [];
+  if (start === -1) return paths;
+  let inPaths = false;
+  for (const line of lines.slice(start + 1)) {
+    if (/^ {0,2}\S/.test(line)) break; // the next trigger, or the end of `on:`
+    if (/^ {4}\S/.test(line)) {
+      inPaths = /^ {4}paths:\s*$/.test(line);
+      continue;
+    }
+    if (!inPaths) continue;
+    const item = /^ {6}- (['"]?)(.+?)\1\s*$/.exec(line);
+    if (item) paths.push(item[2]);
+  }
+  return paths;
+}
+
+/**
+ * A `paths:` filter pattern as a regular expression, for the three forms the workflow uses: a double star
+ * before a slash matches any folders or none, a double star matches anything, a single star anything but a slash.
+ */
+function pathFilter(pattern: string): RegExp {
+  let source = '';
+  let index = 0;
+  while (index < pattern.length) {
+    if (pattern.startsWith('**/', index)) {
+      source += '(?:.*/)?';
+      index += 3;
+    } else if (pattern.startsWith('**', index)) {
+      source += '.*';
+      index += 2;
+    } else if (pattern[index] === '*') {
+      source += '[^/]*';
+      index += 1;
+    } else {
+      source += pattern[index].replace(/[.+?^${}()|[\]\\]/g, '\\$&');
+      index += 1;
+    }
+  }
+  return new RegExp(`^${source}$`);
+}
+
 describe('content sources', () => {
   it('collects at least one source from every module', () => {
     for (const name of Object.keys(MODULES)) {
@@ -238,6 +290,25 @@ describe('content sources', () => {
     }
 
     expect(checked).toBeGreaterThan(0);
+  });
+
+  it('the workflow that builds this site starts for every file the site cites or renders', () => {
+    const workflow = readRepoFile(PAGES_WORKFLOW);
+    const onPullRequest = workflowPaths(workflow, 'pull_request');
+    expect(onPullRequest.length, `${PAGES_WORKFLOW} has no pull_request.paths`).toBeGreaterThan(0);
+    expect(workflowPaths(workflow, 'push'), 'push.paths differs from pull_request.paths').toEqual(onPullRequest);
+    // Only the forms pathFilter reads: a negation, a question mark or a bracket would be matched wrongly.
+    for (const pattern of onPullRequest) expect(pattern, 'a pattern this test cannot read').toMatch(/^[\w./*-]+$/);
+
+    const cited: Located[] = [];
+    for (const [name, mod] of Object.entries(EVERY_CONTENT_MODULE)) collectPointers(mod, name, cited);
+    expect(cited.some(pointer => pointer.path.startsWith('./projects/')), 'the per-project modules are read').toBe(true);
+    expect(new Set(cited.map(pointer => pointer.file)).size).toBeGreaterThanOrEqual(new Set(pointers.map(p => p.file)).size);
+
+    const filters = onPullRequest.map(pathFilter);
+    const read = [...new Set([...cited.map(pointer => pointer.file), ...docs.map(doc => doc.sourcePath)])].sort();
+    const notMatched = read.filter(file => !filters.some(filter => filter.test(file)));
+    expect(notMatched, `no entry of pull_request.paths in ${PAGES_WORKFLOW} matches: ${notMatched.join(', ')}`).toEqual([]);
   });
 
   it('the blueprint validated envelope lists the twelve README bullets', () => {
