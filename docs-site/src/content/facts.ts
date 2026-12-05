@@ -64,7 +64,7 @@ export interface ProjectFacts {
   authAndPolicy: Fact;
   /** Publication or maturity status. */
   status: Fact;
-  /** How to remove everything. */
+  /** How to tear the deployment down, and what the project's documents say stays behind. */
   teardown: Fact;
   /** Version as stated by the project. */
   version: Fact;
@@ -120,8 +120,12 @@ export const NOT_DOCUMENTED_LABEL = 'not documented';
 const WORKSHOP_README = 'workshop-building-agentic-ai-platform/README.md';
 const WORKSHOP_CONTENTSPEC = 'workshop-building-agentic-ai-platform/contentspec.yaml';
 const WORKSHOP_INTRO = 'workshop-building-agentic-ai-platform/content/introduction/index.en.md';
+const WORKSHOP_DATA_RECOVERY = 'workshop-building-agentic-ai-platform/docs/data-recovery.md';
+const WORKSHOP_DEPLOY_SCRIPT = 'workshop-building-agentic-ai-platform/deploy-cfn.sh';
+const WORKSHOP_MODULE4_CLEANUP_PAGE = 'workshop-building-agentic-ai-platform/content/module-4/cleanup/index.en.md';
 const SELF_SERVICE_README = 'Agentic-ai-self-service/README.md';
 const SELF_SERVICE_COSTS = 'Agentic-ai-self-service/docs/COSTS.md';
+const SELF_SERVICE_DATA_RECOVERY = 'Agentic-ai-self-service/docs/data-recovery.md';
 const SELF_SERVICE_CHANGELOG = 'Agentic-ai-self-service/CHANGELOG.md';
 const GATEWAY_README = 'enterprise-mcp-governance-gateway/README.md';
 const BLUEPRINT_README = 'enterprise-agentic-ai-platform-blueprint/README.md';
@@ -158,7 +162,7 @@ export const facts: Record<ProjectId, ProjectFacts> = {
       source: {
         file: WORKSHOP_README,
         heading: 'Quick start (self-paced)',
-        quote: '~30-45 min; prints the IDE URL + password at the end',
+        quote: '~30-45 min; prints the IDE URL and password secret ARN',
       },
       note: 'The self-paced guide (content/introduction/getting-started/self-service.en.md) notes that the Registry stack alone takes 20 to 30 minutes. At an AWS event the account arrives pre-provisioned, so there is nothing to deploy.',
     },
@@ -216,6 +220,20 @@ export const facts: Record<ProjectId, ProjectFacts> = {
         heading: 'Delete everything',
         quote: './deploy-cfn.sh destroy',
       },
+      note: 'The destroy command also deletes what the Registry stack retains when CloudFormation alone deletes it: the DocumentDB cluster, without a final snapshot and with its automated backups, and the two credential secrets. It schedules the encryption key for deletion in 30 days. To keep the Registry records, take a manual snapshot before the teardown. The Module 4 notebook 02-deploy-fast.ipynb marks five resources of the FAST stack to be retained, and cdk destroy leaves them in the account.',
+      evidence: [
+        { file: WORKSHOP_DATA_RECOVERY, heading: 'Teardown', quote: 'protection off and deletes the cluster without a final snapshot, deletes the' },
+        { file: WORKSHOP_DATA_RECOVERY, heading: 'Teardown', quote: 'stack again, deletes the two credential secrets without a recovery window and' },
+        { file: WORKSHOP_DATA_RECOVERY, heading: 'Teardown', quote: 'schedules the encryption key for deletion in 30 days. The automated backups' },
+        { file: WORKSHOP_DATA_RECOVERY, heading: 'Teardown', quote: 'are deleted with the cluster and cannot be recovered. The script names each' },
+        { file: WORKSHOP_DATA_RECOVERY, heading: 'Teardown', quote: 'To keep the Registry records, take a manual snapshot before the teardown:' },
+        { file: WORKSHOP_DEPLOY_SCRIPT, quote: '`destroy` and `cleanup` are the deliberate removal, so they finish the job:' },
+        {
+          file: WORKSHOP_MODULE4_CLEANUP_PAGE,
+          heading: 'What a notebook deployment keeps',
+          quote: 'The notebook `02-deploy-fast.ipynb` marks five resources to be retained when the stack is deleted',
+        },
+      ],
     },
     version: {
       value: NOT_DOCUMENTED_LABEL,
@@ -244,7 +262,7 @@ export const facts: Record<ProjectId, ProjectFacts> = {
       },
     },
     deploys: {
-      value: 'Serverless stack: API Gateway, Lambda, Step Functions, DynamoDB, S3 and CloudFront, plus a Cognito user pool and a WAF web ACL',
+      value: 'Serverless stack: API Gateway, Lambda, Step Functions, DynamoDB, S3 and CloudFront, plus a Cognito user pool, a WAF web ACL and, by default, daily backups of the platform tables into an encrypted retained vault',
       source: {
         file: SELF_SERVICE_README,
         heading: 'Quickstart',
@@ -259,6 +277,14 @@ export const facts: Record<ProjectId, ProjectFacts> = {
         {
           file: SELF_SERVICE_README,
           quote: 'pre-creates Cognito **users** and puts each one in `g-users-default` + `t-user`',
+        },
+        {
+          file: SELF_SERVICE_DATA_RECOVERY,
+          quote: 'by default, including environments named `dev`. The stack schedules daily backups',
+        },
+        {
+          file: SELF_SERVICE_DATA_RECOVERY,
+          quote: 'at 06:00 UTC into an encrypted retained vault. Daily recovery points expire after',
         },
       ],
     },
@@ -282,11 +308,19 @@ export const facts: Record<ProjectId, ProjectFacts> = {
         heading: 'Monthly Cost Estimates',
         quote: '| **Total** | **~$0.02/mo** | **~$0.39/mo** |',
       },
-      note: 'Excludes the WAF web ACL that infra/stacks/platform_stack.py always creates, which is billed separately and for which the repository publishes no figure, and all agent inference, AgentCore and vector-store usage.',
+      note: 'Excludes the WAF web ACL that infra/stacks/platform_stack.py always creates, which is billed separately and for which the repository publishes no figure, and all agent inference, AgentCore and vector-store usage. The estimate table also has no line for the daily table backups, their retained vault or point-in-time recovery, which the stack keeps by default (docs/data-recovery.md).',
       evidence: [
         {
           file: 'Agentic-ai-self-service/infra/stacks/platform_stack.py',
           quote: 'self.web_acl = build_waf_web_acl(self, cfg, user_pool=self.user_pool)',
+        },
+        {
+          file: SELF_SERVICE_DATA_RECOVERY,
+          quote: 'All platform tables keep PITR, deletion protection, and CloudFormation retention',
+        },
+        {
+          file: SELF_SERVICE_DATA_RECOVERY,
+          quote: 'by default, including environments named `dev`. The stack schedules daily backups',
         },
       ],
     },
@@ -327,8 +361,23 @@ export const facts: Record<ProjectId, ProjectFacts> = {
       source: {
         file: SELF_SERVICE_README,
         heading: 'Cleanup',
-        quote: '# Tear down all resources (prompts for confirmation)',
+        quote: 'The cleanup script validates credentials, deletes every AgentCore resource the',
       },
+      note: 'The data recovery document (docs/data-recovery.md) states that all platform tables keep deletion protection and CloudFormation retention by default, also in environments named dev, and that their daily backups go into a retained vault. The disposable_tables=true CDK context option disables that for temporary environments.',
+      evidence: [
+        {
+          file: SELF_SERVICE_DATA_RECOVERY,
+          quote: 'All platform tables keep PITR, deletion protection, and CloudFormation retention',
+        },
+        {
+          file: SELF_SERVICE_DATA_RECOVERY,
+          quote: 'at 06:00 UTC into an encrypted retained vault. Daily recovery points expire after',
+        },
+        {
+          file: SELF_SERVICE_DATA_RECOVERY,
+          quote: '`disposable_tables=true` is an explicit CDK context option for temporary',
+        },
+      ],
     },
     version: {
       value: '0.1.0 plus unreleased changes',
@@ -356,14 +405,25 @@ export const facts: Record<ProjectId, ProjectFacts> = {
       },
     },
     deploys: {
-      value: 'AgentCore Gateway and Cedar policy engine, four Lambdas (two interceptors, two targets), a Cognito user pool, a Secrets Manager secret, a customer-managed KMS key, SSM parameters and a Bedrock Guardrail',
+      value: 'AgentCore Gateway and Cedar policy engine, four Lambdas (two interceptors, two targets), a Cognito user pool, a legacy Secrets Manager secret kept for stack-update compatibility, a customer-managed KMS key, SSM parameters and a Bedrock Guardrail',
       source: {
         file: GATEWAY_README,
         quote: 'the 4 Lambdas (request/response interceptors + 2 targets)',
       },
+      note: 'The seed and registration scripts, not the stack, create one Secrets Manager credential record for each local user.',
       evidence: [
         { file: GATEWAY_README, quote: '**Encryption at rest uses a customer-managed KMS key**' },
         { file: GATEWAY_README, heading: 'Managed guardrail (Amazon Bedrock Guardrails)' },
+        {
+          file: GATEWAY_README,
+          heading: 'Deploy',
+          quote: 'A legacy Secrets Manager resource remains for stack-update compatibility;',
+        },
+        {
+          file: GATEWAY_README,
+          heading: 'Deploy',
+          quote: 'the registration helpers create independent per-user credential records.',
+        },
       ],
     },
     firstDeploy: {
@@ -385,7 +445,7 @@ export const facts: Record<ProjectId, ProjectFacts> = {
     cost: {
       value: NOT_DOCUMENTED_LABEL,
       notDocumented: true,
-      note: 'The README lists what the stack creates (AgentCore Gateway and policy engine, four Lambdas, a Cognito user pool, a Secrets Manager secret, a customer-managed KMS key, SSM parameters, and a Bedrock Guardrail) but publishes no cost figure.',
+      note: 'The README lists what the stack creates (AgentCore Gateway and policy engine, four Lambdas, a Cognito user pool, a legacy Secrets Manager secret, a customer-managed KMS key, SSM parameters, and a Bedrock Guardrail) and says that the registration helpers create a credential record for each user, but publishes no cost figure.',
     },
     iac: {
       value: 'AWS CDK (Python) with AWS::BedrockAgentCore L1 constructs; CDK CLI pinned to 2.1129.0',
@@ -426,6 +486,19 @@ export const facts: Record<ProjectId, ProjectFacts> = {
         heading: 'Teardown',
         quote: 'cdk destroy EnterpriseMcpGatewayStack',
       },
+      note: "The individual credential records created by the registration helpers are outside CloudFormation: the README says to remove the records tagged with the deleted pool's UserPoolId after teardown.",
+      evidence: [
+        {
+          file: GATEWAY_README,
+          heading: 'Teardown',
+          quote: 'Individual credential records created by the registration helpers are outside',
+        },
+        {
+          file: GATEWAY_README,
+          heading: 'Teardown',
+          quote: "CloudFormation; remove the records tagged with the deleted pool's `UserPoolId`",
+        },
+      ],
     },
     version: {
       value: NOT_DOCUMENTED_LABEL,

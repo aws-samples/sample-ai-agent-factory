@@ -107,7 +107,7 @@ export const sitePaths: SitePath[] = [
       source: {
         file: WORKSHOP_README,
         heading: 'Quick start (self-paced)',
-        quote: '~30-45 min; prints the IDE URL + password at the end',
+        quote: '~30-45 min; prints the IDE URL and password secret ARN',
       },
       note: 'Hands-on time is the estimatedDuration in contentspec.yaml (1.5-4 hours). At an AWS event there is no deploy step.',
     },

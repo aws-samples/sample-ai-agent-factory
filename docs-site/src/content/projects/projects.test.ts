@@ -183,11 +183,14 @@ describe('agent factory portal', () => {
   it('names the build each validation was made on, as the README, the guide and the latest record name it', () => {
     const value = (label: string): string => portal.portalFacts.find(row => row.label === label)?.fact.value ?? '';
     const published = portal.PORTAL_PUBLISHED_BUILD;
+    const gateFirst = portal.PORTAL_GATE_FIRST_BUILD;
+    const regression = portal.PORTAL_REGRESSION_BUILD;
     const finalGate = portal.PORTAL_FINAL_GATE_BUILD;
     const earlier = portal.PORTAL_EARLIER_BUILD;
-    expect(new Set([published, finalGate, earlier]).size).toBe(3);
+    expect(new Set([published, gateFirst, regression, finalGate, earlier]).size).toBe(5);
     // The three documents name the same commit as the build that is published, and the same commit as the
-    // build the final gate ran on. The two are no longer one build: the published build adds to the other.
+    // build the final gate ran on. They are not one build: the build of the regression adds to the one of the
+    // final gate, and the published build adds to the build of the regression.
     const readme = readRepoFile(blueprint.BLUEPRINT_README_PATH);
     const guide = readRepoFile(portal.PORTAL_GUIDE);
     const record = readRepoFile(portal.PORTAL_EVIDENCE_OPEN_ITEMS);
@@ -197,11 +200,22 @@ describe('agent factory portal', () => {
     for (const document of [readme, guide, record]) {
       expect(document).toContain(`The final gate ran on the build of commit \`${finalGate}\``);
     }
-    // The record has a section of its own for the regression on the published build.
-    expect(portal.PORTAL_REGRESSION_HEADING).toContain(`\`${published}\``);
+    // The record has a section of its own for the regression, on the build it was repeated on, and one for the
+    // gate that was run on the published build.
+    expect(portal.PORTAL_REGRESSION_HEADING).toContain(`\`${regression}\``);
     expect(record).toContain(`\n## ${portal.PORTAL_REGRESSION_HEADING}\n`);
-    // Every row that says something was validated, or passed, names both builds: the one of the final gate,
-    // and the published one, on which the run was repeated or was not.
+    expect(portal.PORTAL_GATE_HEADING).toContain(`\`${published}\``);
+    expect(record).toContain(`\n## ${portal.PORTAL_GATE_HEADING}\n`);
+    // The gate was first run on the build of one commit earlier, where three checks failed. The README and the
+    // guide name that commit, and the row of the live checks does not pass it over.
+    for (const document of [readme, guide]) {
+      expect(document).toContain(`The same gate was first run that day on the build of commit \`${gateFirst}\``);
+    }
+    expect(value('Live checks')).toContain(`The same gate was first run that day on the build of commit ${gateFirst}`);
+    expect(value('Live checks')).toMatch(/three checks of the six modules failed on it/);
+    expect(value('Live checks')).toContain(`and not on ${gateFirst}.`);
+    // Every row that says something was validated, or passed, names the three builds: the one of the final gate,
+    // the one of the regression and the published one, on each of which the run was repeated or was not.
     for (const label of [
       'Build validated',
       'Sign-in validated live',
@@ -212,21 +226,41 @@ describe('agent factory portal', () => {
       'Runs not repeated on the published build',
     ]) {
       expect(value(label), label).toContain(finalGate);
+      expect(value(label), label).toContain(regression);
       expect(value(label), label).toContain(published);
     }
     expect(value('Build validated')).toContain(`The build made from commit ${published}.`);
+    expect(value('Build validated')).toMatch(/Its validation has three parts, on three builds/);
     expect(value('Build validated')).toContain(`The final gate ran on the build of commit ${finalGate}`);
+    expect(value('Build validated')).toContain(`The build of ${regression} adds `);
     expect(value('Build validated')).toMatch(/the regression was repeated on it/);
+    expect(value('Build validated')).toContain(`The build of ${published} adds to it `);
+    expect(value('Build validated')).toMatch(/and the gate was run on it/);
     expect(value('Build validated')).toMatch(/only as far as the code that run exercises did not change/);
-    // A run of the final gate is not said of the published build, and the regression is said of it.
+    // A run of the final gate or of the regression is not said of the published build, and the gate is said of it.
     expect(value('Live checks')).toContain(`On the build of commit ${finalGate}: `);
+    expect(value('Live checks')).toContain(`On the build of commit ${regression} the same modules ran again`);
     expect(value('Live checks')).toContain(`On the build of commit ${published} the same modules ran again`);
+    // Release approval passed 11 of 11 on the build of the regression. On the published build it ran twice against
+    // the fixture, with other counts, and the row says what those runs do not show.
+    const release = value('Release approval (opt-in)');
+    expect(release).toContain(`On the build of commit ${regression} the release approval module passed 11 of 11 again`);
+    expect(release).not.toContain(`On the build of commit ${published} the release approval module passed 11 of 11`);
+    expect(release).toContain(`On the build of commit ${published} the module ran twice against the fixture, which holds no canary`);
+    expect(release).toMatch(/it passed 12 checks and 1 was skipped/);
+    expect(release).toMatch(/it passed 10 checks and 3 were skipped/);
+    expect(release).toMatch(/These runs show no Workload pipeline of the Blueprint and no canary/);
     // A run that was not repeated on the published build is named as such.
-    expect(value('Sign-in validated live')).toContain(`commits ${earlier} and ${finalGate}; that run was not repeated on ${published}`);
-    expect(value('Runs not repeated on the published build')).toContain(
-      `commit ${earlier} and not repeated on ${finalGate} or on ${published}`,
+    expect(value('Sign-in validated live')).toContain(
+      `commits ${earlier} and ${finalGate}; that run was not repeated on ${regression} or on ${published}`,
     );
-    expect(value('Runs not repeated on the published build')).toContain(`One run of ${finalGate} was not repeated on ${published}`);
+    expect(value('Runs not repeated on the published build')).toContain(
+      `commit ${earlier} and not repeated on ${finalGate}, on ${regression} or on ${published}`,
+    );
+    expect(value('Runs not repeated on the published build')).toContain(
+      `One run of ${finalGate} was not repeated on ${regression} or on ${published}`,
+    );
+    expect(value('Runs not repeated on the published build')).toContain(`One run of ${regression} was not repeated on ${published}`);
     // No row attributes a run to a release in words.
     for (const row of portal.portalFacts) expect(row.fact.value, row.label).not.toMatch(/\b(?:on|in|to) this release\b/i);
   });
@@ -244,11 +278,11 @@ describe('agent factory portal', () => {
     // The guard: its statements corrected to the measured set, and validated attached as a service control policy,
     // once, with the figures of that run and the commit of the statements and of the portal. The row says so once.
     const guard = value('Tenant-tag guard (opt-in)');
-    const published = portal.PORTAL_PUBLISHED_BUILD;
+    const attachedWith = portal.PORTAL_REGRESSION_BUILD;
     expect(guard).toMatch(/measured four times as the identity policy of probe roles/);
     expect(guard).toMatch(/corrected to the set of the fourth measurement: ten statements, 3,773 characters as one policy/);
     expect(guard).toContain(
-      `With the statements of commit ${published} the guard was then validated attached as a service control policy, once, for 37 minutes 6 seconds, to one shared account in eu-west-1`,
+      `With the statements of commit ${attachedWith} the guard was then validated attached as a service control policy, once, for 37 minutes 6 seconds, to one shared account in eu-west-1`,
     );
     expect(guard.match(/validated attached|not been validated|not validated|not been attached/g)).toEqual(['validated attached']);
     for (const figure of [
@@ -265,7 +299,7 @@ describe('agent factory portal', () => {
     ]) {
       expect(guard).toMatch(figure);
     }
-    expect(guard).toContain(`The portal of the build of commit ${published} reported`);
+    expect(guard).toContain(`The portal of the build of commit ${attachedWith} reported`);
     // What to know before the guard is attached or detached: three measured things, the two figures of the tag's lag
     // where the row lists measurements, and five minutes where it says what to do.
     const before = value('Tenant-tag guard: before it is attached or detached');

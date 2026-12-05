@@ -12,11 +12,12 @@
  *
  * A value that says something was validated names the commit whose build the
  * run was made on, as the README and the records do. The build the branch
- * publishes is the one made from commit a946825. The final gate ran on the
- * build of commit dc8da49, and the regression was repeated on a946825. A run
- * on dc8da49, or on the earlier commit 4b082b8, that was not repeated on the
- * published build is named as such (projects.test.ts holds the rows that
- * state a validation to that).
+ * publishes is the one made from commit b54004e, on which the gate of
+ * 2026-12-05 was run. The final gate ran on the build of commit dc8da49, and
+ * the regression was repeated on a946825, with which the tenant-tag guard was
+ * attached once. A run on one of those two, or on the earlier commit 4b082b8,
+ * that was not repeated on the published build is named as such
+ * (projects.test.ts holds the rows that state a validation to that).
  */
 import type { Fact, Source } from '../facts';
 import { BLUEPRINT, BLUEPRINT_README_PATH } from './blueprint-golden-paths';
@@ -38,14 +39,20 @@ export const PORTAL_ENVELOPE_HEADING = 'Agent Factory Portal envelope (opt-in)';
 export const PORTAL_ENVELOPE_ANCHOR = 'agent-factory-portal-envelope-opt-in';
 /** Heading of the record's own list of what is not validated. */
 export const PORTAL_NOT_VALIDATED_HEADING = 'Not validated yet';
-/** The commit whose build the branch publishes, as the README, the guide and the latest record name it. */
-export const PORTAL_PUBLISHED_BUILD = 'a946825';
-/** The commit on whose build the final gate ran. The published build adds three things to it, and the regression was repeated on the published build. */
+/** The commit whose build the branch publishes, as the README, the guide and the latest record name it. The gate of 2026-12-05 was run on it. */
+export const PORTAL_PUBLISHED_BUILD = 'b54004e';
+/** The commit, one before the published one, on whose build the gate of 2026-12-05 was first run. One approval of a record met a conflict there, and three checks failed on it. */
+export const PORTAL_GATE_FIRST_BUILD = '061831e';
+/** The commit on whose build the regression was repeated, and with whose build the tenant-tag guard was attached. It adds three things to the build of the final gate, and the published build adds to it. */
+export const PORTAL_REGRESSION_BUILD = 'a946825';
+/** The commit on whose build the final gate ran. */
 export const PORTAL_FINAL_GATE_BUILD = 'dc8da49';
-/** The earlier commit on whose build four runs were made that were repeated on neither of the two builds above. */
+/** The earlier commit on whose build four runs were made that were repeated on none of the three builds above. */
 export const PORTAL_EARLIER_BUILD = '4b082b8';
-/** Heading of the record's section on the regression that was repeated on the published build. */
+/** Heading of the record's section on the regression, which was repeated on the build of PORTAL_REGRESSION_BUILD. */
 export const PORTAL_REGRESSION_HEADING = 'The regression on the build of commit `a946825`';
+/** Heading of the record's section on the gate that was run on the published build. */
+export const PORTAL_GATE_HEADING = 'The gate on the build of commit `b54004e`';
 /** Heading of the record's section on the run that attached the tenant-tag guard as a service control policy. */
 export const PORTAL_GUARD_ATTACHED_HEADING = 'The tenant-tag guard, attached as a service control policy';
 
@@ -100,15 +107,15 @@ export const portalFacts: PortalFact[] = [
   {
     label: 'Build validated',
     fact: {
-      value: `The build made from commit ${PORTAL_PUBLISHED_BUILD}. Its validation has two parts, on two builds. The final gate ran on the build of commit ${PORTAL_FINAL_GATE_BUILD}: both application bundles were built from a clean checkout of that commit, and the deployed portal was updated to it. The build of ${PORTAL_PUBLISHED_BUILD} adds the corrected statements of the tenant-tag guard, the rule of the portal API that a Runtime or Tool Gateway whose tags hold the tenant key in more than one spelling names no tenant, and the reworded note of the fleet page on shared accounts. It was deployed over the build of ${PORTAL_FINAL_GATE_BUILD}, and the regression was repeated on it. A run that was not repeated on ${PORTAL_PUBLISHED_BUILD} stands for it only as far as the code that run exercises did not change between the two commits. Every line of the validated list in the README names the commit whose build its run was made on, or says that its record names none.`,
+      value: `The build made from commit ${PORTAL_PUBLISHED_BUILD}. Its validation has three parts, on three builds. The final gate ran on the build of commit ${PORTAL_FINAL_GATE_BUILD}: both application bundles were built from a clean checkout of that commit, and the deployed portal was updated to it. The build of ${PORTAL_REGRESSION_BUILD} adds the corrected statements of the tenant-tag guard, the rule of the portal API that a Runtime or Tool Gateway whose tags hold the tenant key in more than one spelling names no tenant, and the reworded note of the fleet page on shared accounts. It was deployed over the build of ${PORTAL_FINAL_GATE_BUILD} on 2026-12-01, the regression was repeated on it, and the tenant-tag guard was attached once with it deployed. The build of ${PORTAL_PUBLISHED_BUILD} adds to it what the branch gained until 2026-12-05: the removal of twelve results of a code analysis, the report of a pause at a step the portal does not decide, the refusal of an approval that a pipeline takes only with a release receipt, the fixes of a review of release approval, and further attempts of a status change that the registry answers with a conflict. It was deployed on 2026-12-05, and the gate was run on it. A run that was made on an earlier build and was not repeated on ${PORTAL_PUBLISHED_BUILD} stands for it only as far as the code that run exercises did not change between the two commits. Every line of the validated list in the README names the commit whose build its run was made on, or says that its record names none.`,
       source: {
         ...ENVELOPE,
-        quote: 'The build this branch publishes is the one made from commit `a946825` of this repository',
+        quote: 'The build this branch publishes is the one made from commit `b54004e` of this repository',
       },
       evidence: [
         {
           file: PORTAL_EVIDENCE_OPEN_ITEMS,
-          quote: 'build this branch publishes: the build of commit `a946825`, which this record',
+          quote: 'build this branch publishes: the build of commit `b54004e`, which this record',
         },
         {
           ...ENVELOPE,
@@ -117,7 +124,20 @@ export const portalFacts: PortalFact[] = [
         {
           file: PORTAL_EVIDENCE_OPEN_ITEMS,
           heading: PORTAL_REGRESSION_HEADING,
-          quote: '2026-12-01. The published build was deployed over the final build at 01:29',
+          quote: '2026-12-01. The build of `a946825` was deployed over the final build, from a',
+        },
+        {
+          ...ENVELOPE,
+          quote: 'The regression was repeated on it, and the tenant-tag guard was attached once with it deployed',
+        },
+        {
+          ...ENVELOPE,
+          quote: 'The build of `b54004e` adds to it what the branch gained until 2026-12-05',
+        },
+        {
+          file: PORTAL_EVIDENCE_OPEN_ITEMS,
+          heading: PORTAL_GATE_HEADING,
+          quote: '2026-12-05. Two builds were deployed that day, one after the other, each from',
         },
       ],
     },
@@ -126,7 +146,7 @@ export const portalFacts: PortalFact[] = [
     label: 'Validated in',
     fact: {
       value:
-        'One nonproduction environment in eu-west-1, with the edge stage in us-east-1. Recorded from 2026-11-27 to 2026-12-01 in three evidence records.',
+        'One nonproduction environment in eu-west-1, with the edge stage in us-east-1. Recorded from 2026-11-27 to 2026-12-05 in three evidence records.',
       source: {
         ...ENVELOPE,
         quote: '**One nonproduction environment.** `eu-west-1`, with the edge stage in `us-east-1`',
@@ -138,7 +158,7 @@ export const portalFacts: PortalFact[] = [
         },
         {
           file: PORTAL_EVIDENCE_OPEN_ITEMS,
-          quote: 'Recorded from 2026-11-29 to 2026-12-01. Region `eu-west-1` (edge stage in',
+          quote: 'Recorded from 2026-11-29 to 2026-12-05. Region `eu-west-1` (edge stage in',
         },
       ],
     },
@@ -164,7 +184,7 @@ export const portalFacts: PortalFact[] = [
   {
     label: 'Sign-in validated live',
     fact: {
-      value: `Amazon Cognito user pool with local users and TOTP. Workforce sign-in over SAML through AWS IAM Identity Center, on a second environment, on the builds of commits ${PORTAL_EARLIER_BUILD} and ${PORTAL_FINAL_GATE_BUILD}; that run was not repeated on ${PORTAL_PUBLISHED_BUILD}. Microsoft Entra ID is covered by unit and conformance tests and is not validated live.`,
+      value: `Amazon Cognito user pool with local users and TOTP. Workforce sign-in over SAML through AWS IAM Identity Center, on a second environment, on the builds of commits ${PORTAL_EARLIER_BUILD} and ${PORTAL_FINAL_GATE_BUILD}; that run was not repeated on ${PORTAL_REGRESSION_BUILD} or on ${PORTAL_PUBLISHED_BUILD}. Microsoft Entra ID is covered by unit and conformance tests and is not validated live.`,
       source: {
         file: PORTAL_GUIDE,
         heading: 'Sign-in options',
@@ -182,6 +202,10 @@ export const portalFacts: PortalFact[] = [
         {
           ...ENVELOPE,
           quote: 'once on the build of commit `4b082b8` and once on the build of commit `dc8da49`',
+        },
+        {
+          ...ENVELOPE,
+          quote: 'It was not repeated on `a946825` or on `b54004e`.',
         },
       ],
     },
@@ -286,7 +310,7 @@ export const portalFacts: PortalFact[] = [
   {
     label: 'Billed cost (opt-in)',
     fact: {
-      value: `The pages read a snapshot that a scheduled collector stores, so no request to the portal reaches AWS Cost Explorer. On the build of commit ${PORTAL_FINAL_GATE_BUILD} the totals of an account equaled what AWS Cost Explorer answers when it is asked directly, and on the build of commit ${PORTAL_PUBLISHED_BUILD} the cost module passed 8 of 8 again. An allocation by tag is not validated: the cost allocation tags were activated on 2026-11-29, and no cost carried a tag value at the final gate.`,
+      value: `The pages read a snapshot that a scheduled collector stores, so no request to the portal reaches AWS Cost Explorer. On the build of commit ${PORTAL_FINAL_GATE_BUILD} the totals of an account equaled what AWS Cost Explorer answers when it is asked directly, and on each of the builds of commits ${PORTAL_REGRESSION_BUILD} and ${PORTAL_PUBLISHED_BUILD} the cost module passed 8 of 8 again. An allocation by tag is not validated: the cost allocation tags were activated on 2026-11-29, and no cost carried a tag value at the final gate.`,
       source: {
         file: PORTAL_GUIDE,
         heading: 'Billed cost (opt-in)',
@@ -301,7 +325,12 @@ export const portalFacts: PortalFact[] = [
         {
           file: PORTAL_EVIDENCE_OPEN_ITEMS,
           heading: PORTAL_REGRESSION_HEADING,
-          quote: 'The cost module passed 8 of 8 on the published build',
+          quote: 'The cost module passed 8 of 8 on the build of `a946825`',
+        },
+        {
+          file: PORTAL_EVIDENCE_OPEN_ITEMS,
+          heading: PORTAL_GATE_HEADING,
+          quote: 'The cost module passed 8 of 8 on the build of `b54004e`',
         },
         {
           file: PORTAL_EVIDENCE_OPEN_ITEMS,
@@ -314,7 +343,7 @@ export const portalFacts: PortalFact[] = [
   {
     label: 'Release approval (opt-in)',
     fact: {
-      value: `A person who may decide it answers the production approval of the Workload pipeline of a cell in the portal, with the evidence of the release beside it. The pipeline deploys; the portal hands over the decision and records who took it. Validated on the build of commit ${PORTAL_FINAL_GATE_BUILD} against a fixture pipeline that deploys nothing, and not on a Workload pipeline of the Blueprint. On the build of commit ${PORTAL_PUBLISHED_BUILD} the release approval module passed 11 of 11 again.`,
+      value: `A person who may decide it answers the production approval of the Workload pipeline of a cell in the portal, with the evidence of the release beside it. The pipeline deploys; the portal hands over the decision and records who took it. Validated on the build of commit ${PORTAL_FINAL_GATE_BUILD} against a fixture pipeline that deploys nothing, and not on a Workload pipeline of the Blueprint. On the build of commit ${PORTAL_REGRESSION_BUILD} the release approval module passed 11 of 11 again. On the build of commit ${PORTAL_PUBLISHED_BUILD} the module ran twice against the fixture, which holds no canary. With one more manual approval in a stage before Prod, which stands for a step the portal does not decide, it passed 12 checks and 1 was skipped: the pause was reported with its stage and its action to every person who reads the agent, and an approval and a rejection were each refused while the pipeline was paused. With the mark by which the portal tells a pipeline that takes its production approval only with a release receipt, it passed 10 checks and 3 were skipped: no approval was offered, an approval was refused to each of the three people who may decide, and a rejection was taken. These runs show no Workload pipeline of the Blueprint and no canary.`,
       source: {
         file: PORTAL_GUIDE,
         quote: 'The pipeline deploys; the portal hands over the decision and records who took it.',
@@ -328,7 +357,22 @@ export const portalFacts: PortalFact[] = [
         {
           file: PORTAL_EVIDENCE_OPEN_ITEMS,
           heading: PORTAL_REGRESSION_HEADING,
-          quote: 'The release approval module passed 11 of 11 on the published build',
+          quote: 'The release approval module passed 11 of 11 on the build of `a946825`',
+        },
+        {
+          file: PORTAL_EVIDENCE_OPEN_ITEMS,
+          heading: PORTAL_GATE_HEADING,
+          quote: 'With the pause the release approval module passed 12 checks on the build of `b54004e`, and 1 was skipped',
+        },
+        {
+          file: PORTAL_EVIDENCE_OPEN_ITEMS,
+          heading: PORTAL_GATE_HEADING,
+          quote: 'With the receipt marker the release approval module passed 10 checks on the build of `b54004e`, and 3 were skipped',
+        },
+        {
+          file: PORTAL_EVIDENCE_OPEN_ITEMS,
+          heading: 'Release approval: a pause before `Prod`, and the receipt marker',
+          quote: 'What these runs reach: a fixture, one pause at one step, and a marker action.',
         },
         {
           file: PORTAL_EVIDENCE_OPEN_ITEMS,
@@ -341,7 +385,7 @@ export const portalFacts: PortalFact[] = [
   {
     label: 'Change proposals (opt-in)',
     fact: {
-      value: `One person proposes a change to the policy mode of the Tool Gateways of a Workstream or to the tools it subscribes to, and a second person decides it. An approval yields a change descriptor and nothing else. Validated on the build of commit ${PORTAL_FINAL_GATE_BUILD} for the addition of a tool. On the build of commit ${PORTAL_PUBLISHED_BUILD} the change proposals module passed 8 checks again, and 1 was skipped.`,
+      value: `One person proposes a change to the policy mode of the Tool Gateways of a Workstream or to the tools it subscribes to, and a second person decides it. An approval yields a change descriptor and nothing else. Validated on the build of commit ${PORTAL_FINAL_GATE_BUILD} for the addition of a tool. On each of the builds of commits ${PORTAL_REGRESSION_BUILD} and ${PORTAL_PUBLISHED_BUILD} the change proposals module passed 8 checks again, and 1 was skipped.`,
       source: {
         file: PORTAL_GUIDE,
         heading: 'Change proposals (opt-in)',
@@ -356,7 +400,12 @@ export const portalFacts: PortalFact[] = [
         {
           file: PORTAL_EVIDENCE_OPEN_ITEMS,
           heading: PORTAL_REGRESSION_HEADING,
-          quote: 'The change proposals module passed 8 checks on the published build, and 1 was skipped',
+          quote: 'The change proposals module passed 8 checks on the build of `a946825`, and 1 was skipped',
+        },
+        {
+          file: PORTAL_EVIDENCE_OPEN_ITEMS,
+          heading: PORTAL_GATE_HEADING,
+          quote: 'The change proposals module passed 8 checks on the build of `b54004e`, and 1 was skipped',
         },
         {
           file: PORTAL_EVIDENCE_OPEN_ITEMS,
@@ -369,7 +418,7 @@ export const portalFacts: PortalFact[] = [
   {
     label: 'Tenant-tag guard (opt-in)',
     fact: {
-      value: `A service control policy for accounts that several tenants share. Its statements were measured four times as the identity policy of probe roles and corrected to the set of the fourth measurement: ten statements, 3,773 characters as one policy. With the statements of commit ${PORTAL_PUBLISHED_BUILD} the guard was then validated attached as a service control policy, once, for 37 minutes 6 seconds, to one shared account in eu-west-1. Inside the policy none of 175 steps of the matrix differed from the statements, 203 of the 205 cases of the cases file were sent, each of the 93 refusals named the policy, all 255 other spellings of the tag key were refused, 767 untag requests by another tenant after a create or an assignment were refused, a deployment through AWS CloudFormation under an execution role without a tenant tag passed, and the limit of a session tag is as the guide states it. The tenant a resource was just assigned to sent 202 untag requests for its own tag: 83 were refused while authorization did not yet see the tag, and 119 passed once it did. The portal of the build of commit ${PORTAL_PUBLISHED_BUILD} reported the account as verified at its read 14 minutes 14 seconds after the attachment and as not found at its read 30 seconds after the detachment, and its shared accounts module passed 4 of 4 with each expectation.`,
+      value: `A service control policy for accounts that several tenants share. Its statements were measured four times as the identity policy of probe roles and corrected to the set of the fourth measurement: ten statements, 3,773 characters as one policy. With the statements of commit ${PORTAL_REGRESSION_BUILD} the guard was then validated attached as a service control policy, once, for 37 minutes 6 seconds, to one shared account in eu-west-1. Inside the policy none of 175 steps of the matrix differed from the statements, 203 of the 205 cases of the cases file were sent, each of the 93 refusals named the policy, all 255 other spellings of the tag key were refused, 767 untag requests by another tenant after a create or an assignment were refused, a deployment through AWS CloudFormation under an execution role without a tenant tag passed, and the limit of a session tag is as the guide states it. The tenant a resource was just assigned to sent 202 untag requests for its own tag: 83 were refused while authorization did not yet see the tag, and 119 passed once it did. The portal of the build of commit ${PORTAL_REGRESSION_BUILD} reported the account as verified at its read 14 minutes 14 seconds after the attachment and as not found at its read 30 seconds after the detachment, and its shared accounts module passed 4 of 4 with each expectation.`,
       source: {
         file: PORTAL_GUIDE,
         heading: 'Accounts shared by several tenants',
@@ -458,7 +507,7 @@ export const portalFacts: PortalFact[] = [
   {
     label: 'Live checks',
     fact: {
-      value: `On the build of commit ${PORTAL_FINAL_GATE_BUILD}: the six earlier live modules passed again through the distribution with the caller key, 88 passed and 2 opt-in checks skipped; the five feature modules passed 22 checks and 3 were skipped; the cost module passed 8 of 8, the release approval module 11 of 11, and the change proposals module 8 with 1 skipped. The edge module passed 9 of its 10 checks, and the tenth failed on a defect of the check. On the build of commit ${PORTAL_PUBLISHED_BUILD} the same modules ran again: the six passed 88 checks and 2 were skipped; the five feature modules passed 22 checks and 3 were skipped; the cost module passed 8 of 8, the release approval module 11 of 11, and the change proposals module 8 with 1 skipped. The edge module passed 10 of 10, with its tenth check corrected. The wiring of the two sweep alarms was checked on both builds.`,
+      value: `On the build of commit ${PORTAL_FINAL_GATE_BUILD}: the six earlier live modules passed again through the distribution with the caller key, 88 passed and 2 opt-in checks skipped; the five feature modules passed 22 checks and 3 were skipped; the cost module passed 8 of 8, the release approval module 11 of 11, and the change proposals module 8 with 1 skipped. The edge module passed 9 of its 10 checks, and the tenth failed on a defect of the check. On the build of commit ${PORTAL_REGRESSION_BUILD} the same modules ran again: the six passed 88 checks and 2 were skipped; the five feature modules passed 22 checks and 3 were skipped; the cost module passed 8 of 8, the release approval module 11 of 11, and the change proposals module 8 with 1 skipped. The edge module passed 10 of 10, with its tenth check corrected. On the build of commit ${PORTAL_PUBLISHED_BUILD} the same modules ran again: the six passed 88 checks and 2 were skipped; the five feature modules passed 22 checks and 3 were skipped; the cost module passed 8 of 8, and the change proposals module 8 with 1 skipped. The release approval module ran twice against the fixture pipeline: with a pause before its stage Prod it passed 12 checks and 1 was skipped, and with the mark of a release receipt it passed 10 checks and 3 were skipped. The edge module passed 10 of 10. The same gate was first run that day on the build of commit ${PORTAL_GATE_FIRST_BUILD}, which is one commit earlier: there the registry answered one approval of a record with a conflict, and three checks of the six modules failed on it. The wiring of the two sweep alarms was checked on the builds of ${PORTAL_FINAL_GATE_BUILD}, ${PORTAL_REGRESSION_BUILD} and ${PORTAL_PUBLISHED_BUILD}, and not on ${PORTAL_GATE_FIRST_BUILD}.`,
       source: {
         file: PORTAL_EVIDENCE_OPEN_ITEMS,
         heading: 'Checks',
@@ -468,22 +517,47 @@ export const portalFacts: PortalFact[] = [
         {
           file: PORTAL_EVIDENCE_OPEN_ITEMS,
           heading: PORTAL_REGRESSION_HEADING,
-          quote: 'On the published build the six modules passed 88 checks, and 2 were skipped',
+          quote: 'On the build of `a946825` the six modules passed 88 checks, and 2 were skipped',
         },
         {
           file: PORTAL_EVIDENCE_OPEN_ITEMS,
           heading: PORTAL_REGRESSION_HEADING,
-          quote: 'The five feature modules passed 22 checks on the published build, and 3 were skipped',
+          quote: 'The five feature modules passed 22 checks on the build of `a946825`, and 3 were skipped',
         },
         {
           file: PORTAL_EVIDENCE_OPEN_ITEMS,
           heading: PORTAL_REGRESSION_HEADING,
-          quote: 'On the published build the edge module passed 10 of 10',
+          quote: 'On the build of `a946825` the edge module passed 10 of 10',
         },
         {
           file: PORTAL_EVIDENCE_OPEN_ITEMS,
-          heading: 'The alarm wiring, on the published build',
-          quote: 'build, each alarm executed its action on the topic. The notification was in',
+          heading: 'The alarm wiring, on the build of `a946825`',
+          quote: '`a946825`, each alarm executed its action on the topic. The notification was in',
+        },
+        {
+          file: PORTAL_EVIDENCE_OPEN_ITEMS,
+          heading: PORTAL_GATE_HEADING,
+          quote: 'On the build of `b54004e` the six modules passed 88 checks, and 2 were skipped',
+        },
+        {
+          file: PORTAL_EVIDENCE_OPEN_ITEMS,
+          heading: PORTAL_GATE_HEADING,
+          quote: 'The five feature modules passed 22 checks on the build of `b54004e`, and 3 were skipped',
+        },
+        {
+          file: PORTAL_EVIDENCE_OPEN_ITEMS,
+          heading: PORTAL_GATE_HEADING,
+          quote: 'On the build of `b54004e` the edge module passed 10 of 10',
+        },
+        {
+          file: PORTAL_EVIDENCE_OPEN_ITEMS,
+          heading: PORTAL_GATE_HEADING,
+          quote: 'conflict that the registry answered to a status change, and three checks',
+        },
+        {
+          file: PORTAL_EVIDENCE_OPEN_ITEMS,
+          heading: 'The alarm wiring, on the build of `b54004e`',
+          quote: '04:27 UTC: 2 passed. Set to ALARM by hand on the build of `b54004e`, each',
         },
         {
           file: PORTAL_EVIDENCE_OPEN_ITEMS,
@@ -506,7 +580,7 @@ export const portalFacts: PortalFact[] = [
   {
     label: 'Runs not repeated on the published build',
     fact: {
-      value: `Four runs were made on the build of commit ${PORTAL_EARLIER_BUILD} and not repeated on ${PORTAL_FINAL_GATE_BUILD} or on ${PORTAL_PUBLISHED_BUILD}: the dead-letter path of the sweep queue with the backlog alarm, a Runtime with 2,200 live sessions, a rotation of the origin secret, and the flood at 50 requests a second. One run of ${PORTAL_FINAL_GATE_BUILD} was not repeated on ${PORTAL_PUBLISHED_BUILD}: workforce sign-in over SAML, with its second environment. Between ${PORTAL_EARLIER_BUILD} and ${PORTAL_FINAL_GATE_BUILD} the sweeper, the sweep rules, the containment flow and rules, the sweep queue code, the cell roles, the gateway authorizer module, the token verification, the origin secret construct and the edge web ACL construct did not change. Between ${PORTAL_FINAL_GATE_BUILD} and ${PORTAL_PUBLISHED_BUILD} two things changed that those runs went through, the read path of the API and the containment flow with its rules, each in how it takes a tenant from the tags of a resource. Both ran again in the regression on ${PORTAL_PUBLISHED_BUILD}; a contain with thousands of sessions, and a contain whose sweep fails, did not.`,
+      value: `Four runs were made on the build of commit ${PORTAL_EARLIER_BUILD} and not repeated on ${PORTAL_FINAL_GATE_BUILD}, on ${PORTAL_REGRESSION_BUILD} or on ${PORTAL_PUBLISHED_BUILD}: the dead-letter path of the sweep queue with the backlog alarm, a Runtime with 2,200 live sessions, a rotation of the origin secret, and the flood at 50 requests a second. One run of ${PORTAL_FINAL_GATE_BUILD} was not repeated on ${PORTAL_REGRESSION_BUILD} or on ${PORTAL_PUBLISHED_BUILD}: workforce sign-in over SAML, with its second environment. One run of ${PORTAL_REGRESSION_BUILD} was not repeated on ${PORTAL_PUBLISHED_BUILD}: the tenant-tag guard attached as a service control policy. Between ${PORTAL_EARLIER_BUILD} and ${PORTAL_FINAL_GATE_BUILD} the sweeper, the sweep rules, the containment flow and rules, the sweep queue code, the cell roles, the gateway authorizer module, the token verification, the origin secret construct and the edge web ACL construct did not change. Between ${PORTAL_FINAL_GATE_BUILD} and ${PORTAL_REGRESSION_BUILD} two things changed that those runs went through, the read path of the API and the containment flow with its rules, each in how it takes a tenant from the tags of a resource. Both ran again in the regression on ${PORTAL_REGRESSION_BUILD}. Between ${PORTAL_REGRESSION_BUILD} and ${PORTAL_PUBLISHED_BUILD} three things changed that those runs went through: the read path of the API, the gateway authorizer module and, in the two governed-action modules of the second environment, the functions that register a record and that change its status. All three answered the gate on ${PORTAL_PUBLISHED_BUILD}. The statements of the tenant-tag guard and the reader of the guard in the portal did not change between those two commits. A contain with thousands of sessions, a contain whose sweep fails, a rotation of the origin secret, a flood at 50 requests a second, workforce sign-in over SAML, a stack created from nothing and an attached tenant-tag guard were not repeated on ${PORTAL_PUBLISHED_BUILD}.`,
       source: {
         file: PORTAL_EVIDENCE_OPEN_ITEMS,
         heading: 'Runs on the build of commit `4b082b8`',
@@ -521,7 +595,20 @@ export const portalFacts: PortalFact[] = [
         {
           file: PORTAL_EVIDENCE_OPEN_ITEMS,
           heading: 'What the regression did not repeat, and how far those runs stand',
-          quote: 'Each of those runs stands for the published build only as far as the code it',
+          quote: 'Each of those runs stands for the build of `a946825` only as far as the code',
+        },
+        {
+          file: PORTAL_EVIDENCE_OPEN_ITEMS,
+          heading: 'What the gate of 2026-12-05 did not repeat, and how far those runs stand',
+          quote: 'Each of those runs stands for the build of `b54004e` only as far as what it',
+        },
+        {
+          ...ENVELOPE,
+          quote: 'Of what changed, the runs that were not repeated went through three things',
+        },
+        {
+          ...ENVELOPE,
+          quote: 'a stack created from nothing and an attached tenant-tag guard were not repeated on `b54004e`',
         },
       ],
     },
@@ -691,8 +778,20 @@ export const portalNotValidated: PortalStatement[] = [
   },
   {
     id: 'release-approval-workload-pipeline',
-    text: 'Release approval on a Workload pipeline of the Blueprint. The live check ran against a fixture pipeline that deploys nothing.',
+    text: 'Release approval on a Workload pipeline of the Blueprint. The live check ran against a fixture pipeline that deploys nothing. On 2026-12-05 the fixture also held one step the portal does not decide and, for one run on each build of that day, the mark of a pipeline that takes its approval only with a release receipt. Not run: any of the manual approvals of a Workload pipeline that the portal does not decide, a pipeline with a real canary, and an approval given through the portal that a real canary then refuses.',
     sources: [{ ...NOT_VALIDATED, quote: '- Release approval on a Workload pipeline of the blueprint. The release check' }],
+  },
+  {
+    id: 'status-change-further-attempts',
+    text: "The further attempts of a status change that the registry answers with a conflict. The registry answered one conflict among 259 status changes, and one cannot be brought about at will. The attempts rest on the API's tests, which answer each call from a script in place of the registry.",
+    sources: [
+      { ...NOT_VALIDATED, quote: '- The further attempts of a status change that the registry answers with a' },
+      {
+        file: PORTAL_EVIDENCE_OPEN_ITEMS,
+        heading: 'The conflict that the gate on `061831e` met, and the further attempts',
+        quote: 'them. The further attempts have not run against the registry. A search of the',
+      },
+    ],
   },
   {
     id: 'proposals-policy-mode-and-removal',

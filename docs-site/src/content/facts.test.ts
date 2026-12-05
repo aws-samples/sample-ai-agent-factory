@@ -212,6 +212,34 @@ describe('content sources', () => {
     }
   });
 
+  it('quickstart and matrix evidence, and every note on what stays behind, cite a file with a quote', () => {
+    let checked = 0;
+    const expectQuotedFile = (source: facts.Source, where: string): void => {
+      expect(source.file, `${where} cites no file`).toBeTruthy();
+      expect(source.quote, `${where} has no quote`).toBeTruthy();
+      checked += 1;
+    };
+
+    for (const quickstart of quickstarts.quickstarts) {
+      quickstart.steps.forEach((step, index) => {
+        for (const source of step.evidence ?? []) expectQuotedFile(source, `${quickstart.id} step ${index + 1} evidence`);
+      });
+      const remains = quickstart.teardown.remains;
+      if (!remains) continue;
+      expect(remains.text.trim(), `${quickstart.id} says nothing about what stays behind`).not.toBe('');
+      expect(remains.sources.length, `${quickstart.id} gives no source for what stays behind`).toBeGreaterThan(0);
+      for (const source of remains.sources) expectQuotedFile(source, `${quickstart.id} what stays behind`);
+    }
+
+    for (const row of [...matrix.capabilityMatrix, ...matrix.securityMatrix]) {
+      for (const [projectId, cell] of Object.entries(row.cells)) {
+        for (const source of cell.evidence ?? []) expectQuotedFile(source, `${row.name} / ${projectId} evidence`);
+      }
+    }
+
+    expect(checked).toBeGreaterThan(0);
+  });
+
   it('the blueprint validated envelope lists the twelve README bullets', () => {
     expect(limitations.validated.blueprint).toHaveLength(12);
     for (const item of limitations.validated.blueprint) {

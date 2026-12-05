@@ -16,6 +16,7 @@ export const GATEWAY_POLICIES_DIR = `${GATEWAY}/policies`;
 export const GATEWAY_MANIFEST = `${GATEWAY_POLICIES_DIR}/manifest.json`;
 const REQUEST_INTERCEPTOR = `${GATEWAY}/lambdas/request-interceptor/index.py`;
 const REQUEST_GUARDRAIL_HELPER = `${GATEWAY}/lambdas/request-interceptor/guardrail.py`;
+const RESPONSE_INTERCEPTOR = `${GATEWAY}/lambdas/response-interceptor/index.py`;
 const GATEWAY_STACK = `${GATEWAY}/cdk/enterprise_gateway/gateway_stack.py`;
 const FORBID_DESTRUCTIVE_DB = `${GATEWAY_POLICIES_DIR}/forbid-destructive-db.cedar`;
 
@@ -74,7 +75,7 @@ export const requestFlow: FlowStep[] = [
   {
     id: 'response-interceptor',
     name: 'Response interceptor',
-    detail: 'Lambda that redacts PII and truncates large payloads before the result returns to the client.',
+    detail: 'Lambda that redacts PII before the result returns to the client.',
     source: { ...VERIFIED_ARCHITECTURE, quote: '5. RESPONSE interceptor Lambda (PII redact, truncate)' },
   },
 ];
@@ -360,21 +361,40 @@ export const honestNotes: HonestNote[] = [
     ],
   },
   {
-    id: 'guardrail-error',
-    title: 'On a Guardrail API error the interceptors log and continue',
-    text: 'The README states that a guardrail API error on the request path is logged and the local controls still apply, and the request interceptor comments say not to fail the request on a guardrail outage. The regex SQL blocking and the regex PII redaction still run. The README suggests tuning to fail-closed for stricter environments.',
+    id: 'guardrail-fail-closed',
+    title: 'When the Guardrail returns no validated decision, the tool call is refused',
+    text: 'The stack creates the managed Guardrail and gives its id to both interceptor Lambdas. The README states that, when the guardrail is configured, guardrail API errors or unvalidated decisions refuse requests and withhold responses, and the guardrail helper says that only a validated NONE permits original content. The request interceptor then answers "Guardrail screening unavailable.", or "Request denied by guardrail policy." when the Guardrail intervenes, and the response interceptor replaces the tool result with the error "Response withheld by guardrail screening.". A Guardrail outage therefore stops tool calls. The interceptors fall back to the local regex rules alone only when no guardrail id is set.',
     sources: [
+      { file: GATEWAY_STACK, quote: 'Give the two interceptor Lambdas the guardrail id/version + ApplyGuardrail.' },
       {
         file: GATEWAY_README,
-        heading: 'Security notes',
-        quote: 'is safe to demo, but it is **not hardened for production**',
+        heading: 'Managed guardrail (Amazon Bedrock Guardrails)',
+        quote: 'they fall back to the local rules. When configured, guardrail API errors or',
       },
       {
         file: GATEWAY_README,
         heading: 'Managed guardrail (Amazon Bedrock Guardrails)',
-        quote: 'A guardrail API error on the request path is',
+        quote: 'unvalidated decisions refuse requests and withhold responses.',
       },
-      { file: REQUEST_INTERCEPTOR, quote: "# Don't fail the request on a guardrail outage; log and continue" },
+      {
+        file: REQUEST_GUARDRAIL_HELPER,
+        quote: 'only a validated NONE permits original content; errors never carry that content.',
+      },
+      { file: REQUEST_INTERCEPTOR, quote: '"Guardrail screening unavailable."' },
+      { file: REQUEST_INTERCEPTOR, quote: '"Request denied by guardrail policy."' },
+      { file: RESPONSE_INTERCEPTOR, quote: '"Response withheld by guardrail screening."' },
+    ],
+  },
+  {
+    id: 'guardrail-size-limit',
+    title: 'The Guardrail screens at most 10,000 bytes, and larger payloads are refused instead of truncated',
+    text: 'The guardrail helper sets a screening limit of 10,000 bytes. With the Guardrail configured, the request interceptor refuses tool arguments above the limit with "Request cannot be screened safely.", and the response interceptor withholds a tool result whose text exceeds it. The 50KB truncation of the response interceptor, which the README diagram draws, runs after the screening, so such a result never reaches it.',
+    sources: [
+      { file: REQUEST_GUARDRAIL_HELPER, quote: 'MAX_SCAN_BYTES = 10_000' },
+      { file: REQUEST_INTERCEPTOR, quote: '"Request cannot be screened safely."' },
+      { file: RESPONSE_INTERCEPTOR, quote: 'if total > guardrail.MAX_SCAN_BYTES:' },
+      { file: RESPONSE_INTERCEPTOR, quote: '[TRUNCATED: response exceeded 50KB limit]' },
+      { ...VERIFIED_ARCHITECTURE, quote: '5. RESPONSE interceptor Lambda (PII redact, truncate)' },
     ],
   },
 ];

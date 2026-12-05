@@ -24,10 +24,16 @@ export interface Limitation {
 }
 
 const WORKSHOP_README = 'workshop-building-agentic-ai-platform/README.md';
+const WORKSHOP_DATA_RECOVERY = 'workshop-building-agentic-ai-platform/docs/data-recovery.md';
 const SELF_SERVICE_README = 'Agentic-ai-self-service/README.md';
 const SELF_SERVICE_RBAC_ROLLOUT = 'Agentic-ai-self-service/docs/RBAC_ROLLOUT.md';
+const SELF_SERVICE_REMEDIATION = 'Agentic-ai-self-service/docs/SECURITY_REMEDIATION_2026-11-25.md';
+const SELF_SERVICE_API_REFERENCE = 'Agentic-ai-self-service/docs/API_REFERENCE.md';
+const SELF_SERVICE_DATA_RECOVERY = 'Agentic-ai-self-service/docs/data-recovery.md';
 const GATEWAY_README = 'enterprise-mcp-governance-gateway/README.md';
+const GATEWAY_ATLASSIAN_README = 'enterprise-mcp-governance-gateway/connectors/atlassian/README.md';
 const BLUEPRINT_README = 'enterprise-agentic-ai-platform-blueprint/README.md';
+const BLUEPRINT_REMEDIATION = 'enterprise-agentic-ai-platform-blueprint/docs/SECURITY_REMEDIATION_MIGRATION.md';
 
 const BLUEPRINT_OUTSIDE = 'Outside the current envelope';
 const BLUEPRINT_VALIDATED = 'Live-validated reference envelope';
@@ -58,7 +64,7 @@ export const limitations: Record<ProjectId, Limitation[]> = {
     {
       id: 'workshop-model-access',
       title: 'Model access',
-      text: 'Serverless Bedrock models enable on first invocation; Anthropic models need a one-time use-case submission per account.',
+      text: 'Serverless Amazon Bedrock models are enabled on first invocation; Anthropic models need a one-time use case submission per account (Module 2 step 2 walks through it).',
       source: {
         file: WORKSHOP_README,
         heading: 'Prerequisites (self-paced)',
@@ -72,6 +78,36 @@ export const limitations: Record<ProjectId, Limitation[]> = {
       source: {
         file: WORKSHOP_README,
         quote: '**Run everything in the IDE terminal/notebooks**, not your local machine.',
+      },
+    },
+    {
+      id: 'workshop-vpc-block-public-access',
+      title: 'VPC Block Public Access',
+      text: "If account VPC Block Public Access blocks ingress, the preflight stops before provisioning. Pass `--allow-cloudfront-origin-bpa-exclusions` to explicitly create exceptions for the Registry's three public ALB subnets and the IDE's selected public subnet. The account-wide block remains enabled, and both origin security groups continue to admit only CloudFront on port 80. Accounts that prohibit exclusions must use a networking design approved by their administrator.",
+      source: {
+        file: WORKSHOP_README,
+        heading: 'Quick start (self-paced)',
+        quote: 'Accounts that prohibit exclusions must use a networking design approved by their administrator.',
+      },
+    },
+    {
+      id: 'workshop-registry-cloudformation-delete',
+      title: 'Deleting the Registry stack through CloudFormation alone',
+      text: "CloudFormation retention protects the Registry records against a stack that is deleted or replaced through CloudFormation alone. It is not a state to stay in: the retained cluster still uses the stack's subnet group and parameter group, so a delete of `workshop-registry-stack` through CloudFormation alone stops at `DELETE_FAILED`, the VPC and its NAT Gateways stay and keep charging, and the fixed names of the cluster and of its secrets fail the next deploy into the same account and Region.",
+      source: {
+        file: WORKSHOP_DATA_RECOVERY,
+        heading: 'Teardown',
+        quote: 'CloudFormation retention protects the Registry records against a stack that is',
+      },
+    },
+    {
+      id: 'workshop-teardown-deletes-registry-data',
+      title: 'The teardown deletes the Registry records and their backups',
+      text: "`./deploy-cfn.sh destroy` and `./deploy-cfn.sh cleanup` are the deliberate removal, and they finish it. After CloudFormation has deleted what it deletes, the script removes only what CloudFormation reports as kept (`DELETE_SKIPPED`) for that stack and its nested stacks. It switches the cluster's deletion protection off and deletes the cluster without a final snapshot, deletes the stack again, deletes the two credential secrets without a recovery window and schedules the encryption key for deletion in 30 days. The automated backups are deleted with the cluster and cannot be recovered. `cleanup` deletes a stack only when its state is a failed one (`CREATE_FAILED`, `ROLLBACK_COMPLETE`, `ROLLBACK_FAILED`, `UPDATE_FAILED`, `UPDATE_ROLLBACK_FAILED`, `IMPORT_ROLLBACK_FAILED`, `DELETE_FAILED`), when a delete of it is still running, or when it holds nothing but a change set that was never executed (`REVIEW_IN_PROGRESS`). It never touches a healthy Registry stack or its records, and it leaves a stack that CloudFormation is still creating or updating: it names that stack, ends with a failure, and deletes the stack on a later run only if its state is then a failed one. A Registry stack in a failed state is deleted by `cleanup` as `destroy` deletes it, with its cluster and its records.",
+      source: {
+        file: WORKSHOP_DATA_RECOVERY,
+        heading: 'Teardown',
+        quote: '`./deploy-cfn.sh destroy` and `./deploy-cfn.sh cleanup` are the deliberate',
       },
     },
   ],
@@ -115,6 +151,46 @@ export const limitations: Record<ProjectId, Limitation[]> = {
         file: SELF_SERVICE_README,
         heading: 'As the gateway itself, per agent',
         quote: 'The proxy must be reachable from the deploy Lambda.** The control plane has no',
+      },
+    },
+    {
+      id: 'self-service-retained-tables',
+      title: 'Tables and backups kept by default',
+      text: 'All platform tables keep PITR, deletion protection, and CloudFormation retention by default, including environments named `dev`. The stack schedules daily backups at 06:00 UTC into an encrypted retained vault.',
+      source: {
+        file: SELF_SERVICE_DATA_RECOVERY,
+        heading: 'Persistent data recovery',
+        quote: 'All platform tables keep PITR, deletion protection, and CloudFormation retention',
+      },
+    },
+    {
+      id: 'self-service-remediation-scope',
+      title: 'Security remediation: existing deployments',
+      text: 'These notes describe the local patches accompanying the November 25, 2026 scan. Applying the source changes does not rotate existing credentials or deploy AWS resources.',
+      source: {
+        file: SELF_SERVICE_REMEDIATION,
+        heading: 'Security remediation: compatibility and migration',
+        quote: 'Applying the source changes does not rotate existing credentials or deploy AWS resources.',
+      },
+    },
+    {
+      id: 'self-service-identity-secret-references',
+      title: 'Identity secret references',
+      text: 'User-authored canvas `clientSecretRef` fields require a complete Secrets Manager ARN. Bare names are ambiguous with secret values and are removed before durable flow, workflow, and registry persistence or export.',
+      source: {
+        file: SELF_SERVICE_REMEDIATION,
+        heading: 'Identity secret references',
+        quote: 'User-authored canvas `clientSecretRef` fields require a complete Secrets Manager',
+      },
+    },
+    {
+      id: 'self-service-hitl-no-replay',
+      title: 'Human approval does not resume the tool call',
+      text: 'Approving a recorded request stores the decision; it does not resume or replay the original tool call. There is no approved replay protocol yet.',
+      source: {
+        file: SELF_SERVICE_API_REFERENCE,
+        heading: 'HITL, Connectors, Workspaces & GitOps',
+        quote: 'resume or replay the original tool call. There is no approved replay protocol yet.',
       },
     },
   ],
@@ -177,6 +253,16 @@ export const limitations: Record<ProjectId, Limitation[]> = {
         file: GATEWAY_README,
         heading: GATEWAY_HARDENING,
         quote: 'Per-Lambda **log retention**.',
+      },
+    },
+    {
+      id: 'gateway-atlassian-writes-and-live-checks',
+      title: 'Atlassian connector: writes and live checks',
+      text: "Writes remain denied for the sample's current demo access tokens. Enabling writes requires a trusted Cognito pre-token-generation trigger that emits the exact `role=atlassian-writer` access-token claim used by both Cedar and the server. Users must not be able to set that claim or its source attribute themselves. After rollout, test a reader through Gateway, a reader directly against Runtime, and a signed writer through Gateway with their own provider consent. These local changes have not exercised live provider token acceptance or header propagation.",
+      source: {
+        file: GATEWAY_ATLASSIAN_README,
+        heading: 'Security posture',
+        quote: 'changes have not exercised live provider token acceptance or header propagation.',
       },
     },
   ],
@@ -291,6 +377,16 @@ export const limitations: Record<ProjectId, Limitation[]> = {
         quote: 'Do not extrapolate from Ireland.',
       },
     },
+    {
+      id: 'blueprint-remediation-offline-tests',
+      title: 'Security remediation migration',
+      text: 'These changes address the 2026-11-25 source review. Offline tests verify the request handling and synthesized policy contracts. They do not establish the state of any deployed account or replace the deployment twins described below.',
+      source: {
+        file: BLUEPRINT_REMEDIATION,
+        heading: 'Security remediation migration',
+        quote: 'request handling and synthesized policy contracts. They do not establish the',
+      },
+    },
     // The Agent Factory Portal (opt-in). Each text is one README bullet under
     // "Outside the current envelope", whole. facts.test.ts fails when the README
     // has a portal bullet that is not here word for word, or the reverse.
@@ -357,7 +453,7 @@ export const limitations: Record<ProjectId, Limitation[]> = {
     {
       id: 'blueprint-portal-shared-accounts',
       title: 'Portal in an account shared by several tenants',
-      text: "Agent Factory Portal in an account that several tenants share, beyond the one attachment of the tenant-tag guard that was run. The `tenant-id` tag decides there who reads a Runtime or a Tool Gateway and who may contain a Runtime, so the tag is an authority, and the opt-in tenant-tag guard (SCP-14) holds it. The guard was attached as a service control policy once, for 37 minutes 6 seconds, to one shared account in `eu-west-1`, from a stack of the validation that held its ten statements and not through the `management` stage: the portal envelope above has the line. Not proven: any other Region; how soon a new session is bound after an attachment, because none was made in the first 219 seconds; an attachment that stays, in an account with real tenant deployments; an attachment through the `management` stage itself; and a harness and IAM users beyond the cases that were sent. The portal looks for the statements of its own build: the build of commit `dc8da49`, on which the final gate ran, looks for the nine statements of that commit, and the build of commit `a946825` looks for the ten.",
+      text: "Agent Factory Portal in an account that several tenants share, beyond the one attachment of the tenant-tag guard that was run. The `tenant-id` tag decides there who reads a Runtime or a Tool Gateway and who may contain a Runtime, so the tag is an authority, and the opt-in tenant-tag guard (SCP-14) holds it. The guard was attached as a service control policy once, for 37 minutes 6 seconds, to one shared account in `eu-west-1`, from a stack of the validation that held its ten statements and not through the `management` stage: the portal envelope above has the line. Not proven: any other Region; how soon a new session is bound after an attachment, because none was made in the first 219 seconds; an attachment that stays, in an account with real tenant deployments; an attachment through the `management` stage itself; and a harness and IAM users beyond the cases that were sent. The portal looks for the statements of its own build: the build of commit `dc8da49`, on which the final gate ran, looks for the nine statements of that commit, and the builds of commits `a946825` and `b54004e` look for the ten.",
       source: {
         file: BLUEPRINT_README,
         heading: BLUEPRINT_OUTSIDE,
@@ -407,7 +503,7 @@ export const limitations: Record<ProjectId, Limitation[]> = {
     {
       id: 'blueprint-portal-release-approval',
       title: 'Portal release approval',
-      text: 'Agent Factory Portal release approval on a Workload pipeline of the blueprint. The live check ran against a fixture pipeline that holds a source and one manual approval and deploys nothing. Not run: the approval action `ProdGatewayApproval`, a pipeline with an evaluation gate, a list of what was deployed before the approval that is not empty, a stage that was retried, a pipeline whose executions run in parallel, and an answer that the pipeline service refuses or does not reply to.',
+      text: 'Agent Factory Portal release approval on a Workload pipeline of the blueprint. The live checks ran against a fixture pipeline that holds a source and manual approvals and deploys nothing. Not run: the approval action `ProdGatewayApproval`, a pipeline with an evaluation gate, a list of what was deployed before the approval that is not empty, a stage that was retried, a pipeline whose executions run in parallel, and an answer that the pipeline service refuses or does not reply to. Two parts of release approval were added after the build of commit `a946825`. Each ran against that fixture on 2026-12-05, on the build of commit `b54004e`, and the portal envelope above has the line. One is the report of a pause at a manual approval that the portal does not decide. The fixture held one such step, before its stage `Prod`. Not run: any of the manual approvals of a Workload pipeline that the portal does not decide, two pauses at once, and a pause while a production approval waits. The other is the refusal of an approval of a pipeline with the managed runtime canary, whose canary takes the production approval only from the approver the pipeline names, with the release receipt as its summary. The portal tells such a pipeline from its declaration (the action `CanaryDeploy` of the stage `Prod` is handed `CANARY_PIPELINE_EXECUTION_ID`), refuses an approval of it and takes a rejection. A rejection is final for that execution, because the canary takes exactly one approval attempt. For one run the fixture declared that action, with a build project that does not exist, and it ran no canary. Not run: a Workload pipeline with a real canary, an approval given through the portal that a real canary then refuses, and a declaration that cannot be read. Neither part was seen in a browser: the look at the release approval screen ran while nothing waited.',
       source: {
         file: BLUEPRINT_README,
         heading: BLUEPRINT_OUTSIDE,
@@ -427,11 +523,21 @@ export const limitations: Record<ProjectId, Limitation[]> = {
     {
       id: 'blueprint-portal-browser-decisions',
       title: 'Portal decisions made in a browser',
-      text: 'Agent Factory Portal release decisions and change proposals made by a click in a browser. The browser runs on the builds of commits `dc8da49` and `a946825` looked at those screens; the decisions and the proposals of the live checks were sent to the API.',
+      text: 'Agent Factory Portal release decisions and change proposals made by a click in a browser. The browser runs on the builds of commits `dc8da49`, `a946825` and `b54004e` looked at those screens; the decisions and the proposals of the live checks were sent to the API.',
       source: {
         file: BLUEPRINT_README,
         heading: BLUEPRINT_OUTSIDE,
         quote: 'Agent Factory Portal release decisions and change proposals made by a click in a browser.',
+      },
+    },
+    {
+      id: 'blueprint-portal-status-change-attempts',
+      title: 'Portal further attempts of a status change',
+      text: "Agent Factory Portal further attempts of a status change that the registry answers with a conflict. An approval, a rejection and a retirement each end in one status change of a registry record. On 2026-12-05, on the build of commit `061831e`, the registry answered one approval with a conflict, within a second of the record's submission, and the portal answered 409, which leaves the approver to decide a second time. It was the one conflict among 259 status changes that the status of the record allowed. From commit `b54004e` on the approver function sends such a change again: three attempts at most, and only while two reads of the record show it as the decision found it. In the gate on the build of commit `b54004e` no status change met a conflict, and one cannot be brought about at will, so the further attempts have not run against the registry. They rest on the tests of the API.",
+      source: {
+        file: BLUEPRINT_README,
+        heading: BLUEPRINT_OUTSIDE,
+        quote: 'Agent Factory Portal further attempts of a status change that the registry answers with a conflict.',
       },
     },
   ],

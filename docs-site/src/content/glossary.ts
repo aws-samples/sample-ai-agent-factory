@@ -410,7 +410,7 @@ export const glossary: GlossaryTerm[] = [
       {
         projectId: 'mcp-gateway',
         meaning:
-          'SQL-injection blocking, business-hours gating, PII redaction, payload truncation and structured audit logging, backed by a managed Bedrock Guardrail.',
+          'SQL-injection blocking, business-hours gating, PII redaction and structured audit logging, backed by a managed Bedrock Guardrail.',
         source: {
           file: GATEWAY_README,
           quote: '**Inspects and transforms** requests and responses with **Lambda interceptors**',

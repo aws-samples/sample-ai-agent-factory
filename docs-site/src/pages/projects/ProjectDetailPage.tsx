@@ -93,7 +93,7 @@ function StepItem({ step }: { step: QuickstartStep }) {
           <ExternalLink href={step.href}>{step.hrefLabel ?? step.href}</ExternalLink>
         </p>
       )}
-      <Sources sources={[step.source]} />
+      <Sources sources={[step.source, ...(step.evidence ?? [])]} />
     </NumberedSteps.Item>
   );
 }
@@ -282,6 +282,12 @@ export function ProjectDetailPage() {
                   <p>{quickstart.teardown.text}</p>
                   {quickstart.teardown.command && <CodeBlock code={quickstart.teardown.command} language="bash" />}
                   <Sources sources={[quickstart.teardown.source]} />
+                  {quickstart.teardown.remains && (
+                    <p>
+                      <strong>What stays behind:</strong> {quickstart.teardown.remains.text}{' '}
+                      <Sources inline sources={quickstart.teardown.remains.sources} />
+                    </p>
+                  )}
                 </div>
               ))
             )}
