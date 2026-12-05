@@ -153,6 +153,48 @@ Consequences to show in the UI:
 `CREATING` and `UPDATING` last about a second. The write endpoints wait for
 them to pass before answering, so a response normally shows a settled status.
 
+### A status change that meets a conflict
+
+Approve, reject and retire each end in one change of the record's status. The
+registry can answer that change with `ConflictException` although the record's
+status allows it: the change met other work on the record. This was measured
+once, on 2026-12-05. An approval sent within a second of the record's
+submission was answered so while the record read `PENDING_APPROVAL`, and the
+same steps on another record were taken eight minutes later. It was the one
+conflict among 259 status changes that the record's status allowed. A change
+the status does not allow was answered `ValidationException` each time.
+
+So the approver function does not take a conflict for the answer at once. It
+sends the change at most three times: again after 0.4 seconds and then after
+1.0 second. Before each further attempt it reads the record twice, right
+after the conflict and once more after the pause, and it sends the change
+again only while both reads show the record as the decision found it: in the
+same status and with the same document. The registry would take an approval
+on a rejected record and a rejection on an approved one, so without the read
+after the pause a change could undo what another approver decided meanwhile.
+The rule goes by the error code and by the record. It does not read the
+registry's message.
+
+For the front end only the time an answer can take changes:
+
+- A change that is taken at the second or the third attempt answers 200 like
+  any other, later by the pauses, 1.4 seconds at most, and by the calls
+  between them. The record's history holds one `intent` and one `result`
+  event for it, as for a change that was taken at once.
+- When the record has changed, when it cannot be read again, or when the
+  third attempt meets a conflict too, the answer is the one it was before:
+  409 with
+  `"The registry refused the action for the record's current state"`
+  and nothing else in the body, and a `failed` result in the record's
+  history. Read the registration again before offering the action once more:
+  it may be in another status, or hold another document.
+- No other error of the registry is sent again. A status change the record's
+  status does not allow is answered 409 with the same sentence at once.
+
+What is not measured: the further attempts have not run against the registry,
+because a conflict cannot be brought about at will. The API's tests hold them
+against a stand-in (`tests/test_status_conflict.py`).
+
 ## Types
 
 ```ts
@@ -582,7 +624,7 @@ What to show:
 | 403 | The caller lacks the approver authority (answered before the record is read) | `"retire requires the approver authority; principal holds the '<role>' role (RET-01-N)"` |
 | 404 | No such registration, not an agent governance record, or a record of a tenant the caller does not hold (`RET-02-N`, which goes to the log and not into the answer) | `"Registration not found"` |
 | 409 | The record is still being created or updated after a bounded wait | `"the record is still being created or updated; try again shortly (RET-04-N)"` |
-| 409 | The registry refused the status change | `"The registry refused the action for the record's current state"` |
+| 409 | The registry refused the status change: the record's status does not allow it, or the change met a conflict that further attempts did not get past (see [A status change that meets a conflict](#a-status-change-that-meets-a-conflict)) | `"The registry refused the action for the record's current state"` |
 | 422 | `reason` missing, empty or longer than 1000 characters; an unknown field | A list of field errors |
 
 ### What a retired record refuses
@@ -962,7 +1004,7 @@ Notes for whoever reads the document:
 | 401 | No bearer token, or one the function does not accept (signature, issuer, audience, kind of token, time). The functions verify the token themselves | `"Not authenticated"` |
 | 403 | No mapped group; or the authority, separation-of-duties or reference rule refused it; or a create names a tenant the caller does not hold | The rule's reason, for example `"create requires the registrar role; principal holds 'other' (REG-07-N)"`, `"registrar may only create records in its own tenant"`, `"the submitter cannot approve its own record ... (REG-11-N)"`, `"the registration names a Runtime that runs in a cell of another tenant (REG-13-N)"` |
 | 404 | No such registration; the record is not an agent governance record; or the caller holds the authority and not the record's tenant (every action on an existing record). Also any path or method this function does not serve | `"Registration not found"` or `"Not found"` |
-| 409 | The record's status does not permit the action (including every change to a retired record, `RET-03-N`); a record of that name already exists; the update changes nothing; the document changed since it was reviewed; on approve and reject, who submitted the record could not be established (its history holds more than 2000 events since its latest submit) | A sentence to show the user |
+| 409 | The record's status does not permit the action (including every change to a retired record, `RET-03-N`); a record of that name already exists; the update changes nothing; the document changed since it was reviewed; on approve and reject, who submitted the record could not be established (its history holds more than 2000 events since its latest submit); the registry refused the change, which for approve, reject and retire includes a conflict that further attempts did not get past (see [A status change that meets a conflict](#a-status-change-that-meets-a-conflict)) | A sentence to show the user |
 | 422 | The body or an id is invalid | A list of field errors, see below |
 | 500 | The function is not configured | `"Portal configuration error: ..."` |
 | 502 | The registry failed | `"An AWS service call failed (<code>)"` |

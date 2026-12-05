@@ -44,6 +44,10 @@ class FakeRegistry:
         self.calls: list[str] = []
         self.registry_ids: list[str] = []  # registryId of every read
         self.fail: dict[str, str] = {}  # operation -> error code to raise once
+        # operation -> what its next calls meet, one entry a call: an error code to raise, None for a
+        # call that is served, or a function that is called first (something happens to a record at
+        # that moment) and returns one of the two.
+        self.script: dict[str, list[Any]] = {}
         self._ids = itertools.count(1)
         self.clock = dt.datetime(2026, 1, 15, 12, 0, tzinfo=dt.UTC)
 
@@ -51,6 +55,12 @@ class FakeRegistry:
         self.calls.append(operation)
         if operation in self.fail:
             raise client_error(self.fail.pop(operation), operation)
+        if self.script.get(operation):
+            outcome = self.script[operation].pop(0)
+            if callable(outcome):
+                outcome = outcome()
+            if outcome is not None:
+                raise client_error(outcome, operation)
 
     def _record(self, record_id: str, operation: str) -> dict[str, Any]:
         if record_id not in self.records:

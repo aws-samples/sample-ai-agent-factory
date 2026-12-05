@@ -387,8 +387,95 @@ def test_retire_sends_the_status_call_the_sdk_accepts():
                 "statusReason": "x" * 255,  # cut to what the registry stores
             },
         )
-        approver.set_status(client, "REGISTRYID000001", "recAAAAAAAAA1", "DEPRECATED", "x" * 1000)
+        # A change that is taken at once reads nothing: the stub holds no answer for a read.
+        approver.set_status(
+            client, "REGISTRYID000001", "recAAAAAAAAA1", "DEPRECATED", "x" * 1000, as_decided=lambda record: True
+        )
         stub.assert_no_pending_responses()
+
+
+def test_the_pinned_sdk_does_not_send_a_status_change_again_after_a_conflict():
+    """Which is why the approver function does it itself (``approver.set_status``)."""
+    from botocore.awsrequest import AWSResponse
+    from botocore.retries import standard
+
+    from portal_api.actions import approver
+    from portal_api.aws.session import BOTO_CONFIG
+
+    assert BOTO_CONFIG.retries["mode"] == "standard"
+    model = _client("agent-registry-control").meta.service_model.operation_model("UpdateRegistryRecordStatus")
+    (conflict,) = [shape for shape in model.error_shapes if shape.name == approver.CONFLICT]
+    assert conflict.metadata["error"]["httpStatusCode"] == 409 and "retryable" not in conflict.metadata
+
+    def sent_again_by_the_sdk(code: str, status: int) -> bool:
+        context = standard.RetryContext(
+            attempt_number=1,
+            operation_model=model,
+            parsed_response={"Error": {"Code": code, "Message": "x"}, "ResponseMetadata": {"HTTPStatusCode": status}},
+            http_response=AWSResponse("https://registry.invalid", status, {}, None),
+        )
+        return standard.StandardRetryConditions().is_retryable(context)
+
+    assert not sent_again_by_the_sdk(approver.CONFLICT, 409)
+    # The check does tell the two apart: an answer that says to slow down is the SDK's to repeat.
+    assert sent_again_by_the_sdk("ThrottlingException", 429)
+
+
+def test_a_conflict_as_the_pinned_sdk_raises_it_is_sent_again_while_the_record_is_as_decided():
+    from portal_api.actions import approver
+
+    client = _client("agent-registry-control")
+    arn = f"arn:aws:agent-registry:{REGION}:{PLATFORM_ACCOUNT}:registry/REGISTRYID000001"
+    ids = {"registryId": "REGISTRYID000001", "recordId": "recAAAAAAAAA1"}
+    change = {**ids, "status": "APPROVED", "statusReason": "Reviewed."}
+    record = {
+        "registryArn": arn,
+        "recordArn": f"{arn}/record/recAAAAAAAAA1",
+        "recordId": "recAAAAAAAAA1",
+        "name": "agent-ws1-travel-agent-nonprod",
+        "recordType": "CUSTOM",
+        "status": "PENDING_APPROVAL",
+        "createdAt": T0,
+        "updatedAt": T0,
+    }
+    taken = {
+        "registryArn": arn,
+        "recordArn": f"{arn}/record/recAAAAAAAAA1",
+        "recordId": "recAAAAAAAAA1",
+        "status": "APPROVED",
+        "statusReason": "Reviewed.",
+        "updatedAt": T0,
+    }
+    pauses: list[float] = []
+    seen: list[str] = []
+
+    def as_decided(read: dict) -> bool:
+        seen.append(read["status"])
+        return read["status"] == "PENDING_APPROVAL"
+
+    with Stubber(client) as stub:
+        # The code and the status the service's model gives the error, and the words that were measured.
+        stub.add_client_error(
+            "update_registry_record_status",
+            service_error_code="ConflictException",
+            service_message="Concurrent update detected. Please retry.",
+            http_status_code=409,
+            expected_params=change,
+        )
+        stub.add_response("get_registry_record", record, ids)
+        stub.add_response("get_registry_record", record, ids)
+        stub.add_response("update_registry_record_status", taken, change)
+        approver.set_status(
+            client,
+            ids["registryId"],
+            ids["recordId"],
+            "APPROVED",
+            "Reviewed.",
+            as_decided=as_decided,
+            sleep=pauses.append,
+        )
+        stub.assert_no_pending_responses()
+    assert pauses == [0.4] and seen == ["PENDING_APPROVAL", "PENDING_APPROVAL"]
 
 
 def _attestation_item(at: str, record_id: str = "recAAAAAAAAA1", sort_key: str | None = None) -> dict:

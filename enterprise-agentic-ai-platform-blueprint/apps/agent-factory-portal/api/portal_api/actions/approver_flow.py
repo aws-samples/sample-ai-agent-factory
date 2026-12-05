@@ -21,7 +21,7 @@ from botocore.exceptions import ClientError
 
 from portal_api import registrations, reviews
 from portal_api.actions import approver, audit_writer, authority, lifecycle_rules, reference_rules
-from portal_api.actions.engine import ActionEngine, ActionError, Target, record_state
+from portal_api.actions.engine import ActionEngine, ActionError, Target, as_decided, record_state
 from portal_api.aws import audit as audit_reader
 from portal_api.aws.session import error_code
 from portal_api.models.portal import ActionResult, DecisionInput, Registration
@@ -115,7 +115,16 @@ def decide(engine: ActionEngine, action: str, record_id: str, body: DecisionInpu
     def call() -> dict[str, Any]:
         nonlocal recorded
         status = _STATUS[action]
-        approver.set_status(engine.registry, engine.settings.registry_id, record_id, status, body.reason)
+        # A conflict is not yet the registry's answer: the change is sent again while the record is
+        # still in the status, and holds the document, this decision was taken on.
+        approver.set_status(
+            engine.registry,
+            engine.settings.registry_id,
+            record_id,
+            status,
+            body.reason,
+            as_decided=as_decided(target),
+        )
         if action == "approve":
             # The document's date, or a year from now if the document names a later one or none.
             attested = reviews.approval_date(review_by, dt.datetime.now(dt.UTC).date())

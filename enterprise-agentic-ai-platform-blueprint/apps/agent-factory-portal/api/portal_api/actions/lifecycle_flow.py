@@ -30,7 +30,7 @@ from botocore.exceptions import ClientError
 from portal_api import registrations, reviews
 from portal_api.actions import approver, audit_writer, authority
 from portal_api.actions import lifecycle_rules as rules
-from portal_api.actions.engine import ActionEngine, ActionError, Target, record_state
+from portal_api.actions.engine import ActionEngine, ActionError, Target, as_decided, record_state
 from portal_api.aws import audit as audit_reader
 from portal_api.aws.session import error_code
 from portal_api.mappers.common import parse_instant
@@ -119,7 +119,16 @@ def retire(engine: ActionEngine, record_id: str, body: RetireInput) -> ActionRes
         return engine.unchanged(target, ALREADY_RETIRED, _registration(record))
 
     def call() -> dict[str, Any]:
-        approver.set_status(engine.registry, engine.settings.registry_id, record_id, rules.RETIRED, body.reason)
+        # As for an approval: after a conflict the change is sent again only while the record is as
+        # it settled before this decision.
+        approver.set_status(
+            engine.registry,
+            engine.settings.registry_id,
+            record_id,
+            rules.RETIRED,
+            body.reason,
+            as_decided=as_decided(target),
+        )
         try:
             return approver.wait_until_settled(engine.registry, engine.settings.registry_id, record_id)
         except ClientError as exc:

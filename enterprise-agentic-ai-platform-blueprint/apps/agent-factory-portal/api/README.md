@@ -3602,6 +3602,39 @@ The two action functions and their endpoints are specified in
 - **Separation of duties.** The submitter of a record is the actor of its
   latest allowed `submit` event, read from the audit table with a strongly
   consistent query. The submitter cannot approve or reject the record.
+- **A status change that meets a conflict.** Approve, reject and retire each
+  end in one `UpdateRegistryRecordStatus`. The registry can answer it with
+  `ConflictException` although the record's status allows the change: the
+  change met other work on the record. Measured once, on 2026-12-05: an
+  approval sent within a second of the record's submission was answered so,
+  with a message that asks to try again, while the record read
+  `PENDING_APPROVAL`, and the same steps on another record were taken eight
+  minutes later. It was the one conflict among 259 status changes that the
+  record's status allowed; a change the status does not allow was answered
+  `ValidationException` each time. The SDK does not send such a change
+  again, because its model of the service does not mark the error as one to
+  repeat. So the approver function does (`set_status` in
+  `portal_api/actions/approver.py`): at most three attempts, the second
+  after 0.4 seconds and the third after 1.0 second more, and only while the
+  record is still what the decision was taken on, which is the status and
+  the document the decision found (`as_decided` in
+  `portal_api/actions/engine.py`). The record is read for that twice before
+  each further attempt: right after the conflict, and once more after the
+  pause, just before the change is sent. The second read is the one that
+  counts when the other work was another person's. The registry takes
+  `APPROVED` on a rejected record and `REJECTED` on an approved one, so a
+  change sent after a pause that nobody looked into could undo what another
+  approver decided meanwhile; and an update followed by a submit returns a
+  record to `PENDING_APPROVAL` with a document the approver did not read,
+  which is why the status alone is not compared. A record that has changed,
+  a record that cannot be read again and a third conflict leave the conflict
+  as the answer, 409 and a `failed` result event, as before. The rule goes
+  by the error code and by the record, never by the message. Every repeated
+  attempt is one warning in the function's log, with the record's id and
+  the number of the attempt, and so is a change that is not sent again
+  because the record has changed or cannot be read; none of them holds
+  anything of the record. Not measured: the further attempts have not run
+  against the registry, because a conflict cannot be brought about at will.
 - **Fail closed.** A function whose `PORTAL_ACTION_ROLE` does not match its
   handler answers 404 for everything. Each function answers 404 for the other
   functions' routes. The sweeper, which serves no route, raises before it
@@ -4623,6 +4656,18 @@ person; since when a production approval waits, which the state of a
 pipeline does not hold; and what an execution deployed before its approval.
 `tests/release_fakes.py` answers as the pipeline service was measured to: an
 approval that waits holds no time in the state.
+
+`tests/test_status_conflict.py` holds the status change that the registry
+answered with a conflict in the live run of 2026-12-05, for approve, reject
+and retire: taken at the second and at the third attempt, with one decision
+in the record's history; three conflicts, which are the answer as before,
+and no fourth attempt; a record that another person decided or updated by
+the time of the conflict, or during a pause, in which the stand-in would
+take the change as the registry does; a record that holds another document
+in the same status; a record that cannot be read again; and every other
+error, which is sent once. The order of the calls and the pauses is compared
+whole. `tests/fakes.py` answers each call of the registry from a script for
+that.
 
 ## Licence
 

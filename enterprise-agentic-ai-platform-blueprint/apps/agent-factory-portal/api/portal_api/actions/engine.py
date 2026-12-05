@@ -49,6 +49,7 @@ from typing import Any
 from botocore.exceptions import ClientError
 
 from portal_api import registration_core as core
+from portal_api import registrations
 from portal_api.actions import audit_writer, authority, lifecycle_rules
 from portal_api.aws import audit as audit_reader
 from portal_api.aws.session import error_code
@@ -131,6 +132,25 @@ class Target:
         if self.record_id:
             return audit_reader.record_key(self.record_id)
         return audit_reader.name_key(self.record_name)
+
+
+def as_decided(target: Target) -> Callable[[dict[str, Any]], bool]:
+    """Tells of a record that is read again whether it is still what ``target`` was decided on.
+
+    It is while it holds the status and the document the decision found (``record_state``). The
+    status alone does not tell: an update followed by a submit returns a record to
+    PENDING_APPROVAL with another document and another submitter, and an update of a draft leaves
+    it a draft. A record that holds no governance document is not what any decision was taken on.
+    """
+
+    def unchanged(record: dict[str, Any]) -> bool:
+        document = registrations.agent_document(record)
+        if document is None:
+            return False
+        held = registrations.sha256(registrations.canonical(document))
+        return record_state(record.get("status"), held) == target.state
+
+    return unchanged
 
 
 class ActionEngine:
