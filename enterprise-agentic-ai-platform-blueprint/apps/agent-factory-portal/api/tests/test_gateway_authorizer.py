@@ -1139,7 +1139,84 @@ def test_no_secret_no_origin_header_no_token_and_no_caller_key_reaches_a_log_rec
     assert "Accepted, and a caller key made. subject=user-2" in text
     assert "the origin header is not accepted" in text
     assert "x-portal-caller is not the caller key of the token's subject. subject=user-1" in text
-    assert "origin-verify/g1 could not be read (AccessDeniedException)" in text
+    # The generation that could not be read is named by its place in the list (the fourth: the one
+    # before the one the distribution sends), and by nothing that is read from the list.
+    assert (
+        "Origin secret in place 4 of 4 of PORTAL_ORIGIN_SECRET_ARNS (in the stack's order: the generation before "
+        "the one the distribution sends) could not be read (AccessDeniedException)"
+    ) in text
+    for record in caplog.records:
+        for arn in ARNS:
+            for kept_out in (arn, arn.rsplit(":", 1)[-1], "origin-verify", "agenticai-portal-nonprod"):
+                assert kept_out not in record.getMessage() and kept_out not in repr(record.args)
+
+
+# What the stack puts in each place of the list, in the words a log line uses. Written out here, and
+# not read from the module, so that the module is held to them.
+PLACE_WORDS = (
+    "the generation after the one the distribution sends",
+    "the second generation after the one the distribution sends",
+    "the generation the distribution sends",
+    "the generation before the one the distribution sends",
+)
+
+
+@pytest.mark.parametrize(
+    ("place", "answer", "level", "said"),
+    [
+        (0, not_found(), logging.ERROR, "is not there (ResourceNotFoundException). It is asked for again in a minute"),
+        (1, denied(), logging.WARNING, "could not be read (AccessDeniedException)"),
+        (2, unreachable(), logging.WARNING, "could not be read (EndpointConnectionError)"),
+        (3, "short", logging.ERROR, "does not hold a usable value: it must be 32 to 512 printable characters"),
+        (3, None, logging.ERROR, "does not hold a usable value: it must be 32 to 512 printable characters"),
+    ],
+)
+def test_a_generation_that_cannot_be_used_is_named_by_its_place_and_never_by_its_arn_or_its_name(
+    place, answer, level, said, caplog
+):
+    """What an operator needs is which of the listed generations it is. The secret's name is not logged."""
+    caplog.set_level(logging.DEBUG)
+    arn = ARNS[place]
+    World(values={**VALUES, arn: answer})
+    about = [record for record in caplog.records if record.getMessage().startswith("Origin secret ")]
+    assert [record.levelno for record in about] == [level]
+    assert about[0].getMessage() == (
+        f"Origin secret in place {place + 1} of 4 of PORTAL_ORIGIN_SECRET_ARNS "
+        f"(in the stack's order: {PLACE_WORDS[place]}) {said}"
+    )
+    # Neither the ARN, nor its last part (the secret's name), nor a piece of either: in no record, and in
+    # no argument that a handler could format later.
+    name = arn.rsplit(":", 1)[-1]
+    account, generation = arn.split(":")[4], name.rsplit("/", 1)[-1]
+    for record in caplog.records:
+        for kept_out in (arn, name, "origin-verify", "agenticai-portal-nonprod", account, generation):
+            assert kept_out not in record.getMessage() and kept_out not in repr(record.args)
+    # The twin: with every generation there and usable, no such line is written.
+    caplog.clear()
+    World()
+    assert not [record for record in caplog.records if record.getMessage().startswith("Origin secret ")]
+
+
+def test_the_words_for_a_place_are_the_order_the_stack_writes_the_list_in():
+    """The first place is the generation after the one the distribution sends, and so on: as the stack lists them."""
+    assert gw.PLACES == PLACE_WORDS
+    assert [gw.place_words(place, 4) for place in range(4)] == [
+        f"in place {place + 1} of 4 of PORTAL_ORIGIN_SECRET_ARNS (in the stack's order: {words})"
+        for place, words in enumerate(PLACE_WORDS)
+    ]
+    # While the distribution sends its first generation there is none before it, and the list has three.
+    assert gw.place_words(2, 3) == (
+        "in place 3 of 3 of PORTAL_ORIGIN_SECRET_ARNS (in the stack's order: the generation the distribution sends)"
+    )
+    # A place the stack does not write says so, and nothing fails.
+    assert gw.place_words(4, 5).endswith("(in the stack's order: a generation the stack does not list)")
+    # The order is the stack's (N+1, N+2, N, N-1), where the infrastructure package is beside this copy.
+    construct = ROOT.parents[2] / "packages" / "agent-factory-portal" / "src" / "portal-origin-secret-construct.ts"
+    if construct.is_file():
+        assert (
+            "return [generation + 1, generation + 2, generation, generation - 1].filter((g) => g > 0);"
+            in construct.read_text(encoding="utf-8")
+        )
 
 
 # --- the entry point ------------------------------------------------------------------------------
@@ -1458,6 +1535,10 @@ def test_what_the_documents_say_about_the_caller_key():
         # What stays open.
         "A person who is signed in and in no persona group is handed no key",
         "It never logs the origin header, a secret value, a token, or a caller key",
+        # A generation it could not use is named by its place in the list, as the function's log lines do.
+        "names the generation by its place in `PORTAL_ORIGIN_SECRET_ARNS` and by what the stack puts in that place",
+        f'"{gw.place_words(2, 4)}"',
+        "It holds neither the secret's ARN nor its name",
     ):
         assert said in readme, said
     for gone in (

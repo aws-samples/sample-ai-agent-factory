@@ -248,6 +248,37 @@ const ONBOARDING_WEB_URL = /^https:\/\/[A-Za-z0-9.-]+(:[0-9]{1,5})?\/[A-Za-z0-9.
 const ONBOARDING_REPOSITORY_KEYS = ["provider", "webUrl", "branch", "pathTemplate"];
 
 /**
+ * The text without the slashes at its end. Read from the end, in one pass:
+ * the text is a deployment's configuration, and a pattern such as `/+$`
+ * would try every run of slashes in it.
+ */
+function withoutTrailingSlashes(text: string): string {
+  let end = text.length;
+  while (end > 0 && text.charAt(end - 1) === "/") end -= 1;
+  return text.slice(0, end);
+}
+
+/**
+ * The names between braces in a path template, in the order they stand, or
+ * `undefined` when a brace has no partner: a `}` with no `{` before it, or a
+ * `{` that is never closed. A name runs from a `{` to the first `}` after
+ * it. Read in one pass and without a regular expression: the time is linear
+ * in the length whatever the text holds.
+ */
+function pathTemplateNames(template: string): string[] | undefined {
+  const names: string[] = [];
+  let at = 0;
+  for (;;) {
+    const open = template.indexOf("{", at);
+    const close = template.indexOf("}", at);
+    if (open === -1 && close === -1) return names;
+    if (open === -1 || close === -1 || close < open) return undefined;
+    names.push(template.slice(open + 1, close));
+    at = close + 1;
+  }
+}
+
+/**
  * The onboarding repository of a deployment, checked and with its defaults
  * filled in. Throws, naming every problem, on a block the web application
  * would not use.
@@ -281,7 +312,7 @@ export function resolvePortalOnboardingRepository(raw: unknown): PortalOnboardin
   if (address === "" || address.includes("<") || address.includes(">")) {
     problems.push("webUrl is missing or still a placeholder.");
   } else {
-    webUrl = address.replace(/\/+$/, "");
+    webUrl = withoutTrailingSlashes(address);
     let url: URL | undefined;
     try {
       url = new URL(webUrl);
@@ -317,11 +348,12 @@ export function resolvePortalOnboardingRepository(raw: unknown): PortalOnboardin
   let pathTemplate = PORTAL_ONBOARDING_PATH_TEMPLATE_DEFAULT;
   if (block.pathTemplate !== undefined && block.pathTemplate !== null) {
     const value = typeof block.pathTemplate === "string" ? block.pathTemplate.trim() : "";
-    const names = [...value.matchAll(/\{([^}]*)\}/g)].map((match) => match[1]);
+    // Every brace has its partner, and what stands between each pair is one of the two names.
+    const names = pathTemplateNames(value);
     const usable =
       PORTAL_ONBOARDING_PATH_TEMPLATE_PATTERN.test(value) &&
       !value.split("/").some((part) => part === "." || part === "..") &&
-      !/[{}]/.test(value.replace(/\{[^}]*\}/g, "")) &&
+      names !== undefined &&
       names.every((name) => name === "tenantId" || name === "agentId") &&
       names.includes("agentId");
     if (usable) {

@@ -270,7 +270,8 @@ function figuresOf(claim: string): string[] {
 }
 
 function holdsFigure(text: string, figure: string): boolean {
-  const literal = figure.replace(/[.]/g, "\\.");
+  // Read as it is written: every character a pattern takes for more than itself is escaped, the backslash included.
+  const literal = figure.replace(/[\\^$.*+?()[\]{}|]/g, "\\$&");
   return new RegExp(`(?<![\\d.,])${literal}(?![\\d]|[.,]\\d)`).test(text);
 }
 

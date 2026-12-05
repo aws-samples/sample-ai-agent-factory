@@ -3874,7 +3874,14 @@ the request only with another key.
 does not): the decision, the route key, the gateway's request id, and for a
 verified token its subject. It never logs the origin header, a secret
 value, a token, or a caller key: neither the value a client sent in
-`X-Portal-Caller` nor the key it made for a person.
+`X-Portal-Caller` nor the key it made for a person. A line about a
+generation of the origin secret that it could not use (the secret is not
+there, could not be read, or holds no usable value) names the generation by
+its place in `PORTAL_ORIGIN_SECRET_ARNS` and by what the stack puts in that
+place, for example "in place 3 of 4 of PORTAL_ORIGIN_SECRET_ARNS (in the
+stack's order: the generation the distribution sends)". It holds neither
+the secret's ARN nor its name: the ARN is the entry at that place of the
+function's configuration.
 
 **What this does not cover.**
 

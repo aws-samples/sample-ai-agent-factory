@@ -96,7 +96,11 @@ decide:
   left, and the reason to keep the result TTL short.
 
 Nothing here logs the origin header, a secret value, a token or a caller
-key: neither the one a client sent nor the one made for a person.
+key: neither the one a client sent nor the one made for a person. A line
+about a generation that could not be used names it by its place in
+``PORTAL_ORIGIN_SECRET_ARNS`` and by what the stack puts in that place
+(``PLACES``), and holds neither its ARN nor the secret's name: nothing that
+is read from that list reaches a log record.
 """
 
 from __future__ import annotations
@@ -130,9 +134,11 @@ SUBJECT_FIELD = "subject"
 CALLER_KEY_FIELD = "callerKey"  # only in the answer for the session route
 
 # A value shorter than this is never accepted as the origin secret, whatever a secret holds: an empty
-# header counts as present for the gateway, and must never equal anything.
-MIN_SECRET_CHARACTERS = 32
-MAX_SECRET_CHARACTERS = 512
+# header counts as present for the gateway, and must never equal anything. The two are lengths and
+# are logged as such, so their names do not say "secret": a name that does would make an analysis of
+# this file, and a reader, take a logged length for a logged secret.
+MIN_VALUE_CHARACTERS = 32
+MAX_VALUE_CHARACTERS = 512
 # How long the start of an execution environment may spend reading the secrets (the Init phase has 10 s).
 WARM_SECONDS = 3.0
 # How long one request may spend on another attempt to read the generations still unread.
@@ -146,6 +152,16 @@ CONNECT_TIMEOUT_SECONDS = 1
 READ_TIMEOUT_SECONDS = 1
 # Secrets Manager's answers for a secret that is not there, is being deleted, or cannot be read as asked.
 _NOT_THERE = ("ResourceNotFoundException", "InvalidRequestException", "InvalidParameterException")
+# What each place of ``PORTAL_ORIGIN_SECRET_ARNS`` holds, in the order the stack writes the list
+# (``PortalOriginSecrets.accepted``): the generation after the one the distribution sends, the one
+# after that, the one the distribution sends, the one before. A log line names a generation by its
+# place and by these words. The ARN is the entry at that place of the function's configuration.
+PLACES = (
+    "the generation after the one the distribution sends",
+    "the second generation after the one the distribution sends",
+    "the generation the distribution sends",
+    "the generation before the one the distribution sends",
+)
 
 
 class DependencyUnavailable(Exception):
@@ -169,11 +185,21 @@ def secrets_client(region: str) -> Any:
     )
 
 
+def place_words(place: int, listed: int) -> str:
+    """Which listed generation a log line is about: its place in the list (from 0), and what the stack puts there.
+
+    Made from the place and the length of the list alone, never from an
+    entry of the list.
+    """
+    held = PLACES[place] if 0 <= place < len(PLACES) else "a generation the stack does not list"
+    return f"in place {place + 1} of {listed} of PORTAL_ORIGIN_SECRET_ARNS (in the stack's order: {held})"
+
+
 def _usable(value: Any) -> bool:
     """Whether a value can be an origin secret at all: printable ASCII without spaces, of a sensible length."""
     return (
         isinstance(value, str)
-        and MIN_SECRET_CHARACTERS <= len(value) <= MAX_SECRET_CHARACTERS
+        and MIN_VALUE_CHARACTERS <= len(value) <= MAX_VALUE_CHARACTERS
         and value.isascii()
         and all(0x21 <= ord(character) <= 0x7E for character in value)
     )
@@ -222,20 +248,21 @@ class OriginSecrets:
         """
         started = self._clock()
         self._attempted_at = None if at_start else started
-        for arn in self._arns:
+        for place, arn in enumerate(self._arns):
             if arn in self._values or self._missing.get(arn, 0.0) > started:
                 continue
             if self._clock() - started >= budget_seconds:
                 break
-            self._read(arn)
+            self._read(place, arn)
         return self.settled()
 
     def settled(self) -> bool:
         """Whether no generation is unread: each is read, or missing."""
         return all(arn in self._values or arn in self._missing for arn in self._arns)
 
-    def _read(self, arn: str) -> None:
-        name = arn.rsplit(":", 1)[-1]
+    def _read(self, place: int, arn: str) -> None:
+        # What a log line calls this generation: its place in the list, never its ARN or its name.
+        which = place_words(place, len(self._arns))
         try:
             if self._client is None:
                 self._client = self._make_client()
@@ -248,18 +275,18 @@ class OriginSecrets:
                 code = str((response.get("Error") or {}).get("Code") or "")
             if code in _NOT_THERE:
                 self._missing[arn] = self._clock() + RECHECK_MISSING_SECONDS
-                logger.error("Origin secret %s is not there (%s). It is asked for again in a minute", name, code)
+                logger.error("Origin secret %s is not there (%s). It is asked for again in a minute", which, code)
             else:
                 self._missing.pop(arn, None)
-                logger.warning("Origin secret %s could not be read (%s)", name, code or type(exc).__name__)
+                logger.warning("Origin secret %s could not be read (%s)", which, code or type(exc).__name__)
             return
         if not _usable(value):
             self._missing[arn] = self._clock() + RECHECK_MISSING_SECONDS
             logger.error(
                 "Origin secret %s does not hold a usable value: it must be %d to %d printable characters",
-                name,
-                MIN_SECRET_CHARACTERS,
-                MAX_SECRET_CHARACTERS,
+                which,
+                MIN_VALUE_CHARACTERS,
+                MAX_VALUE_CHARACTERS,
             )
             return
         self._missing.pop(arn, None)

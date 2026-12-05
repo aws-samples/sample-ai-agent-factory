@@ -221,14 +221,17 @@ const INACTIVE: CostSummary = {
 
 const tile = (summary: CostSummary, key: string) => costTiles(summary).find((entry) => entry.key === key)!;
 
-/** The text of a rendered view: its markup without the tags, as one line. */
+/**
+ * The text of a rendered view: its markup without the tags, as one line. The ampersand is put back
+ * last: put back earlier, a text that itself reads "&lt;" (drawn as "&amp;lt;") would become "<".
+ */
 function textOf(markup: string): string {
   return markup
     .replace(/<[^>]+>/g, ' ')
     .replace(/&#x27;/g, "'")
     .replace(/&quot;/g, '"')
-    .replace(/&amp;/g, '&')
     .replace(/&lt;/g, '<')
+    .replace(/&amp;/g, '&')
     .replace(/\s+/g, ' ')
     .replace(/ ([.,:;])/g, '$1')
     .trim();

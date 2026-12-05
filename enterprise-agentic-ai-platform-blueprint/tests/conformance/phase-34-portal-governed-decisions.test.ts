@@ -581,7 +581,7 @@ describe("Phase 34 — the release approval function (Platform account, with age
     expect(JSON.stringify(ofType(template, "AWS::IAM::Policy"))).not.toContain("codepipeline:");
     // Each function writes its own kind of entry: the partitions do not overlap.
     const partitions = [PORTAL_REGISTRAR_AUDIT_KEYS, PORTAL_APPROVER_AUDIT_KEYS, PORTAL_CONTAINMENT_AUDIT_KEYS, PORTAL_SWEEPER_AUDIT_KEYS].flat();
-    for (const key of partitions) expect(covers([...PORTAL_RELEASE_APPROVER_AUDIT_KEYS], key.replace("*", "x"))).toBe(false);
+    for (const key of partitions) expect(covers([...PORTAL_RELEASE_APPROVER_AUDIT_KEYS], key.replaceAll("*", "x"))).toBe(false);
     for (const key of ["RELEASE#ws1/travel-agent", "RELEASE#x"]) {
       expect(covers([...PORTAL_RELEASE_APPROVER_AUDIT_KEYS], key)).toBe(true);
       expect(covers(partitions, key)).toBe(false);

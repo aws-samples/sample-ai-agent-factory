@@ -1424,6 +1424,7 @@ def test_no_pattern_matches_digits_or_letters_of_other_scripts():
         ("agent_id", "travel-agent\n"),
         ("record_version", "1.0.0\n"),
         ("record_version", f"1.0.{ARABIC_FOUR}"),
+        ("record_version", "1.0." + "0" * 252),  # 256 characters: longer than the registry holds
         ("review_by", "2099-12-31\n"),
     ],
 )
@@ -1435,6 +1436,55 @@ def test_a_registration_is_validated_in_ascii_and_in_full(records, field, value)
         assert code == 422 and body["detail"][0]["loc"][-1] == field, body
     assert registrations.parse_version("1.0.0\n") is None and registrations.parse_version("1.2.3") == (1, 2, 3)
     assert registrations.RECORD_ID.fullmatch("rec000000001") and not registrations.RECORD_ID.fullmatch("rec000000001\n")
+
+
+# What a record version was matched with before it was read without a regular expression. Kept here
+# as the reference the parser is held to, and applied to this file's own values only.
+VERSION_AS_IT_WAS = re.compile(r"([0-9]+)\.([0-9]+)\.([0-9]+)", re.ASCII)
+
+
+def test_a_version_is_read_in_one_pass_and_is_what_the_pattern_accepted():
+    """A caller sends the version, so no regular expression is applied to it. The accepted values are the same."""
+    # Every text of up to five of these characters: digits, the dot, and what must not pass for either.
+    alphabet = ("0", "7", ".", "\n", " ", "_", "+", ARABIC_FOUR, FULLWIDTH_FOUR, "\u00b2")
+    values = [""]
+    grown = [""]
+    for _ in range(5):
+        grown = [text + character for text in grown for character in alphabet]
+        values += grown
+    assert len(values) == 111_111
+    accepted = 0
+    for value in values:
+        was = VERSION_AS_IT_WAS.fullmatch(value)
+        expected = (int(was[1]), int(was[2]), int(was[3])) if was else None
+        assert registrations.parse_version(value) == expected, repr(value)
+        accepted += expected is not None
+    assert accepted == 8  # 0.0.0 to 7.7.7: three digits and two dots are five characters
+    # Longer ones, each beside what the pattern says.
+    longer = ("10.20.30", "007.08.0009", "1.2.3.4", "1..3", ".1.2.3", "1.2.3.", "1.2", "v1.2.3", "1.2.3-rc1", "1,2,3")
+    for value in longer:
+        was = VERSION_AS_IT_WAS.fullmatch(value)
+        assert registrations.parse_version(value) == ((int(was[1]), int(was[2]), int(was[3])) if was else None), value
+    assert registrations.parse_version("10.20.30") == (10, 20, 30)
+    assert registrations.parse_version("007.08.0009") == (7, 8, 9)
+    # Only text is a version.
+    for other in (None, 1, 1.0, b"1.0.0", ["1.0.0"], ("1", "0", "0"), {"1.0.0"}, True):
+        assert registrations.parse_version(other) is None
+    # The length is bounded before anything is read: at the registry's own limit a version is read,
+    # one character more is no version, and a value of any size is refused without converting a number.
+    longest = "1.0." + "9" * (registrations.MAX_VERSION_CHARACTERS - 4)
+    assert registrations.MAX_VERSION_CHARACTERS == 255 and len(longest) == 255
+    assert registrations.parse_version(longest) == (1, 0, int("9" * 251))
+    assert registrations.parse_version(longest + "9") is None
+    assert registrations.parse_version("9" * 2_000_000 + ".1.1") is None
+    assert registrations.parse_version("1." * 1_000_000 + "1") is None
+    with pytest.raises(registrations.DocumentError, match="must be a semantic version such as 1.2.3"):
+        registrations.next_version("1.0.0", longest + "9")
+    assert registrations.next_version("1.0.0", "1.0.2") == "1.0.2"
+    assert registrations.next_version("1.0.0", None) == "1.0.1"
+    # No pattern of the module is applied to a version any more.
+    assert not hasattr(registrations, "_SEMVER")
+    assert "re." not in inspect.getsource(registrations.parse_version)
 
 
 # --- S4: a contain repeated while its sweeps are at work ---------------------------------------------------

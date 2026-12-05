@@ -2639,8 +2639,8 @@ describe("Phase 27 — the API behind the distribution", () => {
     // list in the order it is handed, and makes keys with the first generation it has read,
     // is held by the API's own tests.)
     expect(body("load_authorizer_settings")).toMatch(/len\(arns\)\s*<=\s*MAX_ORIGIN_SECRETS\b/);
-    expect(Number(constant(authorizer, "MIN_SECRET_CHARACTERS"))).toBeLessThanOrEqual(64);
-    expect(Number(constant(authorizer, "MAX_SECRET_CHARACTERS"))).toBeGreaterThanOrEqual(64);
+    expect(Number(constant(authorizer, "MIN_VALUE_CHARACTERS"))).toBeLessThanOrEqual(64);
+    expect(Number(constant(authorizer, "MAX_VALUE_CHARACTERS"))).toBeGreaterThanOrEqual(64);
     // A timeout is a failure the gateway keeps for the result TTL. The function's longest request
     // is one more pass over the secrets and one fetch of the signing keys; the timeout is above
     // that and below the 10 seconds API Gateway waits for an authorizer.

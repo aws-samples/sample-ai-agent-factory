@@ -25,7 +25,9 @@ SCHEMA_PATH = Path(__file__).resolve().parent.parent / "schemas" / "agent-govern
 # ASCII only and applied with ``fullmatch``: ``\d`` would also match digits of other scripts, and
 # ``$`` would also match before a final line feed.
 RECORD_ID = re.compile(r"[A-Za-z0-9]{12}", re.ASCII)
-_SEMVER = re.compile(r"([0-9]+)\.([0-9]+)\.([0-9]+)", re.ASCII)
+# The longest text that is read as a record version. The Agent Registry holds a record version of 1
+# to 255 characters, so nothing longer is, or ever was, the version of a record.
+MAX_VERSION_CHARACTERS = 255
 
 # Fields that identify a record. The record name is derived from them, so they never change.
 IDENTITY_FIELDS = ("tenantId", "agentId", "environment")
@@ -154,8 +156,22 @@ def record_description(document: dict[str, Any]) -> str:
 
 
 def parse_version(value: Any) -> tuple[int, int, int] | None:
-    match = _SEMVER.fullmatch(value) if isinstance(value, str) else None
-    return (int(match[1]), int(match[2]), int(match[3])) if match else None
+    """The three numbers of a version such as ``1.2.3``, or ``None`` for anything else.
+
+    A version is three runs of the digits 0 to 9 with one dot between them,
+    and nothing before, between or after: what ``[0-9]+\\.[0-9]+\\.[0-9]+``
+    matches when it is applied to the whole value. A caller sends the value,
+    so it is read in one pass and without a regular expression, and its
+    length is bounded first: the time is linear in the length whatever is
+    sent, and no number is too long to convert.
+    """
+    if not isinstance(value, str) or len(value) > MAX_VERSION_CHARACTERS:
+        return None
+    parts = value.split(".")
+    # ``isascii`` first: ``isdigit`` alone also holds for the digits of other scripts.
+    if len(parts) != 3 or not all(part.isascii() and part.isdigit() for part in parts):
+        return None
+    return (int(parts[0]), int(parts[1]), int(parts[2]))
 
 
 def next_version(current: Any, requested: str | None) -> str:
