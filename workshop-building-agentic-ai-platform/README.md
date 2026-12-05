@@ -242,6 +242,10 @@ git push -u origin feature/{scope-of-change}
   `{{% notice %}}` shortcodes.
 - Markdown → `/content/`, images → `/static/img/`, CloudFormation → `/static/cfn/`.
 - Run `cfn-lint` on any changed template and the module unit tests (`pytest`) before pushing.
+- A pull request that touches this folder runs `.github/workflows/workshop-ci.yml` (Python 3.13, no
+  AWS credentials): shell syntax, the participant policy parity check and
+  `python -m pytest scripts/tests tests`, which runs `deploy-cfn.sh`, the helper scripts and the
+  by-hand block of the cleanup page (in bash and in zsh) against stand-ins for `aws` and `yq`.
 
 ## Security
 
