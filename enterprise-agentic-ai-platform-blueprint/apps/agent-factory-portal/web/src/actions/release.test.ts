@@ -513,6 +513,52 @@ describe('who is offered the decision', () => {
     expect(WHO_DECIDES_RELEASE).toBe('A release is decided by the approver, the platform or the security role, by a person who holds the tenant of every cell that uses the pipeline.');
   });
 
+  // This API sends both words as booleans, and a pending approval in the state `waiting` only. The four cases
+  // below are an answer that does otherwise: the page opens a decision on the boolean `true` and on nothing else.
+  /** What an answer can carry in place of a boolean. */
+  const NOT_A_BOOLEAN = [null, undefined, 'true', 'false', 1, 0, {}] as unknown as boolean[];
+  const NOTHING_OFFERED = { decide: false, approve: false, reject: false, attest: false, note: null, approveNote: null, rejectNote: null };
+
+  it('opens Approve on the boolean true alone, whatever the answer carries in its place', () => {
+    for (const value of NOT_A_BOOLEAN) {
+      const offered = offeredRelease({ features: ON, user, runs: runs({}, { can_approve: value, can_reject: true, attestation_required: true }) });
+      expect(offered).toMatchObject({ decide: true, approve: false, reject: true, attest: false, approveNote: 'Approving is not open to you. Rejecting is.' });
+    }
+    // Twin: the boolean opens it.
+    expect(offeredRelease({ features: ON, user, runs: runs({}, { can_approve: true, can_reject: true }) })).toMatchObject({ decide: true, approve: true, reject: true, approveNote: null });
+  });
+
+  it('opens Reject on the boolean true alone, whatever the answer carries in its place', () => {
+    for (const value of NOT_A_BOOLEAN) {
+      expect(offeredRelease({ features: ON, user, runs: runs({}, { can_approve: true, can_reject: value }) })).toMatchObject({ decide: true, approve: true, reject: false });
+      // With approving refused as well, nothing is open, and the page says so.
+      expect(offeredRelease({ features: ON, user, runs: runs({}, { can_approve: false, can_reject: value }) })).toEqual({ ...NOTHING_OFFERED, note: NO_AUTHORITY_NOTE });
+    }
+    // Twin: the boolean opens it.
+    expect(offeredRelease({ features: ON, user, runs: runs({}, { can_approve: false, can_reject: true }) })).toMatchObject({ decide: true, approve: false, reject: true });
+  });
+
+  it('takes the API’s word as soon as the answer carries one of the two booleans, and the profile’s for neither decision', () => {
+    // One word, and it refuses. The profile says the role may decide, and does not stand in for the word that is missing.
+    for (const one of [{ can_approve: false, can_reject: undefined }, { can_approve: undefined, can_reject: false }]) {
+      expect(offeredRelease({ features: ON, user, runs: runs({}, one) })).toEqual({ ...NOTHING_OFFERED, note: NO_AUTHORITY_NOTE });
+    }
+    // One word, and it opens. That decision is offered and the other is not, to a person whose profile says neither is.
+    const mayNot = { can_approve_release: false };
+    expect(offeredRelease({ features: ON, user: mayNot, runs: runs({}, { can_approve: undefined, can_reject: true }) })).toMatchObject({ decide: true, approve: false, reject: true });
+    expect(offeredRelease({ features: ON, user: mayNot, runs: runs({}, { can_approve: true, can_reject: undefined }) })).toMatchObject({ decide: true, approve: true, reject: false });
+  });
+
+  it('offers nothing in a state other than waiting, even beside a pending approval and both words', () => {
+    for (const state of ['paused_elsewhere', 'not_decidable', 'none', 'not_readable', 'not_active', 'no_pipeline', 'decided', 'WAITING FOR SOMETHING']) {
+      const beside = runs({}, { state });
+      expect(beside.pending_approval?.execution_id).toBe(EXECUTION);
+      expect(offeredRelease({ features: ON, user, runs: beside })).toEqual(NOTHING_OFFERED);
+    }
+    // Twin: the same answer in the state `waiting`.
+    expect(offeredRelease({ features: ON, user, runs: runs() })).toMatchObject({ decide: true, approve: true, reject: true });
+  });
+
   it('keeps Reject open and shows why Approve is not, in the API’s words: the two-person rule', () => {
     const proposer = runs({}, { can_approve: false, approve_refusal: 'the proposer of a change that was approved for this Workstream in the last 30 days cannot approve its release; another person approves, and the proposer may still reject (REL-03-N)' });
     expect(offeredRelease({ features: ON, user, runs: proposer })).toEqual({
@@ -587,6 +633,10 @@ describe('who is offered the decision', () => {
     expect(offeredRelease({ features: ON, user, runs: runs() }).attest).toBe(false);
     // Not where approving is not open: a rejection needs none.
     expect(offeredRelease({ features: ON, user, runs: runs({}, { attestation_required: true, can_approve: false }) }).attest).toBe(false);
+    // And on the boolean `true` alone.
+    for (const value of NOT_A_BOOLEAN) {
+      expect(offeredRelease({ features: ON, user, runs: runs({}, { attestation_required: value }) })).toMatchObject({ decide: true, approve: true, attest: false });
+    }
     expect(ATTEST_HINT).toContain('This pipeline has no evaluation gate');
     expect(ATTEST_MISSING).toBe('Tick the statement above to approve: this pipeline has no evaluation gate.');
   });

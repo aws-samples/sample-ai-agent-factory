@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import datetime as dt
 import hashlib
+import inspect
 import json
 import re
 import uuid
@@ -417,6 +418,89 @@ def test_the_declaration_is_read_with_one_request_and_only_the_answer_leaves():
         pipeline_state.needs_receipt(fake, "absent")
 
 
+class _Asked:
+    """A client that takes whatever it is asked with, and keeps it: what a request named is looked at, not assumed."""
+
+    def __init__(self, answer: dict[str, Any]) -> None:
+        self.answer, self.calls = answer, []
+
+    def get_pipeline(self, **arguments: Any) -> dict[str, Any]:
+        self.calls.append(("get_pipeline", arguments))
+        return self.answer
+
+    def get_pipeline_state(self, **arguments: Any) -> dict[str, Any]:
+        self.calls.append(("get_pipeline_state", arguments))
+        return self.answer
+
+
+def test_the_declaration_is_asked_for_by_the_name_of_the_pipeline_and_for_no_version():
+    """``GetPipeline`` takes a version. Asked for none, it answers with the declaration as it is now.
+
+    A request for a version would answer with a declaration the pipeline no
+    longer runs by, and the approval that waits would be judged by it.
+    """
+    declaration = _declaration(("Prod", [APPROVAL, _build("CanaryDeploy", MARKER)]))
+    declaration["pipeline"]["version"] = 9
+    for read, answer in (
+        (pipeline_state.needs_receipt, True),
+        (pipeline_state.declared_receipt, (True, 9)),
+    ):
+        client = _Asked(declaration)
+        assert read(client, "p") == answer
+        assert client.calls == [("get_pipeline", {"name": "p"})]
+    # Twin: the service model does take a version there, so a request for one would have been served.
+    assert set(_sdk_client().meta.service_model.shape_for("GetPipelineInput").members) == {"name", "version"}
+    # The state is asked for by the name alone as well, and both readers ask once.
+    for read in (pipeline_state.read, pipeline_state.read_for_decision):
+        client = _Asked({"pipelineName": "p", "pipelineVersion": 9, "stageStates": []})
+        read(client, "p")
+        assert client.calls == [("get_pipeline_state", {"name": "p"})]
+
+
+# --- the version of the pipeline that each answer is of ---------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("value", "version"),
+    [(1, 1), (4, 4), (10**6, 10**6), (None, None), ("4", None), (4.0, None), (True, None), (False, None), ([4], None)],
+)
+def test_a_version_is_a_whole_number_and_anything_else_is_none(value, version):
+    assert release.structure_version(value) == version
+    assert release.version_of_state({"pipelineVersion": value}) == version
+    assert release.version_declared({"pipeline": {"version": value}}) == version
+
+
+def test_an_answer_that_names_no_version_or_is_no_answer_has_none():
+    for state in ({}, {"stageStates": []}, None, "p", [1]):
+        assert release.version_of_state(state) is None
+    for declaration in ({}, {"pipeline": {}}, {"pipeline": "p"}, {"pipeline": None}, None, "p", {"version": 4}):
+        assert release.version_declared(declaration) is None
+    # As the stand-in gives the two answers, and as the function reads them.
+    fake = FakeCodePipeline()
+    fake.add("p")
+    fake.pipelines["p"].state_version, fake.pipelines["p"].declared_version = 7, 8
+    assert pipeline_state.read_for_decision(fake, "p")[2] == 7
+    assert pipeline_state.declared_receipt(fake, "p") == (False, 8)
+    fake.pipelines["p"].state_version = fake.pipelines["p"].declared_version = None
+    assert pipeline_state.read_for_decision(fake, "p")[2] is None
+    assert pipeline_state.declared_receipt(fake, "p") == (False, None)
+
+
+@pytest.mark.parametrize("says", [True, False, None])
+def test_what_the_declaration_says_counts_only_for_the_version_whose_state_was_read(says):
+    # The same version in both answers: what the declaration says is what counts.
+    assert release.receipt_as_declared(says, 4, 4) is says
+    assert release.receipt_as_declared(says, 1, 1) is says
+    # Another version, or none on either side: not known, whatever the declaration says.
+    for of_the_state, declared in ((4, 5), (5, 4), (None, 4), (4, None), (None, None)):
+        assert release.receipt_as_declared(says, of_the_state, declared) is None, (of_the_state, declared)
+    # Not known refuses an approval by the rule, with the 409 of a declaration that does not tell, and no rejection.
+    refused = release.receipt_refusal(needs_receipt=release.receipt_as_declared(says, 4, 5))
+    assert (refused.status, refused.reason) == (409, release.RECEIPT_NOT_KNOWN)
+    assert not decide(needs_receipt=release.receipt_as_declared(says, 4, 5)).allowed
+    assert decide(action="reject", needs_receipt=release.receipt_as_declared(says, 4, 5)).allowed
+
+
 # --- the order of the rules, and what an allowed decision records ----------------------------------------
 
 
@@ -644,7 +728,7 @@ def test_a_pause_at_each_of_them_is_read_from_the_state_with_its_stage_and_its_a
     token = service.waiting_at("p", stage, action).token
     assert token and token in json.dumps(state, default=str)
     assert token not in repr(found) and token not in repr(pipeline_state.read(service, "p"))
-    assert pipeline_state.read_for_decision(service, "p") == (found, None)
+    assert pipeline_state.read_for_decision(service, "p") == (found, None, 1)
     assert release.approval_token(state, release.Waiting(stage, action, EXECUTION, None)) is None
     # Once it was answered in the pipeline, nothing is paused there.
     answered = service.waiting_at("p", stage, action)
@@ -842,6 +926,40 @@ def test_the_refusal_names_where_the_pipeline_is_paused_and_is_the_same_rule_wit
     )
 
 
+def test_a_refusal_is_on_record_under_the_execution_that_waits_or_the_one_the_first_pause_holds():
+    """What makes a refusal be written once is filed under the pipeline's own word for what waits."""
+    waits, held, later = (str(uuid.uuid4()) for _ in range(3))
+    pauses = (release.Pause("Assets", ASSETS_HOLD, held), release.Pause("Prod", "PlanReview", later))
+    record = release.recorded_for
+    # A production approval waits: its execution, whatever else is paused.
+    assert record(waiting_execution_id=waits, undecidable=False) == waits
+    assert record(waiting_execution_id=waits, undecidable=False, pauses=pauses) == waits
+    # None waits and the pipeline is paused: the execution of the first step listed, marked as a pause.
+    assert record(waiting_execution_id=None, undecidable=False, pauses=pauses) == f"paused:{held}"
+    assert record(waiting_execution_id=None, undecidable=False, pauses=pauses[1:]) == f"paused:{later}"
+    assert record(waiting_execution_id=None, undecidable=False, pauses=iter(pauses)) == f"paused:{held}"
+    # One execution, first at a step before Prod and then at its production approval: two things on record.
+    before = record(waiting_execution_id=None, undecidable=False, pauses=(release.Pause("Assets", ASSETS_HOLD, waits),))
+    assert before == f"paused:{waits}" != record(waiting_execution_id=waits, undecidable=False)
+    # The empty text: nothing waits at all; a production approval that cannot be decided, which comes
+    # first as in the refusal; a first step whose stage names no execution.
+    assert record(waiting_execution_id=None, undecidable=False) == ""
+    assert record(waiting_execution_id=None, undecidable=False, pauses=()) == ""
+    assert record(waiting_execution_id=None, undecidable=True) == ""
+    assert record(waiting_execution_id=None, undecidable=True, pauses=pauses) == ""
+    for unnamed in (None, ""):
+        first = release.Pause("Assets", ASSETS_HOLD, unnamed)
+        assert record(waiting_execution_id=None, undecidable=False, pauses=(first, pauses[1])) == ""
+    # The mark of a pause is no execution id, so it is never what a wait is filed under.
+    assert release.PAUSED_RECORD == "paused:"
+    assert re.fullmatch(release.EXECUTION_ID_PATTERN, held)
+    assert not re.fullmatch(release.EXECUTION_ID_PATTERN, f"{release.PAUSED_RECORD}{held}")
+    # It reads what the rule beside it reads, and nothing a request says.
+    parameters = set(inspect.signature(record).parameters)
+    assert parameters == {"waiting_execution_id", "undecidable", "pauses"}
+    assert parameters < set(inspect.signature(release.pending_refusal).parameters)
+
+
 def test_the_rule_of_a_refusal_is_the_one_its_sentence_ends_with():
     """What a refusal is recorded once under: its rule, whatever names of the pipeline its sentence holds."""
     refusals = (
@@ -912,10 +1030,10 @@ def test_the_state_as_the_pinned_sdk_models_it_names_no_category_and_holds_a_tok
         stubber.add_response("get_pipeline_state", state, {"name": "p"})
         found = pipeline_state.read(client, "p")
         stubber.add_response("get_pipeline_state", state, {"name": "p"})
-        again, handed = pipeline_state.read_for_decision(client, "p")
+        again, handed, version = pipeline_state.read_for_decision(client, "p")
         stubber.assert_no_pending_responses()
     assert found == again == release.ApprovalState(None, False, True, (release.Pause("Prod", review, EXECUTION, None),))
-    assert handed is None and token not in repr(found)
+    assert handed is None and token not in repr(found) and version == 3
 
 
 def test_the_token_is_handed_out_only_for_the_approval_that_was_read():
@@ -942,10 +1060,10 @@ def test_the_reader_drops_the_token_and_the_decider_keeps_it():
     service.start("p")
     token = service.approval("p").token
     assert token not in repr(pipeline_state.read(service, "p"))
-    found, handed = pipeline_state.read_for_decision(service, "p")
-    assert found == pipeline_state.read(service, "p") and handed == token
+    found, handed, version = pipeline_state.read_for_decision(service, "p")
+    assert found == pipeline_state.read(service, "p") and handed == token and version == 1
     service.add("idle")
-    assert pipeline_state.read_for_decision(service, "idle") == (release.ApprovalState(None, False, True), None)
+    assert pipeline_state.read_for_decision(service, "idle") == (release.ApprovalState(None, False, True), None, 1)
 
 
 @pytest.mark.parametrize("newest_first", [False, True])
@@ -1039,7 +1157,7 @@ def test_the_state_of_a_pipeline_is_asked_for_and_read_as_the_pinned_sdk_models_
         stubber.add_response("get_pipeline_state", _state_as_the_sdk_returns_it(token), {"name": "p"})
         found = pipeline_state.read(client, "p")
         stubber.add_response("get_pipeline_state", _state_as_the_sdk_returns_it(token), {"name": "p"})
-        again, handed = pipeline_state.read_for_decision(client, "p")
+        again, handed, version = pipeline_state.read_for_decision(client, "p")
         stubber.assert_no_pending_responses()
     assert (
         found
@@ -1047,6 +1165,12 @@ def test_the_state_of_a_pipeline_is_asked_for_and_read_as_the_pinned_sdk_models_
         == release.ApprovalState(release.Waiting("Prod", "ProdApproval", EXECUTION, None, APPROVAL_RUN), False, True)
     )
     assert handed == token and token not in repr(found)
+    # The version of the pipeline is a whole number from 1 in the model, in the state and in the declaration.
+    model = client.meta.service_model
+    assert version == 3 and model.shape_for("PipelineVersion").metadata == {"min": 1}
+    assert model.shape_for("PipelineVersion").type_name == "integer"
+    assert model.shape_for("GetPipelineStateOutput").members["pipelineVersion"].name == "PipelineVersion"
+    assert model.shape_for("PipelineDeclaration").members["version"].name == "PipelineVersion"
     # The token is of the form the model gives it, which is the one the rules take.
     pattern = client.meta.service_model.shape_for("ApprovalToken").metadata["pattern"]
     assert re.fullmatch(pattern, token) and release._TOKEN.pattern == pattern
@@ -1093,6 +1217,10 @@ def test_the_declaration_of_a_pipeline_is_asked_for_and_read_as_the_pinned_sdk_m
         assert pipeline_state.needs_receipt(client, "p") is True
         stubber.add_response("get_pipeline", plain, {"name": "p"})
         assert pipeline_state.needs_receipt(client, "p") is False
+        # The function is handed the version the declaration is of as well. The stubber takes the
+        # request only as it is given here: the name of the pipeline, and no version.
+        stubber.add_response("get_pipeline", canary, {"name": "p"})
+        assert pipeline_state.declared_receipt(client, "p") == (True, 3)
         stubber.assert_no_pending_responses()
     # Twin: the model does not take the variables as a list, which is how the reading knows them unreadable.
     as_a_list = declared(_build("CanaryDeploy", EnvironmentVariables=MARKER))

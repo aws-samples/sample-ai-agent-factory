@@ -17,8 +17,9 @@ with the role of the function that asks:
 - the declaration of the pipeline (``GetPipeline``), only while a
   production approval waits: whether the pipeline takes that approval only
   with a release receipt, which an approval through the portal would not
-  be (``release.declares_receipt``). Of the declaration nothing else is
-  read and nothing is kept.
+  be (``release.declares_receipt``), and which version of the pipeline the
+  declaration is of. Of the declaration nothing else is read and nothing
+  is kept.
 
 The read API makes them only where release approval is switched on (its role
 holds ``GetPipelineState`` and ``GetPipeline`` only then), and the release
@@ -30,6 +31,14 @@ waits. ``read`` drops it before it returns: the read API has no use for it,
 keeps nothing that holds it and sends it to nobody. ``read_for_decision``
 hands it on, and only the release approval function calls that. The answer
 of ``ListActionExecutions`` holds no token.
+
+The state and the declaration are two answers, read one after the other,
+and a pipeline can be updated between them. Each names the version of the
+pipeline it is of. ``read_for_decision`` and ``declared_receipt`` hand that
+number on, and the release approval function takes what the declaration
+says only for the version whose state it read
+(``release.receipt_as_declared``). The read API does not compare: it offers,
+and the function decides on what it reads itself.
 
 The token of a manual approval that is not the production approval is never
 read by either: that its latest run holds one is what marks it as a manual
@@ -67,15 +76,18 @@ def read(client: Any, pipeline_name: str) -> release.ApprovalState:
     return release.approval_state(client.get_pipeline_state(name=pipeline_name))
 
 
-def read_for_decision(client: Any, pipeline_name: str) -> tuple[release.ApprovalState, str | None]:
-    """The same, and the token of the approval that waits (``None`` when none does).
+def read_for_decision(client: Any, pipeline_name: str) -> tuple[release.ApprovalState, str | None, int | None]:
+    """The same, the token of the approval that waits (``None`` when none does), and the pipeline's version.
 
     For the release approval function alone, in the request that decides.
+    The version is the one this state is of, as the answer names it
+    (``pipelineVersion``; ``None`` when it names none): the function holds
+    the declaration it reads next to it.
     """
     state = client.get_pipeline_state(name=pipeline_name)
     found = release.approval_state(state)
     token = release.approval_token(state, found.waiting) if found.waiting is not None else None
-    return found, token
+    return found, token, release.version_of_state(state)
 
 
 def needs_receipt(client: Any, pipeline_name: str) -> bool | None:
@@ -87,7 +99,20 @@ def needs_receipt(client: Any, pipeline_name: str) -> bool | None:
     failure raises. The read API then says that it is not known and
     offers no approval, and the function decides nothing.
     """
-    return release.declares_receipt(client.get_pipeline(name=pipeline_name))
+    return declared_receipt(client, pipeline_name)[0]
+
+
+def declared_receipt(client: Any, pipeline_name: str) -> tuple[bool | None, int | None]:
+    """The same, and the version of the pipeline the declaration is of (``None`` when it names none).
+
+    The one place that asks for a declaration. The request names the
+    pipeline and no version, so the answer is the declaration as it is
+    now. The release approval function takes what it says only when it is
+    of the version whose state it read (``release.receipt_as_declared``).
+    The two values are all that leaves here. Any failure raises.
+    """
+    declaration = client.get_pipeline(name=pipeline_name)
+    return release.declares_receipt(declaration), release.version_declared(declaration)
 
 
 def _part(value: Any) -> Mapping[str, Any]:

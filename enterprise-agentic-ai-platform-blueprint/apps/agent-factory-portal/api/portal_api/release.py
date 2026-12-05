@@ -533,6 +533,49 @@ def declares_receipt(declaration: Any) -> bool | None:
     return found
 
 
+def structure_version(value: Any) -> int | None:
+    """The version of a pipeline's structure as the pipeline service counts it. ``None``: no such number.
+
+    A whole number: the service gives a new pipeline the version 1 and adds
+    one with every update (AWS CodePipeline API reference,
+    ``PipelineDeclaration``). A text or a truth value is none.
+    """
+    return value if isinstance(value, int) and not isinstance(value, bool) else None
+
+
+def version_of_state(state: Any) -> int | None:
+    """The version of the pipeline whose state the answer of ``GetPipelineState`` is (``pipelineVersion``)."""
+    return structure_version(_part(state).get("pipelineVersion"))
+
+
+def version_declared(declaration: Any) -> int | None:
+    """The version of the pipeline that the answer of ``GetPipeline`` declares (``pipeline.version``)."""
+    return structure_version(_part(_part(declaration).get("pipeline")).get("version"))
+
+
+def receipt_as_declared(
+    needs_receipt: bool | None, state_version: int | None, declared_version: int | None
+) -> bool | None:
+    """What the declaration says about the receipt, when it declares the pipeline whose state was read.
+
+    The release approval function reads the state of the pipeline, which
+    holds the approval that waits and its token, and after it the
+    declaration. A pipeline that was updated between the two reads is
+    decided on neither: what a later version declares says nothing about
+    the approval that waits in the version before it. So what the
+    declaration says (``declares_receipt``) counts only when both answers
+    name the same version. When they name different ones, or one of them
+    names none, it is not known (``None``), which refuses an approval like
+    a declaration that does not tell (``receipt_refusal``).
+
+    Only the function compares. The read API offers what it read and
+    decides nothing: the function reads both again and decides on those.
+    """
+    if state_version is None or declared_version is None or state_version != declared_version:
+        return None
+    return needs_receipt
+
+
 # --- what the action executions of the execution that waits say -----------------------------------
 
 
@@ -783,6 +826,34 @@ def pending_refusal(
     if not reviewed_execution_id or reviewed_execution_id != waiting_execution_id:
         return _deny(409, ANOTHER_EXECUTION)
     return None
+
+
+# What stands before the execution's id in what a refusal at a pause is on record under. No id of
+# an execution begins with it (``EXECUTION_ID_PATTERN``).
+PAUSED_RECORD = "paused:"
+
+
+def recorded_for(*, waiting_execution_id: str | None, undecidable: bool, pauses: Iterable[Pause] = ()) -> str:
+    """What a refusal is on record once under, beside the person, the decision and the rule.
+
+    The execution whose production approval waits. While none waits and the
+    pipeline is paused at another manual approval: the execution that the
+    first such step holds, marked as a pause (``PAUSED_RECORD``). A pause
+    of a later execution is then on record again, and a refusal at a pause
+    does not stand for one that follows while the production approval of
+    the same execution waits. Otherwise the empty text: nothing waits at
+    all, a production approval is in progress that cannot be decided here
+    (it comes first, as in ``pending_refusal``), or the stage of the step
+    names no execution. Every part is the pipeline's own word. None is the
+    request's: a person could otherwise add a record with every execution
+    id they make up.
+    """
+    if waiting_execution_id is not None:
+        return waiting_execution_id
+    first = next(iter(pauses), None)
+    if undecidable or first is None or not first.execution_id:
+        return ""
+    return f"{PAUSED_RECORD}{first.execution_id}"
 
 
 def receipt_refusal(*, needs_receipt: bool | None) -> ReleaseDecision | None:

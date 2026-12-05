@@ -294,10 +294,18 @@ these names. What the portal does is say that the pipeline is paused:
 - **A decision while the pipeline is paused.** Refused by `REL-02` with
   409, as when nothing waits. The sentence adds where the pipeline is
   paused and names at most three steps. The refusal of a person who may
-  decide is recorded once in the release history, like every refusal by
-  `REL-02`. A caller without the role or without the pipeline's tenants is
-  refused by `REL-01` before the state of the pipeline is read, and is told
-  nothing of the pause.
+  decide is recorded in the release history once for each person, decision
+  and execution, where the execution is the one that the first step of
+  `paused_at` holds, as the pipeline names it. So a pause of a later
+  execution is on record again, and a second step at which the same
+  execution stops is not. A refusal at a pause does not stand for one that
+  follows while the production approval of the same execution waits: the
+  two are on record apart. The event names no execution: `execution_id` is
+  that of a production approval that waited, and none did. A step whose
+  stage names no execution is on record as when nothing waits ("The release
+  history of a Workstream" says all of it). A caller without the role or
+  without the pipeline's tenants is refused by `REL-01` before the state of
+  the pipeline is read, and is told nothing of the pause.
 - **What it does not see.** A pause in a pipeline whose execution mode is
   `PARALLEL`, where the state holds no token: the answer is then `none`. A
   stage whose inbound transition is disabled, a build that runs for a long
@@ -337,25 +345,45 @@ pipeline (`REL-05`), and says so on the page before anybody asks.
   action itself follows the approval in every Workload pipeline that has an
   evaluation gate, so its name alone tells nothing. An action of that name
   in another stage does not count, and neither does the variable on another
-  action. The state of the pipeline holds no setting of an action, and the
-  action executions of an execution that waits at the approval do not list
-  an action that has not started, which is why the declaration is read. A
-  conformance test of the blueprint
+  action. Of the action only that setting is read
+  (`configuration.EnvironmentVariables`), which is where the blueprint's
+  pipeline source puts the variable. A pipeline that hands the action the
+  variable another way, such as the member `environmentVariables` that an
+  action of a pipeline of type V2 can carry, is not told apart from one
+  that does not hand it over. The state of the pipeline holds no setting of
+  an action, and the action executions of an execution that waits at the
+  approval do not list an action that has not started, which is why the
+  declaration is read. A conformance test of the blueprint
   (`tests/conformance/phase-34-portal-governed-decisions.test.ts`) fails
   when the pipeline source stops setting the variable only with the managed
   canary, or when the canary stops asking for the one attempt, the approver
   and the receipt.
 - **What is kept of the declaration.** That answer and nothing else: the
-  pipeline is of that kind, it is not, or it is not known. The declaration
-  also holds the pipeline's service role, where its files lie and every
-  setting of every action. None of that is kept, sent or logged. The two
-  roles that read it can read it for the pipelines the cells name and for
-  no other (IAM_ACTIONS.md, sections 1c and 15).
+  pipeline is of that kind, it is not, or it is not known. The function
+  takes one more thing from it, the number of the version it is of. It
+  compares that number with the version of the state and writes the two to
+  its log when they are not the same ("Of which version it is", below). The
+  declaration also holds the pipeline's service role, where its files lie
+  and every setting of every action. None of that is kept, sent or logged.
+  The two roles that read it can read it for the pipelines the cells name
+  and for no other (IAM_ACTIONS.md, sections 1c and 15).
 - **When it is read.** Only while a production approval waits and can be
   decided. The read API reads it with the action executions of that
   execution and keeps the answer for the cache's lifetime. The function
   reads it itself when it is asked for an approval, after `REL-02` and
   before anything else is looked up. A rejection reads no declaration.
+- **Of which version it is.** The state and the declaration are two
+  answers of the pipeline service, read one after the other, and a pipeline
+  can be changed in between. Each answer names the version of the pipeline
+  it is of: `pipelineVersion` in the state, `version` in the declaration
+  (a whole number that the service raises with every change of the
+  pipeline). The declaration is asked for by the name of the pipeline and
+  for no version, so it is the pipeline as it is at that moment. Of the
+  two parts of the portal, the function compares: it takes what the
+  declaration says only when both answers name the same version, and
+  otherwise the declaration does not tell (below). The read API does not
+  compare. It keeps the two answers for the cache's lifetime, each from its
+  own moment, and what it says is an offer that the function decides.
 - **What the read says.** The state stays `waiting`, and `pending_approval`
   and `release_evidence` are what they are for any pipeline: the evidence
   and its hash do not depend on the kind of the pipeline. For a caller who
@@ -370,9 +398,9 @@ pipeline (`REL-05`), and says so on the page before anybody asks.
   like every refusal of a person who may decide. Nothing is sent to the
   pipeline, and the approval still waits. A rejection is decided as in
   every pipeline.
-- **When the portal cannot tell.** Two cases. In both, no approval is taken
-  and a rejection is. *The declaration was read and does not tell*: it is
-  not a declaration as the service describes one, or the setting
+- **When the portal cannot tell.** Three cases. In each, no approval is
+  taken and a rejection is. *The declaration was read and does not tell*:
+  it is not a declaration as the service describes one, or the setting
   `EnvironmentVariables` of that action is there and is not a JSON text of
   a list of objects that each have a name. That is never taken for a
   pipeline that asks for no receipt. The read says `can_approve: false` with
@@ -387,7 +415,16 @@ pipeline (`REL-05`), and says so on the page before anybody asks.
   request asks again. The function reads for itself: when its own read
   fails it answers an approval 502 with the error code and decides nothing.
   That is in the function's log and not in the history, as it is for a
-  state or a gate that could not be read.
+  state or a gate that could not be read. *The declaration is not of the
+  version whose state was read*: the two answers name different versions,
+  or one of them names none (a value that is no whole number counts as
+  none). The token the function holds is of the version of the state, and
+  what a declaration of another version says about the canary is not about
+  that approval. The function answers an approval 409 with the sentence of
+  the first case, on record in the same way, and writes both versions to
+  its log. Nothing was sent to the pipeline, and a second request reads
+  both answers again. The read does not show this case: it does not
+  compare.
 - **A rejection of such a pipeline is final for the execution.** A
   rejection fails the execution at the approval in every pipeline. In
   another pipeline the stage can be retried in the pipeline, and the
@@ -419,13 +456,14 @@ One request, in this order:
    whose pipeline belongs to a tenant the caller does not hold, with the same
    body. Nothing was read of the pipeline for either.
 3. The state of the pipeline (`GetPipelineState`): which production approval
-   waits, for which execution, and the token the pipeline service asks for
-   with an answer. From the same answer, for the sentence of a refusal: the
-   stage and the action of every other manual approval the pipeline is
-   paused at.
+   waits, for which execution, the token the pipeline service asks for
+   with an answer, and the version of the pipeline that the state is of.
+   From the same answer, for the sentence of a refusal: the stage and the
+   action of every other manual approval the pipeline is paused at.
 4. `REL-02`. Then, for an approval, each only when the rule before it
-   held: the declaration of the pipeline (`GetPipeline`, `REL-05`), the
-   approvals of the Workstream's proposals in the last 30 days (`REL-03`)
+   held: the declaration of the pipeline (`GetPipeline`, `REL-05`), which
+   counts only when it is of the version of step 3, the approvals of the
+   Workstream's proposals in the last 30 days (`REL-03`)
    and, in a pipeline that has an evaluation gate, the runs of the gate in
    that execution (`ListActionExecutions`, `REL-04`). A rejection reads
    none of the three.
@@ -497,14 +535,30 @@ Every event carries `tenant_id` and `agent_id` (the Workstream's),
 (the execution whose approval waited, as the pipeline named it; absent when
 none waited), and who asked: `actor_subject`, `actor_label`, `actor_role`.
 
-A refusal is written once for each person, rule and execution that waits,
-and logged after that. The execution is the one the pipeline names, never
-the one the request names: a person cannot add an event with every execution
-id they make up. What makes the "once" hold is a mark in the same partition
-(`ONCE#<hash>`), written before the event with the condition that it does
-not exist. An intent whose result is missing means that the function was cut
-off after it told the pipeline, or before: the pipeline's approval tells
-which.
+A refusal is written once for each person, decision, rule and execution,
+and logged after that. Which execution that is depends on what the state of
+the pipeline says when the request is refused:
+
+| The state of the pipeline | The execution a refusal is on record for |
+| --- | --- |
+| A production approval waits (whatever the rule that refuses) | The execution whose production approval waits |
+| No production approval is in progress, and the pipeline is paused at another manual approval (`paused_elsewhere`) | The execution that the first step of `paused_at` holds, apart from a wait of that execution at its production approval. None when the state names no execution for the stage of that step |
+| Nothing waits at all (`none`) | None: once for the person, the decision and the rule |
+| A production approval is in progress and cannot be decided here (`not_decidable`), with or without a pause beside it | None, as when nothing waits |
+
+"None" is one and the same key. A person who was refused once while nothing
+waited is therefore not on record a second time when nothing waits again, or
+when an approval cannot be decided, and is on record again at the pause of
+an execution. A pause is on record apart from a wait: a person who was
+refused at the pause of an execution is on record again, by the same rule,
+while the production approval of that execution waits. The execution is
+always the one the pipeline names, never the one the request names: a person
+cannot add an event with every execution id they make up. The event carries
+`execution_id` only in the first row of the table. What makes the "once"
+hold is a mark in the same partition (`ONCE#<hash>`), written before the
+event with the condition that it does not exist. An intent whose result is
+missing means that the function was cut off after it told the pipeline, or
+before: the pipeline's approval tells which.
 
 In the history: every decision that was sent, every failure of the answer,
 and the refusals by `REL-02` to `REL-05`. In the function's log only, with
@@ -776,7 +830,7 @@ its pipeline.
 | 401 | No bearer token, or one the function does not accept. The function verifies the token itself | `"Not authenticated"` |
 | 403 | No mapped group; or the role (`REL-01-N`), the proposer rule (`REL-03-N`) or the evaluation gate or the missing attestation (`REL-04-N`) refused it; or the approval is of a pipeline that takes its production approval only with a release receipt (`REL-05-N`) | The rule's sentence, for example `"a release decision requires the approver, security or platform role; principal holds 'developer' (REL-01-N)"` |
 | 404 | No cell with this tenant, agent id and environment is configured; or the pipeline belongs to a tenant the caller does not hold. Also any path or method this function does not serve | `"Agent not found"` or `"Not found"`. The first has no `action` and no `request_id` |
-| 409 | No production approval waits, also while the pipeline is paused at another manual approval, which the sentence then names; another execution waits than the one that was reviewed; the approval cannot be decided through the portal; it was answered or expired between the read and the answer (all `REL-02-N`). Also: the cell names no pipeline; the pipeline no longer has the approval; who proposed the approved changes could not be established; the declaration of the pipeline does not tell whether it takes its production approval only with a release receipt (`REL-05-N`, an approval only) | A sentence to show the user |
+| 409 | No production approval waits, also while the pipeline is paused at another manual approval, which the sentence then names; another execution waits than the one that was reviewed; the approval cannot be decided through the portal; it was answered or expired between the read and the answer (all `REL-02-N`). Also: the cell names no pipeline; the pipeline no longer has the approval; who proposed the approved changes could not be established; the declaration of the pipeline does not tell whether it takes its production approval only with a release receipt, or is not of the version of the pipeline whose state was read (`REL-05-N`, an approval only) | A sentence to show the user |
 | 422 | The body or the agent id is invalid | A list of `{ loc, msg, type }` |
 | 500 | The function is not configured | `"Portal configuration error: ..."` |
 | 502 | The state of the pipeline, its declaration (for an approval) or the evaluation gate could not be read (nothing was decided); the pipeline service refused the answer (nothing was decided); or it is not known whether the pipeline received the answer | A sentence that says which |
@@ -1053,10 +1107,17 @@ that check, once it has run, says what the portal does with a pipeline
 that declares the mark. It does not run a canary, and it does not show
 that a real canary refuses an approval given through the portal: that
 rests on the blueprint's source, as read above. On a fixture that holds
-the marker the module has no approval taken by any path, with the
-variable and without it: the checks that need one are skipped, the
+the marker the module has no production approval taken by any path, with
+the variable and without it: the checks that need one are skipped, the
 approvals it sends to be refused go without `evidence_attested`, and the
-run ends with a rejection through the portal.
+run ends with a rejection through the portal. It sends such an approval
+only after the read has answered `attestation_required: true` for the
+execution that waits. At a pause the read does not say so, and there the
+module sends the rejection alone on such a fixture. A pipeline is no
+fixture when one of its actions is named `EvaluationGate`, the name by
+which alone the portal finds a gate and its run
+(`evaluation_gate.in_pipeline`), or when one of its stages declares
+conditions or blockers.
 
 To be measured on a deployed portal, with a fixture pipeline:
 

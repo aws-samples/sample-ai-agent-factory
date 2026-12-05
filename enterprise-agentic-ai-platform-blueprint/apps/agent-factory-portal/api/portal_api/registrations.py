@@ -163,7 +163,8 @@ def parse_version(value: Any) -> tuple[int, int, int] | None:
     matches when it is applied to the whole value. A caller sends the value,
     so it is read in one pass and without a regular expression, and its
     length is bounded first: the time is linear in the length whatever is
-    sent, and no number is too long to convert.
+    sent, and no number is too long to convert. A value of more than 255
+    characters is no version, well formed or not.
     """
     if not isinstance(value, str) or len(value) > MAX_VERSION_CHARACTERS:
         return None

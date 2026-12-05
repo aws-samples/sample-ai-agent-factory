@@ -2724,12 +2724,18 @@ approval function does not exist.
   action `CanaryDeploy` whose setting `EnvironmentVariables` names
   `CANARY_PIPELINE_EXECUTION_ID`, which the pipeline's source sets only
   with the managed canary (`portal_api/release.py`, `declares_receipt`).
-  Nothing else of the declaration is kept, sent or logged. The state stays
+  Nothing else of the declaration is kept, sent or logged, but for the
+  number of its version in the function (below). The state stays
   `waiting` and the evidence is what it is for any pipeline. For a caller
   who may decide, `can_approve` is false with the sentence of REL-05 and
   `can_reject` is unchanged. The function answers an approval 403. When
   the declaration was read and does not tell, the read says that it is not
-  known and the function answers an approval 409, both with REL-05. When
+  known and the function answers an approval 409, both with REL-05. The
+  function also answers 409, with the same sentence, when the declaration
+  is not of the version of the pipeline whose state it read
+  (`pipelineVersion` of the state, `version` of the declaration, or one of
+  them missing): the pipeline was changed between its two reads. Only the
+  function compares, and it writes the two versions to its log. When
   the declaration could not be read, the read says the same, adds a
   warning with the error code and does not keep the answer, and the
   function, whose own read failed, answers 502 and decides nothing. A
@@ -2806,9 +2812,11 @@ that declares the mark. No canary runs in it, and that a real canary
 refuses an approval given through the portal rests on the blueprint's
 source, which a conformance test holds
 (`tests/conformance/phase-34-portal-governed-decisions.test.ts`). On a
-fixture that holds the marker the module has no approval taken by any
-path, with that variable and without it, and ends with a rejection
-through the portal.
+fixture that holds the marker the module has no production approval taken
+by any path, with that variable and without it, and ends with a rejection
+through the portal. An approval that it sends to be refused goes without
+the statement that the evidence was reviewed, and only after the read has
+said, for the execution that waits, that the statement is required.
 
 ## Change proposals
 
@@ -4546,7 +4554,8 @@ decision while the pipeline is paused at a step the portal does not decide,
 an approval of a pipeline that takes it only with a release receipt (refused
 with nothing sent to the pipeline, for every person who may decide, beside
 the rejection that is taken; a declaration that does not tell; one that
-could not be read), and that no other function serves its routes. `tests/test_release_read.py`:
+is not of the version of the pipeline's state; one that could not be
+read), and that no other function serves its routes. `tests/test_release_read.py`:
 every state of the read, a pause at each of those five steps as every reader
 of the agent is shown it, a pipeline that takes its approval only with a
 release receipt (and that its declaration is read only while an approval

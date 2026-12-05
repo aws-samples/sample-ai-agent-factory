@@ -1190,7 +1190,7 @@ with a person's decision, and records the decision
 | --- | --- | --- |
 | `codepipeline:GetPipelineState` | `arn:aws:codepipeline:REGION:PLATFORM:<pipelineName>` for each `pipelineName` in `PORTAL_CELLS` | Both routes: which production approval waits, for which execution, and the token the answer needs. When none waits: the stage and the action of every other manual approval the pipeline is paused at, for the sentence of the refusal |
 | `codepipeline:ListActionExecutions` | Same pipeline ARNs | `POST /agents/{agent_id}/release/approve`, in a pipeline that has an `EvaluationGate` action: the runs of that action in the execution that waits (REL-04). A rejection does not call it |
-| `codepipeline:GetPipeline` | Same pipeline ARNs | `POST /agents/{agent_id}/release/approve`, once a production approval waits for the execution that was reviewed: the declaration of the pipeline, for the one fact REL-05 rests on (section 1c). An approval of a pipeline that takes its production approval only with a release receipt is refused before anything is sent to the pipeline (403), and so is one whose declaration does not tell (409). When the declaration could not be read, nothing is decided (502). A rejection does not call it |
+| `codepipeline:GetPipeline` | Same pipeline ARNs | `POST /agents/{agent_id}/release/approve`, once a production approval waits for the execution that was reviewed: the declaration of the pipeline, for the one fact REL-05 rests on (section 1c). An approval of a pipeline that takes its production approval only with a release receipt is refused before anything is sent to the pipeline (403), and so is one whose declaration does not tell, or is not of the version of the pipeline whose state the function read (409). When the declaration could not be read, nothing is decided (502). A rejection does not call it |
 | `codepipeline:PutApprovalResult` | `arn:aws:codepipeline:REGION:PLATFORM:<pipelineName>/Prod/ProdGatewayApproval` and `arn:aws:codepipeline:REGION:PLATFORM:<pipelineName>/Prod/ProdApproval` for each of those pipelines: exact action ARNs, no wildcard | Both routes: the answer to the approval, `Approved` or `Rejected` with a summary. Sent once: the SDK does not send it a second time |
 | `dynamodb:Query` | `arn:aws:dynamodb:REGION:PLATFORM:table/AUDIT_TABLE`, with the leading key `PROPOSALS#*` | Approve: the approvals of the proposals of each Workstream the pipeline releases, back 30 days (REL-03; strongly consistent read). A rejection does not query |
 | `dynamodb:PutItem` | The same table, with the leading key `RELEASE#*` | Both routes: the intent and the result of a decision, the refusal of a person who may decide, and the mark that records such a refusal once |
@@ -1207,8 +1207,12 @@ with a person's decision, and records the decision
   names the stage and the action the same way (`portal_api/release.py`,
   `APPROVAL_STAGE` and `APPROVAL_ACTIONS`): it takes them from the state of
   the pipeline, among those two names, and never from the request.
-- Of the declaration the function takes one fact and keeps nothing: what
-  section 1c says of the read role's use of `GetPipeline` holds here too.
+- Of the declaration the function takes that one fact and the number of
+  the declaration's version, which it compares with the version the state
+  of the pipeline names. When the two are not the same it writes both
+  numbers to its log. Of the rest it keeps nothing, logs nothing and sends
+  nothing: what section 1c says of the read role's use of `GetPipeline`
+  holds here too.
   A role that does not hold the action takes no approval (the answer is
   502 and says that the declaration could not be read) and still takes a
   rejection.

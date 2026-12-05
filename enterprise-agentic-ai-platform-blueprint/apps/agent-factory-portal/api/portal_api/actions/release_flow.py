@@ -24,14 +24,18 @@ One request, in this order:
    receipt (REL-05): that is read from the pipeline's declaration, for an
    approval alone, and an approval of a pipeline that does, or whose
    declaration does not tell, is refused for everybody before anything else
-   is looked up. The caller did not propose a change that was approved for
-   the Workstream in the last 30 days (REL-03). The evaluation gate of that
-   execution succeeded (REL-04). A refusal from here on is one of a caller
-   who has a part in the release, and is written to the Workstream's history
-   once for each person, rule and execution, then logged. A read that
-   failed (the declaration, the proposals, the gate) is no refusal by a
-   rule: nothing is decided, the answer says what could not be read, and it
-   is in the function's log and not in the history.
+   is looked up. A declaration tells only for the version of the pipeline
+   whose state step 3 read: one of another version, or an answer that names
+   no version, is one that does not tell. The caller did not propose a
+   change that was approved for the Workstream in the last 30 days
+   (REL-03). The evaluation gate of that execution succeeded (REL-04). A
+   refusal from here on is one of a caller who has a part in the release,
+   and is written to the Workstream's history once for each person,
+   decision, rule and execution, then logged (``_deny`` says which
+   execution that is while none waits to be decided). A read that failed
+   (the declaration, the proposals, the gate) is no refusal by a rule:
+   nothing is decided, the answer says what could not be read, and it is
+   in the function's log and not in the history.
 5. An ``intent`` event. If it cannot be written, nothing is sent: 503.
 6. The answer to the pipeline (``PutApprovalResult``), sent once, with the
    token that step 3 read. The stage and the action are the ones the state
@@ -110,6 +114,9 @@ class Target:
     # The execution whose approval waits and that approval, as the pipeline's state gave them.
     execution_id: str | None = None
     approval_action: str | None = None  # <stage>/<action>
+    # What a refusal of this request is on record once under (``_deny``), as
+    # ``release.recorded_for`` reads it from the pipeline's state: never the request's word.
+    recorded_for: str = ""
 
     @property
     def event_action(self) -> str:
@@ -202,10 +209,18 @@ class ReleaseService:
     def _deny(self, target: Target, refusal: release.ReleaseDecision) -> ActionError:
         """A refusal of a caller who has a part in the release: recorded in the Workstream's history, once.
 
-        Once for each person, rule and execution whose approval waits, and
-        logged after that. The execution is the one the pipeline's state
-        named, never the one the request named: a person could otherwise add
-        an event with every execution id they make up. What makes the "once"
+        Once for each person, decision, rule and execution, and logged
+        after that. The execution is ``target.recorded_for``
+        (``release.recorded_for``): the one whose production approval
+        waits; while none waits and the pipeline is paused at another
+        manual approval, the one that the first such step the state lists
+        holds, on record apart from a wait of the same execution at its
+        production approval; and none (the empty text) while nothing waits
+        at all, while a production approval is in progress that cannot be
+        decided here, and for a pause whose stage names no execution. It is
+        always the pipeline's own word, never the one the request named.
+        The event itself names an execution only when its production
+        approval waited (``target.execution_id``). What makes the "once"
         hold is a mark written with the condition that it does not exist
         (``audit_writer.mark_once``). If the mark cannot be written, nothing
         is written into the history either.
@@ -216,7 +231,7 @@ class ReleaseService:
                 self.dynamodb,
                 self.settings.audit_table,
                 target.partition,
-                target.execution_id or "",
+                target.recorded_for,
                 self.principal.subject,
                 target.event_action,
                 # The rule the sentence ends with. A refusal that names where the pipeline is
@@ -300,7 +315,7 @@ class ReleaseService:
         target = Target(action, cell, cell.pipeline_name)
 
         try:
-            state, token = pipeline_state.read_for_decision(self.pipelines, target.pipeline_name)
+            state, token, version = pipeline_state.read_for_decision(self.pipelines, target.pipeline_name)
         except Exception as exc:  # noqa: BLE001 - nothing was decided, and nothing could have been
             logger.error("The state of a pipeline could not be read: %s", error_code(exc))
             raise self._refuse(502, event_action, agent_id, body, STATE_NOT_READ.format(code=error_code(exc))) from exc
@@ -317,6 +332,11 @@ class ReleaseService:
             "pauses": state.pauses,
             "pauses_more": state.pauses_more,
         }
+        # What a refusal from here on is on record once under: the execution that waits or, at
+        # a pause, the one the first step listed holds, each as the pipeline names it.
+        target.recorded_for = release.recorded_for(
+            waiting_execution_id=target.execution_id, undecidable=facts["undecidable"], pauses=state.pauses
+        )
         refusal = release.pending_refusal(**facts)
         if refusal is not None or waiting is None or token is None:
             nothing = release.nothing_waits(state.pauses, state.pauses_more)
@@ -329,12 +349,22 @@ class ReleaseService:
             # only with a release receipt is not approved here, and neither is one whose declaration
             # does not tell. Nothing was sent to the pipeline, and nothing is.
             try:
-                facts["needs_receipt"] = pipeline_state.needs_receipt(self.pipelines, target.pipeline_name)
+                declared, declared_version = pipeline_state.declared_receipt(self.pipelines, target.pipeline_name)
             except Exception as exc:  # noqa: BLE001 - an approval is not taken of a pipeline that was not read
                 logger.error("The declaration of a pipeline could not be read: %s", error_code(exc))
                 raise self._refuse(
                     502, event_action, agent_id, body, DECLARATION_NOT_READ.format(code=error_code(exc))
                 ) from exc
+            # The token is of the version whose state was read. What the declaration says counts
+            # for that version alone: a pipeline that was updated between the two reads, or an
+            # answer that names no version, is one whose declaration does not tell.
+            facts["needs_receipt"] = release.receipt_as_declared(declared, version, declared_version)
+            if facts["needs_receipt"] is None and declared is not None:
+                logger.warning(
+                    "The state of a pipeline is of version %s and its declaration of version %s: no approval is taken",
+                    version,
+                    declared_version,
+                )
             refusal = release.receipt_refusal(needs_receipt=facts["needs_receipt"])
             if refusal is not None:
                 raise self._deny(target, refusal)

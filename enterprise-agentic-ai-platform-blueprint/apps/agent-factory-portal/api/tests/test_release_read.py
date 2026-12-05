@@ -418,6 +418,63 @@ def test_two_pauses_are_listed_in_the_order_of_the_pipelines_stages(world):
     assert {**view, **NOTHING} == view
 
 
+# A pipeline whose stage Prod holds both production approvals at once, behind the hand-off after
+# the roles. An execution that reaches that stage has two approvals in progress, and which of the
+# two a decision would be for is not the caller's to say: the portal cannot decide it.
+TWO_AT_ONCE = (
+    ("Source", ("Source",)),
+    ("RegistryRoles", (HAND_OFF,)),
+    ("Prod", ("ProdGatewayApproval", "ProdApproval")),
+)
+
+
+def test_a_production_approval_that_cannot_be_decided_is_said_before_a_pause_at_another_step(world):
+    """Both are in one state. The reader is told of the production approval, as the function refuses by it first."""
+    # Twin: the pause alone is said as a pause.
+    world.pipelines.add(PIPELINE_WS1, TWO_AT_ONCE)
+    world.pipelines.pause_at(PIPELINE_WS1, "RegistryRoles", HAND_OFF, PAUSED_EXECUTION)
+    world.service.cache.clear()
+    alone = runs(world)["release_approval"]
+    assert (alone["state"], alone["paused_at"]) == (
+        "paused_elsewhere",
+        [{"stage": "RegistryRoles", "action": HAND_OFF, "execution_id": PAUSED_EXECUTION, "since": None}],
+    )
+    # One execution is in the stage Prod with both approvals in progress. A later one stops at the hand-off.
+    world.pipelines.add(PIPELINE_WS1, TWO_AT_ONCE)
+    world.pipelines.start(PIPELINE_WS1, w.RELEASE_WAITING["ws1"])
+    world.pipelines.pause_at(PIPELINE_WS1, "RegistryRoles", HAND_OFF, PAUSED_EXECUTION)
+    world.service.cache.clear()
+    found = release.approval_state(world.pipelines.get_pipeline_state(PIPELINE_WS1))
+    assert found.waiting is None and found.undecidable
+    assert [(pause.stage, pause.action, pause.execution_id) for pause in found.pauses] == [
+        ("RegistryRoles", HAND_OFF, PAUSED_EXECUTION)
+    ]
+    body = runs(world)
+    assert body["release_approval"] == {
+        "state": "not_decidable",
+        "detail": release_mapper.NOT_DECIDABLE,
+        "error_code": None,
+        "attestation_required": False,
+        **NOT_PAUSED,
+        **NOTHING,
+    }
+    assert body["pending_approval"] is None and body["release_evidence"] is None
+    # The same for everyone who reads the agent, and the step is named to nobody.
+    for claims in (w.DEV1, w.READER1, w.SECURITY, w.PLATFORM, w.AUDITOR):
+        assert runs(world, claims)["release_approval"] == body["release_approval"]
+    assert HAND_OFF not in json.dumps(body["release_approval"])
+    # The function refuses a decision by the production approval as well, and names no pause.
+    refused = release.pending_refusal(
+        waiting_execution_id=None,
+        undecidable=found.undecidable,
+        reviewed_execution_id=PAUSED_EXECUTION,
+        pauses=found.pauses,
+        pauses_more=found.pauses_more,
+    )
+    assert refused is not None and (refused.status, refused.reason) == (409, release.NOT_DECIDABLE)
+    assert HAND_OFF not in refused.reason
+
+
 def test_a_pause_is_shown_until_the_step_is_answered_in_the_pipeline(world):
     stage, action = OTHER_APPROVALS[2]
     paused(world, stage, action)

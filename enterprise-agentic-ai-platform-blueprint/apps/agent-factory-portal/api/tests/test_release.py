@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import datetime as dt
 import json
+import re
 import subprocess
 import sys
 import uuid
@@ -31,7 +32,14 @@ from portal_api.config import ConfigError, load_action_settings
 from portal_api.models.portal import AuditEvent
 from tests.conftest import BASE_ENV, CELL_ACCOUNT, OTHER_ACCOUNT, REGION
 from tests.fakes import FakeDynamo, client_error
-from tests.release_fakes import FUNCTION_ROLE, FakeCodePipeline, blueprint_stages, other_approvals, workload_stages
+from tests.release_fakes import (
+    FUNCTION_ROLE,
+    HAND_OFF,
+    FakeCodePipeline,
+    blueprint_stages,
+    other_approvals,
+    workload_stages,
+)
 from tests.test_api import event
 from tests.test_sweeper_role import LeadingKeys
 
@@ -188,6 +196,17 @@ def world(monkeypatch: pytest.MonkeyPatch) -> World:
 def refusals_logged(caplog: pytest.LogCaptureFixture) -> list[str]:
     """The refusals the function logged instead of writing them to the audit trail."""
     return [r.getMessage() for r in caplog.records if "not written to the audit trail" in r.getMessage()]
+
+
+def marks(world: World) -> list[tuple[str, str]]:
+    """What the refusals on record are filed under, in the order they were written: (execution, rule)."""
+    once = [item for item in world.dynamo.items.values() if item.get("kind") == {"S": "once"}]
+    return [(item["state"]["S"], item["rule"]["S"]) for item in once]
+
+
+def at_a_pause(execution: str) -> str:
+    """What a refusal is filed under while the pipeline is paused at a step that holds this execution."""
+    return f"paused:{execution}"
 
 
 # --- a decision that is taken -------------------------------------------------------------------------
@@ -410,6 +429,32 @@ def test_a_decision_for_another_execution_than_the_one_that_waits_is_refused(wor
     assert world.post("approve")[0] == 200
 
 
+def test_a_refusal_while_a_production_approval_waits_is_on_record_once_for_that_execution(monkeypatch, caplog):
+    """Once for the person, the decision, the rule and the execution that waits. The next execution: once more."""
+    world = World(monkeypatch, start=False)
+    first = world.execution = world.pipelines.start(PIPELINE_ONE, gate="Failed")
+    for _ in range(2):
+        code, body = world.post("approve", evidence_attested=True)
+        assert code == 403 and "REL-04-N" in body["detail"]
+    # A request that names another execution is refused by another rule, and filed under the one that waits.
+    made_up = str(uuid.uuid4())
+    for _ in range(2):
+        assert world.post("approve", execution_id=made_up)[1]["detail"] == release.ANOTHER_EXECUTION
+    assert marks(world) == [(first, "REL-04-N"), (first, "REL-02-N")]
+    assert [row["execution_id"] for row in world.releases()] == [first, first] and made_up not in world.stored()
+    assert sum("already on record" in r.getMessage() for r in caplog.records) == 2
+    # The execution is rejected and the next one waits with the same gate: the same person is on record again.
+    assert world.post("reject")[0] == 200
+    second = world.execution = world.pipelines.start(PIPELINE_ONE, gate="Failed")
+    assert second != first
+    for _ in range(2):
+        code, body = world.post("approve", evidence_attested=True)
+        assert code == 403 and "REL-04-N" in body["detail"]
+    assert marks(world) == [(first, "REL-04-N"), (first, "REL-02-N"), (second, "REL-04-N")]
+    denied = [row for row in world.releases() if row["outcome"] == "denied"]
+    assert [row["execution_id"] for row in denied] == [first, first, second]
+
+
 def test_a_decision_that_was_taken_cannot_be_taken_again(world):
     assert world.post("approve")[0] == 200
     for action in ("approve", "reject"):
@@ -520,6 +565,8 @@ def test_a_decision_while_the_pipeline_is_paused_elsewhere_is_refused_and_told_w
     ]
     assert all("execution_id" not in row and "approval_action" not in row for row in denied)
     assert world.post("approve", execution_id=execution)[0] == 409 and len(world.releases()) == 2
+    # What makes the "once" hold is filed under the execution the step holds, as the pipeline names it.
+    assert marks(world) == [(at_a_pause(execution), "REL-02-N"), (at_a_pause(execution), "REL-02-N")]
     # The token of the step the pipeline waits at is in no answer, no log line and nothing that is kept.
     everything = "\n".join([*world.answers, caplog.text, world.stored()])
     assert len(everything) > 1500 and held.token not in everything
@@ -596,19 +643,210 @@ def test_a_refusal_is_recorded_under_its_rule_whatever_the_pipeline_calls_its_st
     world.pipelines.add(PIPELINE_ONE, (("QA-01-X", ("REL-01-N",)), ("Prod", ("ProdApproval",))))
     world.pipelines.describe(PIPELINE_ONE, "QA-01-X", "REL-01-N", category="Approval", provider="Manual")
     execution = world.pipelines.pause_at(PIPELINE_ONE, "QA-01-X", "REL-01-N")
-    code, body = world.post("approve", execution_id=execution)
-    assert code == 409 and "the manual approval REL-01-N in stage QA-01-X" in body["detail"]
-    # The step is answered in the pipeline. Nothing waits now, and the same person is refused by the same rule.
-    held = world.pipelines.waiting_at(PIPELINE_ONE, "QA-01-X", "REL-01-N")
-    held.status, held.token = "Succeeded", None
-    code, body = world.post("approve", execution_id=execution)
-    assert (code, body["detail"]) == (409, release.NOTHING_WAITS)
-    # One person, one rule, no execution that waits: on record once, and filed under REL-02-N.
+    for _ in range(2):
+        code, body = world.post("approve", execution_id=execution)
+        assert code == 409 and "the manual approval REL-01-N in stage QA-01-X" in body["detail"]
+    # One person, one rule, one execution at the step: on record once, and filed under REL-02-N.
     (denied,) = world.releases()
     assert "REL-01-N in stage QA-01-X" in denied["reason"]
-    marks = [item for item in world.dynamo.items.values() if item.get("kind") == {"S": "once"}]
-    assert [mark["rule"] for mark in marks] == [{"S": "REL-02-N"}]
+    assert marks(world) == [(at_a_pause(execution), "REL-02-N")]
     assert sum("already on record" in r.getMessage() for r in caplog.records) == 1
+    # The step is answered in the pipeline. Nothing waits now, and the same person is refused by the same rule:
+    # another state of the pipeline, on record once more, under the same rule and under no execution.
+    held = world.pipelines.waiting_at(PIPELINE_ONE, "QA-01-X", "REL-01-N")
+    held.status, held.token = "Succeeded", None
+    for _ in range(2):
+        code, body = world.post("approve", execution_id=execution)
+        assert (code, body["detail"]) == (409, release.NOTHING_WAITS)
+    assert [row["reason"] for row in world.releases()] == [denied["reason"], release.NOTHING_WAITS]
+    assert marks(world) == [(at_a_pause(execution), "REL-02-N"), ("", "REL-02-N")]
+    assert sum("already on record" in r.getMessage() for r in caplog.records) == 2
+
+
+def _answered_in_the_pipeline(world: World, stage: str, action: str, execution: str) -> None:
+    """The step was rejected in the pipeline, and the execution ended there."""
+    held = world.pipelines.waiting_at(PIPELINE_ONE, stage, action)
+    held.status, held.token = "Failed", None
+    world.pipelines.finish(PIPELINE_ONE, execution, "Failed")
+
+
+def test_a_refusal_at_a_pause_is_on_record_once_for_the_execution_the_step_holds(monkeypatch, caplog):
+    """A pause of a later execution is on record again: a history that held only the first would hide it."""
+    world = World(monkeypatch, start=False)
+    world.pipelines.add(PIPELINE_ONE, GENERATED)
+    stage, action = OTHER_APPROVALS[0]
+    first = world.pipelines.pause_at(PIPELINE_ONE, stage, action)
+    for _ in range(3):
+        code, body = world.post("approve", execution_id=first)
+        assert code == 409 and f"the manual approval {action} in stage {stage}" in body["detail"]
+    # However often it is asked for: once for the person, the decision, the rule and that execution.
+    assert len(world.releases()) == 1 and marks(world) == [(at_a_pause(first), "REL-02-N")]
+    _answered_in_the_pipeline(world, stage, action, first)
+    # A later execution, paused at another step, and the same person asks again.
+    other_stage, other_action = OTHER_APPROVALS[-1]
+    assert (other_stage, other_action) != (stage, action)
+    second = world.pipelines.pause_at(PIPELINE_ONE, other_stage, other_action)
+    assert second != first
+    for _ in range(2):
+        code, body = world.post("approve", execution_id=second)
+        assert code == 409 and f"the manual approval {other_action} in stage {other_stage}" in body["detail"]
+    earlier, later = world.releases()
+    assert action in earlier["reason"] and other_action in later["reason"] and other_action not in earlier["reason"]
+    assert marks(world) == [(at_a_pause(first), "REL-02-N"), (at_a_pause(second), "REL-02-N")]
+    # The event names no execution, as before: none waited to be decided. The mark alone holds the id.
+    assert "execution_id" not in earlier and "execution_id" not in later
+    assert sum("already on record" in r.getMessage() for r in caplog.records) == 3
+    # The same step, reached by a third execution: on record again, for that execution.
+    _answered_in_the_pipeline(world, other_stage, other_action, second)
+    third = world.pipelines.pause_at(PIPELINE_ONE, other_stage, other_action)
+    assert world.post("approve", execution_id=third)[0] == 409
+    assert marks(world)[-1] == (at_a_pause(third), "REL-02-N") and len(world.releases()) == 3
+
+
+def test_a_refusal_at_a_pause_does_not_stand_for_one_while_the_same_execution_waits_at_its_approval(monkeypatch):
+    """One execution stops at a step before Prod and then at its production approval: the history holds both."""
+    world = World(monkeypatch, start=False)
+    world.pipelines.add(PIPELINE_ONE, GENERATED)
+    stage, action = OTHER_APPROVALS[0]
+    execution = world.pipelines.pause_at(PIPELINE_ONE, stage, action)
+    for decision in ("approve", "reject"):
+        for _ in range(2):
+            code, body = world.post(decision, execution_id=execution)
+            assert code == 409 and f"the manual approval {action} in stage {stage}" in body["detail"]
+    paused = [(at_a_pause(execution), "REL-02-N")] * 2
+    assert marks(world) == paused and len(world.releases()) == 2
+    # The step is answered in the pipeline, and the same execution goes on to its production approval.
+    waits = world.pipelines.go_on_to_the_approval(PIPELINE_ONE, execution)
+    assert (waits.stage, waits.action, waits.status) == ("Prod", "ProdGatewayApproval", "InProgress") and waits.token
+    found = release.approval_state(world.pipelines.get_pipeline_state(name=PIPELINE_ONE))
+    assert found.waiting.execution_id == execution and not found.pauses and not found.undecidable
+    # The same person is refused by the same rule, for the same decisions: what was reviewed is another execution.
+    for decision in ("approve", "reject"):
+        for _ in range(2):
+            code, body = world.post(decision, execution_id=str(uuid.uuid4()))
+            assert (code, body["detail"]) == (409, release.ANOTHER_EXECUTION)
+    assert marks(world) == [*paused, (execution, "REL-02-N"), (execution, "REL-02-N")]
+    rows = world.releases()
+    assert [(row["action"], row.get("execution_id")) for row in rows] == [
+        ("release_approve", None),
+        ("release_reject", None),
+        ("release_approve", execution),
+        ("release_reject", execution),
+    ]
+    assert [row["reason"] for row in rows[2:]] == [release.ANOTHER_EXECUTION] * 2
+    # What a pause is filed under is no execution id, so nothing the pipeline names can be taken for it.
+    assert release.PAUSED_RECORD == "paused:" and at_a_pause(execution) == release.PAUSED_RECORD + execution
+    assert re.fullmatch(release.EXECUTION_ID_PATTERN, execution) and not re.fullmatch(
+        release.EXECUTION_ID_PATTERN, at_a_pause(execution)
+    )
+
+
+def test_a_refusal_at_a_pause_is_on_record_after_an_earlier_refusal_while_nothing_waited(monkeypatch):
+    """The first refusal a person gets while nothing waits does not stand for every pause that follows."""
+    world = World(monkeypatch, start=False)
+    world.pipelines.add(PIPELINE_ONE, GENERATED)
+    code, body = world.post("approve", execution_id=str(uuid.uuid4()))
+    assert (code, body["detail"]) == (409, release.NOTHING_WAITS)
+    assert [row["reason"] for row in world.releases()] == [release.NOTHING_WAITS]
+    assert marks(world) == [("", "REL-02-N")]
+    stage, action = OTHER_APPROVALS[0]
+    execution = world.pipelines.pause_at(PIPELINE_ONE, stage, action)
+    code, body = world.post("approve", execution_id=execution)
+    assert code == 409 and "paused at the manual approval" in body["detail"]
+    reasons = [row["reason"] for row in world.releases()]
+    assert reasons == [release.NOTHING_WAITS, body["detail"]] and action in reasons[1]
+    assert marks(world) == [("", "REL-02-N"), (at_a_pause(execution), "REL-02-N")]
+    # Twin: while nothing waits at all, it stays once for the person, the decision and the rule.
+    _answered_in_the_pipeline(world, stage, action, execution)
+    assert world.post("approve", execution_id=str(uuid.uuid4()))[1]["detail"] == release.NOTHING_WAITS
+    assert len(world.releases()) == 2 and len(marks(world)) == 2
+
+
+def test_an_execution_the_request_makes_up_adds_nothing_at_a_pause(monkeypatch, caplog):
+    """The execution a refusal is filed under is the one the pipeline names for the step, never the request's."""
+    world = World(monkeypatch, start=False)
+    world.pipelines.add(PIPELINE_ONE, GENERATED)
+    stage, action = OTHER_APPROVALS[0]
+    execution = world.pipelines.pause_at(PIPELINE_ONE, stage, action)
+    made_up = [str(uuid.uuid4()) for _ in range(5)]
+    for execution_id in made_up:
+        code, body = world.post("approve", execution_id=execution_id)
+        assert code == 409 and f"the manual approval {action} in stage {stage}" in body["detail"]
+    # One event and one mark, filed under the execution at the step, however many ids were tried.
+    assert len(world.releases()) == 1 and marks(world) == [(at_a_pause(execution), "REL-02-N")]
+    assert sum("already on record" in r.getMessage() for r in caplog.records) == 4
+    # None of the ids the caller made up is in the table. The pipeline's own is, in the mark.
+    assert not any(execution_id in world.stored() for execution_id in made_up) and execution in world.stored()
+    # Twin: the id the pipeline names, sent by the same person, adds nothing either.
+    assert world.post("approve", execution_id=execution)[0] == 409 and len(world.releases()) == 1
+
+
+def test_a_pause_whose_stage_names_no_execution_is_on_record_as_when_nothing_waits(monkeypatch):
+    """The state can list a step that waits in a stage for which it names no execution: none to file under."""
+    world = World(monkeypatch, start=False)
+    world.pipelines.add(PIPELINE_ONE, GENERATED)
+    stage, action = OTHER_APPROVALS[0]
+    world.pipelines.pause_at(PIPELINE_ONE, stage, action, "not-an-execution-id")
+    code, body = world.post("approve", execution_id=str(uuid.uuid4()))
+    assert code == 409 and f"the manual approval {action} in stage {stage}" in body["detail"]
+    assert marks(world) == [("", "REL-02-N")] and "not-an-execution-id" not in world.stored()
+
+
+def test_two_pauses_are_on_record_for_the_execution_of_the_first_step_the_state_lists(monkeypatch):
+    """The state lists the steps in the order of the pipeline's stages, and the refusal is filed under the first."""
+    world = World(monkeypatch, start=False)
+    world.pipelines.add(PIPELINE_ONE, GENERATED)
+    (stage, action), (later_stage, later_action) = OTHER_APPROVALS[:2]
+    assert stage != later_stage
+    # One execution stops at the later step. A second one, started after it, stops at the earlier step.
+    ahead = world.pipelines.pause_at(PIPELINE_ONE, later_stage, later_action)
+    behind = world.pipelines.pause_at(PIPELINE_ONE, stage, action)
+    listed = release.approval_state(world.pipelines.get_pipeline_state(name=PIPELINE_ONE)).pauses
+    assert [(pause.stage, pause.action, pause.execution_id) for pause in listed] == [
+        (stage, action, behind),
+        (later_stage, later_action, ahead),
+    ]
+    for execution_id in (ahead, behind, ahead):
+        code, body = world.post("approve", execution_id=execution_id)
+        assert code == 409 and action in body["detail"] and later_action in body["detail"]
+    # One event, filed under the execution of the first step listed, whichever of the two the request named.
+    assert len(world.releases()) == 1 and marks(world) == [(at_a_pause(behind), "REL-02-N")]
+    # That step is answered in the pipeline. The other is the first one listed now: on record for its execution.
+    _answered_in_the_pipeline(world, stage, action, behind)
+    for _ in range(2):
+        code, body = world.post("approve", execution_id=ahead)
+        assert code == 409 and later_action in body["detail"] and action not in body["detail"]
+    assert len(world.releases()) == 2
+    assert marks(world) == [(at_a_pause(behind), "REL-02-N"), (at_a_pause(ahead), "REL-02-N")]
+
+
+def test_a_production_approval_that_cannot_be_decided_is_on_record_as_it_is_without_a_pause(monkeypatch):
+    """The production approval comes first: the refusal names no pause, and no pause says what it is filed under."""
+    world = World(monkeypatch, start=False)
+    stages = (
+        ("Source", ("Source",)),
+        ("RegistryRoles", (HAND_OFF,)),
+        ("Prod", ("ProdGatewayApproval", "ProdApproval")),
+    )
+    world.pipelines.add(PIPELINE_ONE, stages)
+    # One execution has both production approvals in progress. A later one stops at the hand-off.
+    stuck = world.pipelines.start(PIPELINE_ONE)
+    paused = world.pipelines.pause_at(PIPELINE_ONE, "RegistryRoles", HAND_OFF)
+    found = release.approval_state(world.pipelines.get_pipeline_state(name=PIPELINE_ONE))
+    assert found.waiting is None and found.undecidable and [pause.execution_id for pause in found.pauses] == [paused]
+    for execution_id in (stuck, paused):
+        code, body = world.post("approve", execution_id=execution_id)
+        assert (code, body["detail"]) == (409, release.NOT_DECIDABLE)
+    assert [row["reason"] for row in world.releases()] == [release.NOT_DECIDABLE]
+    assert marks(world) == [("", "REL-02-N")] and world.puts() == []
+    # Twin: both production approvals are answered in the pipeline, and the pause is what is left.
+    for step in ("ProdGatewayApproval", "ProdApproval"):
+        held = world.pipelines.waiting_at(PIPELINE_ONE, "Prod", step)
+        held.status, held.token = "Succeeded", None
+    world.pipelines.finish(PIPELINE_ONE, stuck)
+    code, body = world.post("approve", execution_id=paused)
+    assert code == 409 and f"the manual approval {HAND_OFF} in stage RegistryRoles" in body["detail"]
+    assert marks(world) == [("", "REL-02-N"), (at_a_pause(paused), "REL-02-N")] and len(world.releases()) == 2
 
 
 # --- REL-05: a pipeline that takes its production approval only with a release receipt -------------------
@@ -751,6 +989,80 @@ def test_the_declaration_is_asked_for_only_when_a_production_approval_waits_for_
     code, body = world.post("approve", execution_id=str(uuid.uuid4()))
     assert (code, body["detail"]) == (409, release.NOTHING_WAITS)
     assert world.pipelines.operations() == ["get_pipeline_state"]
+
+
+def test_an_approval_is_taken_when_the_state_and_the_declaration_are_of_one_version(world):
+    """The version the deployed fixture pipeline named in both answers when it was read: 4."""
+    pipeline = world.pipelines.pipelines[PIPELINE_ONE]
+    pipeline.state_version = pipeline.declared_version = 4
+    assert world.pipelines.get_pipeline_state(name=PIPELINE_ONE)["pipelineVersion"] == 4
+    assert world.pipelines.get_pipeline(name=PIPELINE_ONE)["pipeline"]["version"] == 4
+    code, body = world.post("approve")
+    assert code == 200 and len(world.puts()) == 1, body
+
+
+@pytest.mark.parametrize(
+    ("of_the_state", "declared", "read_as", "canary"),
+    [
+        (7, 8, (7, 8), False),  # updated between the two reads
+        (8, 7, (8, 7), False),
+        (7, 8, (7, 8), True),  # and the later version declares the canary: still not known, not "needs a receipt"
+        (None, 4, (None, 4), False),  # the state names no version
+        (4, None, (4, None), False),  # the declaration names none
+        (None, None, (None, None), False),
+        ("4", 4, (None, 4), False),  # a text is no version, whatever it reads as
+        (4, "4", (4, None), False),
+        (True, 1, (None, 1), False),  # and neither is a truth value, which equals 1
+        (1, True, (1, None), False),
+    ],
+    ids=[
+        "later",
+        "earlier",
+        "later-canary",
+        "no-state",
+        "no-declared",
+        "neither",
+        "text",
+        "text-declared",
+        "true",
+        "true-declared",
+    ],
+)
+def test_no_approval_is_taken_when_the_declaration_is_not_of_the_version_whose_state_was_read(
+    world, caplog, of_the_state, declared, read_as, canary
+):
+    """The token is of one version of the pipeline. What another version declares says nothing about it."""
+    pipeline = world.pipelines.pipelines[PIPELINE_ONE]
+    pipeline.state_version, pipeline.declared_version = of_the_state, declared
+    if canary:
+        world.pipelines.with_managed_canary(PIPELINE_ONE)
+    code, body = world.post("approve")
+    # The 409 of a declaration that does not tell: the same rule, the same sentence.
+    assert (code, body["detail"]) == (409, release.RECEIPT_NOT_KNOWN) and body["detail"].endswith("(REL-05-N)")
+    assert world.puts() == [] and world.waits()
+    assert world.pipelines.operations() == ["get_pipeline_state", "get_pipeline"]
+    # On record like that refusal, once, under the execution that waits. Neither read failed, so it is no 502.
+    (denied,) = world.releases()
+    assert (denied["outcome"], denied["reason"], denied["execution_id"]) == (
+        "denied",
+        release.RECEIPT_NOT_KNOWN,
+        world.execution,
+    )
+    assert world.post("approve")[0] == 409 and len(world.releases()) == 1 and refusals_logged(caplog) == []
+    # The function's log says which two versions it read.
+    said = [r.getMessage() for r in caplog.records if "no approval is taken" in r.getMessage()]
+    versions = f"of version {read_as[0]} and its declaration of version {read_as[1]}"
+    assert said == [f"The state of a pipeline is {versions}: no approval is taken"] * 2
+    # A rejection asks nothing of the declaration, and is taken.
+    asked = world.pipelines.operations().count("get_pipeline")
+    assert world.post("reject")[0] == 200 and world.pipelines.operations().count("get_pipeline") == asked
+    # Twin: the next approval that waits, read when both answers name one version, is taken.
+    world.execution = world.pipelines.start(PIPELINE_ONE)
+    pipeline.state_version = pipeline.declared_version = 8
+    if canary:
+        assert world.post("approve", claims=ANN3)[1]["detail"] == release.RECEIPT_REQUIRED
+    else:
+        assert world.post("approve", claims=ANN3)[0] == 200
 
 
 # --- REL-03: the proposer of an approved change -----------------------------------------------------------

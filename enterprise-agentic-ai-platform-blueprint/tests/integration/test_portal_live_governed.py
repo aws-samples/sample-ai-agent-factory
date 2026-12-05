@@ -26,6 +26,7 @@ its own partition of the audit table and about another's.
 """
 from __future__ import annotations
 
+import functools
 import importlib.util
 import json
 import os
@@ -237,6 +238,156 @@ def test_a_tagged_pipeline_that_would_release_something_is_refused(pipelines):
     assert support.require_fixture_pipeline(pipelines, "two-approvals")["name"] == "two-approvals"
 
 
+def _nothing_was_touched(pipelines, name: str = "p") -> None:
+    """A start and a stop of a pipeline that is refused are refused too, and nothing reached the pipeline service."""
+    with pytest.raises(support.Refused, match=f"refusing to touch the pipeline {name}"):
+        support.start_execution(pipelines, name, "request-1")
+    with pytest.raises(support.Refused, match=f"refusing to touch the pipeline {name}"):
+        support.stop_executions(pipelines, name, since=0)
+    assert [_calls(pipelines, operation) for operation in ("StartPipelineExecution", "StopPipelineExecution", "PutApprovalResult")] == [0, 0, 0]
+
+
+# Every category of an action that is neither a source nor a manual approval, with a provider of that category. The
+# last is the commands action of a pipeline of type V2.
+OTHER_CATEGORIES = {"Build": "CodeBuild", "Deploy": "CloudFormation", "Test": "CodeBuild", "Invoke": "Lambda", "Compute": "Commands"}
+
+
+@pytest.mark.parametrize("category", sorted(OTHER_CATEGORIES))
+def test_a_tagged_pipeline_with_one_action_of_any_other_category_is_refused(pipelines, category):
+    """What a fixture may hold is listed, and nothing else is taken: an action of a category the list does not have does something."""
+    pipelines.create_pipeline(pipeline=_declaration("p", [_stage("Extra", "Step", category, OTHER_CATEGORIES[category])]), tags=TAGS)
+    with pytest.raises(support.Refused, match=f"holds actions of the categories {category}\\. .*Extra/Step is not it: it is not named CanaryDeploy"):
+        support.require_fixture_pipeline(pipelines, "p")
+    _nothing_was_touched(pipelines)
+    # The list is the two categories a fixture is made of, and the service knows these seven.
+    assert support.FIXTURE_CATEGORIES == {"Source", "Approval"}
+    assert set(OTHER_CATEGORIES) | support.FIXTURE_CATEGORIES == {"Source", "Build", "Deploy", "Test", "Invoke", "Approval", "Compute"}
+    # Twin: the same step as a manual approval is a fixture.
+    pipelines.create_pipeline(pipeline=_declaration("q", [_stage("Extra", "Step", "Approval", "Manual")]), tags=TAGS)
+    assert support.require_fixture_pipeline(pipelines, "q")["name"] == "q"
+
+
+# --- no action that the portal takes for an evaluation gate, and no stage that runs more than its actions ---
+
+GATE = support.RELEASE_GATE_ACTION
+MANUAL_APPROVAL = {"category": "Approval", "owner": "AWS", "provider": "Manual", "version": "1"}
+
+
+def _second_source(name: str) -> dict:
+    declaration = _declaration("p")
+    declaration["stages"][0]["actions"].append({"name": name, "actionTypeId": {"category": "Source", "owner": "AWS", "provider": "S3", "version": "1"}})
+    return declaration
+
+
+# Where a fixture could hold an action of the gate's name: each is a pipeline of sources and manual approvals only, with or
+# without the receipt marker, so nothing but the name speaks against it. `named` puts the name in.
+NAMED_LIKE_THE_GATE = {
+    "the hold before the production stage": lambda named: _declaration("p", [_stage("Hold", named, "Approval", "Manual")]),
+    "a review beside the production approval": lambda named: _holding("p", {"name": named, "actionTypeId": dict(MANUAL_APPROVAL), "runOrder": 2}),
+    "a second source": _second_source,
+    "the hold of a fixture with the marker": lambda named: _holding("p", _marker(), extra=[_stage("Hold", named, "Approval", "Manual")]),
+    "the hold of a fixture whose marker is handed another variable": lambda named: _holding(
+        "p", _marker(configuration=_settings(EnvironmentVariables='[{"name":"OTHER","value":"x"}]')), extra=[_stage("Hold", named, "Approval", "Manual")]
+    ),
+    "a review behind the marker": lambda named: _holding("p", _marker(), {"name": named, "actionTypeId": dict(MANUAL_APPROVAL), "runOrder": 3}),
+}
+
+
+@pytest.mark.parametrize("case", sorted(NAMED_LIKE_THE_GATE))
+def test_a_fixture_that_holds_an_action_named_like_the_evaluation_gate_is_refused(pipelines, case):
+    """The portal finds a gate's run by the name alone. With such an action an approval that is sent to be refused could be taken."""
+    assert GATE == "EvaluationGate"
+    pipelines.create_pipeline(pipeline=NAMED_LIKE_THE_GATE[case](GATE), tags=TAGS)
+    with pytest.raises(support.Refused) as refused:
+        support.require_fixture_pipeline(pipelines, "p")
+    said = str(refused.value)
+    assert "refusing to touch the pipeline p: its stage " in said and "holds an action named EvaluationGate" in said
+    # The refusal says why: how the portal finds a gate, and what an approval "to be refused" would then be.
+    assert "by that name alone" in said and "would be a complete approval" in said and "Give the action another name" in said
+    _nothing_was_touched(pipelines)
+    # Twin: the same pipeline with any other name in that place is a fixture. A name that only begins or ends like it, too.
+    for number, named in enumerate(("GatewayPermissionReady", "EvaluationGateReview", "PreEvaluationGate", "evaluationgate")):
+        twin = NAMED_LIKE_THE_GATE[case](named)
+        twin["name"] = f"twin-{number}"
+        pipelines.create_pipeline(pipeline=twin, tags=TAGS)
+        assert support.require_fixture_pipeline(pipelines, f"twin-{number}")["name"] == f"twin-{number}"
+
+
+def test_the_name_a_fixture_may_not_hold_is_the_one_the_portal_finds_a_gate_by():
+    """Read from the product's own source as text. The portal looks at the name of an action and at nothing else of it."""
+    import ast
+
+    source = (support.API_SOURCE / "portal_api" / "release.py").read_text()
+    names = {
+        node.targets[0].id: ast.literal_eval(node.value)
+        for node in ast.parse(source).body
+        if isinstance(node, ast.Assign) and isinstance(node.targets[0], ast.Name) and node.targets[0].id == "GATE_ACTION"
+    }
+    assert names == {"GATE_ACTION": support.RELEASE_GATE_ACTION}
+    # Whether a pipeline has a gate, and which run is the gate's, are both asked of the action's name alone.
+    assert 'action.get("actionName") == GATE_ACTION' in source and "if run.action == GATE_ACTION" in source
+
+
+# A rule of a stage condition that invokes a function, and one that runs commands, as the pipeline service declares them.
+INVOKES = {"name": "Notify", "ruleTypeId": {"category": "Rule", "owner": "AWS", "provider": "LambdaInvoke", "version": "1"}, "configuration": {"FunctionName": "notify"}}
+COMMANDS = {"name": "Run", "ruleTypeId": {"category": "Rule", "owner": "AWS", "provider": "Commands", "version": "1"}, "commands": ["./release.sh"]}
+# (the member of the stage, the stage by its place, what it declares)
+STAGE_RUNS_MORE = {
+    "a rule that invokes a function before the production stage is entered": ("beforeEntry", -1, {"conditions": [{"result": "FAIL", "rules": [INVOKES]}]}),
+    "a rule that invokes a function when the hold succeeds": ("onSuccess", 1, {"conditions": [{"result": "FAIL", "rules": [INVOKES]}]}),
+    "a rule that invokes a function when the production stage fails": ("onFailure", -1, {"conditions": [{"result": "FAIL", "rules": [INVOKES]}]}),
+    "a rule that runs commands when the production stage succeeds": ("onSuccess", -1, {"conditions": [{"result": "FAIL", "rules": [COMMANDS]}]}),
+    "a rule that invokes a function when the source stage succeeds": ("onSuccess", 0, {"conditions": [{"result": "ROLLBACK", "rules": [INVOKES]}]}),
+    "a rollback when the production stage fails": ("onFailure", -1, {"result": "ROLLBACK"}),
+    "another attempt when the production stage fails": ("onFailure", -1, {"result": "RETRY", "retryConfiguration": {"retryMode": "FAILED_ACTIONS"}}),
+    "a blocker": ("blockers", -1, [{"name": "Freeze", "type": "Schedule"}]),
+}
+
+
+def _declaring(name: str, member: str, place: int, declared) -> dict:
+    """A fixture with a hold before its production stage, one of whose stages declares more than its actions."""
+    declaration = _declaration(name, [_stage("Hold", "GatewayPermissionReady", "Approval", "Manual")])
+    declaration["stages"][place][member] = declared
+    return declaration
+
+
+@pytest.mark.parametrize("case", sorted(STAGE_RUNS_MORE))
+def test_a_fixture_whose_stage_declares_more_than_its_actions_is_refused(pipelines, case):
+    """Only actions were looked at. A stage of a pipeline of type V2 can run rules, roll back and try again by what it declares."""
+    member, place, declared = STAGE_RUNS_MORE[case]
+    assert member in support.STAGE_CONDITIONS == ("beforeEntry", "onSuccess", "onFailure", "blockers")
+    pipelines.create_pipeline(pipeline=_declaring("p", member, place, declared), tags=TAGS)
+    stage = ("Source", "Hold", STAGE)[place]
+    with pytest.raises(support.Refused, match=f"refusing to touch the pipeline p: its stage {stage} declares {member}\\. .*A fixture runs nothing but its actions"):
+        support.require_fixture_pipeline(pipelines, "p")
+    _nothing_was_touched(pipelines)
+    # With the receipt marker in place it is refused in the same way.
+    marked = _holding("m", _marker(), extra=[_stage("Hold", "GatewayPermissionReady", "Approval", "Manual")])
+    marked["stages"][place][member] = declared
+    pipelines.create_pipeline(pipeline=marked, tags=TAGS)
+    with pytest.raises(support.Refused, match=f"its stage {stage} declares {member}"):
+        support.require_fixture_pipeline(pipelines, "m")
+    # Twin: the same pipeline whose stage names the member and declares nothing there is a fixture, and so is one without it.
+    for number, empty in enumerate(({}, [], None)):
+        pipelines.create_pipeline(pipeline=_declaring(f"empty-{number}", member, place, empty), tags=TAGS)
+        assert support.require_fixture_pipeline(pipelines, f"empty-{number}")["name"] == f"empty-{number}"
+    pipelines.create_pipeline(pipeline=_declaration("without", [_stage("Hold", "GatewayPermissionReady", "Approval", "Manual")]), tags=TAGS)
+    assert support.require_fixture_pipeline(pipelines, "without")["name"] == "without"
+
+
+def test_a_stage_that_declares_several_things_is_refused_with_all_of_them_named(pipelines):
+    declaration = _declaring("p", "onSuccess", -1, {"conditions": [{"result": "FAIL", "rules": [INVOKES]}]})
+    declaration["stages"][-1].update(beforeEntry={"conditions": [{"result": "FAIL", "rules": [COMMANDS]}]}, onFailure={"result": "ROLLBACK"})
+    pipelines.create_pipeline(pipeline=declaration, tags=TAGS)
+    with pytest.raises(support.Refused, match=f"its stage {STAGE} declares beforeEntry, onSuccess, onFailure\\. "):
+        support.require_fixture_pipeline(pipelines, "p")
+    # The two documented fixtures declare none of it and hold no action of the gate's name: both are taken, as before.
+    assert support.require_fixture_pipeline(pipelines, FIXTURE)["name"] == FIXTURE
+    hold = _stage("RegistryRoles", "GatewayPermissionReady", "Approval", "Manual")
+    pipelines.create_pipeline(pipeline=_holding("documented-with-marker", _marker(), extra=[hold]), tags=TAGS)
+    assert support.receipt_marker(support.require_fixture_pipeline(pipelines, "documented-with-marker")) is not None
+
+
 # --- the one action a fixture may hold besides: the receipt marker -------------------------------
 
 VARIABLES = json.dumps(
@@ -325,6 +476,10 @@ NOT_THE_MARKER = {
         lambda: _holding("p", _marker(actionTypeId={"category": "Invoke", "owner": "AWS", "provider": "Lambda", "version": "1"})),
         "holds actions of the categories Invoke.*not an AWS CodeBuild",
     ),
+    "a commands action of that name": (
+        lambda: _holding("p", _marker(actionTypeId={"category": "Compute", "owner": "AWS", "provider": "Commands", "version": "1"})),
+        "holds actions of the categories Compute.*not an AWS CodeBuild",
+    ),
     "a role of its own": (lambda: _holding("p", _marker(roleArn=f"arn:aws:iam::{ACCOUNT}:role/builds")), "names a role of its own"),
     "a stage behind": (lambda: _elsewhere(behind=True), "Canary/CanaryDeploy is not it: it does not stand in the stage Prod"),
     "a stage before": (lambda: _elsewhere(behind=False), "Canary/CanaryDeploy is not it: it does not stand in the stage Prod"),
@@ -332,6 +487,14 @@ NOT_THE_MARKER = {
     "beside the approval": (lambda: _holding("p", _marker(order=1)), "not placed after the production approval"),
     "no place of its own": (lambda: _holding("p", _marker(order=None)), "not placed after the production approval"),
     "after an approval that is not the production approval": (lambda: _holding("p", _marker(), approval="Review"), "not placed after the production approval"),
+    "between the two production approvals": (
+        lambda: _holding("p", _marker(order=2), {"name": support.RELEASE_APPROVAL_ACTIONS[1], "actionTypeId": dict(MANUAL_APPROVAL), "runOrder": 3}),
+        "not placed after the production approval",
+    ),
+    "beside the second of the two production approvals": (
+        lambda: _holding("p", _marker(order=2), {"name": support.RELEASE_APPROVAL_ACTIONS[1], "actionTypeId": dict(MANUAL_APPROVAL), "runOrder": 2}),
+        "not placed after the production approval",
+    ),
     "a second one": (lambda: _holding("p", _marker(), _marker(order=3)), "holds 2 actions that are neither a source nor a manual approval"),
     "a deployment behind it": (
         lambda: _holding("p", _marker(), {"name": "Deploy", "actionTypeId": {"category": "Deploy", "owner": "AWS", "provider": "CloudFormation", "version": "1"}, "runOrder": 3}),
@@ -461,6 +624,34 @@ def test_where_a_pipeline_waits_is_read_from_its_state_by_the_names_the_state_gi
     # Twin: a pipeline at whose approvals nothing waits names none.
     support.stop_executions(pipelines, "with-hold", since=0)
     assert support.approvals_that_wait(pipelines, "with-hold") == []
+
+
+def test_the_read_that_lists_where_a_pipeline_waits_withholds_every_token_it_reads(pipelines, capsys):
+    """In some checks it is the only read of the state: a token that no other helper has read is not printed either."""
+    hold = _stage("RegistryRoles", "GatewayPermissionReady", "Approval", "Manual")
+    pipelines.create_pipeline(pipeline=_declaration("listed-only", [hold]), tags=TAGS)
+    state = pipelines.get_pipeline_state(name="listed-only")
+    tokens = [action["latestExecution"]["token"] for stage in state["stageStates"] for action in stage["actionStates"] if (action.get("latestExecution") or {}).get("token")]
+    assert len(tokens) == 1 and support.EXECUTION_ID.fullmatch(tokens[0])
+    # Twin: until a helper of this file reads it, the token is an identifier like any other, and would be printed.
+    assert support.redact(f"token {tokens[0]}") == f"token {tokens[0]}"
+    waits = support.approvals_that_wait(pipelines, "listed-only")
+    assert [(entry["stage"], entry["action"], entry["token"]) for entry in waits] == [("RegistryRoles", "GatewayPermissionReady", tokens[0])]
+    # No other helper was asked about that approval: the read itself withheld the token.
+    support.tell(f"where it waits: {waits}")
+    assert tokens[0] not in capsys.readouterr().out
+    assert support.redact(f"token {tokens[0]}") == "token <approval token>"
+    assert support.scrub({"waits": waits})["waits"][0]["token"] == "<approval token>"
+    # The same for two approvals that wait at once, each with a token of its own.
+    operator = pipelines.client(f"arn:aws:iam::{ACCOUNT}:user/operator")
+    operator.put_approval_result(pipelineName="listed-only", stageName="RegistryRoles", actionName="GatewayPermissionReady", result={"status": "Approved", "summary": "let on"}, token=tokens[0])
+    support.start_execution(pipelines, "listed-only", "request-1")
+    state = json.dumps(pipelines.get_pipeline_state(name="listed-only"), default=str)
+    both = support.approvals_that_wait(pipelines, "listed-only")
+    assert len(both) == 2 and all(entry["token"] in state for entry in both) and tokens[0] not in {entry["token"] for entry in both}
+    support.tell(f"where it waits now: {both}")
+    printed = capsys.readouterr().out
+    assert not any(entry["token"] in printed for entry in both) and printed.count("<approval token>") == 2
 
 
 def test_a_start_that_is_repeated_with_the_same_request_token_starts_one_execution(pipelines):
@@ -1078,3 +1269,433 @@ def test_the_partitions_the_roles_are_asked_about_are_the_ones_the_product_write
         the_other = {"proposer": "change approver", "change approver": "proposer"}[part]
         other = support.PROPOSAL_PARTITIONS[the_other].format(tenant_id="ws1", agent_id="alpha-agent")
         assert not any(fnmatch.fnmatchcase(other, pattern) for pattern in keys[declared]), (other, keys[declared])
+
+
+# --- the release approval module's own promises, without a portal and without AWS ------------------
+#
+# The module runs against real accounts, so what it promises never to do must hold before it is run there.
+# It is loaded here as pytest loads it, with the variables it asks for set for the import only, and its own
+# functions are called against the stand-in pipeline service and against a portal that is a function of
+# this file. While it is loaded no connection can be opened, and no session of the SDK can be built.
+
+RELEASE_MODULE = "test_agent_factory_portal_release"
+HOLD = ("RegistryRoles", "GatewayPermissionReady")
+# What the module asks for in its environment before it loads. The address is one that nothing serves.
+RELEASE_SETTINGS = {
+    "PORTAL_API_BASE_URL": "https://portal.invalid/api/v1",
+    "PORTAL_RELEASE": "1",
+    "PORTAL_REGION": REGION,
+    "PORTAL_USER_POOL_ID": "eu-west-1_Example01",
+    "PORTAL_CLIENT_ID": "client",
+    "PORTAL_RELEASE_AGENT_ID": "agent-of-the-fixture",
+    "PORTAL_RELEASE_PIPELINE": FIXTURE,
+}
+NOTHING_OF_AWS = {"AWS_CONFIG_FILE": os.devnull, "AWS_SHARED_CREDENTIALS_FILE": os.devnull, "AWS_EC2_METADATA_DISABLED": "true"}
+CELL = {"tenant_id": "ws1", "environment": "nonprod", "agent_id": "agent-of-the-cell"}
+PEOPLE = {"security": "token-of-security", "approver": "token-of-the-approver"}
+WAITS = "0a1b2c3d-1111-4222-8333-aaaabbbbcccc"
+
+
+def _load_release_module(more: dict[str, str]):
+    """The module as pytest loads it, with its settings in the environment for the import only.
+
+    A module that skipped itself here would take every test below with it, and a skip says nothing:
+    it is turned into a failure.
+    """
+    kept = sys.modules.get("portal_live_support")
+    settings = {**RELEASE_SETTINGS, **more}
+    before = {key: value for key, value in os.environ.items() if key.startswith("PORTAL_")}
+    for key in before:
+        del os.environ[key]
+    os.environ.update(settings)
+    spec = importlib.util.spec_from_file_location(f"offline_{RELEASE_MODULE}", HERE / f"{RELEASE_MODULE}.py")
+    module = importlib.util.module_from_spec(spec)
+    try:
+        spec.loader.exec_module(module)
+    except pytest.skip.Exception as skipped:
+        pytest.fail(f"{RELEASE_MODULE}.py skipped itself although its settings were given ({skipped}): nothing of it was tested")
+    finally:
+        for key in settings:
+            os.environ.pop(key, None)
+        os.environ.update(before)
+        # The module registers a copy of the helper of its own. What was registered before is put back.
+        if kept is not None:
+            sys.modules["portal_live_support"] = kept
+        else:
+            sys.modules.pop("portal_live_support", None)
+    return module
+
+
+def _no_portal(method, path, token=None, body=None):
+    raise AssertionError(f"a test of the release approval module asked the portal: {method} {path}")
+
+
+def never_skipped(test):
+    """A test of this section that ends as skipped has shown nothing, and a run that skips is green: it fails instead."""
+
+    @functools.wraps(test)
+    def run(*arguments, **named):
+        try:
+            return test(*arguments, **named)
+        except pytest.skip.Exception as skipped:
+            pytest.fail(f"{test.__name__} ended in a skip that nothing in it expected: {skipped}")
+
+    return run
+
+
+@pytest.fixture
+def release_module(monkeypatch):
+    """`release_module(**more)`: the live release approval module, loaded offline with those variables beside its own."""
+    import socket
+
+    def no_connection(*_arguments, **_named):
+        raise AssertionError("a test of the release approval module opened a connection")
+
+    def no_request(_api, method, path, *_arguments, **_named):
+        raise AssertionError(f"a test of the release approval module sent a request: {method} {path}")
+
+    def no_session(*_arguments, **_named):
+        raise AssertionError("a test of the release approval module asked for a session of the SDK")
+
+    monkeypatch.setattr(socket.socket, "connect", no_connection)
+    monkeypatch.setattr(socket, "create_connection", no_connection)
+    for name, value in NOTHING_OF_AWS.items():
+        monkeypatch.setenv(name, value)
+    for name in ("AWS_PROFILE", "AWS_DEFAULT_PROFILE", "AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN"):
+        monkeypatch.delenv(name, raising=False)
+    # What the shell of a live run holds for the module is not there for these tests: each says what it loads with.
+    for name in [name for name in os.environ if name.startswith("PORTAL_")]:
+        monkeypatch.delenv(name)
+
+    def load(**more: str):
+        module = _load_release_module(more)
+        # Whatever the module sends goes through these two functions. A test that wants a portal gives the first one.
+        monkeypatch.setattr(module, "_send", _no_portal)
+        monkeypatch.setattr(module.support, "api_request", no_request)
+        monkeypatch.setattr(module.support, "session_for", no_session)
+        return module
+
+    return load
+
+
+class Portal:
+    """What the module is answered in place of the portal: the release evidence of one execution, and a refusal of whatever is sent."""
+
+    def __init__(self, execution_id: str = WAITS, required: object = True) -> None:
+        self.requests: list[tuple[str, str, object, object]] = []
+        self.evidence = {
+            "release_approval": {"state": "waiting", "detail": None, "attestation_required": required, "paused_at": [], "paused_more": 0},
+            "pending_approval": {"execution_id": execution_id, "cell": dict(CELL)},
+            "release_evidence": {"evidence_sha256": "ab" * 32},
+        }
+
+    def __call__(self, method, path, token=None, body=None):
+        self.requests.append((method, path, token, body))
+        if method == "GET":
+            return 200, json.loads(json.dumps(self.evidence))
+        return 403, {"detail": "refused by a rule"}
+
+    def decisions(self) -> list[tuple[str, object, dict]]:
+        """Every decision that was sent: (path, token, body)."""
+        return [(path, token, body) for method, path, token, body in self.requests if method == "POST"]
+
+
+def _live(marker: dict | None, **more) -> dict:
+    """As much of the run's state as a decision needs: the marker the fixture declares, and the run's people."""
+    return {"marker": marker, "people": dict(PEOPLE), "shown": set(), "cell": None, **more}
+
+
+@never_skipped
+def test_the_release_module_is_loaded_offline_and_one_that_skips_itself_is_a_failure(release_module):
+    import socket
+
+    registered = sys.modules.get("portal_live_support")
+    module = release_module()
+    for name in ("_never_attested", "_requires_the_statement", "_takes_no_approval", "_other_approval", "_let_on", "_fixture_pipeline", "_decide"):
+        assert callable(getattr(module, name)), name
+    assert (module.API, module.PIPELINE, module.OTHER, module.RECEIPT) == (RELEASE_SETTINGS["PORTAL_API_BASE_URL"], FIXTURE, None, False)
+    assert (module.STAGE, module.ACTION) == (STAGE, ACTION)
+    # The settings were there for the import only, and the helper that was registered before is registered again.
+    assert not [name for name in RELEASE_SETTINGS if name in os.environ]
+    assert sys.modules.get("portal_live_support") is registered and module.support is not support
+    # Nothing of it reaches a network, AWS or a portal.
+    with pytest.raises(AssertionError, match="opened a connection"):
+        socket.create_connection(("127.0.0.1", 9), timeout=1)
+    with pytest.raises(AssertionError, match="asked the portal: GET /agents"):
+        module._get("/agents")
+    with pytest.raises(AssertionError, match="sent a request: GET /agents"):
+        module.support.api_request(module.API, "GET", "/agents", None)
+    with pytest.raises(AssertionError, match="asked for a session"):
+        module.support.session_for("PLATFORM", REGION)
+    # Twin: without its two variables the module skips itself, which is what it does in every run of the
+    # repository's tests. Loaded for these tests that is a failure, not a skip.
+    for missing in ({"PORTAL_RELEASE": "0"}, {"PORTAL_API_BASE_URL": ""}):
+        with pytest.raises(pytest.fail.Exception, match="skipped itself although its settings were given"):
+            release_module(**missing)
+    assert not [name for name in RELEASE_SETTINGS if name in os.environ]
+
+
+@never_skipped
+def test_an_approval_of_a_fixture_with_the_marker_goes_without_the_statement_and_only_when_the_portal_asks_for_it(release_module, monkeypatch):
+    """What the run sends to be refused can never be a complete approval: not attested, and sent only to a portal that asks for the statement."""
+    module = release_module()
+    with_marker, without = _live(_marker()), _live(None)
+    assert [module._never_attested(live, action) for live in (with_marker, without) for action in ("approve", "reject")] == [True, False, False, False]
+    reason = "Live validation: an attempt that must be refused."
+    path = f"/agents/{CELL['agent_id']}/release"
+    # A fixture with the marker, and a portal that says the statement is required: sent, and never with the statement,
+    # whatever the check asked for and whatever it changed in the body.
+    portal = Portal()
+    monkeypatch.setattr(module, "_send", portal)
+    for attested, changes in ((True, None), (False, None), (None, None), (True, {"evidence_attested": True}), (None, {"evidence_attested": True, "note": "more"})):
+        assert module._decide(with_marker, "approve", "approver", WAITS, reason, attested, changes=changes) == (403, {"detail": "refused by a rule"})
+    sent = portal.decisions()
+    assert len(sent) == 5 and all((where, token) == (f"{path}/approve", PEOPLE["approver"]) for where, token, _body in sent)
+    assert not [body for _where, _token, body in sent if "evidence_attested" in body]
+    assert sent[0][2] == {"tenant_id": "ws1", "environment": "nonprod", "execution_id": WAITS, "reason": reason, "evidence_sha256": "ab" * 32}
+    assert sent[4][2]["note"] == "more"
+    # The portal's own answer was read before each of them, as the person who reads for the run.
+    assert [(method, token) for method, _path, token, _body in portal.requests].count(("GET", PEOPLE["security"])) == 5
+    # A portal that does not say so is sent no approval: the check stops there.
+    for said in (False, None, "true", 1):
+        portal = Portal(required=said)
+        monkeypatch.setattr(module, "_send", portal)
+        with pytest.raises(pytest.fail.Exception, match="does not say that an approval of execution .* needs the statement.*No approval was sent"):
+            module._decide(with_marker, "approve", "approver", WAITS, reason, True)
+        assert portal.decisions() == [] and len(portal.requests) == 1, said
+        # A rejection is what the portal takes of such a pipeline: it is sent as the check asked, in any case.
+        assert module._decide(with_marker, "reject", "approver", WAITS, reason, True)[0] == 403
+        assert portal.decisions() == [(f"{path}/reject", PEOPLE["approver"], {**sent[0][2], "evidence_attested": True})]
+    # Twin: on a fixture without the marker an approval is sent as the check asked, attested or not, to any portal.
+    for said in (True, False):
+        portal = Portal(required=said)
+        monkeypatch.setattr(module, "_send", portal)
+        module._decide(without, "approve", "approver", WAITS, reason, True)
+        module._decide(without, "approve", "approver", WAITS, reason)
+        assert [body.get("evidence_attested") for _where, _token, body in portal.decisions()] == [True, None]
+
+
+@never_skipped
+def test_the_portals_answer_must_show_that_approval_as_waiting_and_say_that_the_statement_is_required(release_module):
+    module = release_module()
+    assert module._requires_the_statement(Portal().evidence, WAITS) is None
+    other = "9f8e7d6c-1111-4222-8333-ddddeeeeffff"
+    paused = {"release_approval": {"state": "paused_elsewhere", "detail": "paused", "attestation_required": False}, "pending_approval": None, "release_evidence": None}
+    not_this = [
+        Portal(required=False).evidence,  # a pipeline in which the portal finds a gate
+        Portal(required=None).evidence,
+        Portal(required="True").evidence,  # the word, and not the value
+        Portal(execution_id=other).evidence,  # the approval of another execution
+        paused,  # no production approval waits: the read says nothing of the statement
+        {**Portal().evidence, "release_approval": {**Portal().evidence["release_approval"], "state": "not_decidable"}},
+    ]
+    for evidence in not_this:
+        with pytest.raises(pytest.fail.Exception, match=f"holds the receipt marker {STAGE}/CanaryDeploy.*No approval was sent"):
+            module._requires_the_statement(evidence, WAITS)
+
+
+@never_skipped
+def test_at_a_pause_a_fixture_with_the_marker_is_sent_the_rejection_alone(release_module):
+    """While the pipeline is paused the portal says nothing of the statement, so an approval of such a fixture is not sent there."""
+    module = release_module()
+    assert module._decisions_at_a_pause(_live(_marker())) == (["reject"], ["approve"])
+    assert module._decisions_at_a_pause(_live(_marker(configuration=_settings(EnvironmentVariables="[]")))) == (["reject"], ["approve"])
+    # Twin: a fixture without the marker is sent both, and both are refused by the rule that nothing waits.
+    assert module._decisions_at_a_pause(_live(None)) == (["approve", "reject"], [])
+    # The check takes what it sends from there, and from nowhere else.
+    text = (HERE / f"{RELEASE_MODULE}.py").read_text()
+    assert text.count("decisions, not_sent = _decisions_at_a_pause(live) if cell else ([], [])\n") == 1 and text.count("    for decision in decisions:\n") == 1
+
+
+@never_skipped
+def test_the_checks_that_need_an_approval_to_be_taken_are_skipped_on_a_fixture_with_the_marker(release_module):
+    """Skipped before they look at the pipeline or ask the portal: the state they are handed holds the marker and nothing else."""
+    module = release_module()
+    with pytest.raises(pytest.skip.Exception, match=f"holds the receipt marker {STAGE}/CanaryDeploy, so this run has no production approval taken.*: this was not shown"):
+        module._takes_no_approval({"marker": _marker()}, "this")
+    assert module._takes_no_approval({"marker": None}, "this") is None
+    marked = {"marker": _marker()}
+    for check in (module.test_the_proposer_of_an_approved_change_cannot_approve_its_release, module.test_an_approver_approves_and_the_pipelines_action_shows_the_portals_summary):
+        with pytest.raises(pytest.skip.Exception, match="holds the receipt marker"):
+            check(marked)
+        # Twin: on a fixture without the marker the check goes on, and asks for the first thing it needs of the run.
+        with pytest.raises(KeyError):
+            check({"marker": None})
+    # A decision taken twice is checked on an approval this run had taken. With the marker there is none.
+    with pytest.raises(pytest.skip.Exception, match="no approval was decided in this run"):
+        module.test_a_decision_that_was_taken_cannot_be_taken_again(marked)
+    assert marked == {"marker": _marker()}
+
+
+def _with_a_hold(name: str = FIXTURE, *more: dict, extra: list | None = None) -> dict:
+    """A fixture with the hold before its production stage, and whatever its production stage holds besides the approval."""
+    return _holding(name, *more, extra=[_stage(*HOLD, "Approval", "Manual"), *(extra or [])])
+
+
+@never_skipped
+def test_the_hold_is_answered_in_the_pipeline_only_after_the_guard_was_asked_again(release_module, clock):
+    """The pipeline was a fixture when the run began. Before the run answers a step in it, it must still be one."""
+    module = release_module(PORTAL_RELEASE_OTHER_APPROVAL="/".join(HOLD))
+    assert module.OTHER == HOLD
+    service = stand_ins.PipelineService(ACCOUNT, REGION)
+    service.create_pipeline(pipeline=_with_a_hold(), tags=TAGS)
+    said: list[str] = []
+    live = {"pipelines": service, "tokens": set(), "say": said.append}
+    # The setup of a run takes the pipeline for a fixture, and an execution waits at the hold.
+    approvals, marker, receipt = module._fixture_pipeline(service, said.append)
+    assert (approvals, marker, receipt) == ([HOLD, (STAGE, ACTION)], None, False)
+    paused = module._at_the_step(live)
+    assert paused["status"] == "InProgress" and paused["token"] in live["tokens"]
+
+    def refused(match: str) -> None:
+        with pytest.raises(module.support.Refused, match=match):
+            module._let_on(live, paused)
+        assert _calls(service, "PutApprovalResult") == 0
+        still = module.support.waiting_approval(service, FIXTURE, *HOLD)
+        assert still is not None and (still["token"], still["execution_id"]) == (paused["token"], paused["execution_id"])
+
+    # The pipeline loses its tag between the setup and the answer: nothing is answered.
+    service.pipelines[FIXTURE]["tags"] = []
+    refused("not tagged purpose=portal-release-validation")
+    # It has the tag again, and has gained something an approval would release: nothing is answered.
+    service.pipelines[FIXTURE]["tags"] = list(TAGS)
+    declared = service.pipelines[FIXTURE]["declaration"]
+    declared["stages"].append(_stage("Deploy", "Deploy", "Deploy", "CloudFormation"))
+    refused("holds actions of the categories Deploy")
+    declared["stages"].pop()
+    # Its hold was renamed to what the portal takes for an evaluation gate, in a second stage: nothing is answered.
+    declared["stages"].insert(2, _stage("Gate", support.RELEASE_GATE_ACTION, "Approval", "Manual"))
+    refused("holds an action named EvaluationGate")
+    declared["stages"].pop(2)
+    assert said == [] and not clock.slept
+    # Twin: it is the fixture it was. The hold is answered once, as the operator and in its own stage, and the same
+    # execution then waits at its production approval, which nothing answered.
+    assert module._let_on(live, paused) == paused["execution_id"]
+    assert _calls(service, "PutApprovalResult") == 1
+    hold = module.support.approval_of(service, FIXTURE, *HOLD)
+    assert (hold["status"], hold["last_updated_by"]) == ("Succeeded", f"arn:aws:iam::{ACCOUNT}:user/operator")
+    assert module.RUN in hold["summary"] and "answered in the pipeline, not in the portal" in hold["summary"]
+    production = module.support.waiting_approval(service, FIXTURE, STAGE, ACTION)
+    assert production is not None and production["execution_id"] == paused["execution_id"] and production["token"] in live["tokens"]
+    assert len(said) == 1 and "was answered in the pipeline" in said[0]
+    # In the module's text: one answer to the pipeline service in all, in that function, behind the guard.
+    import ast
+
+    text = (HERE / f"{RELEASE_MODULE}.py").read_text()
+    answers = {
+        function.name: [ast.get_source_segment(text, node.func) for node in ast.walk(function) if isinstance(node, ast.Call)]
+        for function in ast.parse(text).body
+        if isinstance(function, ast.FunctionDef)
+    }
+    assert [name for name, calls in answers.items() if any(str(called).endswith("put_approval_result") for called in calls)] == ["_let_on"]
+    in_order = [called for called in answers["_let_on"] if called in ("support.require_fixture_pipeline", 'live["pipelines"].put_approval_result')]
+    assert in_order == ["support.require_fixture_pipeline", 'live["pipelines"].put_approval_result']
+
+
+@never_skipped
+def test_the_step_the_run_answers_itself_is_never_in_the_stage_of_the_production_approval(release_module, monkeypatch):
+    """With the Platform credentials the run answers a hold before the stage Prod, and nothing in that stage, whatever it is told."""
+    module = release_module()
+    assert module._other_approval() is None
+    in_production = (
+        {"PORTAL_RELEASE_OTHER_APPROVAL": f"{STAGE}/ProdGatewayApproval"},
+        {"PORTAL_RELEASE_OTHER_APPROVAL": f"{STAGE}/{ACTION}"},
+        {"PORTAL_RELEASE_OTHER_APPROVAL": f"{STAGE}/PlanReview"},
+        {"PORTAL_RELEASE_HOLD_STAGE": STAGE, "PORTAL_RELEASE_HOLD_ACTION": "PlanReview"},
+        {"PORTAL_RELEASE_OTHER_APPROVAL": f"{STAGE}/PlanReview", "PORTAL_RELEASE_HOLD_STAGE": STAGE, "PORTAL_RELEASE_HOLD_ACTION": "PlanReview"},
+    )
+    for named in in_production:
+        with monkeypatch.context() as environment:
+            for name, value in named.items():
+                environment.setenv(name, value)
+            with pytest.raises(RuntimeError, match=f"is in the stage {STAGE}.*this run answers nothing there itself"):
+                module._other_approval()
+        # The module does not load with such a step: no check of it runs.
+        with pytest.raises(RuntimeError, match=f"is in the stage {STAGE}"):
+            release_module(**named)
+    # Twin: a step of another stage is taken, in either form, and the two forms must name the same step.
+    for named in ({"PORTAL_RELEASE_OTHER_APPROVAL": "/".join(HOLD)}, {"PORTAL_RELEASE_HOLD_STAGE": HOLD[0], "PORTAL_RELEASE_HOLD_ACTION": HOLD[1]}):
+        assert release_module(**named).OTHER == HOLD
+    with pytest.raises(RuntimeError, match="name different steps"):
+        release_module(PORTAL_RELEASE_OTHER_APPROVAL="/".join(HOLD), PORTAL_RELEASE_HOLD_STAGE="Assets", PORTAL_RELEASE_HOLD_ACTION=HOLD[1])
+    for malformed in ("RegistryRoles", "RegistryRoles/", "/GatewayPermissionReady", "Registry Roles/Gate way"):
+        with pytest.raises(RuntimeError, match="is <stage>/<action>"):
+            release_module(PORTAL_RELEASE_OTHER_APPROVAL=malformed)
+
+
+@never_skipped
+def test_the_step_the_run_answers_is_the_one_manual_approval_before_the_production_stage(release_module):
+    """The run answers one step so that an execution reaches its production approval, and it answers no other."""
+    module = release_module(PORTAL_RELEASE_OTHER_APPROVAL="/".join(HOLD))
+    said: list[str] = []
+
+    def checked(declaration: dict):
+        service = stand_ins.PipelineService(ACCOUNT, REGION)
+        service.create_pipeline(pipeline=declaration, tags=TAGS)
+        try:
+            return module._fixture_pipeline(service, said.append)
+        finally:
+            assert [_calls(service, operation) for operation in ("StartPipelineExecution", "StopPipelineExecution", "PutApprovalResult")] == [0, 0, 0]
+
+    # A second manual approval before the stage Prod, before the step or behind it.
+    assets = _stage("Assets", "AssetsQualifiedBeforeRegistryRoles", "Approval", "Manual")
+    review = _stage("Review", "PlanReview", "Approval", "Manual")
+    for declaration in (_declaration(FIXTURE, [assets, _stage(*HOLD, "Approval", "Manual")]), _declaration(FIXTURE, [_stage(*HOLD, "Approval", "Manual"), review])):
+        with pytest.raises(RuntimeError, match=f"before the stage {STAGE} are \\[.*\\]\\. The step is the one manual approval before {STAGE}"):
+            checked(declaration)
+    # The step stands behind the stage Prod, so no manual approval stands before it.
+    behind = _declaration(FIXTURE)
+    behind["stages"].append(_stage(*HOLD, "Approval", "Manual"))
+    with pytest.raises(RuntimeError, match=f"before the stage {STAGE} are \\[\\]"):
+        checked(behind)
+    # The fixture declares no such step, or declares it as something that is no manual approval.
+    with pytest.raises(RuntimeError, match=f"has no manual approval {HOLD[0]}/{HOLD[1]}"):
+        checked(_declaration(FIXTURE))
+    with pytest.raises(RuntimeError, match=f"has no manual approval {HOLD[0]}/{HOLD[1]}"):
+        checked(_declaration(FIXTURE, [_stage(HOLD[0], "GatewayPermissionReadyToo", "Approval", "Manual")]))
+    # The fixture has no production approval of the name the run decides.
+    with pytest.raises(RuntimeError, match=f"has no manual approval {STAGE}/{ACTION}"):
+        checked(_holding(FIXTURE, approval="ProdGatewayApproval", extra=[_stage(*HOLD, "Approval", "Manual")]))
+    assert said == []
+    # Twin: the step is the one manual approval before the stage Prod. A review in the stage Prod does not count.
+    in_production = {"name": "Stack.PlanReview", "actionTypeId": dict(MANUAL_APPROVAL), "runOrder": 2}
+    assert checked(_with_a_hold(FIXTURE, in_production)) == ([HOLD, (STAGE, ACTION), (STAGE, "Stack.PlanReview")], None, False)
+    # Without the variables a hold is said and nothing is refused: the run answers no step.
+    plain = release_module()
+    service = stand_ins.PipelineService(ACCOUNT, REGION)
+    service.create_pipeline(pipeline=_with_a_hold(), tags=TAGS)
+    assert plain._fixture_pipeline(service, said.append) == ([HOLD, (STAGE, ACTION)], None, False)
+    assert len(said) == 1 and "PORTAL_RELEASE_OTHER_APPROVAL does not name: this run does not answer it" in said[0]
+
+
+@never_skipped
+def test_the_receipt_check_needs_the_marker_and_its_variable_in_the_fixture(release_module):
+    """PORTAL_RELEASE_RECEIPT=1 says what the fixture is. The run reads the declaration and stops when it says otherwise."""
+    module = release_module(PORTAL_RELEASE_RECEIPT="1", PORTAL_RELEASE_OTHER_APPROVAL="/".join(HOLD))
+    assert module.RECEIPT is True
+    said: list[str] = []
+
+    def checked(loaded, declaration: dict):
+        service = stand_ins.PipelineService(ACCOUNT, REGION)
+        service.create_pipeline(pipeline=declaration, tags=TAGS)
+        return loaded._fixture_pipeline(service, said.append)
+
+    with pytest.raises(RuntimeError, match=f"PORTAL_RELEASE_RECEIPT=1, and the fixture pipeline {FIXTURE} holds no such action"):
+        checked(module, _with_a_hold())
+    other_variable = _marker(configuration=_settings(EnvironmentVariables='[{"name":"OTHER","value":"x"}]'))
+    for unnamed in (other_variable, _marker(configuration={"ProjectName": support.RELEASE_FIXTURE_ABSENT_PROJECT})):
+        with pytest.raises(RuntimeError, match=f"holds that action without the environment variable {support.RELEASE_RECEIPT_VARIABLE}"):
+            checked(module, _with_a_hold(FIXTURE, unnamed))
+    assert said == []
+    # Twin: the marker with its variable. The run says what it then never has taken.
+    approvals, marker, receipt = checked(module, _with_a_hold(FIXTURE, _marker()))
+    assert (approvals, marker["name"], receipt) == ([HOLD, (STAGE, ACTION)], "CanaryDeploy", True)
+    assert said == [f"the fixture pipeline {FIXTURE} holds the receipt marker {STAGE}/CanaryDeploy: this run has no production approval taken, by any path, and the checks that need one are skipped"]
+    # Without the variable of the run nothing is assumed: the declaration says what the fixture holds, and the run says it.
+    plain = release_module(PORTAL_RELEASE_OTHER_APPROVAL="/".join(HOLD))
+    assert plain.RECEIPT is False
+    assert checked(plain, _with_a_hold())[1:] == (None, False)
+    assert checked(plain, _with_a_hold(FIXTURE, _marker()))[2] is True
+    assert "PORTAL_RELEASE_RECEIPT is not set, so the check of the rule about a release receipt is skipped as well" in said[-1]
+    assert checked(plain, _with_a_hold(FIXTURE, other_variable))[2] is False
+    assert f", without the variable {support.RELEASE_RECEIPT_VARIABLE}: this run has no production approval taken, by any path" in said[-1]

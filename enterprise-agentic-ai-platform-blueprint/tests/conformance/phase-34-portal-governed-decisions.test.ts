@@ -2244,11 +2244,28 @@ describe("Phase 34 — the stack and the portal API mean the same thing by relea
       expect(flow.indexOf("self._approved_proposers(", asked)).toBeGreaterThan(asked);
       expect(flow.indexOf(".put_approval_result(")).toBeGreaterThan(asked);
       expect(flow.lastIndexOf(".put_approval_result(")).toBe(flow.indexOf(".put_approval_result("));
-      // The declaration is asked for in one place of the whole package, and what leaves that
-      // place is the one fact.
+      // The declaration is asked for in one place of the whole package, by the name of the
+      // pipeline and for no version, and what leaves that place is the one fact and the
+      // version of the pipeline that the declaration is of.
       expect(packageSource.match(/\.get_pipeline\(/g)).toHaveLength(1);
-      expect(apiSource("portal_api", "aws", "pipeline_state.py")).toContain(
-        "    return release.declares_receipt(client.get_pipeline(name=pipeline_name))\n",
+      const stateSource = apiSource("portal_api", "aws", "pipeline_state.py");
+      expect(stateSource).toContain(
+        "    declaration = client.get_pipeline(name=pipeline_name)\n" +
+          "    return release.declares_receipt(declaration), release.version_declared(declaration)\n",
+      );
+      // The read API takes the fact alone: it offers, and compares no versions.
+      expect(stateSource).toContain("    return declared_receipt(client, pipeline_name)[0]\n");
+      // The function compares: a declaration of another version than the state it read, or an
+      // answer without a version, does not tell, and the approval is refused as not known.
+      const compared = flow.indexOf(
+        "facts[\"needs_receipt\"] = release.receipt_as_declared(declared, version, declared_version)",
+      );
+      expect(compared).toBeGreaterThan(-1);
+      expect(compared).toBeLessThan(asked);
+      expect(flow.match(/facts\["needs_receipt"\] = /g)).toHaveLength(1);
+      expect(rules).toContain(
+        "    if state_version is None or declared_version is None or state_version != declared_version:\n" +
+          "        return None\n    return needs_receipt\n",
       );
       // Both roles that ask hold the action, on the pipelines the cells name.
       expect(PORTAL_API_RELEASE_STATE_ACTIONS).toContain("codepipeline:GetPipeline");

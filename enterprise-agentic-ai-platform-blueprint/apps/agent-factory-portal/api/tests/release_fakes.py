@@ -29,7 +29,10 @@ the approval began to wait is the ``startTime`` of its action execution in
   action, its name, its type, its place in the stage and its settings. The
   settings of an AWS CodeBuild action hold its environment variables as
   one JSON text of a list (``EnvironmentVariables``). Nothing in it says
-  what an execution is doing.
+  what an execution is doing. It names the version of the pipeline it
+  declares (``version``), and the state names the version it is the state
+  of (``pipelineVersion``): the same number, unless the pipeline was
+  updated between the two requests.
 - ``PutApprovalResult``: takes ``Approved`` or ``Rejected`` with a summary of
   at most 512 characters and the token of an approval that is in progress.
   Any other token is refused with ``InvalidApprovalTokenException``: the
@@ -246,6 +249,11 @@ class Pipeline:
     # The whole answer of ``GetPipeline``, when a test puts one in the place of the declaration the
     # stand-in makes from the stages: see ``FakeCodePipeline.get_pipeline``.
     declared: Any = None
+    # The version of the pipeline as its state names it and as its declaration names it. A test
+    # that sets one of the two plays a pipeline that was updated between the two requests, and
+    # ``None`` leaves the member out of the answer.
+    state_version: Any = 1
+    declared_version: Any = 1
 
 
 class FakeCodePipeline:
@@ -485,6 +493,33 @@ class FakeCodePipeline:
             self.run(name, execution_id, stage, step, "Succeeded")
         return self.run(name, execution_id, stage, action, "InProgress")
 
+    def go_on_to_the_approval(self, name: str, execution_id: str, *, gate: str | None = "Succeeded") -> Run:
+        """Take an execution that waits at a manual approval before its production approval on to that approval.
+
+        The step it waited at was approved in the pipeline, and every action
+        between that one and the production approval succeeded, a manual
+        approval on the way included. The execution is in the stage ``Prod``
+        then. Returns the run of the production approval, which waits now.
+        ``gate`` is as for ``start``.
+        """
+        pipeline = self.pipelines[name]
+        execution = next(found for found in pipeline.executions if found.execution_id == execution_id)
+        waits = [run for run in pipeline.runs if run.execution_id == execution_id and run.status == "InProgress"]
+        if len(waits) != 1 or waits[0].token is None:
+            raise AssertionError(f"{execution_id} does not wait at one manual approval")
+        held = waits[0]
+        held.status, held.token = "Succeeded", None
+        order = [(stage, step) for stage, steps in pipeline.stages for step in steps]
+        for stage, step in order[order.index((held.stage, held.action)) + 1 :]:
+            if stage == "Prod" and step.endswith("Approval"):
+                execution.stage = stage
+                return self.run(name, execution_id, stage, step, "InProgress")
+            if step != "EvaluationGate":
+                self.run(name, execution_id, stage, step, "Succeeded")
+            elif gate is not None:
+                self.run(name, execution_id, stage, step, gate, summary="regression pass rate 100 %")
+        raise AssertionError(f"{name} has no production approval behind {held.stage}/{held.action}")
+
     def waiting_at(self, name: str, stage: str, action: str) -> Run:
         """The newest run of one action, as the pipeline holds it."""
         return [run for run in self.pipelines[name].runs if (run.stage, run.action) == (stage, action)][-1]
@@ -570,7 +605,8 @@ class FakeCodePipeline:
                     "status": held.status if held.stage == stage else "Succeeded",
                 }
             stages.append(entry)
-        return {"pipelineName": name, "pipelineVersion": 1, "stageStates": stages, "created": T0, "updated": T0}
+        version = {} if pipeline.state_version is None else {"pipelineVersion": pipeline.state_version}
+        return {"pipelineName": name, **version, "stageStates": stages, "created": T0, "updated": T0}
 
     def get_pipeline(self, name: str) -> dict[str, Any]:
         """The declaration of a pipeline: its stages and, of each action, its type, its place and its settings."""
@@ -597,7 +633,7 @@ class FakeCodePipeline:
                 "name": name,
                 "roleArn": PIPELINE_ROLE,
                 "stages": stages,
-                "version": 1,
+                **({} if pipeline.declared_version is None else {"version": pipeline.declared_version}),
                 "executionMode": "PARALLEL" if pipeline.parallel else "SUPERSEDED",
                 "pipelineType": "V2",
             },

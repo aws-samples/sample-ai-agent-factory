@@ -2094,6 +2094,17 @@ RELEASE_APPROVAL_ACTIONS = ("ProdApproval", "ProdGatewayApproval")
 RELEASE_CANARY_ACTION = "CanaryDeploy"
 RELEASE_RECEIPT_VARIABLE = "CANARY_PIPELINE_EXECUTION_ID"
 RELEASE_FIXTURE_ABSENT_PROJECT = "agenticai-portal-release-fixture-absent"
+# The name by which the portal finds the evaluation gate of a pipeline and its run in an execution: by the name
+# alone, in any stage and whatever the category of the action (apps/agent-factory-portal/api/portal_api/release.py,
+# GATE_ACTION). In a pipeline without such an action the portal takes an approval only with the statement that the
+# evidence was reviewed, and the release approval module sends the approvals that are to be refused without it. With
+# an action of this name that succeeded, such an approval would be a complete one. So a fixture holds no action of
+# this name, of any category and in any stage.
+RELEASE_GATE_ACTION = "EvaluationGate"
+# What a stage declares besides its actions: the conditions for entering it, for its success and for its failure,
+# and `blockers`, which the pipeline service keeps for a later use. The rules of a condition can invoke a function
+# or run commands, and what a stage declares for its failure can roll it back or try it again. A fixture holds none.
+STAGE_CONDITIONS = ("beforeEntry", "onSuccess", "onFailure", "blockers")
 # Of what type that action is, and the setting of it that holds its environment variables as a JSON text.
 RECEIPT_MARKER_TYPE = {"category": "Build", "owner": "AWS", "provider": "CodeBuild"}
 ENVIRONMENT_SETTING = "EnvironmentVariables"
@@ -2196,11 +2207,25 @@ def names_the_receipt_variable(marker: dict[str, Any]) -> bool:
 def require_fixture_pipeline(codepipeline: Any, name: str) -> dict[str, Any]:
     """Refuse a pipeline that is not a fixture for the release approval checks. Its declaration when it is one.
 
-    Every step that starts, decides or stops an execution asks first. A
-    fixture carries the tag, holds no action but sources and manual
-    approvals (so that an approval releases nothing), and does not run its
-    executions in parallel: for such a pipeline the pipeline service hands
-    out no approval token where the portal reads it.
+    Every step that starts or stops an execution, or answers a step in the
+    pipeline, asks first. A decision that is sent through the portal does
+    not ask: there the portal chooses the pipeline, by the agent's cell,
+    and what ties the request to the fixture is the execution it names,
+    one that the run saw waiting in the fixture. A fixture carries the
+    tag, holds no action but sources and manual approvals (so that an
+    approval releases nothing), and does not run its executions in
+    parallel: for such a pipeline the pipeline service hands out no
+    approval token where the portal reads it.
+
+    Two more things are refused, because of what they would let an
+    execution of the fixture do. An action named `EvaluationGate`, of
+    any category and in any stage: the portal finds the run of a
+    pipeline's evaluation gate by that name alone, so with such an
+    action an approval that the live module sends to be refused could be
+    taken. And a stage that declares `beforeEntry`, `onSuccess`,
+    `onFailure` or `blockers`: the rules of a condition can invoke a
+    function or run commands, so the stage would run more than its
+    actions.
 
     One action more is taken, and only as it is described here: the
     receipt marker (`receipt_marker`). It stands in the stage of the
@@ -2218,11 +2243,11 @@ def require_fixture_pipeline(codepipeline: Any, name: str) -> dict[str, Any]:
     no AWS CodeBuild permission, so the action fails before a build
     starts even if it is reached. And an execution reaches it only
     after its production approval was approved: with the marker in
-    place the live module approves nothing, by any path, and ends with
-    a rejection. Of this, the declaration is what is checked here: the
-    name of the project, the kind of the action, its role and its
-    place. That no project of that name exists, and what the
-    pipeline's role may do, is not asked of AWS here.
+    place the live module has no production approval taken, by any
+    path, and ends with a rejection. Of this, the declaration is what
+    is checked here: the name of the project, the kind of the action,
+    its role and its place. That no project of that name exists, and
+    what the pipeline's role may do, is not asked of AWS here.
     """
     if not isinstance(name, str) or not PIPELINE_NAME.fullmatch(name):
         raise Refused(f"{name!r} is not the name of a pipeline")
@@ -2241,6 +2266,21 @@ def require_fixture_pipeline(codepipeline: Any, name: str) -> dict[str, Any]:
     declaration = found["pipeline"]
     # Refused unless every action is a source or a manual approval, or the one receipt marker.
     receipt_marker(declaration, name)
+    for stage in declaration.get("stages", []):
+        if any(action.get("name") == RELEASE_GATE_ACTION for action in stage.get("actions", [])):
+            raise Refused(
+                f"refusing to touch the pipeline {name}: its stage {stage.get('name')} holds an action named {RELEASE_GATE_ACTION}. The portal "
+                "finds the run of an evaluation gate by that name alone, in any stage and whatever the action is. Once such an action has succeeded "
+                "in an execution, the portal takes an approval without the statement that the evidence was reviewed, so an approval that is sent to "
+                "be refused would be a complete approval. Give the action another name"
+            )
+        declared = [member for member in STAGE_CONDITIONS if stage.get(member)]
+        if declared:
+            raise Refused(
+                f"refusing to touch the pipeline {name}: its stage {stage.get('name')} declares {', '.join(declared)}. What a stage declares there "
+                "runs when the stage is entered, succeeds or fails: rules, which can invoke a function or run commands, and a rollback or another "
+                "attempt of the stage. A fixture runs nothing but its actions"
+            )
     if declaration.get("executionMode") == "PARALLEL":
         raise Refused(f"the pipeline {name} runs its executions in parallel: the pipeline service hands out no approval token for it in its state")
     return declaration

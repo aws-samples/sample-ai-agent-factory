@@ -1444,7 +1444,11 @@ VERSION_AS_IT_WAS = re.compile(r"([0-9]+)\.([0-9]+)\.([0-9]+)", re.ASCII)
 
 
 def test_a_version_is_read_in_one_pass_and_is_what_the_pattern_accepted():
-    """A caller sends the version, so no regular expression is applied to it. The accepted values are the same."""
+    """A caller sends the version, so no regular expression is applied to it.
+
+    For values of up to 255 characters the accepted values are the same. A longer value is no version now,
+    where the pattern took a well-formed one of any length.
+    """
     # Every text of up to five of these characters: digits, the dot, and what must not pass for either.
     alphabet = ("0", "7", ".", "\n", " ", "_", "+", ARABIC_FOUR, FULLWIDTH_FOUR, "\u00b2")
     values = [""]
@@ -1476,6 +1480,8 @@ def test_a_version_is_read_in_one_pass_and_is_what_the_pattern_accepted():
     assert registrations.MAX_VERSION_CHARACTERS == 255 and len(longest) == 255
     assert registrations.parse_version(longest) == (1, 0, int("9" * 251))
     assert registrations.parse_version(longest + "9") is None
+    # Here the parser and the pattern part: the pattern took a well-formed value of any length.
+    assert VERSION_AS_IT_WAS.fullmatch(longest + "9") is not None
     assert registrations.parse_version("9" * 2_000_000 + ".1.1") is None
     assert registrations.parse_version("1." * 1_000_000 + "1") is None
     with pytest.raises(registrations.DocumentError, match="must be a semantic version such as 1.2.3"):
