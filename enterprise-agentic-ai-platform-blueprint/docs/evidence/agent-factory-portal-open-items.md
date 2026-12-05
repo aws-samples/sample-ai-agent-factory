@@ -1,6 +1,6 @@
 # Agent Factory Portal, closing the open items: live evidence
 
-Recorded from 2026-11-29 to 2026-12-01. Region `eu-west-1` (edge stage in
+Recorded from 2026-11-29 to 2026-12-05. Region `eu-west-1` (edge stage in
 `us-east-1`). One organization management account, one Platform account that
 also hosts a cell, and one Workstream cell account in another organization.
 The environment is named `nonprod`. Account ids, the external id, resource ids
@@ -10,26 +10,36 @@ This record answers the items that
 `agent-factory-portal-inventory-and-containment.md` left open, in its
 paragraph "Left open, and stated in the documentation" and in its list "What
 this record does not cover". It is also the record of the validation of the
-build this branch publishes: the build of commit `a946825`, which this record
-calls the published build.
+build this branch publishes: the build of commit `b54004e`, which this record
+names by its commit, as it names every build but the one of the final gate.
 
-That validation has two parts, on two builds.
+That validation has three parts, on three builds.
 The final gate ran on the build of commit `dc8da49`, which this record calls
 the final build. It is the build of the final gate, and it is no longer the
-latest one. The published build adds three things to the final build: the
-corrected statements of the tenant-tag guard, the rule of the portal API that
-a Runtime or Tool Gateway whose tags hold the tenant key in more than one
-spelling names no tenant, and the reworded note of the fleet page on shared
-accounts. The published build was deployed over the final build, and the
+latest one. The build of commit `a946825` adds three things to the final
+build: the corrected statements of the tenant-tag guard, the rule of the
+portal API that a Runtime or Tool Gateway whose tags hold the tenant key in
+more than one spelling names no tenant, and the reworded note of the fleet
+page on shared accounts. It was deployed over the final build, and the
 regression was repeated on it: see "The regression on the build of commit
-`a946825`".
+`a946825`". It was the build this branch published from 2026-12-01 to
+2026-12-05, and the one attachment of the tenant-tag guard was made with it
+deployed.
+The build of commit `b54004e` adds to it what the branch gained in those
+days: the removal of twelve results of a code analysis, the report of a pause
+at a step the portal does not decide, the refusal of an approval that a
+pipeline takes only with a release receipt, the fixes of a review of release
+approval, and further attempts of a status change that the registry answers
+with a conflict. It was deployed on 2026-12-05 and the gate was run on it:
+see "The gate on the build of commit `b54004e`".
 
 Every run below was made on the build of one commit of this repository, and
 every result names that commit. A result is never carried from one build to
-another without saying so. A run of the final build or of an earlier one that
-was not repeated on the published build stands for the published build only as
-far as the code that run exercises is the same in both, and "What changed
-between `dc8da49` and `a946825`" says what is not. Two runs are of no build:
+another without saying so. A run of an earlier build that was not repeated on
+the build of `b54004e` stands for that build only as far as the code that run
+exercises is the same in both. "What changed between `dc8da49` and `a946825`"
+and "What changed between `a946825` and `b54004e`" say what is not. Two runs
+are of no build:
 the third and the fourth measurement of the tenant-tag guard were made of
 statements from a file. No commit holds the statements of the third. The
 repository holds those of the fourth since, and its section says how the
@@ -43,15 +53,17 @@ repository is held to that file.
 | Step 3, before its review | `b4ae4c5` | 2026-11-30, 07:50 to 08:25 | Billed cost, release approval and change proposals: the first deployment and the first live run, on the build before its review |
 | The final gate | `dc8da49` | 2026-11-30, 12:32 to 13:45 | The final build: step 3 after its review and after the fixes of what the live runs had found. Every module of steps 1 to 3 again, and workforce sign-in over SAML again, on a second environment |
 | The tenant-tag guard, four measurements | The statements of `4b082b8`, then those of `dc8da49`, then ten statements from a file, then those ten with one action more, which the repository holds since | 2026-11-30, 01:40 to 02:56, 13:36 to 14:31, 17:05 to 18:33 and 21:59 to 23:25 | The statements of the guard as the identity policy of probe roles in the account that two tenants share. No service control policy was created in any of the four: the guard was attached in the run after them, the last row of this table |
-| The regression | `a946825` (the commits `1a1e803` to `a946825`) | Deployed 2026-12-01 01:29 | The published build: the final build with the statements of the guard as the fourth measurement left them, the rule of the portal API for a tenant tag in more than one spelling, and the reworded note of the fleet page. The live modules and the browser flows of the final gate again, and then the check of the alarm wiring |
+| The regression | `a946825` (the commits `1a1e803` to `a946825`) | Deployed 2026-12-01 01:29 | The build of `a946825`: the final build with the statements of the guard as the fourth measurement left them, the rule of the portal API for a tenant tag in more than one spelling, and the reworded note of the fleet page. The live modules and the browser flows of the final gate again, and then the check of the alarm wiring |
 | The tenant-tag guard, attached | `a946825`: its ten statements as the policy, and its build as the portal | 2026-12-01, attached from 03:35:48 to 04:12:54 | The guard as a service control policy on the shared account, once, for 37 minutes 6 seconds: the matrix inside the policy, the CloudFormation path, and the portal's report with the guard attached and after the detachment |
+| The gate of 2026-12-05, on the first build of that day | `061831e` (the commits `62b3fe2` to `061831e`) | The stack updated 2026-12-05, 01:40 to 01:41; the gate from 01:42 to 02:31 | The build of `a946825` with what the branch gained since: the removal of twelve results of a code analysis, the report of a pause at a step the portal does not decide, the refusal of an approval that a pipeline takes only with a release receipt, and the fixes of a review of release approval. The live modules and the browser flows of the final gate again, with release approval twice, on a fixture pipeline that pauses before its stage `Prod`. One approval of a registry record met a conflict, and three checks failed on it |
+| The gate of 2026-12-05 | `b54004e` (the commit after `061831e`) | The stack updated 2026-12-05, 03:21 to 03:22; the gate from 03:24 to 04:27, and two browser flows again from 14:35 to 14:45 | The build of `061831e` with further attempts of a status change that the registry answers with a conflict. The steps of the gate on `061831e` again, and the check of the alarm wiring last. Two browser flows that had gone wrong on a loaded host passed when they were run again |
 
 Workforce sign-in over SAML was then validated on 2026-11-30, 01:27 to 02:32
 UTC, on a second environment that was created from nothing with the build of
 step 2 and removed afterwards. It was validated again on 2026-11-30, 12:38 to
 13:33 UTC, on a second environment that was created from nothing with the
-final build and removed afterwards. On the published build it was not
-repeated.
+final build and removed afterwards. On the builds of `a946825`, `061831e` and
+`b54004e` it was not repeated.
 
 Several items are still not validated. They are listed under "Not validated
 yet", and nothing in that list may be read as proven.
@@ -69,17 +81,18 @@ yet", and nothing in that list may be read as proven.
   rehearsal made with operator credentials; and the validation Runtimes, which
   `scripts/agent_factory_portal_validation_runtime.py` creates and removes.
   Step 2, step 3 and the final build were each built and deployed from a clean
-  checkout of their commit. The published build was deployed from a clean
-  checkout of `a946825`, through the scoped role of the Platform account.
+  checkout of their commit. The builds of `a946825`, `061831e` and `b54004e`
+  were each deployed from a clean checkout of their commit, through the scoped
+  role of the Platform account.
 - **Builds.** The two application bundles of a run were built from one
   checkout. A result of one build is repeated on a later build before it is
   said of that build. Where a run was made on one build only, this record
   names the build and says what did not change in the code that run exercises,
   and what did.
-- **Sign-in.** Real in every check. In the steps, in the final gate and in the
-  regression: an Amazon Cognito user pool with local users and TOTP, as users
-  of the run. In the two SAML runs: people of the IAM Identity Center
-  directory, created for the run.
+- **Sign-in.** Real in every check. In the steps, in the final gate, in the
+  regression and in the gate of 2026-12-05: an Amazon Cognito user pool with
+  local users and TOTP, as users of the run. In the two SAML runs: people of
+  the IAM Identity Center directory, created for the run.
 - **Live modules.** `tests/integration/test_agent_factory_portal*.py`, run
   against the deployed portal. From step 2 they call the API through the
   distribution, send the caller key that the profile read hands out, and pace
@@ -115,6 +128,17 @@ yet", and nothing in that list may be read as proven.
   an Amazon S3 source and one manual approval in a stage named `Prod`, and
   nothing else. It releases nothing when it is approved. No Workload pipeline
   of the blueprint was touched.
+- **The release check of 2026-12-05.** Against the same fixture, which the
+  local helper had given a second manual approval: `GatewayPermissionReady`
+  in a stage named `Roles`, between the source and `Prod`. It stands for a
+  step the portal does not decide, and an execution of the fixture waits
+  there first. For the second release run on each build of that day the
+  helper also put a marker behind the approval of `Prod`, and took it out
+  again after the run: an action named `CanaryDeploy` that is handed the id of
+  the execution in the environment variable `CANARY_PIPELINE_EXECUTION_ID`,
+  which is how the portal tells a pipeline that takes its production approval
+  only with a release receipt. The action names a build project that does not
+  exist. The fixture still deploys nothing and holds no canary.
 - **The tenant map of the final gate.** The validation deployment's tenant map
   gives the approvers group one tenant only, so that the answers to a decider
   of another tenant are exercised.
@@ -156,7 +180,9 @@ yet", and nothing in that list may be read as proven.
 | The final gate, `dc8da49` | `agent-factory-portal`, with the three opt-ins on | Platform | Both bundles built from a clean checkout of `dc8da49`; the stage updated through the scoped role | The update to the final build completed on the first attempt (`UPDATE_COMPLETE`) |
 | SAML, second run, `dc8da49` | `agent-factory-portal`, a second environment | Platform | Created through the scoped role from the final build | The second environment was created from nothing with the final build on the first attempt, in 4 min 37 s |
 | SAML, second run, `dc8da49` | The second environment | Platform | Deployed again with the SAML metadata URL and both maps keyed by group id, then torn down | `UPDATE_COMPLETE`; the app client was replaced and the user pool was kept. After the teardown the stack, the user pool, the distribution and the temporary Registry are gone, the residue check says "none", and IAM Identity Center is back to what it held |
-| The regression, `a946825` | `agent-factory-portal` | Platform | Deployed from a clean checkout of `a946825`, through the scoped role, over the final build | The update to the published build completed (`UPDATE_COMPLETE`), on 2026-12-01 at 01:29 UTC |
+| The regression, `a946825` | `agent-factory-portal` | Platform | Deployed from a clean checkout of `a946825`, through the scoped role, over the final build | The update to the build of `a946825` completed (`UPDATE_COMPLETE`), on 2026-12-01 at 01:31 UTC |
+| The gate of 2026-12-05, `061831e` | `agent-factory-portal`, with the three opt-ins on | Platform | Both bundles built from a clean checkout of `061831e`; the stage updated through the scoped role, over the build of `a946825`, with both execution documents as they were | The update to the build of `061831e` completed (`UPDATE_COMPLETE`), on 2026-12-05 at 01:41 UTC, 59 seconds after it began. It changed the ten functions, the published web bundle, and the policies of the read role and of the release approver's role, which each gained one read of the pipelines the cells name |
+| The gate of 2026-12-05, `b54004e` | `agent-factory-portal`, with the three opt-ins on | Platform | Both bundles built from a clean checkout of `b54004e`; the stage updated through the scoped role, over the build of `061831e` | The update to the build of `b54004e` completed (`UPDATE_COMPLETE`), on 2026-12-05 at 03:22 UTC, 40 seconds after it began. It changed the ten functions and nothing else |
 
 The cost reader stage, the billing tag reader stage and the fleet reader with
 the proposal checks grant were created with the build of `b4ae4c5` and stayed
@@ -168,7 +194,11 @@ names and of the execution document renderer are the same in `b4ae4c5` and in
 `portal-fleet-reader-role-construct.ts`, `naming.ts`,
 `apps/workload-account/lib/agent-factory-portal-fleet-reader-stack.ts` and
 `pipelines/bootstrap/render-cfn-execution-policy.py` lists nothing. The same
-command from `dc8da49` to `a946825` lists nothing either.
+command from `dc8da49` to `a946825` lists nothing either. From `a946825` to
+`b54004e` it lists the renderer alone, in which two identifiers have other
+names. The four execution documents of the portal, rendered by the renderer
+of each of the two commits with the same arguments, are byte for byte the
+same. On 2026-12-05 the stage `agent-factory-portal` alone was updated.
 
 After the update of step 2: the site answers 200; `GET /api/v1/health` through
 the distribution answers 200; `GET /api/v1/users/me` and `/api/v1/agents`
@@ -180,6 +210,10 @@ proposal's page, whose last part holds dots, answers 200 with the web
 application; a script file that does not exist answers 403; the liveness route
 through the distribution answers 200; the sweeper's event source mapping is
 `Enabled`.
+
+After the update to the build of `b54004e`: the template of the deployed stack
+is the one synthesized from the clean checkout; the site answers 200; the
+liveness route answers 200.
 
 ## Checks
 
@@ -210,11 +244,14 @@ run. The cost, release approval and change proposals modules also ran on the
 build of `b4ae4c5`, before its review: see "The first run of the three
 opt-ins". The six modules, the edge module, the five feature modules, the
 cost, release approval and change proposals modules and the alarm wiring check
-of the operations module ran again on the published build, after the final
+of the operations module ran again on the build of `a946825`, after the final
 gate: their counts are under "The regression on the build of commit
 `a946825`". The shared accounts module then ran twice more on that build, with
 the tenant-tag guard attached and after its detachment: see "The tenant-tag
-guard, attached as a service control policy".
+guard, attached as a service control policy". On 2026-12-05 all of them but
+the alarm wiring check ran once more on the build of `061831e`, and all of
+them on the build of `b54004e`: their counts are under "The gate on the build
+of commit `b54004e`".
 
 On the second environment:
 
@@ -241,8 +278,9 @@ map of the final gate no approver holds the agent's tenant.
 
 2026-11-30, 12:32 to 13:45 UTC. This section is the final gate. Every figure
 in it is of the final build, the build of `dc8da49`. The build that is
-published is a later one, and the section after this one holds the regression
-that was repeated on it.
+published is a later one. The two sections after this one hold what was run
+again on the builds that followed: the regression on the build of `a946825`,
+and the gate on the build of `b54004e`.
 
 ### The request path and the flood, on the final build
 
@@ -367,13 +405,15 @@ sign-in over SAML".
 
 ## The regression on the build of commit `a946825`
 
-2026-12-01. The published build was deployed over the final build at 01:29
-UTC, from a clean checkout of `a946825` and through the scoped role
-(`UPDATE_COMPLETE`). The live modules and the browser flows of the final gate
-were then run again on it, and at 03:00 UTC the check of the alarm wiring.
-This section is the validation of the published build as far as it was run on
-that build. The final gate above is the rest of it, as far as the code is the
-same in both builds.
+2026-12-01. The build of `a946825` was deployed over the final build, from a
+clean checkout of `a946825` and through the scoped role: the update of the
+stack began at 01:30 UTC and completed at 01:31 UTC (`UPDATE_COMPLETE`). The
+live modules and the browser flows of the final gate were then run again on
+it, and at 03:00 UTC the check of the alarm wiring. This section is the
+validation of the build of `a946825` as far as it was run on that build. The
+final gate above is the rest of it, as far as the code is the same in both
+builds. The build of `a946825` was the one this branch published until
+2026-12-05.
 
 ### What changed between `dc8da49` and `a946825`
 
@@ -413,18 +453,19 @@ tests, and no line of code. Under the paths of the portal's sources it changed
 six documents beside the API and beside the web application, and the header
 comment of the module that renders the tenant-tag guard. The API bundle and
 the web bundle were built from a clean checkout of that commit and are byte
-for byte the ones built from `a946825`, which are the ones deployed.
+for byte the ones built from `a946825`, which were the ones deployed until
+2026-12-05.
 
-### The live modules, on the published build
+### The live modules, on the build of `a946825`
 
 | Modules | The final gate, `dc8da49` | The regression, `a946825` |
 | --- | --- | --- |
-| The edge module, with its flood checks | 9 passed, 1 failed on a defect of the check | On the published build the edge module passed 10 of 10 |
-| The five feature modules: security posture, data access, effective access per tool with the pre-promotion check, the developer views, and shared accounts | 22 passed, 3 skipped | The five feature modules passed 22 checks on the published build, and 3 were skipped |
-| The cost module, with one run of the collector and the comparison | 8 of 8 | The cost module passed 8 of 8 on the published build |
-| The release approval module | 11 of 11 | The release approval module passed 11 of 11 on the published build |
-| The change proposals module | 8 passed, 1 skipped | The change proposals module passed 8 checks on the published build, and 1 was skipped |
-| The six regression modules: the read-only portal, governed registration and approval, the inventory, reads scoped by tenant, life after approval and containment | 88 passed, 2 opt-in checks skipped | On the published build the six modules passed 88 checks, and 2 were skipped |
+| The edge module, with its flood checks | 9 passed, 1 failed on a defect of the check | On the build of `a946825` the edge module passed 10 of 10 |
+| The five feature modules: security posture, data access, effective access per tool with the pre-promotion check, the developer views, and shared accounts | 22 passed, 3 skipped | The five feature modules passed 22 checks on the build of `a946825`, and 3 were skipped |
+| The cost module, with one run of the collector and the comparison | 8 of 8 | The cost module passed 8 of 8 on the build of `a946825` |
+| The release approval module | 11 of 11 | The release approval module passed 11 of 11 on the build of `a946825` |
+| The change proposals module | 8 passed, 1 skipped | The change proposals module passed 8 checks on the build of `a946825`, and 1 was skipped |
+| The six regression modules: the read-only portal, governed registration and approval, the inventory, reads scoped by tenant, life after approval and containment | 88 passed, 2 opt-in checks skipped | On the build of `a946825` the six modules passed 88 checks, and 2 were skipped |
 
 The tenth check of the edge module is the one that failed on the final build
 on a defect of the check. It was corrected after the final gate: it accepts a
@@ -433,9 +474,9 @@ record holds the counts of the regression and no figure of its flood: the
 figures under "The request path and the flood, on the final build" are of the
 final build alone.
 
-### Browser, on the published build
+### Browser, on the build of `a946825`
 
-In a browser on the published build, the six flows of the final gate passed
+In a browser on the build of `a946825`, the six flows of the final gate passed
 again, each with the count it had on the final build.
 
 | Flow | The regression, `a946825` |
@@ -447,16 +488,16 @@ again, each with the count it had on the final build.
 | The look at the screens of step 2 | 24 of 24 |
 | The look at the cost, release approval and proposals screens | 15 of 15 |
 
-### The alarm wiring, on the published build
+### The alarm wiring, on the build of `a946825`
 
 2026-12-01, 03:00 UTC, after the regression. The alarm wiring check of the
-operations module, alone: 2 passed. Set to ALARM by hand on the published
-build, each alarm executed its action on the topic. The notification was in
+operations module, alone: 2 passed. Set to ALARM by hand on the build of
+`a946825`, each alarm executed its action on the topic. The notification was in
 the inbox queue within a second, and each alarm returned to OK by itself.
 
 ### What the regression did not repeat, and how far those runs stand
 
-Not repeated on the published build:
+Not repeated on the build of `a946825`:
 
 - Workforce sign-in over SAML, and with it the second environment that is
   created from nothing, tested and deleted. The final gate holds both, on the
@@ -465,9 +506,10 @@ Not repeated on the published build:
   backlog alarm, the Runtime with 2,200 live sessions, the rotation of the
   origin secret, and the flood at 50 requests a second.
 
-Each of those runs stands for the published build only as far as the code it
-exercises is the same in `dc8da49` and in `a946825`. `git diff --stat dc8da49
-a946825` lists nothing for the sweeper, the sweep rules, the sweep queue code,
+Each of those runs stands for the build of `a946825` only as far as the code
+it exercises is the same in `dc8da49` and in `a946825`. `git diff --stat
+dc8da49 a946825` lists nothing for the sweeper, the sweep rules, the sweep
+queue code,
 the entry points of the functions, the cell roles, the gateway authorizer
 module, the token verification, the user pool with its app clients, the
 alarms, the origin secret construct, the edge web ACL construct, and the
@@ -481,8 +523,8 @@ Those runs also went through code that the command does list, of two kinds.
   governed-action modules of the second environment, were answered by the API
   as it was. Since then the modules of the API that take a tenant from the
   tags of a Runtime or of a Tool Gateway have changed. The API as it is in the
-  published build answered the regression: the six modules, which hold the two
-  governed-action modules, the edge module and the five feature modules,
+  build of `a946825` answered the regression: the six modules, which hold the
+  two governed-action modules, the edge module and the five feature modules,
   above.
 - The containment flow and its rules. The dead-letter run, the backlog run and
   the run with 2,200 sessions each went through that flow when they contained
@@ -490,11 +532,323 @@ Those runs also went through code that the command does list, of two kinds.
   Since then it changed in two places: where it takes the tenant of a Runtime
   from its tags, which it does only in an account that several tenants share,
   and in the sentence of the refusal for a Runtime whose tenant cannot be
-  determined. The flow as it is in the published build ran in the containment
-  module of the six and in the containment flow of the browser, above.
+  determined. The flow as it is in the build of `a946825` ran in the
+  containment module of the six and in the containment flow of the browser,
+  above.
 
 A contain with thousands of sessions, and a contain whose sweep fails, were
-not repeated on the published build.
+not repeated on the build of `a946825`.
+
+## The gate on the build of commit `b54004e`
+
+2026-12-05. Two builds were deployed that day, one after the other, each from
+a clean checkout of its commit and through the scoped role: the build of
+commit `061831e`, which holds what the branch had gained since `a946825`, and
+then the build of commit `b54004e`, which is one commit later. The gate was
+run on each: the live modules and the browser flows of the final gate, with
+release approval twice against a fixture pipeline that pauses before its
+stage `Prod`, and the check of the alarm wiring. The gate on `061831e` met a
+conflict that the registry answered to a status change, and three checks
+failed on it. Commit `b54004e` is the answer to that conflict, and the gate
+was run again on its build. This section is the validation of the build of
+`b54004e` as far as it was run on that build. The sections above are the rest
+of it, as far as the code is the same.
+
+### What changed between `a946825` and `b54004e`
+
+From the blueprint's root, `git diff --stat a946825 b54004e` on
+`apps/agent-factory-portal`, `packages/agent-factory-portal`,
+`packages/organizations/src`, `apps/platform-account`,
+`apps/workload-account` and `pipelines/bootstrap` lists 81 files. It lists
+these sources, and no other file that is part of a bundle or of a stack:
+
+- In the portal API, release approval: `release.py`, `service.py`,
+  `aws/pipeline_state.py`, `actions/release_flow.py`, the mapper and the model
+  of release approval, and a comment in `models/wire.py`. The read reports a
+  pause at a manual approval that the portal does not decide, as the state
+  `paused_elsewhere`. While a production approval waits it also reads the
+  declaration of the pipeline, and neither the read nor the function offers
+  or takes an approval where the pipeline takes it only with a release
+  receipt (REL-05).
+- In the portal API, the status changes of a registry record:
+  `actions/approver.py`, `approver_flow.py`, `engine.py` and
+  `lifecycle_flow.py`. An approval, a rejection or a retirement that the
+  registry answers with a conflict is sent again, twice at most, and only
+  while the record is as the decision found it.
+- In the portal API, what a code analysis had reported:
+  `identity/gateway_authorizer.py` and `registrations.py`. The log lines of
+  the gateway authorizer about a generation of the origin secret that cannot
+  be used name the generation by its place in the function's list, and no
+  longer by the last part of its ARN, and two of the module's constants have
+  other names. A record version is read without a regular expression, and a
+  value of more than 255 characters is no version.
+- In the web application: the release approval panel and its view
+  (`ReleaseApprovalPanel.tsx`, `releaseView.ts`), the types of the API client
+  (`api/client.ts`), two paragraphs of the page's own documentation
+  (`decisionDocs.ts`), and comments in `releaseClient.ts`, `decisionRules.ts`
+  and `evaluationsLogic.ts`. The panel shows a pause, and the sentence of
+  REL-05 in place of the approval. The lock file takes another version of one
+  development dependency, which is in no bundle.
+- In `packages/agent-factory-portal/src`: `portal-api-construct.ts` and
+  `portal-actions-construct.ts`, by which the read role and the release
+  approver's role each hold one more read of the pipelines the cells name,
+  `codepipeline:GetPipeline`, and only with release approval switched on; and
+  `portal-web-construct.ts`, which reads the onboarding configuration of a
+  deployment without regular expressions.
+- In `packages/organizations/src`: the header comment of the module that
+  renders the tenant-tag guard. Its statements file is not listed.
+- In `pipelines/bootstrap`: two identifiers of the renderer of the execution
+  documents. The documents it renders are the same.
+- In `apps/platform-account` and `apps/workload-account`: three stacks of a
+  Workstream, from the security remediation that was merged into the branch,
+  and one statement of `identity-provider-framework.ts`. None of them is a
+  stage of the portal: the command lists nothing for
+  `agent-factory-portal-stack.ts`, `agent-factory-portal-stages.ts` and
+  `agent-factory-portal-fleet-reader-stack.ts`.
+
+The unit tests beside those files changed with them, and their fixtures. So
+did the READMEs, the contract files and the list of IAM actions beside the API
+and beside the web application, and the API's development requirements. None
+of those is part of a bundle or of a stack.
+
+The bundles follow the sources. The API bundle of each of the two builds
+holds 2,945 files, and four of them differ between the two: the four modules
+of the status change. The web bundle of `b54004e` is byte for byte the one of
+`061831e`, 26 files.
+
+### The two updates of 2026-12-05
+
+Both builds were made from a clean checkout of their commit, with both
+bundles of a build from the one checkout, and the stage
+`agent-factory-portal` was updated through the scoped role. Until then the
+stack held the build of `a946825`: its events hold no update between the one
+of 2026-12-01 and the first of 2026-12-05.
+
+| Build | The update of the stack (UTC) | What it changed, by the stack's events |
+| --- | --- | --- |
+| `061831e` | Began at 01:40:20 and completed at 01:41:19 (`UPDATE_COMPLETE`) | The ten functions, the published web bundle, and two policies: the one of the read role and the one of the release approver's role. In the template synthesized from that checkout each of the two holds `codepipeline:GetPipeline` |
+| `b54004e` | Began at 03:21:23 and completed at 03:22:03 (`UPDATE_COMPLETE`) | The ten functions and nothing else |
+
+Between the templates synthesized from the two checkouts none of the 141
+resources was added or removed, and ten differ, each a function and each in
+its code asset alone. The 20 outputs, the 3 parameters and the rule are the
+same, and the origin secret stays at generation 2. After the update to the
+build of `b54004e` the template of the deployed stack was the synthesized
+one, and the site and the liveness route answered 200. Each gate began after
+its update had completed.
+
+### The live modules, on the builds of `061831e` and `b54004e`
+
+| Step of the gate | The regression, `a946825` | The gate on `061831e`, 01:42 to 02:31 UTC | The gate on `b54004e`, 03:24 to 04:27 UTC |
+| --- | --- | --- | --- |
+| The edge module, with its flood checks | 10 of 10 | 10 passed | On the build of `b54004e` the edge module passed 10 of 10 |
+| The five feature modules: security posture, data access, effective access per tool with the pre-promotion check, the developer views, and shared accounts | 22 passed, 3 skipped | 22 passed, 3 skipped | The five feature modules passed 22 checks on the build of `b54004e`, and 3 were skipped |
+| The cost module, with one run of the collector and the comparison | 8 of 8 | 8 passed | The cost module passed 8 of 8 on the build of `b54004e` |
+| The release approval module, on the fixture with a pause before `Prod` | 11 of 11, on the fixture as it was then, with no pause | 12 passed, 1 skipped | With the pause the release approval module passed 12 checks on the build of `b54004e`, and 1 was skipped |
+| The release approval module again, with the receipt marker on the fixture | | 10 passed, 3 skipped | With the receipt marker the release approval module passed 10 checks on the build of `b54004e`, and 3 were skipped |
+| The change proposals module | 8 passed, 1 skipped | 8 passed, 1 skipped | The change proposals module passed 8 checks on the build of `b54004e`, and 1 was skipped |
+| The six regression modules: the read-only portal, governed registration and approval, the inventory, reads scoped by tenant, life after approval and containment | 88 passed, 2 opt-in checks skipped | 85 passed, 3 failed, 2 opt-in checks skipped | On the build of `b54004e` the six modules passed 88 checks, and 2 were skipped |
+
+The checks that were skipped are the same on both builds. In the five feature
+modules: the data access module's check for an approver, because the
+approvers group of the tenant map does not hold the agent's tenant; the
+developer module's comparison of an agent's latest pipeline execution, for
+which no agent was named; and the policy access module's comparison with a
+validation Tool Gateway, of which none was set up. In the change proposals
+module: the answer to a proposer of another tenant, because every person of
+the run whose role may propose holds the Workstream's tenant. In the six
+modules: the two opt-in checks that were skipped in every run before, the
+read-scope opt-out and the containment check for an account that several
+tenants share. The skipped checks of the release approval module are in the
+next section, and the three checks that failed on `061831e` are under "The
+conflict that the gate on `061831e` met, and the further attempts".
+
+The flood of the edge module is one person's 10 reads a second for 120
+seconds. On the build of `061831e` the web ACL's first 429 came after 42.1
+seconds, 421 of the flooder's requests were served and 779 answered 429, the
+second person beside the flood was served 120 of 120, and the flooder was
+served again 44.5 seconds after stopping. On the build of `b54004e` the first
+429 came after 44.5 seconds, 445 were served and 755 answered 429, the second
+person was served 120 of 120, and the flooder was served again 49.6 seconds
+after stopping. Of 400 requests with a caller key nobody was handed, 384 were
+refused 403 at the gateway and 16 were answered 429 by the web ACL on
+`061831e`, and all 400 were refused 403 at the gateway on `b54004e`. The
+reader beside them was served 75 of 75 on both builds. Of the 600 requests of
+the burst at the API's own endpoint each was refused 403 on both builds, and
+21 of 21 requests through the distribution were served meanwhile.
+
+On both builds the shared accounts module ran with no guard attached, and the
+portal reported the shared account with the guard not found: none of the ten
+statements was found, and no service control policy was read for the account.
+
+### Release approval: a pause before `Prod`, and the receipt marker
+
+Against the fixture pipeline as "Method" describes it for this day. Both runs
+were made on each of the two builds, and what follows was the same on both
+unless a build is named.
+
+The first run, with the pause and without the marker. The run started an
+execution, which stopped at `GatewayPermissionReady` in the stage `Roles`.
+
+| Positive | Negative twin |
+| --- | --- |
+| The pause is reported with its stage and its action, as the state of the pipeline names them, and with the sentence that the step is answered in the pipeline and that no production approval waits | Nothing is offered for the step, and no time is given for it: the state of the pipeline holds none |
+| Each person who reads the agent is told the pause: the three who may decide a release, the developer and the read-only person | The approver of another tenant, who does not read the agent, is told nothing of it |
+| After the step was answered in the pipeline, with the operator's credentials, the portal showed the production approval of that execution as waiting | While the pipeline was paused, an approval and a rejection were each refused with `REL-02-N` and the sentence that names the pause, and both refusals are on record |
+| The release approver's role may answer the production approval and read the pipeline's state and its declaration, as IAM evaluates the deployed role | It may not answer the step before `Prod` |
+
+The checks of the earlier runs followed, on that execution and, for the
+rejection, on a second one: the approval shown with its evidence, what each
+person may do, the refusals, the proposer of an approved change, the approval
+by a second person, a decision that cannot be taken twice, and the rejection.
+With the pause the module passed 12 checks, and 1 was skipped: the check of
+the receipt, which runs only with the marker. The pipeline's approval action
+showed the portal's summary within 0.2 seconds of the approval, on both
+builds. No answer of the portal, of 154 that were looked at, and no log line
+of the read function or of the release approval function held an approval
+token.
+
+The second run, with the marker `CanaryDeploy` behind the approval of `Prod`.
+
+| Positive | Negative twin |
+| --- | --- |
+| The approval that waits is shown as before, and each of the three people who may decide is told that a rejection is open to them | None of them is offered the approval, and the developer and the read-only person are offered nothing |
+| A rejection is taken, and is on record | An approval is refused to each of the three, 403 with the sentence of `REL-05-N`, and is on record as refused. The approval still waits afterwards, with the run it had |
+| The actions that ran in the execution are the source, the step before `Prod` and the approval | The marker action did not run, before the rejection or after it |
+
+With the receipt marker the module passed 10 checks, and 3 were skipped: the
+two that need an approval to be taken, which a run with the marker leaves
+out, and the one on a decision that was taken once, for which no approval had
+been decided. The marker was taken out of the fixture after the run, on both
+builds.
+
+What these runs reach: a fixture, one pause at one step, and a marker action.
+The fixture deploys nothing and holds no canary, and its marker names a build
+project that does not exist. So the runs show what the portal reads and
+answers for a pipeline that pauses and for one that declares the mark. They
+show no Workload pipeline of the blueprint, none of its five steps that the
+portal does not decide, and no canary: that a real canary refuses an approval
+given through the portal rests on the blueprint's source.
+
+### The conflict that the gate on `061831e` met, and the further attempts
+
+In the six modules on the build of `061831e`, the lifecycle module registered
+a record, submitted it and sent its approval, all within a second. The portal
+answered the registration at 01:59:44.402 UTC and the submission at
+01:59:44.624, and it answered the approval 409 at 01:59:45.112. The registry
+had answered the status change to APPROVED with `ConflictException` and a
+message that asks to try again, as the account's trail holds that call. The
+check that needs the record approved failed, the review that an approver
+attests inside the date window, and so did the two that use the record after
+it: the retirement and the evidence document. The same steps on another record
+were taken eight minutes later. In the account's trail, from 2026-11-27 until
+it was read at 02:16 UTC on 2026-12-05, before the gate on `b54004e`, it was
+the one conflict among 259 status changes that the status of the record
+allowed. A change that the status does not allow was answered
+`ValidationException` each time.
+
+The build of `061831e`, like every build before it, answered such a conflict
+409 and left the approver to decide a second time. From commit `b54004e` on
+the function sends the change again: three attempts at most, the second 0.4
+seconds after the conflict and the third 1.0 second after that, and only
+while two reads of the record, one right after the conflict and one after the
+pause, show it as the decision found it, with the same status and the same
+document. A record that has changed, a record that cannot be read and a third
+conflict leave the conflict as the answer.
+
+On the build of `b54004e` the six modules passed, the three checks among
+them. The further attempts have not run against the registry. A search of the
+approver function's log for the time of that gate found 55 invocations and no
+line of a conflict: no status change of the gate met one, and a conflict
+cannot be brought about at will. The attempts rest on the API's tests, which
+answer each call from a script in place of the registry.
+
+### Browser, on the builds of `061831e` and `b54004e`
+
+| Flow | The gate on `061831e` | The gate on `b54004e` |
+| --- | --- | --- |
+| The lifecycle flow | 19 of 19 | 19 of 19 |
+| The containment flow | 25 of 25 | 25 of 25, in the second run of the flow |
+| The follow-ups of step 1 | 100 of 100 | 100 of 100, in the second run of the flow |
+| The look at the earlier screens | 35 of 35 | 35 of 35 |
+| The look at the screens of step 2 | 24 of 24 | 24 of 24 |
+| The look at the cost, release approval and proposals screens | 15 of 15 | 15 of 15 |
+
+In a browser on the build of `b54004e`, each of the six flows of the final
+gate passed with the count it had on the final build. Four of them did so in
+the gate, from 03:58 to 04:16 UTC. The containment flow and the follow-ups of
+step 1 went wrong in the gate, on a host that was overloaded while they ran,
+and passed when they were run again that day on the same build and with the
+same scripts, from 14:35 to 14:45 UTC: see "Test defects, and results that
+are not explained", item 11.
+
+### The alarm wiring, on the build of `b54004e`
+
+On the build of `061831e` the check was not run: it stood in the gate right
+after the six modules, the sweeps of their contains were still waiting, and
+the module starts only on an empty sweep queue. On the build of `b54004e` it
+ran last. After the browser flows the gate waited until the sweep queue and
+its dead-letter queue were both empty, which they were at 04:18 UTC, and then
+ran the alarm wiring check of the operations module alone, from 04:18 to
+04:27 UTC: 2 passed. Set to ALARM by hand on the build of `b54004e`, each
+alarm executed its action on the topic. The notification was in the inbox
+queue within a second, and each alarm returned to OK by itself. The module's
+two other checks, the dead-letter path and the backlog by a real breach, were
+no part of that run.
+
+### What the gate of 2026-12-05 did not repeat, and how far those runs stand
+
+Not repeated on the build of `061831e` or on the build of `b54004e`:
+
+- The tenant-tag guard attached as a service control policy. It was attached
+  once, on 2026-12-01, with the build of `a946825` as the portal, and by the
+  owner's rule for these accounts it was not attached again. The four
+  measurements of its statements as an identity policy were not repeated
+  either.
+- Workforce sign-in over SAML, and with it the second environment that is
+  created from nothing, tested and deleted. The final gate holds both, on the
+  final build.
+- The four runs of the build of `4b082b8`: the dead-letter path with the
+  backlog alarm by a real breach, the Runtime with 2,200 live sessions, the
+  rotation of the origin secret, and the flood at 50 requests a second.
+
+Each of those runs stands for the build of `b54004e` only as far as what it
+exercises is the same there. Two things say how far that is.
+
+- The stack. By its events the two updates of 2026-12-05 changed 13 of its
+  141 resources: the ten functions, the two policies named above and the
+  published web bundle. The alarms, the queues, the user pool with its app
+  client, the secrets of the origin, the distribution, and the routes of the
+  API with its authorizers are as the update of 2026-12-01 left them.
+- The code of the functions and of the web application. `git diff --stat
+  a946825 b54004e` lists nothing for the sweeper, the sweep rules, the sweep
+  queue code, the containment flow and its rules, the entry points of the
+  functions, the token verification, the sign-in of the web application, the
+  reader of the tenant-tag guard and the guard's statements file. It lists
+  the gateway authorizer module, which every request passes: what changed
+  there is what the log lines named above call a generation, and the names
+  of two constants. The module as it is in `b54004e` answered the gate: the
+  edge module with its flood, above.
+
+What those runs went through that did change:
+
+- The read path of the API, and the two governed-action modules of the second
+  environment. They were answered by the API as it was. The API as it is in
+  `b54004e` answered the gate: the six modules, which hold the two
+  governed-action modules, the edge module and the five feature modules.
+- The creation of a stack from nothing. The second environment was created
+  with the constructs as they were in `dc8da49`. Since then the read role and
+  the release approver's role hold one more read, and the web construct reads
+  the onboarding configuration in another way.
+- The portal's report on the tenant-tag guard. The statements are the ten
+  that were attached, and the reader of the guard is the one that followed
+  the attachment and the detachment. The shared accounts module of the gate
+  ran with no guard attached.
+
+A contain with thousands of sessions, a contain whose sweep fails, a rotation
+of the origin secret, a flood at 50 requests a second, a stack created from
+nothing, workforce sign-in over SAML and an attached guard were not repeated
+on the build of `b54004e`.
 
 ## Runs on the build of commit `4b082b8`
 
@@ -512,11 +866,16 @@ sweeper and of the authorizer, which changed only in how they set the log
 level. The alarm wiring was run again on the final build as a check.
 
 These four were not repeated on the final build. They were not repeated on
-the published build either, on which the alarm wiring was run once more as a
-check. Between `dc8da49` and `a946825` the same command lists the containment
-flow and its rules, and none of the others: "What the regression did not
-repeat, and how far those runs stand" says what changed in them, and how far
-the four runs stand for the published build.
+the build of `a946825` either, on which the alarm wiring was run once more as
+a check. Between `dc8da49` and `a946825` the same command lists the
+containment flow and its rules, and none of the others: "What the regression
+did not repeat, and how far those runs stand" says what changed in them, and
+how far the four runs stand for the build of `a946825`. They were not
+repeated on the builds of `061831e` and `b54004e` either, on the second of
+which the alarm wiring was run again. Between `a946825` and `b54004e` the
+same command lists the gateway authorizer module, and none of the others:
+"What the gate of 2026-12-05 did not repeat, and how far those runs stand"
+says what changed in it.
 
 ### The dead-letter path and both alarms
 
@@ -681,11 +1040,10 @@ Two defects stopped the run:
    that sends the same two tags is refused, so it is no way to take over
    another tenant's resource. The portal of the final build reads the key as
    it is spelled, and would attribute the mislabelled resource to the other
-   tenant. The portal API of the published build takes a Runtime or Tool
-   Gateway whose tags hold the key in more than one spelling for one that
-   names no tenant; that rule is in the build of `a946825`, and it rests on
-   unit tests. The create of a Runtime with two spellings is refused by the
-   service itself.
+   tenant. The portal API from the build of `a946825` on takes a Runtime or
+   Tool Gateway whose tags hold the key in more than one spelling for one
+   that names no tenant, and that rule rests on unit tests. The create of a
+   Runtime with two spellings is refused by the service itself.
 2. **A Runtime endpoint created on its own.** A principal without a tenant tag
    that creates a Runtime endpoint with the tenant tag was refused. The tag
    request of that create names the endpoints of the Runtime, which the
@@ -699,9 +1057,10 @@ requests. It is the fifth of the ten statements the repository holds since.
 Neither defect is corrected in the final build: the portal of the final gate
 looks for the nine statements of `dc8da49`. Both are corrected in the ten
 statements the third measurement was made of, and in the statements the
-repository holds since, which are the ones the published build is made with:
-its portal looks for those ten. What was sent, and what the operator has to
-know, is in the operator guide, "Accounts shared by several tenants".
+repository holds since, which are the ones the builds from `a946825` on are
+made with: their portal looks for those ten. What was sent, and what the
+operator has to know, is in the operator guide, "Accounts shared by several
+tenants".
 
 One thing of the first two runs was put right by the third. A Gateway makes a
 workload identity for itself with its creator's permissions after its create
@@ -1169,9 +1528,10 @@ The cell holds the containment stage of the first environment only.
 review. The build was deployed from a clean checkout, so that defects of the
 deployment would reach the same round of fixes as the findings of the review.
 These results are of that build. They are not the validation of the build that
-is published: every module of this run ran again on the final build and then
-on the published build, and the results that count are under "The final gate"
-and under "The regression on the build of commit `a946825`".
+is published: every module of this run ran again on the final build, on the
+build of `a946825` and on the build of `b54004e`, and the results that count
+are under "The final gate", under "The regression on the build of commit
+`a946825`" and under "The gate on the build of commit `b54004e`".
 
 - On `b4ae4c5` the collector was run once by an operator: one account, outcome
   ok, tag status ok, four requests to AWS Cost Explorer.
@@ -1188,13 +1548,15 @@ and under "The regression on the build of commit `a946825`".
 
 Defects of the product and of its documents. Each was fixed before the final
 gate, and the final gate or the second SAML run shows the fix, unless the row
-says otherwise. The last three rows are what the second and the fourth
-measurement of the tenant-tag guard found, after the final build was made.
-They are fixed in the statements the repository holds since, with which the
-published build is made, and not in the final build. Each of those fixes, and
+says otherwise. Three rows are what the second and the fourth measurement of
+the tenant-tag guard found, after the final build was made. They are fixed in
+the statements the repository holds since, with which the builds from
+`a946825` on are made, and not in the final build. Each of those fixes, and
 the one of the first measurement, is shown by a measurement of the statements
 as an identity policy. The attachment run then sent the matrix inside the
 service control policy, and none of its answers differed from the statements.
+The last row is what the gate of 2026-12-05 found on the build of `061831e`.
+Its fix is in the build of `b54004e`, and the row says why no run shows it.
 
 | Found by | What was found | How it was fixed | Shown live |
 | --- | --- | --- | --- |
@@ -1209,6 +1571,7 @@ service control policy, and none of its answers differed from the statements.
 | The second measurement of the tenant-tag guard, with the statements of `dc8da49` | A request that holds the tag in two spellings. A tenant principal that sends another tenant under `tenant-id` and its own tenant under `Tenant-Id` was allowed, on its own Runtime, on a Gateway and in the create of a Gateway. The run stopped before any policy was attached, as its gate required | A fifth statement refuses a tag request and a create that name the tag under another spelling at all, alone or beside `tenant-id`. It is in the repository since the correction that followed this measurement, and not in the final build | In the third measurement, with the ten statements as the identity policy of probe roles: two spellings were refused in every placement that was found, each beside the same request in the one spelling, and all 255 other spellings of the key were refused |
 | The second measurement of the tenant-tag guard, with the statements of `dc8da49` | A principal without a tenant tag is refused the create of a Runtime endpoint that carries the tenant tag. The blueprint's runtime router stack creates such an endpoint | The first and the third statement name the whole family again and leave out a tag request whose tenant is the one the resource carries, which is what the tag requests of a create are. In the repository since the same correction, and not in the final build | In the third measurement a principal without a tenant tag created a Runtime endpoint with the tenant its Runtime names, directly and through a CloudFormation stack with the `tenant-id` stack tag |
 | The fourth measurement of the tenant-tag guard, with the ten statements of the third | After a tenant was assigned to a Runtime or Tool Gateway that named none, a principal of another tenant removed the tenant tag with an untag request, in the time in which authorization did not yet see the new tag: 13.5 and 51.0 seconds after the assignment where one request of that tenant had gone before it, and with its first request where its requests had been running before. No statement named that request where no tag is seen. The resource then named no tenant, and that tenant could do the same after every repair. It could not take the resource over | The sixth statement names the removal beside the tag request: a tenant principal neither sets nor removes the tenant tag where authorization sees none. In the repository since the correction that followed this measurement, and not in the final build | In the same measurement, with the corrected statements as the identity policy of probe roles: the same six series were refused, 486 of 486 requests, and 281 of 281 in a seventh series of 420 seconds, while authorization did not see the tag at up to 38 of the 81 moments of a series |
+| The gate of 2026-12-05, `061831e` | The registry answered one approval of a record with a conflict, and with a message that asks to try again, within a second of the record's submission. The portal answered 409 and left the approver to decide a second time, and three checks of the lifecycle module failed on it. It was the one conflict among 259 status changes that the status of the record allowed | A status change that the registry answers with a conflict is sent again by the approver function: three attempts at most, and only while two reads of the record show it as the decision found it (commit `b54004e`) | Not shown live. On the build of `b54004e` the six modules passed and none of their status changes met a conflict, so the further attempts have not run against the registry. They rest on the API's tests, which answer each call from a script in place of the registry |
 
 ## Test defects, and results that are not explained
 
@@ -1268,7 +1631,38 @@ deployment could not show. None is a defect of the product.
    denies nothing, saw 3 of 12 invocations still refused. It did not reproduce
    when the module was run again (22 passed). It is consistent with a release
    from earlier in the same run that was still spreading, host by host. That
-   is not proven.
+   is not proven. The same check failed once more on 2026-12-04, from 15:12
+   to 15:25 UTC, in a run of the six modules on the build of `a946825` that
+   is none of the runs in the table at the top: 1 of 12 invocations was
+   still refused, and the other 87 checks passed with the 2 opt-in checks
+   skipped. The check passed in both gates of 2026-12-05. That failure is
+   not explained either.
+10. **A check that stood before its precondition** (the gate on `061831e`).
+    The gate ran the alarm wiring check right after the six modules. The
+    operations module starts only on an empty sweep queue, and the queue
+    still held 7 delayed messages, the sweeps of the contains before it. The
+    module stopped in its setup, before any of its four checks and before it
+    changed anything. In the gate on `b54004e` the check stands last, behind
+    a wait for both queues to be empty.
+11. **Two browser flows on an overloaded host** (the gate on `b54004e`). In
+    the gate the containment flow ended with 24 of 25. Its check that the
+    security person sees the agent as contained, with who contained it and
+    why, did not find that three seconds after the contain was answered. The
+    screenshot the flow took then shows the card as the page draws it while
+    the state is being read again: contained, as the action verified it.
+    Every later check of the flow passed, those of the effect among them.
+    The follow-ups of step 1 stopped after 7 checks, all of which had
+    passed, when a page did not finish loading within 30 seconds. The host
+    that ran the browser was overloaded: at 04:19 UTC, ten minutes after the
+    second of the two flows had ended, its load averages over 1, 5 and 15
+    minutes were 61, 85 and 100, on 11 cores. Run again on the same build
+    with the same scripts, from 14:35 to 14:45 UTC and with load averages
+    between 3 and 5, the two flows passed 25 of 25 and 100 of 100. The web
+    bundle of that build is byte for byte the one of `061831e`, on which
+    both flows had passed in the gate. What the API answered the browser in
+    the minutes of the first run was not measured: the load of the host is
+    what the two runs are consistent with, and it is not proven as the
+    cause.
 
 What a signed-in person whose authorizer answer had to be made in the second
 of the burst of item 7 would have been answered was not measured.
@@ -1276,10 +1670,11 @@ of the burst of item 7 would have been answered was not measured.
 ## The open items of the previous record, one by one
 
 Where a row rests on the final build, the regression ran the modules and the
-browser flows behind it again on the published build. The rows on workforce
+browser flows behind it again on the build of `a946825`, and the gate of
+2026-12-05 ran them once more on the build of `b54004e`. The rows on workforce
 sign-in over SAML, on the Runtime with thousands of live sessions, and on the
-dead-letter path with the two alarms rest on runs that were not repeated
-there.
+dead-letter path with the two alarms rest on runs that were not repeated on
+either of those builds.
 
 | Item | State now | Rests on |
 | --- | --- | --- |
@@ -1297,7 +1692,7 @@ there.
 | The Entra ID and SAML sign-in options | Microsoft Entra ID stays on unit and conformance tests, by a decision of the blueprint's owner. SAML: closed for AWS IAM Identity Center. The option was corrected first (a user pool attribute for the groups, added to the deployed user pool in place, and a workforce app client), and sign-in was then shown on a second environment, on two builds | Step 1: deployment. "Workforce sign-in over SAML" |
 | Two tools changing the same Runtime resource policy at the same moment | Open. The service offers no conditional write | |
 | A Runtime with thousands of live sessions | Closed for 2,200 live sessions, on the build of `4b082b8` | "A Runtime with 2,200 live sessions" |
-| The path of a sweep that fails twice, the alarm on waiting sweeps, and delivery to a topic | Closed, on the build of `4b082b8`. The alarm wiring was run again on the final build and on the published build | "The dead-letter path and both alarms" |
+| The path of a sweep that fails twice, the alarm on waiting sweeps, and delivery to a topic | Closed, on the build of `4b082b8`. The alarm wiring was run again on the final build, on the build of `a946825` and on the build of `b54004e` | "The dead-letter path and both alarms" |
 | The session policy on the sweeper's role assumption: unit tests only | Superseded. The limit is the sweeper's role, and the session policy is a second layer | Step 1 |
 | The rule for a repeated contain after its sweeps have run, the limits on reloads of the inventory, the bound of 2,000 entries on what a release reads, the 48-hour limit on signing keys: unit tests only | Unchanged | |
 | The state card lagged a successful contain in one browser run | Closed. The card follows the result the action verified | Step 1: browser, 100 of 100. Again on the final build |
@@ -1322,7 +1717,16 @@ without roles.
   figure. The cost allocation tags were activated on 2026-11-29, and no cost
   carried a tag value at the final gate.
 - Release approval on a Workload pipeline of the blueprint. The release check
-  ran against a fixture pipeline that deploys nothing.
+  ran against a fixture pipeline that deploys nothing. On 2026-12-05 the
+  fixture also held one step the portal does not decide and, for one run on
+  each build of that day, the mark of a pipeline that takes its approval only
+  with a release receipt. Not run: any of the manual approvals of a Workload
+  pipeline that the portal does not decide, a pipeline with a real canary,
+  and an approval given through the portal that a real canary then refuses.
+- The further attempts of a status change that the registry answers with a
+  conflict. The registry answered one conflict among 259 status changes, and
+  one cannot be brought about at will. The attempts rest on the API's tests,
+  which answer each call from a script in place of the registry.
 - Change proposals for the policy mode with their promotion check, and the
   removal of a tool. The proposals check proposes the addition of a tool.
 - A sweep over many thousands of ended sessions in the eight-hour window. The
@@ -1334,8 +1738,8 @@ Not run in any of these runs either, and so not proven:
 - The read-scope opt-out, `agenticai/portalReadScope=fleet`.
 - What the portal answers for a Runtime or Tool Gateway whose tags hold the
   `tenant-id` key in more than one spelling. The rule that such a resource
-  names no tenant is in the portal API of the published build, the build of
-  `a946825`, and rests on unit tests.
+  names no tenant is in the portal API from the build of `a946825` on, and
+  rests on unit tests.
 - A portal of this release against a cell that has not redeployed its
   containment stage, which is the case in which every background sweep fails
   with the hint to redeploy.
@@ -1352,10 +1756,15 @@ Not run in any of these runs either, and so not proven:
 - On the final build: that an approver is sent the names of an agent's role
   and data stores. The check was skipped, because no approver of that tenant
   map holds the agent's tenant. Step 2 shows it on the build of `4b082b8`.
-- On the published build: workforce sign-in over SAML with its second
-  environment, and the four runs of the build of `4b082b8`. The final gate and
-  the runs of `4b082b8` show them on those builds, and "What the regression
-  did not repeat, and how far those runs stand" says how far that reaches.
+- On the builds of `a946825`, `061831e` and `b54004e`: workforce sign-in over
+  SAML with its second environment, and the four runs of the build of
+  `4b082b8`. The final gate and the runs of `4b082b8` show them on those
+  builds. "What the regression did not repeat, and how far those runs stand"
+  and "What the gate of 2026-12-05 did not repeat, and how far those runs
+  stand" say how far that reaches.
+- On the builds of `061831e` and `b54004e`: the tenant-tag guard attached as a
+  service control policy. It was attached once, with the build of `a946825`
+  as the portal, and by the owner's rule for these accounts not again.
 - A second person behind the same source address as a flood above the limit
   per address.
 - What a signed-in person is answered in the second in which a burst of new
@@ -1371,13 +1780,18 @@ Not run in any of these runs either, and so not proven:
   with an evaluation gate, a list of what was deployed before the approval
   that is not empty, a stage that was retried, a pipeline whose executions run
   in parallel, and an answer that the pipeline service refuses or does not
-  reply to.
+  reply to. Of the pause and of the rule about a release receipt: two pauses
+  at once, a pause while a production approval waits, a declaration of the
+  pipeline that cannot be read, and the panel of the web application with a
+  pause or with the sentence of that rule. The browser's look at the release
+  approval screen ran while nothing waited.
 - With change proposals: the read of a cell through its fleet reader by the
   two proposal functions, the answer to a proposer of another tenant, the link
   to the repository host's new-file page, and a merged descriptor applied by a
   pipeline's operator.
 - A decision or a proposal made by a click in a browser. The browser runs of
-  the final gate and of the regression looked at the screens.
+  the final gate, of the regression and of the gate of 2026-12-05 looked at
+  the screens.
 - With workforce sign-in over SAML: contain and release by federated
   responders, a map key named after Amazon Cognito's own group, turning the
   option off again, a person in more than two groups, the limit of 2,048
@@ -1399,10 +1813,10 @@ In general terms. No id of an account or of a resource is recorded here.
   released, the sweeper's event source mapping is `Enabled`, and both alarms
   were OK at the end.
 - Left in place on purpose, in the Platform account: the first environment, on
-  the published build since the regression, with billed cost, release approval
+  the build of `b54004e` since 2026-12-05, with billed cost, release approval
   and change proposals switched on and the origin secret at generation 2; the
   alarm topic of the example with its inbox queue; and the fixture pipeline of
-  the release check.
+  the release check, with its stage `Roles` and without the marker.
 - Left in place on purpose, in the cell account: the fleet reader with its
   three grants, the containment stage and the cost reader stage. In the
   management account: the billing tag reader stage, and the CloudFormation

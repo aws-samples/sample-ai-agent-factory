@@ -20,10 +20,11 @@ before a stage, or the review of a change set before it is executed. The
 portal decides none of them, and none of its roles can answer one. With
 release approval switched on it says that the pipeline is paused at such a
 step, and at which stage and action, to everyone who reads the agent
-("A pause at a step the portal does not decide"). That part is not validated
-live: it is proven on a stand-in of the pipeline service and has not run
-against a deployed pipeline ("What rests on documentation, and what is to be
-measured").
+("A pause at a step the portal does not decide"). That part is proven on a
+stand-in of the pipeline service. On 5 December 2026 it also ran against a
+deployed fixture pipeline that holds one such step, and it has run against
+no Workload pipeline of the blueprint ("What rests on documentation, and
+what is to be measured").
 
 One kind of Workload pipeline takes no approval through the portal: a
 pipeline with the managed runtime canary, whose canary takes the production
@@ -31,8 +32,10 @@ approval only from the approver the pipeline names, with a release receipt
 as the approval's summary. The portal reads in the declaration of the
 pipeline whether it is of that kind, refuses an approval of it and takes a
 rejection ("A pipeline that takes its approval only with a release
-receipt"). That part is not validated live either: it is proven on a
-stand-in of the pipeline service and has run against no deployed pipeline.
+receipt"). That part is proven on a stand-in of the pipeline service as
+well. On 5 December 2026 it also ran against the fixture pipeline, with an
+action that declares the mark and runs no canary, and it has run against no
+pipeline with a canary.
 
 All paths are under `/api/v1`. Requests carry `Authorization: Bearer <token>`
 and, through the portal's distribution, `X-Portal-Caller`, as every route but
@@ -279,8 +282,9 @@ these names. What the portal does is say that the pipeline is paused:
 - **Since when.** `since` is the time the state gives for the action's
   latest run (`lastStatusChange`), and `null` when it gives none. No other
   request is made for it. For the production approval it was measured that
-  an approval that still waits holds no such time in the state, so a client
-  expects `null` and words the note without a time.
+  an approval that still waits holds no such time in the state, and on
+  5 December 2026 the same was measured for a step in a stage before
+  `Prod`, so a client expects `null` and words the note without a time.
 - **The production approval comes first.** When a production approval
   waits, the answer is `waiting` (or `not_decidable`) exactly as it is
   without the pause, and `paused_at` is empty: the page shows what can be
@@ -1071,10 +1075,76 @@ on 1 December 2026 on the build of commit `a946825`):
   approval in a pipeline no cell names, and it may not start or stop an
   execution, retry a stage, or change or delete the pipeline.
 
-Not validated live: the pause at a step the portal does not decide
+Measured on a deployed portal on 5 December 2026, on the builds of commits
+`061831e` and `b54004e`, with that fixture and one more manual approval,
+`GatewayPermissionReady` in a stage before `Prod`, which stands for a step
+the portal does not decide (the same module with
+`PORTAL_RELEASE_HOLD_STAGE` and `PORTAL_RELEASE_HOLD_ACTION`; on each build
+12 checks passed, and the check of the release receipt was skipped). What
+follows was the same on both builds:
+
+- While an execution waited at that step, the latest run of the step in the
+  state of the pipeline held `token`, as that of the production approval
+  does, and no `lastStatusChange`.
+- The read answered `release_approval.state: "paused_elsewhere"` with one
+  entry in `paused_at`: the stage, the action and the execution as the state
+  of the pipeline names them, and `since: null`. `paused_more` was 0,
+  `detail` named the stage and the action, and nothing was offered.
+- The three people who may decide a release of that pipeline, the developer
+  and the read-only person were each answered the same. A person who does
+  not read the agent was answered 404, as for an agent that does not exist.
+- An approval and a rejection that a person who may decide sent meanwhile
+  were each refused 409 with `REL-02-N` and with the stage and the action
+  in the sentence. Each was sent twice and is in the release history once,
+  with no execution named. A person whose role may not decide was refused
+  403 with `REL-01-N` and was told nothing of the pause. The step waited
+  afterwards as before, under the same action execution.
+- Once the step was answered in the pipeline, with the operator's
+  credentials, the read answered `waiting` for the production approval of
+  that execution, and `paused_at` was empty.
+- An approval through the portal was then taken, and the state of the
+  pipeline showed the action as answered, with the portal's summary, within
+  0.2 seconds of the portal's answer. So the declaration of the pipeline
+  was read and told that the pipeline asks for no receipt.
+- As IAM evaluates the function's deployed role: it may read the
+  declaration of the fixture (`codepipeline:GetPipeline`) as well, and it
+  may not answer the fixture's step before `Prod`. The rest was as on
+  30 November 2026.
+
+Measured on the same day and on the same two builds, with a marker in the
+fixture as well: an action named `CanaryDeploy` behind the approval of
+`Prod`, with the environment variable `CANARY_PIPELINE_EXECUTION_ID`, of a
+build project that does not exist (the same module with
+`PORTAL_RELEASE_RECEIPT=1`; on each build 10 checks passed and 3 were
+skipped: the two that need an approval to be taken, and the one on a
+decision that was taken once). What follows was the same on both builds:
+
+- The read answered `waiting` for the approval, with its evidence, to each
+  of the three people who may decide: `can_approve: false`,
+  `approve_refusal` the sentence that ends in `REL-05-N`, `can_reject: true`
+  and no warning about the declaration. So the read role read the
+  declaration (`codepipeline:GetPipeline`).
+- An approval that each of the three sent, twice and without
+  `evidence_attested`, was refused 403 with that sentence, which is the
+  function's answer for a declaration that it read and that tells. Each
+  refusal is in the release history once, under the execution that waited.
+  Nothing was answered in the pipeline: the approval waited afterwards
+  under the same action execution.
+- A rejection was taken, and the execution failed at the approval.
+- The marker action did not run in that execution, before the rejection or
+  after it: the actions that ran were the source, the step before `Prod`
+  and the approval.
+- At the step before `Prod` the module sent the rejection alone, which was
+  refused with `REL-02-N` as above.
+
+The marker was taken out of the fixture after the run, on both builds.
+
+Not validated live, of the pause at a step the portal does not decide
 (`release_approval.state: "paused_elsewhere"`, `paused_at`, and the refusal
-that names the pause). It was written on 4 December 2026 and has run against
-no deployed pipeline. Every statement about it in this document is held by
+that names the pause): any of the five manual approvals of the blueprint's
+pipeline, a pause while a production approval waits, and two pauses at once.
+The part was written on 4 December 2026, and the measurement above reaches
+one step of a fixture. Every statement about it in this document is held by
 tests on a stand-in that answers as the model above describes the state:
 one test for each of the five manual approvals of the blueprint's pipeline,
 with and without a production approval that waits, two pauses at once, and
@@ -1090,9 +1160,12 @@ because the portal then shows that approval. The module then answers that
 step itself, in the pipeline and with the operator's credentials, so that
 an execution reaches its production approval.
 
-Not validated live: the refusal of an approval of a pipeline that takes it
-only with a release receipt (`REL-05`). It was written on 4 December 2026
-and has run against no deployed pipeline. Every statement about it in this
+Not validated live, of the refusal of an approval of a pipeline that takes
+it only with a release receipt (`REL-05`): a Workload pipeline with the
+managed runtime canary, a declaration that does not tell, one that cannot
+be read, and one of another version than the state. The part was written on
+4 December 2026, and the measurement above reaches a fixture whose marker
+declares the mark and runs no canary. Every statement about it in this
 document is held by tests on a stand-in that declares a pipeline as the
 model above describes a declaration: the reading of a declaration that
 tells, one that does not and one that cannot be read, the rule and its
@@ -1102,11 +1175,11 @@ sent to the pipeline, and the read (`tests/test_release_rules.py`,
 `tests/test_release_wire.py`). The live module holds a check for it, which
 runs only when `PORTAL_RELEASE_RECEIPT=1` says that the fixture pipeline
 holds a marker: an action named `CanaryDeploy` behind its approval, with
-that environment variable, of a build project that does not exist. So even
-that check, once it has run, says what the portal does with a pipeline
-that declares the mark. It does not run a canary, and it does not show
-that a real canary refuses an approval given through the portal: that
-rests on the blueprint's source, as read above. On a fixture that holds
+that environment variable, of a build project that does not exist. So that
+check says what the portal does with a pipeline that declares the mark, and
+no more. It does not run a canary, and it does not show that a real canary
+refuses an approval given through the portal: that rests on the
+blueprint's source, as read above. On a fixture that holds
 the marker the module has no production approval taken by any path, with
 the variable and without it: the checks that need one are skipped, the
 approvals it sends to be refused go without `evidence_attested`, and the
@@ -1121,22 +1194,11 @@ conditions or blockers.
 
 To be measured on a deployed portal, with a fixture pipeline:
 
-- With the marker action in the fixture: that the deployed roles may read
-  the declaration (`codepipeline:GetPipeline`), that the read then says
-  `waiting` with `can_approve: false` and the sentence of `REL-05-N`, that
-  an approval is refused with nothing answered in the pipeline (the
-  approval still waits under the same action execution), and that a
-  rejection is taken. Without the marker: that an approval is still
-  taken, which shows that the declaration was read and told.
-- That a manual approval that waits in a stage other than `Prod`, or under
-  another name in `Prod`, holds `token` in the state of the pipeline, as
-  the production approval of the fixture did; that the portal then answers
-  `paused_elsewhere` with that stage and action; what `since` holds; and
-  that a decision sent meanwhile is refused with `REL-02-N` and the pause
-  in its sentence. The live module's check measures these on a step in a
-  stage before `Prod`. It does not reach a manual approval under another
-  name in the stage `Prod`, behind the production approval, as the two
-  reviews of a production change set are: that stays to be measured on a
+- That a manual approval that waits under another name in the stage
+  `Prod`, behind the production approval, as the two reviews of a
+  production change set are, holds `token` in the state of the pipeline and
+  is reported as the step in a stage before `Prod` was (above). The live
+  module's check does not reach such a step: that stays to be measured on a
   Workload pipeline.
 - With a Workload pipeline of a Workstream with a Tool Gateway, and the
   Workstream's production cell configured: that `deployed_before` names the
@@ -1152,5 +1214,7 @@ To be measured on a deployed portal, with a fixture pipeline:
   `PARALLEL` mode, which decides whether `not_decidable` is ever shown for
   one or the state says `none`.
 - That a `PutApprovalResult` on `GatewayPermissionReady` sent with the
-  function's role is refused by IAM. The fixture holds no such action and
-  no such request was sent: IAM was asked to evaluate the role (above).
+  function's role is refused by IAM. In the runs of 5 December 2026 the
+  fixture held an action of that name, in a stage before `Prod`. No such
+  request was sent with the function's role: IAM was asked to evaluate the
+  role (above).

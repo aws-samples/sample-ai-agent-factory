@@ -2080,7 +2080,8 @@ of the build in a policy's text is also held by
 the management stage itself, have not been measured.
 
 Measured on a deployed portal on 2026-11-30 (the build of commit
-`dc8da49`) and on 2026-12-01 (the build of commit `a946825`), for a
+`dc8da49`), on 2026-12-01 (the build of commit `a946825`) and on
+2026-12-05 (the builds of commits `061831e` and `b54004e`), for a
 Runtime of a cell that granted the posture reads: AWS Security Hub CSPM
 held a control finding on the Runtime, found by the Runtime's ARN in
 `Resources[].Id`, and AWS Config held the result of a rule that evaluated
@@ -2579,13 +2580,14 @@ tag with no tagged cost come back alike; the five tags were activated in
 the payer account on 2026-11-29 at 00:15 UTC; no budget exists.
 
 Measured in the cell account that deployed a cost reader, on 2026-11-30
-(the live run on the build of commit `dc8da49`) and on 2026-12-01 (the
-one on the build of commit `a946825`): a request for the account's totals
-with the collector's filter and the same request without the
+(the live run on the build of commit `dc8da49`), on 2026-12-01 (the one
+on the build of commit `a946825`) and on 2026-12-05 (the ones on the
+builds of commits `061831e` and `b54004e`): a request for the account's
+totals with the collector's filter and the same request without the
 linked-account part of that filter came back alike, to the cent. On
-2026-11-30 that was so for the previous month and for the month to date.
-On 2026-12-01 it was so for the previous month: the month had just begun,
-and both answers held nothing for it.
+2026-11-30 and on 2026-12-05 that was so for the previous month and for
+the month to date. On 2026-12-01 it was so for the previous month: the
+month had just begun, and both answers held nothing for it.
 
 Held by the tests against the pinned SDK, with no request sent: a client
 made with `ONE_ATTEMPT_CONFIG` sends a request that is answered with a
@@ -2791,27 +2793,34 @@ deployed portal, is listed at the end of
 [RELEASE_CONTRACT.md](RELEASE_CONTRACT.md). The actions each role needs are
 in [IAM_ACTIONS.md](IAM_ACTIONS.md), sections 1c and 15.
 
-Not validated live: the pause at a step the portal does not decide
-(`paused_elsewhere`). It is held by tests on a stand-in of the pipeline
-service and has run against no deployed pipeline. The live module
+The pause at a step the portal does not decide (`paused_elsewhere`) is
+held by tests on a stand-in of the pipeline service. The live module
 (`tests/integration/test_agent_factory_portal_release.py` of the blueprint)
 holds one check for it, the first of its run, which runs only when
 `PORTAL_RELEASE_HOLD_STAGE` and `PORTAL_RELEASE_HOLD_ACTION` name a second
 manual approval of the fixture pipeline, in a stage before `Prod`
-(`PORTAL_RELEASE_OTHER_APPROVAL=<stage>/<action>` says the same).
+(`PORTAL_RELEASE_OTHER_APPROVAL=<stage>/<action>` says the same). That
+check ran on 2026-12-05, on the builds of commits `061831e` and `b54004e`,
+against a fixture that holds one such step, and what it measured is at the
+end of [RELEASE_CONTRACT.md](RELEASE_CONTRACT.md). Not validated live: any
+of the five manual approvals of the blueprint's Workload pipeline that the
+portal does not decide, a pause while a production approval waits, and two
+pauses at once.
 
-Not validated live either: the refusal of an approval of a pipeline that
-takes it only with a release receipt (REL-05). It is held by tests on a
-stand-in that declares a pipeline as the pinned SDK's model describes a
-declaration, and has run against no deployed pipeline. The live module
-holds a check for it, which runs only when `PORTAL_RELEASE_RECEIPT=1` says
-that the fixture pipeline holds a marker action: an action `CanaryDeploy`
-behind its approval, with that environment variable, of a build project
-that does not exist. That check says what the portal does with a pipeline
-that declares the mark. No canary runs in it, and that a real canary
-refuses an approval given through the portal rests on the blueprint's
-source, which a conformance test holds
-(`tests/conformance/phase-34-portal-governed-decisions.test.ts`). On a
+The refusal of an approval of a pipeline that takes it only with a release
+receipt (REL-05) is held by tests on a stand-in that declares a pipeline as
+the pinned SDK's model describes a declaration. The live module holds a
+check for it, which runs only when `PORTAL_RELEASE_RECEIPT=1` says that the
+fixture pipeline holds a marker action: an action `CanaryDeploy` behind its
+approval, with that environment variable, of a build project that does not
+exist. That check ran on 2026-12-05 as well, on the same two builds, and
+what it measured is in the same place. It says what the portal does with a
+pipeline that declares the mark. No canary runs in it, and that a real
+canary refuses an approval given through the portal rests on the
+blueprint's source, which a conformance test holds
+(`tests/conformance/phase-34-portal-governed-decisions.test.ts`). Not
+validated live: a Workload pipeline with the managed runtime canary, and a
+declaration that does not tell or that cannot be read. On a
 fixture that holds the marker the module has no production approval taken
 by any path, with that variable and without it, and ends with a rejection
 through the portal. An approval that it sends to be refused goes without

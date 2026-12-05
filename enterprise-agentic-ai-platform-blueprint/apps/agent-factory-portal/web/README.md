@@ -177,8 +177,10 @@ and the Release evidence page) then shows, above the evaluation runs:
   and not in the portal. It draws no button and builds no request: nothing about such a
   step is ever sent to the API. The names come from the API's answer, and the front end
   holds no list of them. Not validated live: the note is tested on the answers the API's
-  own suite produces from a stand-in of the pipeline service, and has not been looked at
-  against a deployed pipeline.
+  own suite produces from a stand-in of the pipeline service. The API has since given that
+  answer for a deployed fixture pipeline that was paused at such a step
+  (`../api/RELEASE_CONTRACT.md`, at its end). The panel has not been looked at in a browser
+  while a pipeline was paused.
 - **The evidence beside the decision**: the revision the execution releases, the evaluation
   gate of that execution, the agent's registration, risk level and containment, and the
   changes approved for its Workstream in the last 30 days, with what the evidence does not
@@ -206,8 +208,10 @@ and the Release evidence page) then shows, above the evaluation runs:
   new execution. The panel sends nobody to AWS CodePipeline to approve such a pipeline:
   only that approver can. The same is drawn when the API does not know whether the
   pipeline is of that kind. Not validated live: tested on the answers the API's own suite
-  produces from a stand-in of the pipeline service, not against a deployed pipeline, and
-  not against a pipeline with a real canary.
+  produces from a stand-in of the pipeline service. The API has since given that refusal
+  for a deployed fixture pipeline that declares the mark and runs no canary
+  (`../api/RELEASE_CONTRACT.md`, at its end). The panel has not been looked at in a browser
+  with such a pipeline, and nothing has run against a pipeline with a real canary.
 - **What was entered belongs to the approval it was entered for.** The statement that the
   evidence was reviewed counts only for the execution and the evidence it was ticked for,
   and the reason only for its execution. When the evidence, read again, shows another

@@ -723,7 +723,8 @@ decisions at the same moment, writes that are sent twice, and outcomes that
 are not known.
 
 Measured on a deployed portal (30 November 2026 on the build of commit
-`dc8da49`, and again on 1 December 2026 on the build of commit `a946825`),
+`dc8da49`, again on 1 December 2026 on the build of commit `a946825`, and
+again on 5 December 2026 on the builds of commits `061831e` and `b54004e`),
 through the distribution and with real identities
 (`tests/integration/test_agent_factory_portal_proposals.py`), for a change
 of tool subscriptions that adds one approved tool to a Workstream:
