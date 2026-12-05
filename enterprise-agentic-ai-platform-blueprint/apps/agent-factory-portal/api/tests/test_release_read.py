@@ -27,7 +27,7 @@ from portal_api.models.release import ReleaseApproval, ReleaseEvidence
 from tests import read_scope_world as w
 from tests.fakes import client_error
 from tests.read_scope_world import World, all_urls
-from tests.release_fakes import workload_stages
+from tests.release_fakes import ASSETS_HOLD, HAND_OFF, blueprint_stages, other_approvals, workload_stages
 from tests.test_api import event
 from tests.test_read_scope_routes import (
     CROSS_WORDS,
@@ -45,8 +45,11 @@ PIPELINE_WS1, PIPELINE_WS2 = w.release_pipeline("ws1", "alpha-agent"), w.release
 # A second approver of ws1, and the person who proposed the change that was approved for it.
 APPROVER_TOO = {"sub": "sub-appr1-second", "cognito:groups": "[appr1]"}
 PROPOSER = {"sub": "proposer-of-ws1", "cognito:groups": "[appr1]"}
-READS = {"get_pipeline_state", "list_action_executions", "list_pipeline_executions"}
+# What the read API asks of the pipeline service. The declaration only while a production approval waits.
+READS = {"get_pipeline_state", "get_pipeline", "list_action_executions", "list_pipeline_executions"}
 NOTHING = {"can_approve": False, "can_reject": False, "approve_refusal": None, "reject_refusal": None}
+# What every answer says of a pause unless the pipeline is paused at a step the portal does not decide.
+NOT_PAUSED: dict[str, Any] = {"paused_at": [], "paused_more": 0}
 
 
 @pytest.fixture
@@ -137,6 +140,7 @@ def test_the_approval_that_waits_is_shown_with_the_cell_a_decision_names(world):
         "approve_refusal": None,
         "reject_refusal": None,
         "attestation_required": False,
+        **NOT_PAUSED,
     }
     # The executions are listed as before, and the one that waits is among them.
     assert [run["run_id"] for run in body["runs"]] == [w.RELEASE_WAITING["ws1"], w.RELEASE_EARLIER["ws1"]]
@@ -229,6 +233,7 @@ def test_without_the_feature_nothing_is_read_of_a_pipelines_state_and_the_answer
         "detail": release_mapper.NOT_ACTIVE,
         "error_code": None,
         "attestation_required": False,
+        **NOT_PAUSED,
         **NOTHING,
     }
     assert (body["pending_approval"], body["release_evidence"], body["release_decisions"]) == (None, None, [])
@@ -283,6 +288,7 @@ def test_a_state_that_cannot_be_read_is_said_with_its_error_code_and_is_not_kept
         "detail": release_mapper.NOT_READABLE.format(code="AccessDeniedException"),
         "error_code": "AccessDeniedException",
         "attestation_required": False,
+        **NOT_PAUSED,
         **NOTHING,
     }
     assert body["pending_approval"] is None and body["release_evidence"] is None
@@ -301,6 +307,7 @@ def test_an_approval_that_was_answered_no_longer_waits(world):
         "detail": None,
         "error_code": None,
         "attestation_required": False,
+        **NOT_PAUSED,
         **NOTHING,
     }
     assert body["pending_approval"] is None and body["release_evidence"] is None
@@ -316,6 +323,213 @@ def test_an_approval_that_cannot_be_decided_here_is_said_and_not_shown_as_none(w
     )
     assert body["pending_approval"] is None and {**body["release_approval"], **NOTHING} == body["release_approval"]
     assert "AWS CodePipeline console" in body["release_approval"]["detail"]
+
+
+# --- a pipeline that is paused at a manual approval the portal does not decide ----------------------------
+
+# The blueprint's Workload pipeline of a generated agent, and its manual approvals that are not the
+# production approval, as (stage, action), in the pipeline's order.
+GENERATED = blueprint_stages("ws1", "alpha-agent", gateway=True, evaluation=True)
+OTHER_APPROVALS = other_approvals(GENERATED)
+BY_STEP = [action.rsplit(".", 1)[-1] for _stage, action in OTHER_APPROVALS]
+PAUSED_EXECUTION = "cccccccc-3333-4333-8333-ccccccccccc3"
+
+
+def paused(world: World, stage: str, action: str, execution_id: str = PAUSED_EXECUTION) -> str:
+    """Give ws1 the pipeline of a generated agent, with one execution paused at a manual approval."""
+    world.pipelines.add(PIPELINE_WS1, GENERATED)
+    execution = world.pipelines.pause_at(PIPELINE_WS1, stage, action, execution_id)
+    world.service.cache.clear()
+    return execution
+
+
+@pytest.mark.parametrize(("stage", "action"), OTHER_APPROVALS, ids=BY_STEP)
+def test_a_pause_at_a_step_the_portal_does_not_decide_is_said_with_its_stage_and_its_action(world, stage, action):
+    assert len(OTHER_APPROVALS) == 5
+    paused(world, stage, action)
+    world.pipelines.calls.clear()
+    body = runs(world)
+    assert body["release_approval"] == {
+        "state": "paused_elsewhere",
+        "detail": (
+            f"The pipeline is paused at the manual approval {action} in stage {stage}. That step is not the "
+            "production approval: it is answered in the pipeline, in AWS CodePipeline, and not in the portal. "
+            "No production approval waits."
+        ),
+        "error_code": None,
+        "attestation_required": False,
+        "paused_at": [{"stage": stage, "action": action, "execution_id": PAUSED_EXECUTION, "since": None}],
+        "paused_more": 0,
+        **NOTHING,
+    }
+    # No approval is shown to decide, and no evidence stands beside one.
+    assert body["pending_approval"] is None and body["release_evidence"] is None and body["warnings"] == []
+    assert body["runs"][0]["run_id"] == PAUSED_EXECUTION
+    # One read of the pipeline's state said it. The action executions were not asked for on its account.
+    assert world.pipelines.operations().count("get_pipeline_state") == 1
+    assert not [a for o, a in world.pipelines.calls if o == "list_action_executions" and "PaginationConfig" in a]
+    assert set(world.pipelines.operations()) <= READS
+    # The same for everyone who reads the agent, whatever their role. Nobody is offered a decision.
+    for claims in (w.DEV1, w.READER1, w.SECURITY, w.PLATFORM, w.AUDITOR):
+        assert runs(world, claims)["release_approval"] == body["release_approval"]
+    assert world.pipelines.operations().count("get_pipeline_state") == 1
+
+
+@pytest.mark.parametrize(("stage", "action"), OTHER_APPROVALS[:3], ids=BY_STEP[:3])
+def test_a_production_approval_that_waits_wins_over_a_pause_in_an_earlier_stage(world, stage, action):
+    """The two reviews in the stage Prod follow the production approval in one execution: see the rules' tests."""
+    world.pipelines.add(PIPELINE_WS1, GENERATED)
+    ahead = world.pipelines.start(PIPELINE_WS1, w.RELEASE_WAITING["ws1"])
+    world.service.cache.clear()
+    alone = runs(world)
+    assert alone["release_approval"]["state"] == "waiting"
+    # A later execution of the same pipeline stops at a step before the stage Prod.
+    world.pipelines.pause_at(PIPELINE_WS1, stage, action, PAUSED_EXECUTION)
+    world.service.cache.clear()
+    body = runs(world)
+    assert (body["release_approval"]["state"], body["release_approval"]["paused_at"]) == ("waiting", [])
+    assert (body["pending_approval"]["execution_id"], body["pending_approval"]["action"]) == (
+        ahead,
+        "ProdGatewayApproval",
+    )
+    # Everything about the approval is what it is without the pause, the decisions it offers included.
+    for part in ("release_approval", "pending_approval", "release_evidence", "warnings"):
+        assert body[part] == alone[part], part
+    assert (body["release_approval"]["can_approve"], body["release_approval"]["can_reject"]) == (True, True)
+    assert action not in json.dumps({part: body[part] for part in ("release_approval", "pending_approval")})
+
+
+def test_two_pauses_are_listed_in_the_order_of_the_pipelines_stages(world):
+    world.pipelines.add(PIPELINE_WS1, GENERATED)
+    world.pipelines.pause_at(PIPELINE_WS1, "RegistryRoles", HAND_OFF, w.RELEASE_WAITING["ws1"])
+    world.pipelines.pause_at(PIPELINE_WS1, "Assets", ASSETS_HOLD, PAUSED_EXECUTION)
+    world.service.cache.clear()
+    view = runs(world, w.DEV1)["release_approval"]
+    assert (view["state"], view["paused_more"]) == ("paused_elsewhere", 0)
+    assert view["paused_at"] == [
+        {"stage": "Assets", "action": ASSETS_HOLD, "execution_id": PAUSED_EXECUTION, "since": None},
+        {"stage": "RegistryRoles", "action": HAND_OFF, "execution_id": w.RELEASE_WAITING["ws1"], "since": None},
+    ]
+    assert view["detail"] == (
+        "The pipeline is paused at the manual approval AssetsQualifiedBeforeRegistryRoles in stage Assets and the "
+        "manual approval GatewayPermissionReady in stage RegistryRoles. Those steps are not the production approval: "
+        "they are answered in the pipeline, in AWS CodePipeline, and not in the portal. No production approval waits."
+    )
+    assert {**view, **NOTHING} == view
+
+
+def test_a_pause_is_shown_until_the_step_is_answered_in_the_pipeline(world):
+    stage, action = OTHER_APPROVALS[2]
+    paused(world, stage, action)
+    assert runs(world)["release_approval"]["state"] == "paused_elsewhere"
+    # Somebody answers the step where it is answered: in the pipeline. The portal sent nothing.
+    held = world.pipelines.waiting_at(PIPELINE_WS1, stage, action)
+    world.pipelines.put_approval_result(
+        pipelineName=PIPELINE_WS1,
+        stageName=stage,
+        actionName=action,
+        result={"status": "Approved", "summary": "Answered in the console."},
+        token=held.token,
+    )
+    assert world.pipelines.operations().count("put_approval_result") == 1  # the line above, and no other
+    # Kept means that it shows after the cache's lifetime, not at once.
+    assert runs(world)["release_approval"]["state"] == "paused_elsewhere"
+    world.service.cache.clear()
+    assert runs(world)["release_approval"] == {
+        "state": "none",
+        "detail": None,
+        "error_code": None,
+        "attestation_required": False,
+        **NOT_PAUSED,
+        **NOTHING,
+    }
+
+
+def test_the_pause_of_a_pipeline_is_not_said_to_a_caller_who_does_not_read_the_agent(world):
+    """The read scope decides, as for an approval that waits: such a caller is answered 404 and nothing is read."""
+    stage, action = OTHER_APPROVALS[1]
+    theirs = action.replace("ws1-alpha-agent", "ws2-beta-agent")
+    world.pipelines.add(PIPELINE_WS2, blueprint_stages("ws2", "beta-agent", gateway=True, evaluation=True))
+    world.pipelines.pause_at(PIPELINE_WS2, stage, theirs, PAUSED_EXECUTION)
+    world.service.cache.clear()
+    world.pipelines.calls.clear()
+    unknown = world.call(f"/agents/{w.UNKNOWN_RECORD}/evals/runs", w.APPROVER1)[:2]
+    assert unknown[0] == 404
+    for claims in (w.DEV1, w.APPROVER1, w.READER1, w.READER0):
+        assert world.call(BETA, claims)[:2] == unknown
+    asked = [
+        arguments.get("name") for operation, arguments in world.pipelines.calls if operation == "get_pipeline_state"
+    ]
+    assert PIPELINE_WS2 not in asked
+    # On no route does anything of the other tenant's pause reach a caller of ws1.
+    text = _everything(world, w.DEV1)
+    assert _present(text, (theirs, PAUSED_EXECUTION, "paused_elsewhere", "ProdRegistryRolesPlanReview")) == []
+    # Twin: whoever reads the agent is told, a caller of its tenant and a fleet reader alike.
+    for claims in (w.DEV2, w.SECURITY, w.PLATFORM):
+        told = world.get(BETA, claims)[1]["release_approval"]
+        assert told["state"] == "paused_elsewhere", claims
+        assert told["paused_at"] == [
+            {"stage": stage, "action": theirs, "execution_id": PAUSED_EXECUTION, "since": None}
+        ]
+
+
+def test_the_token_of_a_step_the_pipeline_is_paused_at_is_in_no_answer_nothing_that_is_kept_and_no_log_line(
+    world, caplog
+):
+    caplog.set_level("DEBUG")
+    stage, action = OTHER_APPROVALS[1]
+    paused(world, stage, action)
+    token = world.pipelines.waiting_at(PIPELINE_WS1, stage, action).token
+    said = []
+    for claims in (w.PLATFORM, w.SECURITY, w.APPROVER1, w.DEV1):
+        for _, path, query in all_urls():
+            said.append(world.call(path, claims, query)[1])
+    kept = repr(world.service.cache._entries)
+    text = "\n".join([*said, kept, caplog.text])
+    # The pause is in the answers and in what is kept. The token is in neither.
+    assert "paused_elsewhere" in text and action in kept and "release-approval" in kept
+    assert token and token not in text
+    for other in world.pipelines.tokens():
+        assert other not in text
+    # Twin: the pipeline service did hand the read function that token.
+    assert token in json.dumps(world.pipelines.get_pipeline_state(name=PIPELINE_WS1), default=str)
+
+
+def test_after_a_release_was_approved_in_the_portal_the_pause_at_the_next_review_is_shown_and_not_decided(
+    world, monkeypatch
+):
+    decider = Decider(world, monkeypatch)
+    world.pipelines.add(PIPELINE_WS1, GENERATED)
+    execution = world.pipelines.start(PIPELINE_WS1, PAUSED_EXECUTION)
+    world.service.cache.clear()
+    shown = runs(world)
+    assert (shown["release_approval"]["state"], shown["pending_approval"]["action"]) == (
+        "waiting",
+        "ProdGatewayApproval",
+    )
+    status, answer = decider.decide("approve", w.APPROVER1, shown)
+    assert status == 200, answer
+    # The pipeline goes on, and stops at the review of the production Tool Gateway's change set.
+    stage, action = OTHER_APPROVALS[3]
+    review = world.pipelines.move_on(PIPELINE_WS1, execution, stage, action)
+    after = runs(world, w.DEV1)
+    assert after["release_approval"]["state"] == "paused_elsewhere" and after["pending_approval"] is None
+    assert after["release_approval"]["paused_at"] == [
+        {"stage": "Prod", "action": action, "execution_id": execution, "since": None}
+    ]
+    # The decision that was taken through the portal is on record beside it.
+    taken = after["release_decisions"][0]
+    assert (taken["outcome"], taken["action"], taken["execution_id"]) == ("allowed", "release_approve", execution)
+    # A second approver whose page still shows the approval is refused, and told where the pipeline is.
+    status, answer = decider.decide("approve", APPROVER_TOO, shown)
+    assert status == 409
+    assert answer["detail"] == release.nothing_waits((release.Pause(stage, action, execution),))
+    assert world.pipelines.operations().count("put_approval_result") == 1 and review.status == "InProgress"
+    # The refusal is in the history of the Workstream, and the read still says the pause.
+    again = runs(world, APPROVER_TOO)
+    assert again["release_approval"]["state"] == "paused_elsewhere"
+    denied = [row for row in again["release_decisions"] if row["outcome"] == "denied"]
+    assert len(denied) == 1 and denied[0]["reason"] == answer["detail"] and denied[0]["execution_id"] is None
 
 
 # --- what the caller may do about it ----------------------------------------------------------------------
@@ -429,6 +643,87 @@ def test_proposals_that_cannot_be_read_stop_the_approval_and_are_not_taken_for_n
     assert again["release_evidence"]["proposals_read"] is True and again["release_approval"]["can_approve"] is True
 
 
+def test_a_pipeline_with_the_managed_canary_is_shown_as_waiting_and_only_a_rejection_is_offered(world):
+    """REL-05 in the read: the approval and its evidence are shown as always, and no approval is offered."""
+    plain = runs(world)
+    world.pipelines.with_managed_canary(PIPELINE_WS1)
+    world.service.cache.clear()
+    for claims in (w.APPROVER1, w.SECURITY, w.PLATFORM):
+        body = runs(world, claims)
+        view = body["release_approval"]
+        assert view["state"] == "waiting" and view["error_code"] is None
+        assert (view["can_approve"], view["approve_refusal"]) == (False, release.RECEIPT_REQUIRED)
+        assert (view["can_reject"], view["reject_refusal"]) == (True, None)
+        # What waits and the evidence beside it are what they are without the canary, to the hash.
+        assert body["pending_approval"] == plain["pending_approval"]
+        assert body["release_evidence"] == plain["release_evidence"] and body["warnings"] == []
+        assert {**view, **NOT_PAUSED} == view and view["detail"] == plain["release_approval"]["detail"]
+    # The proposer of an approved change is told what holds for everybody, not what holds for the proposer.
+    assert runs(world, PROPOSER)["release_approval"]["approve_refusal"] == release.RECEIPT_REQUIRED
+    # A reader who may not decide is told why not, and nothing of the receipt.
+    reader = runs(world, w.DEV1)["release_approval"]
+    assert reader["approve_refusal"] == reader["reject_refusal"] == release.ROLE_REFUSED.format(role="developer")
+    # Twin: the pipeline of the other tenant has no such step, and its approval is offered.
+    assert runs(world, w.PLATFORM, BETA)["release_approval"]["can_approve"] is True
+    assert plain["release_approval"]["can_approve"] is True
+    # One read of the declaration for each pipeline whose approval waits, kept with the rest.
+    asked = [arguments["name"] for operation, arguments in world.pipelines.calls if operation == "get_pipeline"]
+    assert asked == [PIPELINE_WS1, PIPELINE_WS1, PIPELINE_WS2]
+
+
+def test_a_declaration_that_cannot_be_read_stops_the_approval_and_is_asked_for_again(world):
+    world.pipelines.fail["get_pipeline"] = client_error("AccessDeniedException")
+    body = runs(world)
+    view = body["release_approval"]
+    assert view["state"] == "waiting" and body["pending_approval"] is not None
+    assert (view["can_approve"], view["approve_refusal"]) == (False, release.RECEIPT_NOT_KNOWN)
+    assert (view["can_reject"], view["reject_refusal"]) == (True, None)
+    assert body["warnings"] == [release_mapper.DECLARATION_NOT_READ.format(code="AccessDeniedException")]
+    # The gate and the time the approval began to wait were read all the same.
+    assert body["release_evidence"]["evaluation_gate"]["status"] == "Succeeded"
+    assert body["pending_approval"]["waiting_since"] is not None
+    # What was read with a gap is not kept: the next request reads the pipeline again.
+    del world.pipelines.fail["get_pipeline"]
+    again = runs(world)
+    assert again["release_approval"]["can_approve"] is True and again["warnings"] == []
+    assert world.pipelines.operations().count("get_pipeline") == 2
+    # Read, it is kept: a third request asks for nothing.
+    assert runs(world)["release_approval"]["can_approve"] is True
+    assert world.pipelines.operations().count("get_pipeline") == 2
+
+
+def test_a_declaration_that_cannot_be_told_stops_the_approval_too(world):
+    world.pipelines.pipelines[PIPELINE_WS1].declared = {"pipeline": {"name": PIPELINE_WS1, "stages": [{}]}}
+    view = runs(world)["release_approval"]
+    assert (view["state"], view["can_approve"], view["approve_refusal"]) == (
+        "waiting",
+        False,
+        release.RECEIPT_NOT_KNOWN,
+    )
+    assert (view["can_reject"], view["reject_refusal"]) == (True, None)
+
+
+def test_the_declaration_is_read_only_while_a_production_approval_waits(world):
+    # Nothing waits: the state says so, and the declaration is not asked for.
+    answer_directly(world)
+    assert runs(world)["release_approval"]["state"] == "none"
+    assert "get_pipeline" not in world.pipelines.operations()
+    # Paused at a step the portal does not decide: not asked for either.
+    world.pipelines.add(PIPELINE_WS1, blueprint_stages("ws1", "alpha-agent", gateway=True, evaluation=True))
+    world.pipelines.with_managed_canary(PIPELINE_WS1)
+    world.pipelines.pause_at(PIPELINE_WS1, "RegistryRoles", "GatewayPermissionReady")
+    world.service.cache.clear()
+    assert runs(world)["release_approval"]["state"] == "paused_elsewhere"
+    assert "get_pipeline" not in world.pipelines.operations()
+    # Not readable, and without the feature: nothing of a pipeline's declaration is asked for.
+    world.pipelines.fail["get_pipeline_state"] = client_error("AccessDeniedException")
+    world.service.cache.clear()
+    assert runs(world)["release_approval"]["state"] == "not_readable"
+    reconfigure(world, release_approval=False)
+    assert runs(world)["release_approval"]["state"] == "not_active"
+    assert "get_pipeline" not in world.pipelines.operations()
+
+
 def test_the_hint_is_what_the_function_decides(world, monkeypatch):
     """Each caller the read API refuses a decision is refused it by the function, and each it offers one takes it."""
     decider = Decider(world, monkeypatch)
@@ -443,6 +738,18 @@ def test_the_hint_is_what_the_function_decides(world, monkeypatch):
         assert status == wanted and offered is (wanted == 200), (claims, answer)
         if not offered:
             assert answer["detail"] == shown["release_approval"]["approve_refusal"]
+    # The same for a pipeline with the managed canary: nobody is offered the approval and nobody is
+    # given it, with one sentence in both places. The rejection that is offered is taken.
+    world.pipelines.with_managed_canary(PIPELINE_WS2)
+    world.service.cache.clear()
+    shown = runs(world, w.PLATFORM, BETA)
+    assert shown["release_approval"]["can_approve"] is False and shown["release_approval"]["can_reject"] is True
+    status, answer = decider.decide("approve", w.PLATFORM, shown, evidence_attested=True)
+    assert (status, answer["detail"]) == (403, shown["release_approval"]["approve_refusal"])
+    assert answer["detail"] == release.RECEIPT_REQUIRED
+    assert world.pipelines.approval(PIPELINE_WS2).status == "InProgress"
+    assert decider.decide("reject", w.PLATFORM, shown)[0] == 200
+    assert world.pipelines.approval(PIPELINE_WS2).status == "Failed"
 
 
 # --- the token of an approval ---------------------------------------------------------------------------
@@ -473,7 +780,9 @@ def test_the_state_of_a_pipeline_is_read_once_and_kept_for_every_caller(world):
     for claims in (w.APPROVER1, w.DEV1, w.PLATFORM, w.APPROVER1):
         assert runs(world, claims)["release_approval"]["state"] == "waiting"
     assert world.pipelines.operations().count("get_pipeline_state") == 1
-    # The read API writes nothing to a pipeline, and asks it nothing but its three reads.
+    # The declaration was read once as well, for the approval that waits, and kept with the state.
+    assert world.pipelines.operations().count("get_pipeline") == 1
+    # The read API writes nothing to a pipeline, and asks it nothing but its four reads.
     assert set(world.pipelines.operations()) == READS
     # Kept means that an answer in the console shows after the cache's lifetime, not at once.
     answer_directly(world)

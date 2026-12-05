@@ -21,7 +21,12 @@ Such a fixture is a pipeline of type V2 with an Amazon S3 source and one
 stage named `Prod` that holds one manual approval action named
 `ProdApproval` (the names of the Workload pipeline's production approval,
 which are the only ones the portal's release function may answer). The
-cell of the agent that is named must name the fixture as its pipeline.
+cell of the agent that is named must name the fixture as its pipeline. For
+the check of a pause it also holds one more stage, before `Prod`, with one
+more manual approval: see "A PAUSE AT A STEP THE PORTAL DOES NOT DECIDE".
+For the check of a pipeline that takes its approval only with a release
+receipt it holds one action more, which can start nothing: see "A PIPELINE
+THAT TAKES ITS APPROVAL ONLY WITH A RELEASE RECEIPT".
 
 Every refusal has its positive twin in the same run:
 
@@ -51,6 +56,20 @@ Every refusal has its positive twin in the same run:
                                             Succeeded,        the execution Failed, and the same
                                             the execution     summary and the same role on record
                                             Succeeded
+  a manual approval that is not the
+    production approval waits, and no
+    production approval does             -> the portal     a production approval that waits ->
+                                            says where,       shown and decided, as above
+                                            and offers        (with PORTAL_RELEASE_HOLD_STAGE and
+                                            nothing           PORTAL_RELEASE_HOLD_ACTION; skipped,
+                                                              and said, without them)
+  an approval of a pipeline that takes
+    it only with a release receipt (the
+    fixture with the receipt marker)     -> 403 by REL-05  a rejection of it -> 200, the action
+                                            for everyone      Failed and the execution Failed
+                                            who may           (with PORTAL_RELEASE_RECEIPT=1;
+                                            decide; it        skipped, and said, without it)
+                                            still waits
 
 and no answer of the portal, to anybody, ever holds the approval token of
 the pipeline, nor does a log line of its two functions, where a line that is
@@ -58,9 +77,9 @@ known to be there is found by the same search.
 
 What the release approval function's role may do is asked of IAM itself
 (SimulatePrincipalPolicy, which evaluates the role's policies and calls
-nothing): it may answer this approval and read the pipeline's state, and it
-may not answer an approval of another name or of another pipeline, nor
-start, stop, retry, change or delete a pipeline.
+nothing): it may answer this approval and read the pipeline's state and its
+declaration, and it may not answer an approval of another name or of
+another pipeline, nor start, stop, retry, change or delete a pipeline.
 
 SINCE WHEN THE APPROVAL WAITS. The state of a pipeline holds no time for an
 approval that still waits (measured on a deployed pipeline on 2026-11-30):
@@ -76,18 +95,164 @@ approval: `deployed_before` is an empty list. It is null when the portal
 cannot tell, which it cannot when the listing does not say of what kind
 each action is, so an empty list also shows that the listing says it.
 
+A PAUSE AT A STEP THE PORTAL DOES NOT DECIDE. A Workload pipeline also
+stops at manual approvals that are not its production approval: a hand-off
+before a stage, or the review of a change set before it is executed. The
+portal decides none of them, and none of its roles can answer one. While
+no production approval waits and the pipeline is paused at such a step,
+the release evidence says so: the state `paused_elsewhere`, with the stage
+and the action as the pipeline names them. One check shows that on the
+fixture. It runs only when the step is named: with
+PORTAL_RELEASE_HOLD_STAGE and PORTAL_RELEASE_HOLD_ACTION, or with
+PORTAL_RELEASE_OTHER_APPROVAL=<stage>/<action>, which is the same.
+
+What the fixture needs for it: one more stage, between the source and the
+stage `Prod`, that holds one manual approval action and nothing else. For
+example a stage `Roles` with the action `GatewayPermissionReady`, the
+names of the Workload pipeline's own hand-off. Any names the pipeline
+service takes will do, and the stage is not `Prod`. Everything else stays
+as it is: the tag, the type V2, executions that do not run in parallel,
+the stage `Prod` with the production approval, and the cell that names
+the pipeline. An execution of such a fixture waits at the step first, and
+at its production approval once the step was answered in the pipeline.
+The module refuses, before it starts anything, a step the fixture does not
+hold, one that is in the stage `Prod` or behind it, and a fixture that
+holds a second manual approval before `Prod`.
+
+The run answers the step itself, in the pipeline and with the Platform
+credentials, because that is where such a step is answered: for an
+execution it started, and for one that waits at the step when the run
+needs a production approval. That is a request to the pipeline service,
+and none to the portal. So with the variable the checks above run as they
+do without it, each on a production approval whose execution came through
+the step.
+
+The check of the pause is the first of the run, so that it also runs on a
+fixture whose production approval this run never has approved. No
+production approval waits then, and an execution waits at the step: one
+that is there already, else one the run starts. It is not let on yet. The
+portal is held to what the state of the pipeline itself says, read with
+the Platform credentials: every approval that waits there and is not the
+production approval, by the names the state gives and in its order. No
+name of a step is taken from this run's configuration for that.
+
+  the step waits and no production     -> the portal says `paused_elsewhere`, with the stage, the
+    approval does                         action and the execution the state of the pipeline names,
+                                          to everyone who reads the agent; it offers no decision and
+                                          shows no evidence
+  a person who does not read the agent -> 404, as for an agent that does not exist
+  a decision that is sent all the same -> 409 by REL-02, with where the pipeline is paused. A person
+                                          whose role may not decide -> 403 by REL-01, a person who
+                                          does not hold the pipeline's tenant -> 404, and neither is
+                                          told of the pause
+  the same decision, sent again        -> on record once for the person and the decision, under no
+                                          execution, and the record holds no approval token
+  afterwards                           -> the step still waits for the same execution, with the
+                                          token and the run it had: nothing of the portal answered it
+  the step is answered in the pipeline -> the portal shows the production approval of that execution
+                                          as waiting, and lists nothing as paused. The checks that
+                                          follow are of that approval
+
+`since` of the step is the time the state of the pipeline gives for it,
+and null where the state gives none: the portal makes no other request for
+a step it does not decide. The token of the step is among those that no
+answer of the portal and no log line may hold, and the release role is
+asked of IAM whether it may answer the step: it may not.
+
+Where a production approval waits when the run begins (one that was left
+from before), the portal shows that approval, as it should, and the check
+is skipped and says so. The cell a decision names is not shown while
+nothing waits to be decided, so the check reads it from the health of the
+fleet (GET /fleet/health), which lists each cell with the agent that is
+deployed in it, and holds it to the cell the production approval names
+once that waits. Where the agent is in no cell that is listed there, what
+the portal says of the pause is held to the pipeline all the same, and the
+check says at its end that the refusal of a decision was not shown.
+
+Without the variables the run answers no such step, and the check is
+skipped and says that the fixture has no hold. On a fixture that holds
+one all the same, an execution then reaches its production approval only
+when the step is answered in the pipeline by hand: the run says so when it
+starts, and a check that waits in vain names the step and the variable.
+
+A PIPELINE THAT TAKES ITS APPROVAL ONLY WITH A RELEASE RECEIPT. A Workload
+pipeline with the managed runtime canary takes its production approval
+only from the approver the pipeline names, with a release receipt as the
+approval's summary. An approval given through the portal would fail such
+an execution past recovery, so the portal takes none (rule REL-05) and
+still takes a rejection. It tells such a pipeline by its declaration: the
+stage `Prod` holds an action named `CanaryDeploy` that is handed the
+execution's id in the environment variable CANARY_PIPELINE_EXECUTION_ID.
+
+What the fixture needs for the check: that mark, on an action that can
+start nothing. One AWS CodeBuild action named `CanaryDeploy` in the stage
+`Prod`, placed after the production approval, with that variable among its
+environment variables, whose build project is
+`agenticai-portal-release-fixture-absent`: a project that nothing creates,
+in a pipeline whose role holds no AWS CodeBuild permission. It is the one
+action besides a source and manual approvals that the module takes in a
+fixture, and it refuses any other (`require_fixture_pipeline` in
+portal_live_support.py says what is checked of it and what is not).
+
+On a fixture with that action THE RUN HAS NO APPROVAL TAKEN, by any path,
+whatever its configuration says. It answers nothing in the stage `Prod`
+with the Platform credentials, and every approval it sends to the portal
+goes without the statement that the evidence was reviewed: the fixture has
+no evaluation gate, so such an approval is refused by REL-04 even by a
+portal that did not ask REL-05. The checks that need an approval to be
+taken (the proposer of an approved change, the approval itself, a decision
+taken twice) are skipped and say so. An execution ends by the rejection
+through the portal, or is stopped when the run ends.
+
+With PORTAL_RELEASE_RECEIPT=1 the run must find the marker, with the
+variable, and stops before it starts anything when it does not. One check
+then holds the portal to the rule, on the production approval that waits:
+
+  the read, for everybody who may      -> `waiting`, no approval (`can_approve` false, with the
+    decide                                sentence of REL-05), a rejection open, and no warning that
+                                          the declaration could not be read
+  an approval, sent all the same       -> 403 with that same sentence, for each of them, and on
+                                          record once for the person however often it is sent
+  afterwards                           -> the approval still waits, with the token and the run it
+                                          had, and the action `CanaryDeploy` ran in no execution of
+                                          it: nothing was answered
+  the rejection (the check after it)   -> 200; the action Failed with the portal's summary and by
+                                          the portal's role, the execution Failed, and the action
+                                          `CanaryDeploy` did not run
+
+Without the variable that check is skipped and says so, and nothing is
+assumed about the fixture: its declaration says whether the marker is
+there, and every other check follows what is declared. On a fixture
+without the marker an approval must be open to somebody and must be taken.
+A portal whose roles cannot read the declaration of the pipeline
+(codepipeline:GetPipeline) fails there, or in the check of the proposer
+before it where the deployment takes change proposals: it offers no
+approval (the read function) or takes none (the release approval
+function, 502).
+
+What this does not show: that a real canary refuses an approval given
+through the portal. The fixture's action is a mark and runs nothing. That
+part rests on the blueprint's own source, which a conformance test pins.
+
 WHAT IT CHANGES, AND WHAT PUTS IT BACK. It starts executions of the fixture
 pipeline with the Platform credentials (one for the rejection, and one for
 the approval when none waits already) and has them decided through the
-portal. Where the deployment takes change proposals, it also has one of its
-people propose a tool subscription for the Workstream and a second one
-approve it, so that the proposer can be shown to be refused: that changes
-nothing that is deployed. Each start, and that the run proposes, is written
-to a state file before it is done (portal-live-recover-release-<run>.json
-in the report directory). When the run ends, whatever ends it, the
-executions it started that still wait are stopped (abandoned), a proposal
-of the run that still waits is withdrawn, and its users are deleted. After
-`kill -9`:
+portal. On a fixture with the receipt marker it has none approved: one
+execution serves the run, and ends by the rejection. Where a step before
+the stage `Prod` is named, it also answers that step of the fixture, in
+the pipeline and with the Platform credentials (approved, with a summary
+that says the live validation released it and names the run), for each
+execution whose production approval it needs: nothing has to put that
+back, and an execution that was let on is stopped with the others when the
+run started it. Where the deployment takes change proposals, it also has
+one of its people propose a tool subscription for the Workstream and a
+second one approve it, so that the proposer can be shown to be refused:
+that changes nothing that is deployed. Each start, and that the run
+proposes, is written to a state file before it is done
+(portal-live-recover-release-<run>.json in the report directory). When the
+run ends, whatever ends it, the executions it started that still wait are
+stopped (abandoned), a proposal of the run that still waits is withdrawn,
+and its users are deleted. After `kill -9`:
 
     python3 tests/integration/portal_live_recover.py <state file> --execute
 
@@ -104,7 +269,8 @@ it waiting, as it found it. A stage holds one execution at a time: while an
 approval waits, an execution that is started behind it does not reach its
 own. So the run starts an execution only when no approval waits, and the
 rejection is of the approval that waits where the approval before it was
-not taken.
+not taken. With a step before the stage `Prod` the same holds there: an
+execution that waits at the step is let on, and none is started behind it.
 
 What stays: the decisions, and the refusals of the run's people who may
 decide, are in the portal's audit trail under the agent's Workstream, which
@@ -135,6 +301,22 @@ Configuration: the variables of test_agent_factory_portal.py, plus
                                       so, when every one of the run's people whose role may
                                       decide holds the tenant. PORTAL_RELEASE_EXPECT_OTHER_TENANT=1
                                       is the same
+  PORTAL_RELEASE_HOLD_STAGE           optional, with PORTAL_RELEASE_HOLD_ACTION: the stage and the
+                                      action of a manual approval of the fixture that is not its
+                                      production approval, in a stage before Prod (see "A PAUSE AT
+                                      A STEP THE PORTAL DOES NOT DECIDE"). With them the run
+                                      answers that step in the pipeline for the executions it
+                                      needs, and shows that the portal reports a pause there and
+                                      decides nothing. Without them that check is skipped, and
+                                      says that the fixture has no hold.
+                                      PORTAL_RELEASE_OTHER_APPROVAL=<stage>/<action> is the same,
+                                      as one value
+  PORTAL_RELEASE_RECEIPT=1            optional: the fixture holds the receipt marker (see "A
+                                      PIPELINE THAT TAKES ITS APPROVAL ONLY WITH A RELEASE
+                                      RECEIPT"), and the run shows that the portal takes no
+                                      approval of it and takes a rejection. The run stops before
+                                      it starts anything when the fixture holds no such marker.
+                                      Without it that check is skipped, and says so
   PORTAL_RELEASE_TOOL_ID              optional, with change proposals: the tool the run's proposal
                                       asks a subscription for, an APPROVED record of the Platform
                                       Registry (default: the first approved tool of
@@ -148,7 +330,9 @@ Configuration: the variables of test_agent_factory_portal.py, plus
 The Platform credentials need, beyond those of the other modules:
 codepipeline:GetPipeline, ListTagsForResource, GetPipelineState,
 GetPipelineExecution, ListPipelineExecutions, ListActionExecutions,
-StartPipelineExecution and StopPipelineExecution on the fixture pipeline;
+StartPipelineExecution and StopPipelineExecution on the fixture pipeline,
+and, where a step before the stage Prod is named, PutApprovalResult on that
+step of it;
 cloudformation:ListStackResources on the portal stack and
 lambda:GetFunctionConfiguration on its release approval function;
 iam:SimulatePrincipalPolicy on that function's role; and
@@ -197,6 +381,44 @@ if ACTION not in support.RELEASE_APPROVAL_ACTIONS:
 EXPECT_OTHER_TENANT = support.opted_in("PORTAL_RELEASE_EXPECT_OTHER_TENANT_DECIDER") or support.opted_in("PORTAL_RELEASE_EXPECT_OTHER_TENANT")
 TOOL_ID = os.environ.get("PORTAL_RELEASE_TOOL_ID", "")
 EXPECT_PROPOSER = support.opted_in("PORTAL_RELEASE_EXPECT_PROPOSER")
+# The fixture holds the receipt marker, and the run shows that the portal takes no approval of such a pipeline.
+RECEIPT = support.opted_in("PORTAL_RELEASE_RECEIPT")
+# The rule that refuses an approval of a pipeline that takes it only with a release receipt, as a refusal names it.
+RECEIPT_RULE = "REL-05-N"
+# The marker, as this module says it.
+RECEIPT_ACTION = f"{support.RELEASE_APPROVAL_STAGE}/{support.RELEASE_CANARY_ACTION}"
+
+
+def _other_approval() -> tuple[str, str] | None:
+    """The fixture's manual approval that is not its production approval, as (stage, action). None when no variable names one.
+
+    PORTAL_RELEASE_OTHER_APPROVAL names it as <stage>/<action>. PORTAL_RELEASE_HOLD_STAGE with
+    PORTAL_RELEASE_HOLD_ACTION is the same, as two values.
+    """
+    named = os.environ.get("PORTAL_RELEASE_OTHER_APPROVAL", "")
+    stage, _, action = named.partition("/")
+    pair = (os.environ.get("PORTAL_RELEASE_HOLD_STAGE", ""), os.environ.get("PORTAL_RELEASE_HOLD_ACTION", ""))
+    if any(pair):
+        if named and (stage, action) != pair:
+            raise RuntimeError("live mode: PORTAL_RELEASE_OTHER_APPROVAL and PORTAL_RELEASE_HOLD_STAGE with PORTAL_RELEASE_HOLD_ACTION name different steps")
+        stage, action = pair
+    elif not named:
+        return None
+    if not support.PIPELINE_NAME.fullmatch(stage) or not support.PIPELINE_NAME.fullmatch(action):
+        raise RuntimeError(
+            "live mode: PORTAL_RELEASE_OTHER_APPROVAL is <stage>/<action>, the names of a manual approval of the fixture pipeline "
+            "(or PORTAL_RELEASE_HOLD_STAGE and PORTAL_RELEASE_HOLD_ACTION, both)"
+        )
+    if stage == STAGE:
+        raise RuntimeError(
+            f"live mode: the step PORTAL_RELEASE_OTHER_APPROVAL names is in the stage {STAGE}. It stands in a stage of its own before {STAGE}: "
+            f"in {STAGE} the portal decides {' or '.join(support.RELEASE_APPROVAL_ACTIONS)}, and this run answers nothing there itself"
+        )
+    return stage, action
+
+
+# A manual approval of the fixture that is not its production approval, in a stage before Prod: (stage, action), or None.
+OTHER = _other_approval()
 ENVIRONMENT = os.environ.get("PORTAL_ENVIRONMENT", "nonprod")
 STACK = os.environ.get("PORTAL_STACK_NAME") or f"AgenticAI-AgentFactoryPortal-{ENVIRONMENT}"
 
@@ -214,7 +436,7 @@ GROUPS = {
 # The people whose role may decide a release, in the order one of them is picked to decide.
 MAY_DECIDE = ("approver", "security", "platform_b", "platform")
 NO_ROLE_FOR_IT = ("developer", "readonly")
-STATES = ("not_active", "no_pipeline", "not_readable", "none", "not_decidable", "waiting")
+STATES = ("not_active", "no_pipeline", "not_readable", "none", "not_decidable", "paused_elsewhere", "waiting")
 # The states that waiting does not change: the deployment, or the agent's cell, is not set up for it.
 NOT_SET_UP = ("not_active", "no_pipeline")
 # The whole answer for a cell that is not configured, and for one of a tenant the caller does not hold.
@@ -283,6 +505,47 @@ def live(request, platform_session):
     ]
     if (STAGE, ACTION) not in approvals:
         raise RuntimeError(f"the fixture pipeline {PIPELINE} has no manual approval {STAGE}/{ACTION}; it has {approvals}")
+    # The one action a fixture may hold besides a source and manual approvals: the mark of a pipeline that takes its
+    # production approval only with a release receipt. Read from the declaration, whatever the configuration says. With
+    # it this run has no approval taken, and with the variable the portal reads, the portal must refuse every approval.
+    marker = support.receipt_marker(declaration, PIPELINE)
+    receipt = marker is not None and support.names_the_receipt_variable(marker)
+    if RECEIPT and not receipt:
+        found = "no such action" if marker is None else f"that action without the environment variable {support.RELEASE_RECEIPT_VARIABLE}"
+        raise RuntimeError(
+            f"PORTAL_RELEASE_RECEIPT=1, and the fixture pipeline {PIPELINE} holds {found}. The portal tells a pipeline that takes its "
+            f"approval only with a release receipt by the action {RECEIPT_ACTION} and that variable: put the receipt marker into the "
+            "fixture, or run without PORTAL_RELEASE_RECEIPT"
+        )
+    if marker is not None:
+        say(
+            f"the fixture pipeline {PIPELINE} holds the receipt marker {RECEIPT_ACTION}"
+            + ("" if receipt else f", without the variable {support.RELEASE_RECEIPT_VARIABLE}")
+            + ": this run has no approval taken, by any path, and the checks that need one are skipped"
+            + ("" if RECEIPT else ". PORTAL_RELEASE_RECEIPT is not set, so the check of the rule about a release receipt is skipped as well")
+        )
+    # The manual approvals an execution meets before the stage of its production approval.
+    order = [stage["name"] for stage in declaration["stages"]]
+    before = [(stage, action) for stage, action in approvals if order.index(stage) < order.index(STAGE)]
+    if OTHER is not None:
+        # The step this run answers in the pipeline: the one manual approval before the stage of the production approval.
+        if OTHER not in approvals:
+            raise RuntimeError(
+                f"the fixture pipeline {PIPELINE} has no manual approval {OTHER[0]}/{OTHER[1]} (PORTAL_RELEASE_OTHER_APPROVAL); it has {approvals}"
+            )
+        if before != [OTHER]:
+            raise RuntimeError(
+                f"PORTAL_RELEASE_OTHER_APPROVAL names {OTHER[0]}/{OTHER[1]}, and the manual approvals of the fixture pipeline {PIPELINE} before the "
+                f"stage {STAGE} are {before}. The step is the one manual approval before {STAGE}: this run answers it in the pipeline so that "
+                "an execution reaches its production approval, and it answers no other"
+            )
+    elif before:
+        # Said at the start, and nothing is refused: somebody may answer the step in the pipeline by hand while the run waits.
+        say(
+            f"the fixture pipeline {PIPELINE} holds a manual approval before the stage {STAGE} ({before[0][0]}/{before[0][1]}) that "
+            "PORTAL_RELEASE_OTHER_APPROVAL does not name: this run does not answer it, so an execution reaches its production approval "
+            "only when that step is answered in the pipeline by hand"
+        )
     journal = support.Journal(
         "release",
         MARKER,
@@ -303,11 +566,15 @@ def live(request, platform_session):
         "pipelines": pipelines,
         "session": platform_session,
         "journal": journal,
+        "approvals": approvals,  # (stage, action) of every manual approval the fixture declares
+        "marker": marker,  # the receipt marker as the fixture declares it, or None: with it, no approval is taken
+        "receipt": receipt,  # the marker is there with the variable the portal reads: every approval must be refused by REL-05
+        "cell": None,  # the cell a decision on the agent's pipeline names, once an answer of the portal gave it
         "started": [],  # the executions this run started: the ids the pipeline service answered its starts with
         "since": None,  # the moment before the run's first start
         "asked": 0,  # how many starts the run asked for
         "asked_at": None,  # when it asked for the last one
-        "shown": set(),  # the executions whose waiting approval an answer of the portal showed
+        "shown": set(),  # the executions whose waiting approval, or whose pause at the step, an answer of the portal showed
         "tokens": set(),  # every approval token the pipeline's state held during the run; never printed
         "started_at": time.time(),
         "logged": [],  # request ids of refusals the release approval function says it logs
@@ -397,8 +664,19 @@ def _waiting(live, execution_id: str | None = None) -> dict | None:
     return found
 
 
-def _start(live) -> str:
-    """Start one execution of the fixture, on record before it is started. Its id, once its approval waits."""
+def _other_waits(live, execution_id: str | None = None) -> dict | None:
+    """The fixture's step that is not its production approval, as the pipeline service gives it when it waits.
+
+    Its token is kept for the last checks, like that of the production approval, and never shown.
+    """
+    found = support.waiting_approval(live["pipelines"], PIPELINE, *OTHER, execution_id)
+    if found is not None:
+        live["tokens"].add(found["token"])
+    return found
+
+
+def _begin(live) -> str:
+    """Start one execution of the fixture, on record before it is started. Its id."""
     journal = live["journal"]
     if live["since"] is None:
         # From when on an execution is this run's: a little before now (the pipeline service's clock and this
@@ -422,11 +700,76 @@ def _start(live) -> str:
     execution_id = support.start_execution(live["pipelines"], PIPELINE, f"{MARKER}-{live['asked']}")
     live["started"].append(execution_id)
     journal.note("executions", execution_ids=list(live["started"]))
+    return execution_id
+
+
+def _start(live) -> str:
+    """Start one execution of the fixture. Its id, once its production approval waits.
+
+    With a step before the stage Prod (PORTAL_RELEASE_OTHER_APPROVAL) an execution waits there
+    first, and the run answers the step in the pipeline (`_let_on`). An execution that waits at
+    the step already is let on instead, and none is started behind it: a stage holds one
+    execution at a time. The id is then that execution's.
+    """
+    if OTHER is not None:
+        return _let_on(live, _at_the_step(live))
+    execution_id = _begin(live)
     live["say"](f"execution {execution_id} of the fixture pipeline started; waiting for its approval")
     waits = support.wait_until(lambda: _waiting(live, execution_id), timeout=APPROVAL_WAITS_WITHIN_SECONDS, every=POLL_SECONDS)
     assert waits, (
         f"execution {execution_id} was started and its approval does not wait after {APPROVAL_WAITS_WITHIN_SECONDS} seconds: "
         f"{_held_up(live, execution_id)}"
+    )
+    return execution_id
+
+
+def _at_the_step(live) -> dict:
+    """The fixture's step with an execution that waits at it: one that is there already, else one this run starts."""
+    stage, action = OTHER
+    found = _other_waits(live)
+    if found is not None:
+        return found
+    execution_id = _begin(live)
+    live["say"](f"execution {execution_id} of the fixture pipeline started; waiting for it at {stage}/{action}")
+    found = support.wait_until(lambda: _other_waits(live, execution_id), timeout=APPROVAL_WAITS_WITHIN_SECONDS, every=POLL_SECONDS)
+    assert found, (
+        f"execution {execution_id} was started and does not wait at {stage}/{action} after {APPROVAL_WAITS_WITHIN_SECONDS} seconds: "
+        f"{_held_up(live, execution_id)}"
+    )
+    return found
+
+
+def _let_on(live, paused: dict) -> str:
+    """Answer the step for the execution that waits at it, in the pipeline and as the operator. Its id, once its production approval waits.
+
+    That is where such a step is answered: in the pipeline service, by somebody who may answer
+    it there. The portal has no part in it. Asked of a fixture only, which is checked again
+    first, and never of an action in the stage Prod: the step is of another stage.
+    """
+    stage, action = OTHER
+    execution_id = paused["execution_id"]
+    support.require_fixture_pipeline(live["pipelines"], PIPELINE)
+    try:
+        live["pipelines"].put_approval_result(
+            pipelineName=PIPELINE,
+            stageName=stage,
+            actionName=action,
+            result={"summary": f"Released by the live validation run {MARKER}: this step is answered in the pipeline, not in the portal.", "status": "Approved"},
+            token=paused["token"],
+        )
+    except Exception as error:  # noqa: BLE001 - what the operator may not do is said, everything else is raised
+        if support.error_code(error) not in NOT_ALLOWED_TO_ASK:
+            raise
+        raise RuntimeError(
+            f"these credentials may not answer {stage}/{action} of the fixture pipeline (codepipeline:PutApprovalResult, "
+            f"{support.error_code(error)}), so execution {execution_id} stays there and reaches no production approval. Answer it in the "
+            "pipeline by hand, or run without PORTAL_RELEASE_OTHER_APPROVAL on a fixture without that stage"
+        ) from error
+    live["say"](f"{stage}/{action} of execution {execution_id} was answered in the pipeline; waiting for its production approval")
+    waits = support.wait_until(lambda: _waiting(live, execution_id), timeout=APPROVAL_WAITS_WITHIN_SECONDS, every=POLL_SECONDS)
+    assert waits, (
+        f"{stage}/{action} of execution {execution_id} was answered in the pipeline and its production approval does not wait after "
+        f"{APPROVAL_WAITS_WITHIN_SECONDS} seconds: {_held_up(live, execution_id)}"
     )
     return execution_id
 
@@ -440,6 +783,14 @@ def _held_up(live, execution_id: str) -> str:
     source = support.source_of(live["pipelines"], PIPELINE) or {}
     if source.get("execution_id") == execution_id and source.get("status") == "Failed":
         said += f", and its source action failed ({source.get('message')})"
+    # A manual approval of the fixture that is not its production approval, and that nothing told this run to answer.
+    for stage, action in live["approvals"]:
+        if (stage, action) in ((STAGE, ACTION), OTHER) or support.waiting_approval(live["pipelines"], PIPELINE, stage, action) is None:
+            continue
+        said += (
+            f", and the fixture is paused at {stage}/{action}, a manual approval that is not its production approval: name it with "
+            f"PORTAL_RELEASE_OTHER_APPROVAL={stage}/{action} and the run answers it in the pipeline, or answer it there by hand"
+        )
     return said
 
 
@@ -542,6 +893,13 @@ def _shown(live, execution_id: str, persona: str = "security") -> dict:
         )
     # The portal read the pipeline and showed this approval: an answer could have carried its token.
     live["shown"].add(execution_id)
+    # The cell a decision on this pipeline names, for a check that has no approval to read it from. Where the
+    # health of the fleet gave it before any approval was shown, it is the same cell.
+    cell = body["pending_approval"]["cell"]
+    assert live.get("cell_from_the_fleet") in (None, cell), (
+        f"the health of the fleet lists the agent {AGENT_ID} in the cell {live.get('cell_from_the_fleet')}, and its production approval names {cell}"
+    )
+    live["cell"] = cell
     return body
 
 
@@ -593,10 +951,12 @@ def _standing(live) -> dict[str, str]:
     `decides`: it may, and the person's groups hold the tenant of the cell
     (the platform role holds every tenant). `another tenant`: it may, and
     they do not. The checks hold the release read and the release approval
-    function to it.
+    function to it. The cell is the one an answer of the portal gave for
+    the agent; where none has yet, the one a production approval names.
     """
     if "standing" not in live:
-        tenant = _shown(live, _pending(live)["execution_id"])["pending_approval"]["cell"]["tenant_id"]
+        cell = live["cell"] or _shown(live, _pending(live)["execution_id"])["pending_approval"]["cell"]
+        tenant = cell["tenant_id"]
         found = {}
         for persona in (*MAY_DECIDE, *NO_ROLE_FOR_IT):
             status, me = _get("/users/me", live["people"][persona])
@@ -642,10 +1002,89 @@ def _decide(
     """One decision request of one person on the approval of the execution `reviewed`: (status, answer).
 
     `agent_id` replaces the agent id of the path, and `changes` fields of the body, in what the page would send.
+    An approval of a fixture that holds the receipt marker is never sent attested, whatever the caller asks for
+    (`_never_attested`): no request of this run can then be taken as an approval.
     """
     cell, body = _body(live, reviewed, reason, attested)
     token = live["people"][persona] if persona else None
-    return _post(f"/agents/{agent_id or cell['agent_id']}/release/{action}", token, {**body, **(changes or {})})
+    sent = {**body, **(changes or {})}
+    if _never_attested(live, action):
+        sent.pop("evidence_attested", None)
+    return _post(f"/agents/{agent_id or cell['agent_id']}/release/{action}", token, sent)
+
+
+def _never_attested(live, action: str) -> bool:
+    """Whether a request must go without the statement that the evidence was reviewed: an approval, of a fixture with the marker.
+
+    Such a fixture stands for a pipeline whose execution an approval through the portal would fail past
+    recovery, so this run has none taken. A fixture has no evaluation gate: an approval that is not attested
+    is refused by REL-04 even by a portal that did not ask the rule about the receipt (REL-05) first.
+    """
+    return action == "approve" and live["marker"] is not None
+
+
+def _takes_no_approval(live, what: str) -> None:
+    """Skip a check that needs an approval to be taken, on a fixture that holds the receipt marker."""
+    if live["marker"] is not None:
+        pytest.skip(
+            f"the fixture holds the receipt marker {RECEIPT_ACTION}, so this run has no approval taken, through the portal or in the "
+            f"pipeline: {what} was not shown"
+        )
+
+
+def _receipt_rule_without_the_marker(live, refusals) -> str:
+    """What to add to a failure when the portal refuses an approval by the rule about a release receipt and the fixture has no marker.
+
+    The portal tells such a pipeline from its declaration. Where the fixture declares no such action, a
+    refusal by that rule says that the portal does not know what is declared: its role may not read the
+    declaration, or it does not tell from it what is there.
+    """
+    if live["marker"] is not None or not any(RECEIPT_RULE in (refusal or "") for refusal in refusals):
+        return ""
+    return (
+        f". The fixture declares no action {RECEIPT_ACTION}, and the portal refuses by the rule about a release receipt: it could not "
+        "read the declaration of the pipeline (codepipeline:GetPipeline for the read function's role), or does not tell from it what "
+        "is declared"
+    )
+
+
+def _cell_of_the_agent(live) -> dict | None:
+    """The cell a decision on the agent's pipeline names, where no production approval has shown it yet. None when it is not known.
+
+    A release read names the cell only beside an approval that waits. The health of the fleet lists every
+    cell the reader holds, with the agent that is deployed in it: the cell of the agent that was named is
+    read there. It is held to the cell an approval names as soon as one is shown (`_shown`).
+    """
+    if live["cell"] is None:
+        status, fleet = _get("/fleet/health", live["people"]["security"])
+        cells = (fleet.get("cells") or []) if status == 200 and isinstance(fleet, dict) else []
+        mine = [cell for cell in cells if isinstance(cell, dict) and cell.get("agent_ref") == AGENT_ID]
+        if len(mine) == 1 and all(isinstance(mine[0].get(key), str) for key in ("tenant_id", "agent_id", "environment")):
+            live["cell"] = {key: mine[0][key] for key in ("tenant_id", "agent_id", "environment")}
+            live["cell_from_the_fleet"] = dict(live["cell"])
+    return live["cell"]
+
+
+def _paused_in_the_pipeline(live) -> list[dict]:
+    """Where the pipeline itself says it waits for an answer the portal does not give, by the names its state has.
+
+    Every approval that waits now, in the order of the state, but the production approval. Nothing is
+    looked up by the name of a step. The tokens are kept for the last checks and never shown.
+    """
+    waits = support.approvals_that_wait(live["pipelines"], PIPELINE)
+    live["tokens"].update(entry["token"] for entry in waits)
+    return [entry for entry in waits if not (entry["stage"] == STAGE and entry["action"] in support.RELEASE_APPROVAL_ACTIONS)]
+
+
+def _ran_in(live, execution_id: str) -> list[str] | None:
+    """The actions that ran in an execution, as <stage>/<action>, as the pipeline service lists them. None when that may not be asked."""
+    try:
+        listed = live["pipelines"].list_action_executions(pipelineName=PIPELINE, filter={"pipelineExecutionId": execution_id})
+    except Exception as error:  # noqa: BLE001 - told from any other failure by its code
+        if support.error_code(error) not in NOT_ALLOWED_TO_ASK:
+            raise
+        return None
+    return sorted({f"{run.get('stageName')}/{run.get('actionName')}" for run in listed.get("actionExecutionDetails") or []})
 
 
 def _decisions(live) -> list[dict]:
@@ -675,6 +1114,193 @@ def _seconds(moment: str) -> float:
 def _still_waits(live, waiting: dict) -> None:
     still = _waiting(live, waiting["execution_id"])
     assert still is not None and still["token"] == waiting["token"], "a refused request decided or replaced the approval"
+
+
+def _holds_no_token(live, what: str, value) -> None:
+    """Fail when something the portal answered or put on record holds an approval token of the pipeline.
+
+    Asked before a check compares the same thing with a message that would print it: what held a
+    token is never printed, only that it did.
+    """
+    text = json.dumps(value, default=str)
+    held = sum(1 for token in live["tokens"] if token and token in text)
+    assert not held, f"{what} holds an approval token of the pipeline"
+
+
+def _offers_nothing(body: dict) -> bool:
+    """Whether a release read offers no decision, gives no refusal of one, and shows nothing to decide on."""
+    approval = body["release_approval"]
+    return (
+        (approval["can_approve"], approval["can_reject"]) == (False, False)
+        and approval["approve_refusal"] is None
+        and approval["reject_refusal"] is None
+        and approval["attestation_required"] is False
+        and body["pending_approval"] is None
+        and body["release_evidence"] is None
+    )
+
+
+def test_a_pause_at_a_step_the_portal_does_not_decide_is_reported_and_nothing_is_offered(live):
+    if OTHER is None:
+        pytest.skip(
+            "the fixture has no hold: neither PORTAL_RELEASE_HOLD_STAGE with PORTAL_RELEASE_HOLD_ACTION nor PORTAL_RELEASE_OTHER_APPROVAL "
+            "names a manual approval of it that is not its production approval, so that the portal reports a pause at a step it does not "
+            "decide was not shown"
+        )
+    step = "/".join(OTHER)
+    people = live["people"]
+    held = _waiting(live)
+    if held is not None:
+        # An approval that was left waiting before this run. The portal shows what can be decided, as it should.
+        pytest.skip(
+            f"the production approval of execution {held['execution_id']} waited when the run began, so the portal shows that approval and "
+            "not a pause: that it reports a pause at a step it does not decide was not shown"
+        )
+    # The pipeline: an execution waits at the hold. One that is there already, else one this run starts. It is not let on yet.
+    paused = _at_the_step(live)
+    # Where the pipeline itself says it is paused: every approval that waits, by the names its state gives and in its order.
+    elsewhere = _paused_in_the_pipeline(live)
+    named = [(entry["stage"], entry["action"], entry["execution_id"]) for entry in elsewhere]
+    assert (*OTHER, paused["execution_id"]) in named, f"{step} waits, and the state of the pipeline names as waiting: {named}"
+
+    # The portal: no production approval waits, so it says where the pipeline is paused.
+    def reported() -> dict | None:
+        body = _view(live)
+        return body if body["release_approval"]["state"] == "paused_elsewhere" else None
+
+    body = support.wait_until(reported, timeout=SHOWN_WITHIN_SECONDS, every=POLL_SECONDS)
+    if not body:
+        said = _view(live)["release_approval"]
+        _holds_no_token(live, "what the portal says of the release while the pipeline is paused", said)
+        pytest.fail(
+            f"{step} waits in the pipeline for execution {paused['execution_id']}, no production approval does, and the portal does not say "
+            f"that the pipeline is paused there (waited up to {SHOWN_WITHIN_SECONDS} seconds): it says {said['state']} ({said['detail']})"
+            f"{_what_to_name(live, said['state'])}"
+        )
+    # The tokens are the pipeline's, and stay there: that of the step, and every other the state held. Asked first,
+    # so that no message of a check that follows prints an answer that holds one.
+    _holds_no_token(live, "the release read at a pause", body)
+    approval = body["release_approval"]
+    # The stages, the steps and the executions are the ones the state of the pipeline names, in its order, and nothing else is listed.
+    listed = [(entry["stage"], entry["action"], entry["execution_id"]) for entry in approval["paused_at"]]
+    assert listed == named and approval["paused_more"] == 0, (approval, named)
+    for stage, action, _execution in named:
+        assert stage in approval["detail"] and action in approval["detail"], (stage, action, approval["detail"])
+    # The portal read the state of the pipeline, which held the token of the step: an answer could have carried it.
+    live["shown"].add(paused["execution_id"])
+    # Since when: the time the state of the pipeline gives for a step, and none where it gives none. The
+    # portal makes no other request for a step it does not decide.
+    for entry, in_the_state in zip(approval["paused_at"], elsewhere, strict=True):
+        since, changed = entry["since"], in_the_state["changed_at"]
+        if hasattr(changed, "timestamp"):
+            assert since and abs(_seconds(since) - changed.timestamp()) <= 1.0, (
+                f"the portal says {entry['stage']}/{entry['action']} waits since {since}, and the state of the pipeline says {changed}"
+            )
+        else:
+            assert since is None, (
+                f"the state of the pipeline holds no time for {entry['stage']}/{entry['action']}, and the portal says it waits since {since}"
+            )
+    since, changed = approval["paused_at"][named.index((*OTHER, paused["execution_id"]))]["since"], paused["changed_at"]
+    # Nothing is offered, and nothing is shown to decide on.
+    assert _offers_nothing(body), body
+    # Everyone who reads the agent is told the same, whatever their role. Who does not read it is told nothing.
+    unknown = _get(f"/agents/no-such-agent-{RUN}/evals/runs", people["security"])
+    assert unknown[0] == 404, unknown
+    told = {}
+    for persona in (*MAY_DECIDE, *NO_ROLE_FOR_IT):
+        reads = _get(f"/agents/{AGENT_ID}", people[persona])[0]
+        status, answer = _get(f"/agents/{AGENT_ID}/evals/runs", people[persona])
+        assert status == reads and status in (200, 404), (persona, reads, status)
+        if status == 404:
+            assert answer == unknown[1], (persona, answer)
+            told[persona] = "does not read the agent"
+            continue
+        _holds_no_token(live, f"the release read of {persona} at a pause", answer)
+        said = answer["release_approval"]
+        assert said["state"] == "paused_elsewhere" and said["paused_at"] == approval["paused_at"], (persona, said)
+        assert said["detail"] == approval["detail"] and _offers_nothing(answer), (persona, said)
+        told[persona] = "the pause"
+    # A decision that is sent all the same is refused as when nothing waits, and the sentence says where the
+    # pipeline is paused. It names the execution at the step: that is not what makes it refused. The cell it
+    # names is not shown while nothing waits to be decided: it is the cell the fleet's health lists the agent in.
+    cell = _cell_of_the_agent(live)
+    standing = _standing(live) if cell else {}
+    deciders = [persona for persona in MAY_DECIDE if standing.get(persona) == "decides"]
+    others = [persona for persona in MAY_DECIDE if standing.get(persona) == "another tenant"]
+    refusals = {}
+    for decision in ("approve", "reject") if cell else ():
+        path = f"/agents/{cell['agent_id']}/release/{decision}"
+        sent = {
+            "tenant_id": cell["tenant_id"],
+            "environment": cell["environment"],
+            "execution_id": paused["execution_id"],
+            "reason": f"Live validation {MARKER}: a decision sent at a step that is not the portal's to decide.",
+            "evidence_sha256": "0" * 64,
+        }
+        if not _never_attested(live, decision):
+            sent["evidence_attested"] = True
+        for persona in deciders[:1]:
+            # Asked twice, so that the record of it can be shown to be one.
+            for _ in range(2):
+                status, answer = _post(path, people[persona], sent)
+                _holds_no_token(live, "the refusal of a decision that was sent at a pause", answer)
+                assert status == 409 and "REL-02-N" in json.dumps(answer), (decision, persona, status, answer)
+                for stage, action, _execution in named:
+                    assert stage in answer["detail"] and action in answer["detail"], (decision, stage, action, answer["detail"])
+            refusals[decision] = answer["detail"]
+        # Twins: a person whose role may not decide is refused by the first rule, and one who does not hold the
+        # pipeline's tenant is answered as for a cell that is not configured. Neither is told of the pause.
+        for persona in NO_ROLE_FOR_IT:
+            status, answer = _post(path, people[persona], sent)
+            _holds_no_token(live, "the refusal of a person whose role may not decide, sent at a pause,", answer)
+            assert status == 403 and "REL-01-N" in json.dumps(answer) and "paused" not in json.dumps(answer), (decision, persona, status, answer)
+        for persona in others:
+            assert _post(path, people[persona], sent) == (404, NOT_FOUND), (decision, persona)
+    # The refusal of a person who may decide is in the Workstream's history: once for each decision, however often
+    # it was sent, under no execution (none waits to be decided), with the sentence that was answered. The record
+    # holds no approval token: not that of the step, and no other.
+    recorded = []
+    for persona in deciders[:1]:
+        recorded = [
+            event
+            for event in _decisions(live)
+            if f"{MARKER}-{persona}@" in (event.get("actor_label") or "") and event["outcome"] == "denied" and "REL-02-N" in event["reason"]
+        ]
+        # Asked before the entries are compared, with a message that would print them.
+        _holds_no_token(live, "the record of a refusal at a pause", recorded)
+        on_record = sorted((event["action"], event["reason"], event["execution_id"]) for event in recorded)
+        expected = sorted((f"release_{decision}", sentence, None) for decision, sentence in refusals.items())
+        assert on_record == expected, f"two refusals of each decision at a pause left the entries {on_record}"
+    # Nothing of the portal answered the step: it waits as it did, for the same execution, with the token and the run it had.
+    still = _other_waits(live, paused["execution_id"])
+    assert still is not None and (still["token"], still["action_execution_id"]) == (paused["token"], paused["action_execution_id"]), (
+        f"a request to the portal answered or replaced {step}"
+    )
+    live["report"]["checks"]["pause"] = {
+        "step": step,
+        "as_the_state_of_the_pipeline_names_it": [f"{stage}/{action}" for stage, action, _execution in named],
+        "execution_id": paused["execution_id"],
+        "started_by_this_run": paused["execution_id"] in live["started"],
+        "since": since,
+        "the_state_gives_a_time_for_the_step": hasattr(changed, "timestamp"),
+        "detail": approval["detail"],
+        "told": told,
+        "refusals": refusals,
+        "refusals_on_record": len(recorded),
+    }
+    # The step is answered where such a step is answered: in the pipeline, by the operator. The portal then shows
+    # the production approval of the same execution as waiting and lists nothing as paused. The checks that
+    # follow are of that approval.
+    execution_id = _let_on(live, still)
+    assert execution_id == paused["execution_id"]
+    shown = _shown(live, execution_id)["release_approval"]
+    assert shown["state"] == "waiting" and shown["paused_at"] == [] and shown["paused_more"] == 0, shown
+    live["report"]["checks"]["pause"]["then"] = "answered in the pipeline, and the portal showed the production approval of that execution as waiting"
+    if not deciders:
+        pytest.skip(
+            f"the health of the fleet lists the agent {AGENT_ID} in no cell, or none of the run's people is known to decide a release of "
+            f"this pipeline ({standing}): that a decision is refused while the pipeline is paused was not shown"
+        )
 
 
 def test_a_pending_approval_is_shown_with_its_evidence_and_without_its_token(live):
@@ -776,10 +1402,12 @@ def test_each_person_is_told_what_they_may_do_about_the_approval_and_it_is_what_
         approval = _shown(live, waiting["execution_id"], persona)["release_approval"]
         if part == "decides":
             # A rejection is open to everybody who may decide. An approval is too, unless a rule of an approval refuses the
-            # person. (A pipeline that cells of several tenants name is decided only by somebody who holds them all.)
+            # person, or the pipeline takes none through the portal (the rule about a release receipt, which the check of
+            # it holds to the fixture). (A pipeline that cells of several tenants name is decided only by somebody who
+            # holds them all.)
             assert approval["can_reject"] is True and approval["reject_refusal"] is None, (persona, approval)
             assert approval["can_approve"] is (approval["approve_refusal"] is None), (persona, approval)
-            assert approval["can_approve"] or "REL-03-N" in approval["approve_refusal"], (persona, approval)
+            assert approval["can_approve"] or any(rule in approval["approve_refusal"] for rule in ("REL-03-N", RECEIPT_RULE)), (persona, approval)
         else:
             # The role may not decide, or the person does not hold the pipeline's tenant: both are refused by the first rule.
             assert (approval["can_approve"], approval["can_reject"]) == (False, False), (persona, part, approval)
@@ -842,23 +1470,31 @@ def test_an_approval_is_for_the_execution_that_was_reviewed_and_needs_the_eviden
             status, answer = _decide(live, action, decider, waiting["execution_id"], reason, True, changes={"execution_id": str(uuid.uuid4())})
             assert status == 409 and "REL-02-N" in json.dumps(answer), (action, status, answer)
     # The fixture has no evaluation gate. An approval then needs the person to state that the evidence was reviewed.
+    # Of a pipeline that takes its approval only with a release receipt no approval is taken at all, and that rule
+    # is asked before this one: what the fixture declares says which of the two refuses here.
+    rule = RECEIPT_RULE if live["receipt"] else "REL-04-N"
     for attested in (None, False, None):
         status, answer = _decide(live, "approve", decider, waiting["execution_id"], reason, attested)
-        assert status == 403 and "REL-04-N" in json.dumps(answer), (attested, status, answer)
+        assert status == 403 and rule in json.dumps(answer), (attested, status, answer)
     _still_waits(live, waiting)
     # These refusals are of a person who has a part in the release, so they are in its history: once for the
     # person, the rule, the decision that was asked for and the execution that waits, however often they
     # are asked for and whatever execution the request names. A history is never shortened, so a person
     # must not be able to fill it.
     mine = [event for event in _decisions(live) if f"{MARKER}-{decider}@" in (event.get("actor_label") or "") and event["outcome"] == "denied"]
-    by_rule = {rule: sorted(event["action"] for event in mine if rule in event["reason"]) for rule in ("REL-02-N", "REL-04-N")}
-    assert by_rule["REL-04-N"] == ["release_approve"], f"three refusals of one approval left the entries {by_rule['REL-04-N']}"
+    # A refusal from while the pipeline was paused at a step the portal does not decide names no execution: none waited.
+    made_up = [event for event in mine if event["execution_id"] not in (waiting["execution_id"], None)]
+    assert not made_up, "a refusal is on record under an execution the request made up"
+    here = [event for event in mine if event["execution_id"] == waiting["execution_id"]]
+    by_rule = {name: sorted(event["action"] for event in here if name in event["reason"]) for name in ("REL-02-N", rule)}
+    assert by_rule[rule] == ["release_approve"], f"three refusals of one approval left the entries {by_rule[rule]}"
     assert by_rule["REL-02-N"] == ["release_approve", "release_reject"], f"two refusals of each decision left the entries {by_rule['REL-02-N']}"
-    assert all(event["execution_id"] == waiting["execution_id"] for event in mine), "a refusal is on record under an execution the request made up"
     live["report"]["checks"]["recorded_refusals"] = by_rule
 
 
 def test_the_proposer_of_an_approved_change_cannot_approve_its_release(live):
+    # The rule about a release receipt is asked before this one, and refuses everybody: the proposer is told that sentence.
+    _takes_no_approval(live, "that the proposer of an approved change is refused the approval, and a second person is not,")
     waiting = _pending(live)
     deciders = _deciders(live)
     profiles = {}
@@ -909,7 +1545,11 @@ def test_the_proposer_of_an_approved_change_cannot_approve_its_release(live):
         return approval if not approval["can_approve"] else None
 
     approval = support.wait_until(told, timeout=SHOWN_WITHIN_SECONDS, every=POLL_SECONDS)
-    assert approval and "REL-03-N" in approval["approve_refusal"], "the proposer of an approved change is told that the approval is theirs to give"
+    assert approval, "the proposer of an approved change is told that the approval is theirs to give"
+    assert "REL-03-N" in approval["approve_refusal"], (
+        f"the proposer of an approved change is refused the approval, and not by the rule about the proposer: {approval['approve_refusal']}"
+        f"{_receipt_rule_without_the_marker(live, [approval['approve_refusal']])}"
+    )
     assert approval["can_reject"] is True and approval["reject_refusal"] is None, approval
     reason = f"Live validation {MARKER}: an attempt that must be refused."
     for _ in range(2):
@@ -925,12 +1565,24 @@ def test_the_proposer_of_an_approved_change_cannot_approve_its_release(live):
 
 
 def test_an_approver_approves_and_the_pipelines_action_shows_the_portals_summary(live):
+    _takes_no_approval(live, "that an approval is taken, and that the pipeline is told with the portal's summary and by its role,")
     waiting = _pending(live)
     deciders = _deciders(live)
-    # Somebody an approval is open to: not the proposer of a change that was approved for the Workstream.
-    told = {persona: _shown(live, waiting["execution_id"], persona)["release_approval"] for persona in deciders}
+
+    # Somebody an approval is open to: not the proposer of a change that was approved for the Workstream. The portal
+    # keeps what it read of a pipeline for half a minute, so a fixture that was changed a moment ago is given that long.
+    def read() -> dict:
+        return {persona: _shown(live, waiting["execution_id"], persona)["release_approval"] for persona in deciders}
+
+    def open_to_somebody() -> dict | None:
+        told = read()
+        return told if any(approval["can_approve"] for approval in told.values()) else None
+
+    told = support.wait_until(open_to_somebody, timeout=SHOWN_WITHIN_SECONDS, every=POLL_SECONDS) or read()
     open_to = [persona for persona in deciders if told[persona]["can_approve"]]
-    assert open_to, f"an approval is open to none of those who may decide: {({persona: told[persona]['approve_refusal'] for persona in deciders})}"
+    refusals = {persona: told[persona]["approve_refusal"] for persona in deciders}
+    # (The fixture declares no receipt marker, or this check would have been skipped.)
+    assert open_to, f"an approval is open to none of those who may decide: {refusals}{_receipt_rule_without_the_marker(live, refusals.values())}"
     decider = open_to[0]
     status, me = _get("/users/me", live["people"][decider])
     assert status == 200, (status, me)
@@ -1004,6 +1656,93 @@ def test_a_decision_that_was_taken_cannot_be_taken_again(live):
         assert decided["status"] == "Succeeded" and approved["request_id"] in decided["summary"], "a second decision changed the first"
 
 
+def test_an_approval_of_a_pipeline_that_takes_it_only_with_a_release_receipt_is_refused_and_still_waits(live):
+    if not RECEIPT:
+        holds = f"the fixture holds the receipt marker {RECEIPT_ACTION}, so this run had no approval taken, and " if live["marker"] is not None else ""
+        pytest.skip(
+            f"{holds}PORTAL_RELEASE_RECEIPT is not set: that the portal takes no approval of a pipeline that takes its production approval "
+            "only with a release receipt, and takes a rejection of it, was not shown"
+        )
+    waiting = _pending(live)
+    execution_id = waiting["execution_id"]
+    deciders = _deciders(live)
+
+    # The read. Everybody who may decide is told that no approval is taken, by the rule about the receipt. The portal
+    # keeps what it read of a pipeline for half a minute, so a fixture that was changed a moment ago is given that long.
+    def read() -> dict:
+        return {persona: _shown(live, execution_id, persona) for persona in deciders}
+
+    def refused_to_all() -> dict | None:
+        found = read()
+        return found if all(RECEIPT_RULE in (body["release_approval"]["approve_refusal"] or "") for body in found.values()) else None
+
+    found = support.wait_until(refused_to_all, timeout=SHOWN_WITHIN_SECONDS, every=POLL_SECONDS)
+    if not found:
+        told = read()
+        _holds_no_token(live, "the release read of a pipeline that holds the receipt marker", told)
+        said = {persona: (body["release_approval"]["can_approve"], body["release_approval"]["approve_refusal"]) for persona, body in told.items()}
+        pytest.fail(
+            f"the fixture declares the action {RECEIPT_ACTION} with the variable {support.RELEASE_RECEIPT_VARIABLE}, and the portal does not "
+            f"refuse the approval by {RECEIPT_RULE} to everybody who may decide (waited up to {SHOWN_WITHIN_SECONDS} seconds): {said}"
+        )
+    # The token of the approval is the pipeline's, and stays there. Asked first, so that no message of a check that
+    # follows prints an answer that holds it.
+    _holds_no_token(live, "the release read of a pipeline that holds the receipt marker", found)
+    sentences = set()
+    for persona, body in found.items():
+        approval, pending = body["release_approval"], body["pending_approval"]
+        # The approval waits, and is shown with its evidence as for any pipeline: what is refused is the approval alone.
+        assert approval["state"] == "waiting" and approval["detail"] is None, (persona, approval)
+        assert pending["execution_id"] == execution_id and body["release_evidence"]["evidence_sha256"], (persona, pending)
+        assert approval["can_approve"] is False, (persona, approval)
+        # A rejection is the safe direction, and stays open.
+        assert approval["can_reject"] is True and approval["reject_refusal"] is None, (persona, approval)
+        # The portal read the declaration: it does not say that it could not.
+        unread = [warning for warning in body.get("warnings") or [] if "declaration" in warning]
+        assert not unread, (persona, unread)
+        sentences.add(approval["approve_refusal"])
+    assert len(sentences) == 1, f"those who may decide are told different sentences: {sentences}"
+    sentence = sentences.pop()
+    # The function. An approval that is sent all the same is refused with that sentence: 403, which is the answer for a
+    # pipeline of this kind (409 says that the declaration does not tell, 502 that it could not be read). Sent twice
+    # by each, and never attested (`_never_attested`), so that nothing this run sends can be taken as an approval.
+    reason = f"Live validation {MARKER}: an approval of a pipeline that takes it only with a release receipt."
+    refused = {}
+    for persona in deciders:
+        for _ in range(2):
+            status, answer = _decide(live, "approve", persona, execution_id, reason)
+            _holds_no_token(live, "the refusal of an approval by the rule about a release receipt", answer)
+            assert status == 403 and answer["detail"] == sentence, (persona, status, answer)
+        refused[persona] = status
+    # Nothing was answered: the approval waits as it did, for the same execution, with the token and the run it had.
+    still = _waiting(live, execution_id)
+    assert still is not None and (still["token"], still["action_execution_id"]) == (waiting["token"], waiting["action_execution_id"]), (
+        "a refused approval decided or replaced the approval"
+    )
+    # The action behind the approval, which an approval would have started, ran in no execution of it.
+    ran = _ran_in(live, execution_id)
+    assert ran is None or RECEIPT_ACTION not in ran, f"an approval was refused and the pipeline lists a run of {RECEIPT_ACTION}: {ran}"
+    # On record once for each person, as a refusal of somebody who has a part in the release, under the execution
+    # that waits. And nothing in the history says that an approval of this execution was taken or sent on.
+    history = _decisions(live)
+    _holds_no_token(live, "the history of the release", history)
+    for persona in deciders:
+        mine = [event for event in history if f"{MARKER}-{persona}@" in (event.get("actor_label") or "") and RECEIPT_RULE in event["reason"]]
+        on_record = [(event["action"], event["outcome"], event["execution_id"], event["reason"]) for event in mine]
+        assert on_record == [("release_approve", "denied", execution_id, sentence)], f"the refusals of {persona} left the entries {on_record}"
+    taken = [event for event in history if event["execution_id"] == execution_id and event["action"] == "release_approve" and event["outcome"] != "denied"]
+    assert not taken, f"the history holds {len(taken)} entries of an approval of this execution that was not refused"
+    live["report"]["checks"]["receipt"] = {
+        "marker": RECEIPT_ACTION,
+        "sentence": sentence,
+        "refused": refused,
+        "the_approval_still_waits_with_the_run_it_had": True,
+        "ran_in_the_execution": ran if ran is not None else "these credentials may not list the action executions",
+        # The rejection that follows is of this execution: a rejection is what the portal takes of such a pipeline.
+        "execution_id": execution_id,
+    }
+
+
 def test_a_rejection_fails_the_execution_and_is_on_record_like_an_approval(live):
     # Twin of the approval: a rejection, of a new execution that this run starts. Where an approval still
     # waits (the approval before it was not taken), that one is rejected: it holds the stage, and an
@@ -1032,9 +1771,17 @@ def test_a_rejection_fails_the_execution_and_is_on_record_like_an_approval(live)
         "summary": answer["summary"],
         "last_updated_by": decided["last_updated_by"],
         "decided_at": answer["decided_at"],
-        # False: an approval still waited, and it was that one that was rejected.
-        "of_an_execution_started_for_it": held is None,
+        # False: an approval still waited, and it was that one that was rejected; or an execution that waited at
+        # the fixture's step before the stage of the approval was let on, and none was started.
+        "of_an_execution_started_for_it": held is None and execution_id in live["started"],
+        "of_a_fixture_with_the_receipt_marker": live["marker"] is not None,
     }
+    if live["marker"] is not None:
+        # A rejection is what the portal takes of such a pipeline, and it is final for the execution. The action
+        # behind the approval did not run: nothing an approval would have started was started.
+        ran = _ran_in(live, execution_id)
+        assert ran is None or RECEIPT_ACTION not in ran, f"the execution was rejected and the pipeline lists a run of {RECEIPT_ACTION}: {ran}"
+        live["report"]["checks"]["rejection"]["ran_in_the_execution"] = ran if ran is not None else "these credentials may not list the action executions"
 
 
 def test_the_release_role_may_answer_this_approval_and_no_other_and_cannot_change_a_pipeline(live):
@@ -1055,6 +1802,8 @@ def test_the_release_role_may_answer_this_approval_and_no_other_and_cannot_chang
     may = {
         "answer this approval": ("codepipeline:PutApprovalResult", f"{pipeline}/{STAGE}/{ACTION}"),
         "read the pipeline's state": ("codepipeline:GetPipelineState", pipeline),
+        # Before an approval the function reads whether the pipeline takes it only with a release receipt.
+        "read the pipeline's declaration": ("codepipeline:GetPipeline", pipeline),
     }
     may_not = {
         "answer an approval of another name in the same stage": ("codepipeline:PutApprovalResult", f"{pipeline}/{STAGE}/AnotherApproval"),
@@ -1066,6 +1815,12 @@ def test_the_release_role_may_answer_this_approval_and_no_other_and_cannot_chang
         "change the pipeline": ("codepipeline:UpdatePipeline", pipeline),
         "delete the pipeline": ("codepipeline:DeletePipeline", pipeline),
     }
+    if OTHER is not None:
+        # The step this run answers in the pipeline itself is not the portal's to answer.
+        may_not["answer the fixture's manual approval that is not its production approval"] = (
+            "codepipeline:PutApprovalResult",
+            f"{pipeline}/{OTHER[0]}/{OTHER[1]}",
+        )
     allowed = {what: decision(*asked) for what, asked in may.items()}
     refused = {what: decision(*asked) for what, asked in may_not.items()}
     live["report"]["checks"]["role"] = {"may": allowed, "may_not": refused}
@@ -1078,8 +1833,8 @@ def test_no_log_line_of_the_portals_functions_holds_an_approval_token(live):
     # Only the tokens of approvals that were answered or have ended are searched for: a search is a request to
     # AWS CloudWatch Logs that AWS CloudTrail records with its pattern, and a token that still opens an approval
     # is not put there.
-    open_now = (support.waiting_approval(live["pipelines"], PIPELINE, STAGE, ACTION) or {}).get("token")
-    tokens = sorted(token for token in live["tokens"] if token and token != open_now)
+    open_now = {entry["token"] for entry in support.approvals_that_wait(live["pipelines"], PIPELINE)}
+    tokens = sorted(token for token in live["tokens"] if token and token not in open_now)
     if not tokens or not live["logged"]:
         pytest.skip("no approval was answered, or no refusal was logged, in this run: there is nothing to search the logs for")
     groups = {

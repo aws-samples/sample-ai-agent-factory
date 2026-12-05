@@ -21,6 +21,7 @@ from portal_api.models.release import (
     ReleaseCell,
     ReleaseEvidence,
     ReleaseGate,
+    ReleasePause,
     ReleaseProposal,
     ReleaseRegistration,
 )
@@ -134,6 +135,16 @@ NOT_DECIDABLE = (
     "A production approval of this pipeline is in progress and cannot be decided here: the pipeline gives no "
     "token for it, or more than one waits. Decide it in the AWS CodePipeline console."
 )
+# The pipeline stands still at a manual approval that is not its production approval. Said of one
+# such step and of several. ``where`` names them (``release.paused_where``).
+PAUSED_ELSEWHERE = (
+    "The pipeline is paused at {where}. That step is not the production approval: it is answered in the "
+    "pipeline, in AWS CodePipeline, and not in the portal. No production approval waits."
+)
+PAUSED_ELSEWHERE_MANY = (
+    "The pipeline is paused at {where}. Those steps are not the production approval: they are answered in the "
+    "pipeline, in AWS CodePipeline, and not in the portal. No production approval waits."
+)
 GATE_NOT_READ = "The evaluation gate of the execution that waits could not be read ({code})."
 # Why ``waiting_since`` is null. The state of a pipeline holds no time for an approval that still
 # waits: the time is the start of the approval's action execution, which is read with the others
@@ -146,6 +157,12 @@ WAITING_NOT_LISTED = (
     "When this approval began to wait, and what the execution deployed before it, is not known: the pipeline's "
     "list of the execution's action executions does not hold the approval that waits, or does not say when it "
     "started."
+)
+# Why no approval is offered to anybody who may decide while the declaration could not be read.
+DECLARATION_NOT_READ = (
+    "Whether this pipeline takes its production approval only with a release receipt is not known: the "
+    "declaration of the pipeline could not be read ({code}). No approval is offered while that is so. A rejection "
+    "can be taken."
 )
 PROPOSALS_NOT_READ = (
     "The proposals that were approved for this Workstream could not be read, so the release evidence does "
@@ -262,6 +279,20 @@ def pending_approval(waiting: release.Waiting, cell: Cell, deployed: list[str] |
         cell=release_cell(cell),
         deployed_before=deployed,
     )
+
+
+def paused_elsewhere(state: release.ApprovalState) -> str:
+    """The sentence for a pipeline that is paused at a manual approval the portal does not decide."""
+    where, count = release.paused_where(state.pauses, state.pauses_more)
+    return (PAUSED_ELSEWHERE if count == 1 else PAUSED_ELSEWHERE_MANY).format(where=where)
+
+
+def release_pauses(state: release.ApprovalState) -> list[ReleasePause]:
+    """The manual approvals at which the pipeline waits, as the answer lists them. None holds a token."""
+    return [
+        ReleasePause(stage=pause.stage, action=pause.action, execution_id=pause.execution_id, since=pause.since)
+        for pause in state.pauses
+    ]
 
 
 def release_gate(has_gate: bool, gate: release.GateRun | None) -> ReleaseGate:

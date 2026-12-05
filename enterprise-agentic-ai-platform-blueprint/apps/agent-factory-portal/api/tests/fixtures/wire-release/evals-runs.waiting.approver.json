@@ -231,7 +231,9 @@
     "can_reject": true,
     "approve_refusal": null,
     "reject_refusal": null,
-    "attestation_required": false
+    "attestation_required": false,
+    "paused_at": [],
+    "paused_more": 0
   },
   "release_decisions": [
     {

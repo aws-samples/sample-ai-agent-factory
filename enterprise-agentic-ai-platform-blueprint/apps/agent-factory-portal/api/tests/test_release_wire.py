@@ -48,6 +48,7 @@ from portal_api.models.wire import EvalRuns
 from tests import read_scope_world as w
 from tests.fakes import client_error
 from tests.read_scope_world import World
+from tests.release_fakes import ASSETS_HOLD, CANARY_START, HAND_OFF, other_approvals
 from tests.test_release_read import (
     ALPHA,
     APPROVER_TOO,
@@ -67,6 +68,11 @@ READ_AT = "2026-11-30T09:59:00.000000Z"
 OMEGA = f"/agents/{w.REC_OMEGA}/evals/runs"
 # An account of neither tenant's cells: where the pipelines of this file deploy what is not production.
 ELSEWHERE = "555555555555"
+# The execution this file starts in a pipeline it puts in the place of the fleet's own.
+STARTED = "cccccccc-3333-4333-8333-ccccccccccc3"
+# The review of the production Tool Gateway's change set, which follows the production approval in the
+# pipeline of a generated agent.
+GATEWAY_REVIEW = "AgenticAI-ws1-alpha-agent-prod-ToolGateway.ProdToolGatewayPlanReview"
 
 
 class Fleet:
@@ -125,6 +131,25 @@ def _tool_gateway(world: World) -> None:
         PIPELINE_WS2, "ws2", "beta-agent", gateway=True, nonprod_account=ELSEWHERE, prod_account=w.PLACE_TWO
     )
     world.pipelines.start(PIPELINE_WS2, "ffffffff-5555-4555-8555-fffffffffff5")
+
+
+def _generated(world: World) -> tuple[tuple[str, str], ...]:
+    """The blueprint's Workload pipeline of a generated agent, for ws1.
+
+    It has an evaluation gate, and beside its production approval five
+    manual approvals the portal does not decide. Returns those five as
+    (stage, action), in the pipeline's order.
+    """
+    pipeline = world.pipelines.add_blueprint(
+        PIPELINE_WS1,
+        "ws1",
+        "alpha-agent",
+        gateway=True,
+        evaluation=True,
+        nonprod_account=w.PLACE_ONE,
+        prod_account=ELSEWHERE,
+    )
+    return other_approvals(pipeline.stages)
 
 
 def answers_of(fleet: Fleet) -> dict[str, Any]:
@@ -188,6 +213,25 @@ def answers_of(fleet: Fleet) -> dict[str, Any]:
     world.pipelines.fail["list_action_executions"] = client_error("ThrottlingException")
     read("evals-runs.waiting.gate-not-read.json", world, ALPHA, w.APPROVER1)
 
+    # --- a pipeline that takes its production approval only with a release receipt ---
+    world, function = fleet()
+    world.pipelines.with_managed_canary(PIPELINE_WS1)
+    shown = read("evals-runs.waiting.receipt.json", world, ALPHA, w.APPROVER1)
+    decide("release-refusal.receipt.json", 403, function.decide("approve", w.APPROVER1, shown))
+
+    world, function = fleet()
+    world.pipelines.fail["get_pipeline"] = client_error("AccessDeniedException")
+    shown = read("evals-runs.waiting.receipt-not-read.json", world, ALPHA, w.APPROVER1)
+    decide("release-refusal.receipt-not-read.json", 502, function.decide("approve", w.APPROVER1, shown))
+
+    # The declaration was read, and the settings of the step are not a list of variables: a
+    # reference the pipeline resolves when it runs, which says nothing of what it will hold.
+    world, function = fleet()
+    unreadable = {"ProjectName": "CanaryDeployProject", "EnvironmentVariables": "#{Build.CanaryEnvironment}"}
+    world.pipelines.describe(PIPELINE_WS1, "Prod", CANARY_START, configuration=unreadable)
+    shown = read("evals-runs.waiting.receipt-not-told.json", world, ALPHA, w.APPROVER1)
+    decide("release-refusal.receipt-not-told.json", 409, function.decide("approve", w.APPROVER1, shown))
+
     # --- what the execution deployed before the approval, where the pipeline did ---
     world, _ = fleet()
     _tool_gateway(world)
@@ -217,6 +261,27 @@ def answers_of(fleet: Fleet) -> dict[str, Any]:
     world.pipelines.add(PIPELINE_WS1, parallel=True)
     world.pipelines.start(PIPELINE_WS1, "cccccccc-3333-4333-8333-ccccccccccc3")
     read("evals-runs.not-decidable.json", world, ALPHA, w.APPROVER1)
+
+    # --- the pipeline is paused at a manual approval the portal does not decide ---
+    # After the production approval was given through the portal, the execution stops at the next review.
+    world, function = fleet()
+    steps = _generated(world)
+    assert ("Prod", GATEWAY_REVIEW) in steps and len(steps) == 5
+    world.pipelines.start(PIPELINE_WS1, STARTED)
+    shown = world.get(ALPHA, w.APPROVER1)[1]
+    assert function.decide("approve", w.APPROVER1, shown)[0] == 200
+    world.pipelines.move_on(PIPELINE_WS1, STARTED, "Prod", GATEWAY_REVIEW)
+    read("evals-runs.paused-elsewhere.json", world, ALPHA, w.APPROVER1)
+    # A second approver whose page still shows the approval decides it: refused, and told where the pipeline is.
+    decide("release-refusal.paused-elsewhere.json", 409, function.decide("approve", APPROVER_TOO, shown))
+
+    # Two executions, each paused before the stage of the production approval, as a developer is shown them.
+    world, _ = fleet()
+    _generated(world)
+    world.pipelines.pause_at(PIPELINE_WS1, "RegistryRoles", HAND_OFF, w.RELEASE_WAITING["ws1"])
+    world.pipelines.pause_at(PIPELINE_WS1, "Assets", ASSETS_HOLD, STARTED)
+    world.service.cache.clear()
+    read("evals-runs.paused-elsewhere.two-steps.json", world, ALPHA, w.DEV1)
 
     world, _ = fleet()
     world.pipelines.fail["get_pipeline_state"] = client_error("AccessDeniedException")
@@ -261,7 +326,7 @@ def test_the_files_show_the_states_a_screen_has_to_draw(answers):
     reads = {name: body for name, body in answers.items() if name.startswith("evals-runs.")}
     decisions = {name: answer for name, answer in answers.items() if name.startswith("release-decision.")}
     refusals = {name: answer for name, answer in answers.items() if name.startswith("release-refusal.")}
-    assert (len(reads), len(decisions), len(refusals)) == (14, 3, 12)
+    assert (len(reads), len(decisions), len(refusals)) == (19, 3, 16)
     # Every answer of the read has every field of its model, null where there is nothing.
     for name, body in reads.items():
         assert set(body) == set(EvalRuns.model_fields), name
@@ -275,11 +340,37 @@ def test_the_files_show_the_states_a_screen_has_to_draw(answers):
         "not_readable",
         "none",
         "not_decidable",
+        "paused_elsewhere",
         "waiting",
     }
-    for name in ("not-active", "no-pipeline", "not-readable", "not-decidable"):
+    for name in ("not-active", "no-pipeline", "not-readable", "not-decidable", "paused-elsewhere"):
         assert reads[f"evals-runs.{name}.json"]["release_approval"]["detail"], name
     assert reads["evals-runs.not-readable.json"]["release_approval"]["error_code"] == "AccessDeniedException"
+    # A pause at a step the portal does not decide: where it is, in the pipeline's order, and nothing to
+    # decide. No other file names one.
+    paused = {name: body["release_approval"] for name, body in reads.items() if body["release_approval"]["paused_at"]}
+    assert sorted(paused) == ["evals-runs.paused-elsewhere.json", "evals-runs.paused-elsewhere.two-steps.json"]
+    for name, body in reads.items():
+        view = body["release_approval"]
+        assert (view["state"] == "paused_elsewhere") is (name in paused) and view["paused_more"] == 0, name
+    for name, view in paused.items():
+        assert view["detail"].startswith("The pipeline is paused at the manual approval "), name
+        assert (view["can_approve"], view["can_reject"]) == (False, False), name
+        assert view["approve_refusal"] is None and view["reject_refusal"] is None, name
+        assert view["attestation_required"] is False and view["error_code"] is None, name
+    assert paused["evals-runs.paused-elsewhere.json"]["paused_at"] == [
+        {"stage": "Prod", "action": GATEWAY_REVIEW, "execution_id": STARTED, "since": None}
+    ]
+    assert paused["evals-runs.paused-elsewhere.two-steps.json"]["paused_at"] == [
+        {"stage": "Assets", "action": ASSETS_HOLD, "execution_id": STARTED, "since": None},
+        {"stage": "RegistryRoles", "action": HAND_OFF, "execution_id": w.RELEASE_WAITING["ws1"], "since": None},
+    ]
+    assert (
+        "Those steps are not the production approval" in paused["evals-runs.paused-elsewhere.two-steps.json"]["detail"]
+    )
+    # The approval that was given through the portal before the pause is listed beside it.
+    given = reads["evals-runs.paused-elsewhere.json"]["release_decisions"][0]
+    assert (given["phase"], given["outcome"], given["execution_id"]) == ("result", "allowed", STARTED)
     # What a caller may do, in each form: both, neither, a rejection alone.
     offered = {
         name.removeprefix("evals-runs.waiting.").removesuffix(".json"): (
@@ -298,13 +389,47 @@ def test_the_files_show_the_states_a_screen_has_to_draw(answers):
         "no-gate": (True, True),
         "gate-not-read": (False, True),
         "tool-gateway": (True, True),
+        "receipt": (False, True),
+        "receipt-not-read": (False, True),
+        "receipt-not-told": (False, True),
     }
     refused = {
         name: body["release_approval"]["approve_refusal"]
         for name, body in reads.items()
         if body["release_approval"]["approve_refusal"]
     }
-    assert {rule_id(reason) for reason in refused.values()} == {"REL-01-N", "REL-03-N", "REL-04-N"}
+    assert {rule_id(reason) for reason in refused.values()} == {"REL-01-N", "REL-03-N", "REL-04-N", "REL-05-N"}
+    # A pipeline that takes its production approval only with a release receipt: the approval waits
+    # and is shown with the evidence every other file of the approver holds, and no approval is
+    # offered. The same when that is not known: the declaration could not be read, which the
+    # answer says with the code, or it was read and does not tell.
+    plain = reads["evals-runs.waiting.approver.json"]
+    not_read = release_flow.DECLARATION_NOT_READ.format(code="AccessDeniedException")
+    # name: what the read says of an approval, and what the function answers to one.
+    receipts = {
+        "receipt": (release.RECEIPT_REQUIRED, release.RECEIPT_REQUIRED),
+        "receipt-not-read": (release.RECEIPT_NOT_KNOWN, not_read),
+        "receipt-not-told": (release.RECEIPT_NOT_KNOWN, release.RECEIPT_NOT_KNOWN),
+    }
+    for name, (hint, answered) in receipts.items():
+        body = reads[f"evals-runs.waiting.{name}.json"]
+        assert body["release_approval"] == {
+            **plain["release_approval"],
+            "can_approve": False,
+            "approve_refusal": hint,
+        }, name
+        assert body["pending_approval"] == plain["pending_approval"], name
+        assert body["release_evidence"] == plain["release_evidence"], name
+        assert refusals[f"release-refusal.{name}.json"]["body"]["detail"] == answered, name
+    assert reads["evals-runs.waiting.receipt.json"]["warnings"] == []
+    assert reads["evals-runs.waiting.receipt-not-told.json"]["warnings"] == []
+    assert reads["evals-runs.waiting.receipt-not-read.json"]["warnings"] == [
+        release_mapper.DECLARATION_NOT_READ.format(code="AccessDeniedException")
+    ]
+    # The function's own read failed in the same way: it decided nothing, and says what it could not read.
+    assert "AccessDeniedException" in not_read and not_read.endswith("A rejection can still be taken.")
+    assert rule_id(not_read) is None
+    assert "console" not in (release.RECEIPT_REQUIRED + release.RECEIPT_NOT_KNOWN).lower()
     assert reads["evals-runs.waiting.no-gate.json"]["release_approval"]["attestation_required"] is True
     # Since when the approval waits: a time in every file but the one whose action executions were not read,
     # which holds null and says why.
@@ -368,8 +493,12 @@ def test_the_files_show_the_states_a_screen_has_to_draw(answers):
         "proposer": 403,
         "another-execution": 409,
         "nothing-waits": 409,
+        "paused-elsewhere": 409,
         "gate-failed": 403,
         "not-attested": 403,
+        "receipt": 403,
+        "receipt-not-read": 502,
+        "receipt-not-told": 409,
         "answered-meanwhile": 409,
         "pipeline-refused": 502,
         "not-known": 502,
@@ -384,11 +513,19 @@ def test_the_files_show_the_states_a_screen_has_to_draw(answers):
         "role": "REL-01-N",
         "another-execution": "REL-02-N",
         "nothing-waits": "REL-02-N",
+        "paused-elsewhere": "REL-02-N",
         "answered-meanwhile": "REL-02-N",
         "proposer": "REL-03-N",
         "gate-failed": "REL-04-N",
         "not-attested": "REL-04-N",
+        "receipt": "REL-05-N",
+        "receipt-not-told": "REL-05-N",
     }
+    # While the pipeline is paused elsewhere the refusal is the one for "nothing waits", and adds where.
+    nothing = refusals["release-refusal.nothing-waits.json"]["body"]["detail"]
+    where = refusals["release-refusal.paused-elsewhere.json"]["body"]["detail"]
+    assert nothing == release.NOTHING_WAITS and where == release.nothing_waits((release.Pause("Prod", GATEWAY_REVIEW),))
+    assert where.startswith(nothing.removesuffix(" (REL-02-N)")) and GATEWAY_REVIEW in where
     # A cell of another tenant is answered with nothing but "not found".
     assert refusals["release-refusal.not-found.json"]["body"] == {"detail": "Agent not found"}
     # Every other refusal of a request that was understood names the action and a request id.

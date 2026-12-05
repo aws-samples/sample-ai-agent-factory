@@ -177,12 +177,21 @@ export const PORTAL_RELEASE_APPROVER_DECISION_ACTIONS: readonly string[] = ["cod
 /**
  * What the release approval function reads of a pipeline before it answers:
  * the state of its stages (which approval waits, for which execution, and the
- * token AWS CodePipeline asks for with the answer), and the actions of that
- * execution (whether its evaluation gate succeeded). Both are authorized
- * against the pipeline.
+ * token AWS CodePipeline asks for with the answer), for an approval the
+ * declaration of the pipeline (whether it takes its production approval only
+ * with a release receipt, as a Workload pipeline with the managed runtime
+ * canary does: the function then takes no approval, REL-05), and the actions
+ * of that execution (whether its evaluation gate succeeded). All three are
+ * authorized against the pipeline (Service Authorization Reference, read
+ * 2026-11-30 and, for `GetPipeline`, 2026-12-04).
+ *
+ * The declaration also holds the pipeline's service role, its artifact store
+ * and the settings of every action. The function reads one fact of it,
+ * keeps nothing else, and writes none of it to the audit trail or a log.
  */
 export const PORTAL_RELEASE_APPROVER_PIPELINE_READ_ACTIONS: readonly string[] = [
   "codepipeline:GetPipelineState",
+  "codepipeline:GetPipeline",
   "codepipeline:ListActionExecutions",
 ];
 /**
@@ -1007,10 +1016,11 @@ export class PortalActions extends Construct {
     route("/api/v1/registrations/{record_id}/retire", [HttpMethod.POST], approverIntegration);
     route("/api/v1/registrations/{record_id}/review", [HttpMethod.POST], approverIntegration);
 
-    // Release approval: its own function and role. The role can read the state of the pipelines
-    // the cells name, answer the production approval of each, append to its own partition of
-    // the audit trail, and read the decisions on a Workstream's proposals. It holds no Registry
-    // action, assumes no role in a cell, and cannot start, stop, retry or change a pipeline.
+    // Release approval: its own function and role. The role can read the state, the declaration
+    // and the action executions of the pipelines the cells name, answer the production approval
+    // of each, append to its own partition of the audit trail, and read the decisions on a
+    // Workstream's proposals. It holds no Registry action, assumes no role in a cell, and cannot
+    // start, stop, retry or change a pipeline.
     if (props.releaseApproval) {
       // Each name is checked before it is written into an ARN: a pattern in its place would be
       // the production approval of more pipelines than the cells name.

@@ -48,7 +48,8 @@ export function refusalRule(message: string | null | undefined): string | null {
  * The rules whose refusal is about who asks: the role, the tenant, or the person's own part in
  * what is decided (the proposer of a proposal, the proposer of a change a release may carry,
  * anyone but the proposer for a withdrawal). Every other rule the API answers 403 for is about
- * what is asked: a tool, a promotion check, how many proposals wait, an evaluation gate.
+ * what is asked: a tool, a promotion check, how many proposals wait, an evaluation gate, a
+ * pipeline that takes its production approval only with a release receipt.
  */
 export const AUTHORITY_RULES: ReadonlySet<string> = new Set(['PRO-01', 'PRO-02', 'PRO-03', 'PRO-07', 'REL-01', 'REL-03']);
 

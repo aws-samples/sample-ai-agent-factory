@@ -121,7 +121,26 @@ class ReleaseEvidence(BaseModel):
     evidence_sha256: str = ""
 
 
-ReleaseApprovalState = Literal["not_active", "no_pipeline", "not_readable", "none", "not_decidable", "waiting"]
+class ReleasePause(BaseModel):
+    """A manual approval of the agent's Workload pipeline that waits and is not its production approval.
+
+    The portal decides none of these: each is answered in the pipeline.
+    The stage and the action are the pipeline's own names, as its state
+    gives them. Nothing here holds the token of the approval.
+    """
+
+    stage: str  # the pipeline's stage
+    action: str  # its manual approval action, as the pipeline names it
+    # The execution the stage holds. Null when the pipeline's state names none.
+    execution_id: str | None = None
+    # Since when it waits, when the pipeline's state says so. It usually does not, and no other
+    # request is made for it. Null is "not known", never "just now".
+    since: str | None = None
+
+
+ReleaseApprovalState = Literal[
+    "not_active", "no_pipeline", "not_readable", "none", "not_decidable", "paused_elsewhere", "waiting"
+]
 
 
 class ReleaseApproval(BaseModel):
@@ -131,10 +150,15 @@ class ReleaseApproval(BaseModel):
     nothing was read of the pipeline's state. ``no_pipeline``: the agent
     belongs to no configured cell, or its cell names no pipeline.
     ``not_readable``: the state could not be read, and ``error_code`` holds
-    the error code. ``none``: no production approval waits. ``not_decidable``:
-    one is in progress and cannot be decided through the portal.
-    ``waiting``: one waits; ``pending_approval`` and ``release_evidence``
-    describe it.
+    the error code. ``none``: no production approval waits, and the pipeline
+    is paused at no other manual approval that its state shows.
+    ``not_decidable``: one is in progress and cannot be decided through the
+    portal. ``paused_elsewhere``: no production approval waits, and the
+    pipeline is paused at a manual approval that is not its production
+    approval; ``paused_at`` says where. Nothing can be decided then,
+    because such a step is answered in the pipeline. ``waiting``: a
+    production approval waits; ``pending_approval`` and
+    ``release_evidence`` describe it. It wins over a pause elsewhere.
 
     ``can_approve`` and ``can_reject`` say what the release approval function
     would decide for this caller on what was read here, rule by rule. They
@@ -147,12 +171,19 @@ class ReleaseApproval(BaseModel):
     error_code: str | None = None  # with not_readable
     can_approve: bool = False
     can_reject: bool = False
-    # Why not, as the function would say it, with the rule's id (REL-01-N, REL-03-N, REL-04-N).
+    # Why not, as the function would say it, with the rule's id (REL-01-N, REL-03-N, REL-04-N and,
+    # for a pipeline that takes its approval only with a release receipt, REL-05-N).
     # Null when the decision is open to the caller, and when nothing waits.
     approve_refusal: str | None = None
     reject_refusal: str | None = None
     # True when an approval needs evidence_attested: the pipeline has no EvaluationGate action.
     attestation_required: bool = False
+    # With paused_elsewhere: the manual approvals at which the pipeline waits, in the pipeline's
+    # order of stages, at most 20. Empty in every other state, also while a production approval
+    # waits beside one. The same for every caller who reads the agent.
+    paused_at: list[ReleasePause] = Field(default_factory=list)
+    # How many more wait than paused_at lists.
+    paused_more: int = 0
 
 
 class ReleaseDecisionInput(BaseModel):

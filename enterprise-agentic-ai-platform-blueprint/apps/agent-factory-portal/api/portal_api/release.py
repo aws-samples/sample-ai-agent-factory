@@ -17,6 +17,21 @@ What is decided is named by configuration and never by the caller:
   Workstream with a Tool Gateway) or ``ProdApproval`` (without one). The
   function's role can answer those two actions and no other.
 
+A pipeline can also stand still at a manual approval that is not its
+production approval: a hold, a hand-off, the review of a change set before
+it is executed. The portal decides none of those. It says that the pipeline
+is paused there, at which stage and at which action (``Pause``,
+``ApprovalState.pauses``), so that a person is not told that nothing waits
+while the pipeline waits for an answer that is given in the pipeline. Which
+actions those are is read from the pipeline's state and is in no list here.
+
+One kind of pipeline takes its production approval from one approver alone
+and only with a release receipt as the approval's summary: a Workload
+pipeline with the managed runtime canary. An approval given through the
+portal would end such a release, so none is taken (REL-05). Which pipeline
+is of that kind is read from its declaration (``declares_receipt``), when a
+production approval waits and at no other time.
+
 The rules, in the order they are applied. The first that fails decides.
 
 - REL-01: the caller's role is ``approver``, ``security`` or ``platform``,
@@ -26,6 +41,12 @@ The rules, in the order they are applied. The first that fails decides.
 - REL-02: a production approval waits, and it is for the execution the caller
   reviewed. A decision is about what was shown, never about whatever waits
   when the request arrives.
+- REL-05 (approve only): the pipeline does not take its production approval
+  only with a release receipt, and that is known. The rule has the newest
+  number and the third place: it is about the pipeline and holds for
+  everybody, so a person is told of it before anything about their own part
+  (REL-03) or about the gate (REL-04). A rejection is not asked: it fails
+  the execution at the approval in every pipeline.
 - REL-03 (approve only): the caller did not propose a change that was
   approved for the pipeline's Workstream in the last 30 days. Whoever
   proposed a change does not also approve the release that may carry it. The
@@ -36,7 +57,7 @@ The rules, in the order they are applied. The first that fails decides.
 
 ``access_refusal`` holds REL-01. A caller it refuses has no part in the
 release: nothing is read of the pipeline for such a caller and nothing is
-written into its history. ``evaluate`` applies all four.
+written into its history. ``evaluate`` applies all five.
 
 The read API also says since when the approval waits and what its execution
 deployed before it. Neither is in the state of a pipeline: both are taken
@@ -76,10 +97,23 @@ DEPLOY_CATEGORY = "Deploy"
 CHANGE_SET_ONLY = ("CloudFormation", "CHANGE_SET_REPLACE")
 # The environment of a cell that is production, as the cell configuration spells it.
 PRODUCTION = "prod"
+# What marks a pipeline that takes its production approval only with a release receipt, in its
+# declaration. The managed runtime canary of a Workload pipeline
+# (``pipelines/workload-pipeline-stack.ts``, ``runtimeCanary``) starts in the action
+# ``CanaryDeploy``, which follows the production approval in the stage ``Prod``. That action
+# takes the approval only when the IAM user the pipeline names gave it, once, with the pointer
+# to the release receipt as its summary (``pipelines/runtime_canary_publication.py``,
+# ``approved_pointer``), and fails the execution otherwise. The pipeline hands the action the id
+# of its execution in this environment variable, and only with the managed canary.
+RECEIPT_ACTION = "CanaryDeploy"
+RECEIPT_VARIABLE = "CANARY_PIPELINE_EXECUTION_ID"
+# The setting of an AWS CodeBuild action that lists its environment variables: a JSON text of a
+# list of objects, each with a ``name`` (AWS CodePipeline user guide, the CodeBuild action).
+ENVIRONMENT_SETTING = "EnvironmentVariables"
 
 # The rules that refuse a caller for who the caller is: the role and the tenant, and having
-# proposed a change that was approved. The other two refuse for what the pipeline is at that
-# moment, whoever asks. Every refusal's sentence ends with the id of its rule, so a front end that
+# proposed a change that was approved. The other three refuse for what the pipeline is, or is
+# at that moment, whoever asks. Every refusal's sentence ends with the id of its rule, so a front end that
 # words a refusal tells the two apart by that id. One line, as a frozenset of rule ids, like the
 # role lists of ``authorities.py``: the front end's tests can read it and hold their own list equal.
 AUTHORITY_RULES = frozenset({"REL-01", "REL-03"})
@@ -104,6 +138,19 @@ SUMMARY_MAX = 512
 _UUID = r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
 EXECUTION_ID_PATTERN = rf"^{_UUID}$"
 _TOKEN = re.compile(_UUID, re.ASCII)
+_EXECUTION_ID = re.compile(_UUID, re.ASCII)
+
+# The name of a stage or of an action, as the pipeline service allows one: letters, digits and
+# these four marks, at most 100 characters. A name of a pause is shown and recorded as that and
+# nothing else, so it cannot carry a sentence of its own into an answer or into the audit trail.
+MAX_NAME = 100
+_NOT_IN_A_NAME = re.compile(r"[^A-Za-z0-9.@_-]", re.ASCII)
+NOT_NAMED = "not named"
+# The most manual approvals that are listed as pauses. A pipeline holds at most one execution in
+# a stage, so more than a few at once is a pipeline with many stages that each stand still.
+MAX_PAUSES = 20
+# How many of them a sentence names. The rest are counted.
+MAX_PAUSES_NAMED = 3
 
 ROLE_REFUSED = (
     "a release decision requires the approver, security or platform role; principal holds '{role}' (REL-01-N)"
@@ -113,6 +160,14 @@ TENANT_REFUSED = (
     "pipeline; the principal does not hold them all (REL-01-N)"
 )
 NOTHING_WAITS = "no production approval of this agent's pipeline waits for a decision (REL-02-N)"
+# The same refusal, said of a pipeline that is paused at a manual approval the portal does not
+# decide. ``nothing_waits`` puts the two together.
+NOTHING_WAITS_PAUSED = (
+    "no production approval of this agent's pipeline waits for a decision; the pipeline is paused at {where}, "
+    "which {verb} answered in the pipeline and not in the portal (REL-02-N)"
+)
+PAUSED_AT = "the manual approval {action} in stage {stage}"
+PAUSED_MORE = "{count} more"
 ANOTHER_EXECUTION = (
     "the production approval that waits is for another execution than the one that was reviewed; "
     "read the release evidence again (REL-02-N)"
@@ -126,6 +181,8 @@ ANSWERED_MEANWHILE = (
     "the production approval was answered or has expired since it was read ({code}); nothing was decided by "
     "this request; read the release evidence again (REL-02-N)"
 )
+# The id of a refusal's rule, where every sentence above and below puts it: at its end.
+_RULE_AT_THE_END = re.compile(r"\((REL-[0-9]{2}-[A-Z])\)\Z", re.ASCII)
 PROPOSER_REFUSED = (
     f"the proposer of a change that was approved for this Workstream in the last {PROPOSER_WINDOW_DAYS} days "
     "cannot approve its release; another person approves, and the proposer may still reject (REL-03-N)"
@@ -147,6 +204,18 @@ NOT_ATTESTED = (
     "this pipeline has no evaluation gate, so an approval needs evidence_attested: the person states that "
     "the evidence was reviewed (REL-04-N)"
 )
+# Said to everybody who may decide, whoever they are: it is the pipeline that takes no approval
+# from the portal. Neither sentence sends a person to the pipeline's console to approve there:
+# only the approver the pipeline names can, and only with the receipt.
+RECEIPT_REQUIRED = (
+    "this pipeline's canary takes a production approval only from the approver the pipeline names, with the "
+    "release receipt as its summary; an approval given here would fail the execution, so none can be taken; "
+    "a rejection can (REL-05-N)"
+)
+RECEIPT_NOT_KNOWN = (
+    "whether this pipeline takes its production approval only with a release receipt is not known, so no "
+    "approval can be taken; a rejection can (REL-05-N)"
+)
 
 
 @dataclass(frozen=True)
@@ -165,6 +234,26 @@ class Waiting:
     # answers nothing, and only tells this run of the approval from an earlier one of the same
     # execution (a stage that was retried).
     action_execution_id: str | None = None
+
+
+@dataclass(frozen=True)
+class Pause:
+    """A manual approval that waits and is not the pipeline's production approval. It holds no token.
+
+    The portal decides none of these: the release approval function's role
+    can answer the two production approvals and no other action, and no
+    rule lets a caller name another one. A pause is read so that it can be
+    said, and for nothing else.
+    """
+
+    stage: str
+    action: str
+    # The execution the stage holds, as the state names it. None when the state names none.
+    execution_id: str | None = None
+    # Since when it waits, ISO-8601 in UTC, when the state says so. It usually does not: the
+    # state held no time for a manual approval that still waited when that was measured on a
+    # deployed pipeline (2026-11-30, the production approval). No other request is made for it.
+    since: str | None = None
 
 
 @dataclass(frozen=True)
@@ -210,6 +299,13 @@ class ApprovalState:
     undecidable: bool = False
     # The pipeline has an action named ``EvaluationGate``, whether it has run or not.
     has_gate: bool = False
+    # The manual approvals in progress that are not one of the two production approvals, in the
+    # order the state lists its stages and their actions: at most ``MAX_PAUSES``. They are read
+    # whether a production approval waits or not. What is said of them when one does is the
+    # caller's to decide: the read API says a pause only when no production approval waits.
+    pauses: tuple[Pause, ...] = ()
+    # How many more there are than ``pauses`` lists.
+    pauses_more: int = 0
 
 
 @dataclass(frozen=True)
@@ -257,6 +353,53 @@ def _token_of(run: Mapping[str, Any]) -> str | None:
     return token if isinstance(token, str) and _TOKEN.fullmatch(token) else None
 
 
+def _name(value: Any) -> str:
+    """A stage's or an action's name as plain text: the characters the pipeline service allows, at most 100."""
+    kept = _NOT_IN_A_NAME.sub("", value)[:MAX_NAME] if isinstance(value, str) else ""
+    return kept or NOT_NAMED
+
+
+def _other_approvals(state: Mapping[str, Any]) -> list[Pause]:
+    """Every manual approval in progress that is not one of the two production approvals, in the state's order.
+
+    The state of a pipeline does not say which category an action is of.
+    What marks a manual approval that waits is that its latest run is in
+    progress and holds a token: the pipeline service issues one for an open
+    approval request and for no other action (AWS CodePipeline API
+    reference, ``ActionExecution``). Only whether that member is there is
+    looked at. Its value is not read here, so nothing of it can be kept,
+    compared, logged or handed on, and ``approval_token`` never returns it:
+    that function looks at the two production approvals alone.
+
+    The names are the state's own, whatever they are: no name of such an
+    action is written in this module. A pipeline that runs its executions
+    in parallel gives no token in its state, so a pause of such a pipeline
+    is not seen here.
+    """
+    found: list[Pause] = []
+    for stage in _parts(_part(state).get("stageStates")):
+        stage_name = stage.get("stageName")
+        execution = _part(stage.get("latestExecution")).get("pipelineExecutionId")
+        if not isinstance(execution, str) or not _EXECUTION_ID.fullmatch(execution):
+            execution = None
+        for action in _parts(stage.get("actionStates")):
+            latest = _part(action.get("latestExecution"))
+            if latest.get("status") != IN_PROGRESS or "token" not in latest:
+                continue
+            if stage_name == APPROVAL_STAGE and action.get("actionName") in APPROVAL_ACTIONS:
+                continue
+            changed = latest.get("lastStatusChange")
+            found.append(
+                Pause(
+                    stage=_name(stage_name),
+                    action=_name(action.get("actionName")),
+                    execution_id=execution,
+                    since=iso(changed) if isinstance(changed, dt.datetime) else None,
+                )
+            )
+    return found
+
+
 def approval_state(state: Mapping[str, Any]) -> ApprovalState:
     """What the answer of ``GetPipelineState`` says about the production approval. Nothing of the token is kept.
 
@@ -275,19 +418,26 @@ def approval_state(state: Mapping[str, Any]) -> ApprovalState:
     ``lastStatusChange``, which comes with the decision. The time is the
     start of the approval's action execution (``waiting_run``,
     ``began_to_wait``), which the state names by its id.
+
+    The manual approvals that wait and are not the production approval are
+    read from the same answer (``_other_approvals``) and returned beside
+    it, whether a production approval waits or not.
     """
     has_gate = any(
         action.get("actionName") == GATE_ACTION
         for stage in _parts(_part(state).get("stageStates"))
         for action in _parts(stage.get("actionStates"))
     )
+    others = _other_approvals(state)
+    pauses, more = tuple(others[:MAX_PAUSES]), max(len(others) - MAX_PAUSES, 0)
     running = _in_progress_approvals(state)
     if not running:
-        return ApprovalState(None, False, has_gate)
+        return ApprovalState(None, False, has_gate, pauses, more)
     stage, action, execution, run = running[0]
     if len(running) > 1 or not isinstance(execution, str) or not execution or _token_of(run) is None:
-        return ApprovalState(None, True, has_gate)
-    return ApprovalState(Waiting(stage, action, execution, None, text(run.get("actionExecutionId"))), False, has_gate)
+        return ApprovalState(None, True, has_gate, pauses, more)
+    waiting = Waiting(stage, action, execution, None, text(run.get("actionExecutionId")))
+    return ApprovalState(waiting, False, has_gate, pauses, more)
 
 
 def approval_token(state: Mapping[str, Any], waiting: Waiting) -> str | None:
@@ -301,6 +451,86 @@ def approval_token(state: Mapping[str, Any], waiting: Waiting) -> str | None:
         if (stage, action, execution) == (waiting.stage, waiting.action, waiting.execution_id):
             return _token_of(run)
     return None
+
+
+# --- what the declaration of the pipeline says -----------------------------------------------------
+
+
+def _names_the_receipt(setting: Any) -> bool | None:
+    """Whether the environment variables of an action name ``RECEIPT_VARIABLE``. ``None``: they cannot be read.
+
+    ``setting`` is the action's ``EnvironmentVariables`` as the service
+    returns it: a JSON text of a list of objects, each with a ``name``.
+    Anything else is not read as a list that holds no such name.
+    """
+    if not isinstance(setting, str):
+        return None
+    try:
+        variables = json.loads(setting)
+    except (ValueError, RecursionError):
+        return None
+    if not isinstance(variables, list):
+        return None
+    names = [variable.get("name") if isinstance(variable, Mapping) else None for variable in variables]
+    if not all(isinstance(name, str) for name in names):
+        return None
+    return RECEIPT_VARIABLE in names
+
+
+def declares_receipt(declaration: Any) -> bool | None:
+    """Whether the pipeline takes its production approval only with a release receipt. ``None``: not known.
+
+    ``declaration`` is the answer of ``GetPipeline``. Nothing of it is
+    kept: not a role, not a bucket, not a setting of any action.
+
+    - ``True``: the stage ``Prod`` has an action named ``CanaryDeploy``
+      whose environment variables name ``CANARY_PIPELINE_EXECUTION_ID``.
+      That is the managed runtime canary of a Workload pipeline, which
+      takes the approval only from the approver the pipeline names and
+      only with the release receipt as its summary.
+    - ``False``: the declaration was read and holds no such action: no
+      stage ``Prod``, no action of that name in it, or one that has no
+      environment variables or none of that name. An action of that name
+      in another stage does not count, and neither does the variable on
+      another action: the canary that reads the approval is that action
+      of that stage.
+    - ``None``: it cannot be told. The answer is not a declaration as
+      the service describes one (no pipeline, no list of stages, a stage
+      or an action of the stage ``Prod`` that is no object or has no
+      name), or the environment variables of that action are there and
+      cannot be read. Never read as ``False``: an approval of a pipeline
+      that may be of this kind is not taken.
+    """
+    pipeline = declaration.get("pipeline") if isinstance(declaration, Mapping) else None
+    stages = pipeline.get("stages") if isinstance(pipeline, Mapping) else None
+    if not isinstance(stages, list) or not all(isinstance(stage, Mapping) for stage in stages):
+        return None
+    found = False
+    for stage in stages:
+        if not isinstance(stage.get("name"), str):
+            return None
+        if stage["name"] != APPROVAL_STAGE:
+            continue
+        actions = stage.get("actions")
+        if not isinstance(actions, list) or not all(isinstance(action, Mapping) for action in actions):
+            return None
+        for action in actions:
+            if not isinstance(action.get("name"), str):
+                return None
+            if action["name"] != RECEIPT_ACTION:
+                continue
+            settings = action.get("configuration")
+            if settings is None:
+                continue
+            if not isinstance(settings, Mapping):
+                return None
+            if ENVIRONMENT_SETTING not in settings:
+                continue
+            named = _names_the_receipt(settings[ENVIRONMENT_SETTING])
+            if named is None:
+                return None
+            found = found or named
+    return found
 
 
 # --- what the action executions of the execution that waits say -----------------------------------
@@ -491,14 +721,89 @@ def access_refusal(
     )
 
 
+def paused_where(pauses: Iterable[Pause], more: int = 0) -> tuple[str, int]:
+    """Where the pipeline is paused, as part of a sentence, and at how many manual approvals in all.
+
+    The first ``MAX_PAUSES_NAMED`` by their action and stage, and the rest
+    counted: "the manual approval A in stage S", "... and the manual
+    approval B in stage T", "..., ... and 4 more". ``more`` is how many
+    wait beyond those listed (``ApprovalState.pauses_more``).
+    """
+    listed = list(pauses)
+    named = [PAUSED_AT.format(action=pause.action, stage=pause.stage) for pause in listed[:MAX_PAUSES_NAMED]]
+    count = len(listed) + max(more, 0)
+    if count > len(named):
+        named.append(PAUSED_MORE.format(count=count - len(named)))
+    return (named[0] if len(named) == 1 else f"{', '.join(named[:-1])} and {named[-1]}"), count
+
+
+def nothing_waits(pauses: Iterable[Pause] = (), more: int = 0) -> str:
+    """The refusal by REL-02 when no production approval waits, with where the pipeline is paused instead.
+
+    Without a pause it is ``NOTHING_WAITS``. With one or more it names
+    them (``paused_where``). The rule and the status are the same either
+    way: the sentence ends with the rule's id, and a pause changes nothing
+    about what may be decided.
+    """
+    listed = list(pauses)
+    if not listed:
+        return NOTHING_WAITS
+    where, count = paused_where(listed, more)
+    return NOTHING_WAITS_PAUSED.format(where=where, verb="is" if count == 1 else "are")
+
+
+def refusal_rule(reason: str) -> str | None:
+    """The id of the rule a refusal's sentence ends with, for example ``REL-02-N``. ``None``: it ends with none.
+
+    Read at the end, where every refusal of this module puts it. A sentence
+    that names a stage or an action of the pipeline can hold something
+    shaped like an id before that, which is not the rule.
+    """
+    found = _RULE_AT_THE_END.search(reason)
+    return found.group(1) if found else None
+
+
 def pending_refusal(
-    *, waiting_execution_id: str | None, undecidable: bool, reviewed_execution_id: str
+    *,
+    waiting_execution_id: str | None,
+    undecidable: bool,
+    reviewed_execution_id: str,
+    pauses: Iterable[Pause] = (),
+    pauses_more: int = 0,
 ) -> ReleaseDecision | None:
-    """REL-02: an approval waits, it can be decided here, and it is for the execution the caller reviewed."""
+    """REL-02: an approval waits, it can be decided here, and it is for the execution the caller reviewed.
+
+    ``pauses`` are the manual approvals at which the pipeline waits instead
+    (``ApprovalState.pauses``). They are named in the refusal when nothing
+    else waits, and decide nothing: with or without them the refusal is
+    the same rule and the same status.
+    """
     if waiting_execution_id is None:
-        return _deny(409, NOT_DECIDABLE if undecidable else NOTHING_WAITS)
+        return _deny(409, NOT_DECIDABLE if undecidable else nothing_waits(pauses, pauses_more))
     if not reviewed_execution_id or reviewed_execution_id != waiting_execution_id:
         return _deny(409, ANOTHER_EXECUTION)
+    return None
+
+
+def receipt_refusal(*, needs_receipt: bool | None) -> ReleaseDecision | None:
+    """REL-05, for an approval: the pipeline does not take its production approval only with a release receipt.
+
+    ``needs_receipt`` is what the pipeline's declaration says
+    (``declares_receipt``), or ``None`` when that is not known: then no
+    approval is taken. The refusal is about the pipeline and is the same
+    for everybody. A pipeline of that kind is refused with 403, like a
+    gate that did not succeed: the release is as the person was shown
+    it, and an approval of it is not taken here. One of which it is not
+    known is refused with 409, like a gate whose runs do not tell. That
+    is what the read API says of a declaration it could not read, and
+    what the function answers for one that was read and does not tell.
+    A read of the function's own that fails is no refusal by this rule:
+    the function answers that the declaration could not be read.
+    """
+    if needs_receipt is None:
+        return _deny(409, RECEIPT_NOT_KNOWN)
+    if needs_receipt:
+        return _deny(403, RECEIPT_REQUIRED)
     return None
 
 
@@ -547,7 +852,8 @@ def allow_reason(action: str, has_gate: bool) -> str:
     )
     return (
         f"approval of the production release {held}, who proposed no change that was approved for the "
-        f"Workstream in the last {PROPOSER_WINDOW_DAYS} days (REL-03-P), {gate}"
+        f"Workstream in the last {PROPOSER_WINDOW_DAYS} days (REL-03-P), {gate}, in a pipeline that asks for no "
+        "release receipt with its production approval (REL-05-P)"
     )
 
 
@@ -566,11 +872,18 @@ def evaluate(
     has_gate: bool = False,
     gate: GateRun | None = None,
     evidence_attested: bool = False,
+    pauses: Iterable[Pause] = (),
+    pauses_more: int = 0,
+    needs_receipt: bool | None = None,
 ) -> ReleaseDecision:
     """Decide one release decision request. Fails closed on anything unexpected.
 
-    The four rules in their order. The last two are asked only of an
-    approval: anyone who may decide may reject.
+    The five rules in their order: REL-01, REL-02, and for an approval
+    REL-05, REL-03 and REL-04. The last three are asked only of an
+    approval: anyone who may decide may reject. ``pauses`` only word the
+    refusal by REL-02 when no production approval waits. ``needs_receipt``
+    is what the pipeline's declaration says (``declares_receipt``): left out,
+    it is not known, and no approval is taken.
     """
     refusal = access_refusal(
         action=action,
@@ -583,10 +896,14 @@ def evaluate(
         waiting_execution_id=waiting_execution_id,
         undecidable=undecidable,
         reviewed_execution_id=reviewed_execution_id,
+        pauses=pauses,
+        pauses_more=pauses_more,
     )
     if refusal is None and action == "approve":
-        refusal = proposer_refusal(principal_id=principal_id, approved_proposers=approved_proposers) or gate_refusal(
-            has_gate=has_gate, gate=gate, evidence_attested=evidence_attested
+        refusal = (
+            receipt_refusal(needs_receipt=needs_receipt)
+            or proposer_refusal(principal_id=principal_id, approved_proposers=approved_proposers)
+            or gate_refusal(has_gate=has_gate, gate=gate, evidence_attested=evidence_attested)
         )
     return refusal or ReleaseDecision(True, allow_reason(action, has_gate))
 

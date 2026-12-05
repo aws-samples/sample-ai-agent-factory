@@ -1,0 +1,8 @@
+{
+  "status": 403,
+  "body": {
+    "detail": "this pipeline's canary takes a production approval only from the approver the pipeline names, with the release receipt as its summary; an approval given here would fail the execution, so none can be taken; a rejection can (REL-05-N)",
+    "action": "release_approve",
+    "request_id": "00000000-0000-4000-8000-000000000001"
+  }
+}

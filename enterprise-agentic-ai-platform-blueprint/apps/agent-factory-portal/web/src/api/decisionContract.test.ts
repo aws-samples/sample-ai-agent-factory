@@ -8,7 +8,7 @@ import { LIST_TRUNCATED_HEADER, PROPOSALS_NOT_ACTIVE_DETAIL } from '../actions/p
 import proposalsClientSrc from '../actions/proposalsClient.ts?raw';
 import { STATE_OPTIONS, proposalState } from '../actions/proposalView';
 import releaseClientSrc from '../actions/releaseClient.ts?raw';
-import { RELEASE_DECIDE_ROLES, TWO_PERSON_NOTE, beforeApproval, releaseState } from '../actions/releaseView';
+import { RECEIPT_RULE, RELEASE_DECIDE_ROLES, TWO_PERSON_NOTE, beforeApproval, releaseState } from '../actions/releaseView';
 import { RELEASE_APPROVAL_DOC } from '../components/decisionDocs';
 import clientSrc from './client.ts?raw';
 
@@ -87,7 +87,7 @@ function interfaceFields(source: string, name: string): string[] {
 const sorted = (names: readonly string[]) => [...names].sort();
 
 /** The answers of the read: [the class of the API's models, the interface of the client and of the contract]. */
-const READ_SHAPES: readonly string[] = ['PendingApproval', 'ReleaseCell', 'ReleaseGate', 'ReleaseRegistration', 'ReleaseEvidence', 'ReleaseApproval'];
+const READ_SHAPES: readonly string[] = ['PendingApproval', 'ReleaseCell', 'ReleaseGate', 'ReleaseRegistration', 'ReleaseEvidence', 'ReleaseApproval', 'ReleasePause'];
 
 /**
  * Fields the front end reads whose absence it tolerates, one by one: an API that does not
@@ -168,7 +168,7 @@ describe('the release approval shapes', () => {
     const literal = /^ReleaseApprovalState = Literal\[([^\]]*)\]$/m.exec(models);
     expect(literal).not.toBeNull();
     const words = [...(literal?.[1] ?? '').matchAll(/"([a-z_]+)"/g)].map((match) => match[1]);
-    expect(sorted(words)).toEqual(['no_pipeline', 'none', 'not_active', 'not_decidable', 'not_readable', 'waiting']);
+    expect(sorted(words)).toEqual(['no_pipeline', 'none', 'not_active', 'not_decidable', 'not_readable', 'paused_elsewhere', 'waiting']);
     const pending = { execution_id: '11111111-2222-4333-8444-555555555555' };
     for (const word of words) {
       expect(releaseState({ release_approval: { state: word }, pending_approval: word === 'waiting' ? pending : null })).toBe(word);
@@ -221,6 +221,25 @@ describe('the rules whose refusal is about who asks', () => {
   it.skipIf(ruleIdsOf(rules, 'AUTHORITY_RULES') === null || ruleIdsOf(proposalRules, 'AUTHORITY_RULES') === null)('are the API’s own two lists, of a release and of a proposal', () => {
     const api = [...(ruleIdsOf(rules, 'AUTHORITY_RULES') ?? []), ...(ruleIdsOf(proposalRules, 'AUTHORITY_RULES') ?? [])].sort();
     expect(api).toEqual([...AUTHORITY_RULES].sort());
+  });
+
+  // The one rule by which the API takes no approval for what the pipeline is: the page words it by that id.
+  it.skipIf(!rules.includes('\nRECEIPT_REQUIRED = (\n'))('names the rule of a pipeline that takes its approval only with a release receipt as the API’s two sentences end', () => {
+    const sentenceOf = (name: string): string => {
+      const found = new RegExp(`^${name} = \\(\\n((?:    ".*"\\n)+)\\)$`, 'm').exec(rules);
+      return [...(found?.[1] ?? '').matchAll(/^ {4}"(.*)"$/gm)].map((match) => match[1]).join('');
+    };
+    for (const name of ['RECEIPT_REQUIRED', 'RECEIPT_NOT_KNOWN']) {
+      const sentence = sentenceOf(name);
+      expect(sentence).not.toBe('');
+      expect(refusalRule(sentence)).toBe(RECEIPT_RULE);
+      // Both leave a rejection open, which is what the page offers beside them.
+      expect(sentence).toContain('; a rejection can (REL-05-N)');
+    }
+    // No other sentence of the API's rules ends on that id, and it is no rule about who asks.
+    expect(rules.match(/\(REL-05-N\)/g)).toHaveLength(2);
+    expect(AUTHORITY_RULES.has(RECEIPT_RULE)).toBe(false);
+    expect(ruleIdsOf(rules, 'AUTHORITY_RULES')).not.toContain(RECEIPT_RULE);
   });
 
   it('reads a list of rule ids from the API’s source as it is written, and nothing from a comment', () => {

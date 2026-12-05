@@ -36,10 +36,19 @@ import {
   NO_ENTRY,
   READING_AGAIN_NOTE,
   NOT_ENABLED_NOTE,
+  NOT_ENABLED_RECEIPT_NOTE,
   NOT_KNOWN,
   NO_AUTHORITY_NOTE,
   NO_CELL_NOTE,
   NO_EVIDENCE_NOTE,
+  PAUSED_ANSWERED_ONE,
+  PAUSED_ANSWERED_SEVERAL,
+  PAUSED_AT_ONE,
+  PAUSED_AT_SEVERAL,
+  PAUSED_SEVERAL_HEADING,
+  PAUSED_STEPS_SHOWN,
+  RECEIPT_REJECTION_NOTE,
+  RECEIPT_RULE,
   RECORD_NOTE,
   TWO_PERSON_NOTE,
   WAITING_SINCE_NOT_KNOWN,
@@ -56,6 +65,9 @@ import {
   evidenceRows,
   factLabel,
   offeredRelease,
+  pausedMore,
+  pausedMoreLine,
+  pausedSteps,
   pendingApproval,
   releaseActionLabel,
   releaseAddress,
@@ -227,12 +239,15 @@ describe('whether an approval waits', () => {
     expect(approvalName({ stage: null, action: null })).toBe('A manual approval');
   });
 
-  it('reads the six states of the API, and takes no word it does not know for one of them', () => {
+  it('reads the seven states of the API, and takes no word it does not know for one of them', () => {
     expect(releaseState(runs())).toBe('waiting');
-    for (const state of ['none', 'not_readable', 'not_decidable', 'not_active', 'no_pipeline'] as const) {
+    for (const state of ['none', 'not_readable', 'not_decidable', 'paused_elsewhere', 'not_active', 'no_pipeline'] as const) {
       expect(releaseState(runs({ pending_approval: null, release_evidence: null }, { state }))).toBe(state);
     }
-    expect(releaseState(runs({ pending_approval: null }, { state: 'paused' }))).toBe('unknown');
+    // A word that only looks like one of them is not one of them.
+    for (const state of ['paused', 'paused_somewhere', 'paused-elsewhere', 'pausedelsewhere']) {
+      expect(releaseState(runs({ pending_approval: null }, { state }))).toBe('unknown');
+    }
     // An answer of an API without release approval says nothing, and is read as not active.
     expect(releaseState(NOTHING)).toBe('not_active');
     expect(releaseState(null)).toBe('not_active');
@@ -275,6 +290,113 @@ describe('whether an approval waits', () => {
   });
 });
 
+describe('a pipeline that is paused at a step the portal does not decide', () => {
+  const HAND_OFF = { stage: 'RegistryRoles', action: 'GatewayPermissionReady', execution_id: EXECUTION, since: null };
+  const REVIEW = { stage: 'Prod', action: 'AgenticAI-ws1-orders-prod-ToolGateway.ProdToolGatewayPlanReview', execution_id: EXECUTION, since: null };
+  const DETAIL =
+    'The pipeline is paused at the manual approval GatewayPermissionReady in stage RegistryRoles. That step is not the production approval: it is answered in the pipeline, in AWS CodePipeline, and not in the portal. No production approval waits.';
+  /** An answer of the API in that state. Nothing waits to be decided, so it carries no approval and no evidence. */
+  const paused = (approval: Partial<ReleaseApproval> = {}) =>
+    runs({ pending_approval: null, release_evidence: null }, { state: 'paused_elsewhere', can_approve: false, can_reject: false, detail: DETAIL, paused_at: [HAND_OFF], paused_more: 0, ...approval });
+
+  it('says that the pipeline is paused, at which stage and step, and that the step is answered in the pipeline and not in the portal', () => {
+    expect(stateNote(paused())).toEqual({
+      heading: 'The pipeline is paused at a step the portal does not decide',
+      body: 'This agent’s pipeline waits at a manual approval that is not its production approval:',
+      steps: [{ name: 'GatewayPermissionReady in stage RegistryRoles', execution: EXECUTION, since: null }],
+      more: 0,
+      after: 'This step is answered in the pipeline, in AWS CodePipeline, and not in the portal. No production approval waits, so there is nothing to decide here.',
+    });
+    // The step is named as the pipeline names it, whatever it is called: no name is written into the page.
+    expect(stateNote(paused({ paused_at: [REVIEW] }))?.steps).toEqual([
+      { name: 'AgenticAI-ws1-orders-prod-ToolGateway.ProdToolGatewayPlanReview in stage Prod', execution: EXECUTION, since: null },
+    ]);
+    expect(stateNote(paused({ paused_at: [{ stage: 'Checks', action: 'AnythingAtAll' }] }))?.steps).toEqual([{ name: 'AnythingAtAll in stage Checks', execution: '', since: null }]);
+  });
+
+  it('lists several steps in the order the API sends them, and counts the ones it does not list', () => {
+    const hold = { stage: 'Assets', action: 'AssetsQualifiedBeforeRegistryRoles', execution_id: '99999999-2222-4333-8444-555555555555', since: null };
+    const two = stateNote(paused({ paused_at: [hold, HAND_OFF] }));
+    expect(two).toMatchObject({ heading: PAUSED_SEVERAL_HEADING, body: PAUSED_AT_SEVERAL, after: PAUSED_ANSWERED_SEVERAL, more: 0 });
+    expect(two?.steps?.map((step) => step.name)).toEqual(['AssetsQualifiedBeforeRegistryRoles in stage Assets', 'GatewayPermissionReady in stage RegistryRoles']);
+    expect(two?.steps?.map((step) => step.execution)).toEqual(['99999999-2222-4333-8444-555555555555', EXECUTION]);
+    // One step listed and more counted: still several.
+    expect(stateNote(paused({ paused_more: 4 }))).toMatchObject({ heading: PAUSED_SEVERAL_HEADING, body: PAUSED_AT_SEVERAL, after: PAUSED_ANSWERED_SEVERAL, more: 4 });
+    expect(pausedMoreLine(4)).toBe('4 more manual approvals, which are not listed here.');
+    expect(pausedMoreLine(1)).toBe('One more manual approval, which is not listed here.');
+    // A count that is no count is not one: nothing is claimed to wait beyond the list.
+    for (const paused_more of [null, undefined, -1, 1.5, Number.NaN, '3' as never]) expect(pausedMore(paused({ paused_more }))).toBe(0);
+    // The page lists no more than the API does, and counts what it cuts.
+    const many = Array.from({ length: PAUSED_STEPS_SHOWN + 2 }, (_unused, index) => ({ stage: 'Checks', action: `Review${index}` }));
+    expect(pausedSteps(paused({ paused_at: many }))).toHaveLength(PAUSED_STEPS_SHOWN);
+    expect(pausedMore(paused({ paused_at: many, paused_more: 3 }))).toBe(5);
+    expect(PAUSED_STEPS_SHOWN).toBe(20);
+  });
+
+  it('says since when a step waits only where the API says a time', () => {
+    const timed = stateNote(paused({ paused_at: [{ ...HAND_OFF, since: '2026-12-04T09:00:00Z' }] }));
+    expect(timed?.steps?.[0].since).toBe('2026-12-04T09:00:00Z');
+    for (const since of [null, undefined, '', 'InProgress', 1764838800 as never]) {
+      expect(stateNote(paused({ paused_at: [{ ...HAND_OFF, since }] }))?.steps?.[0].since).toBeNull();
+    }
+  });
+
+  it('shows the API’s own sentence where it lists no step, and the page’s where it sends neither', () => {
+    for (const paused_at of [undefined, null, [], [{}], [{ stage: ' ', action: '' }], ['GatewayPermissionReady' as never], 'RegistryRoles' as never]) {
+      expect(stateNote(paused({ paused_at }))).toEqual({ heading: 'The pipeline is paused at a step the portal does not decide', body: DETAIL });
+    }
+    expect(stateNote(paused({ paused_at: [], detail: null }))).toEqual({
+      heading: 'The pipeline is paused at a step the portal does not decide',
+      body: 'This agent’s pipeline is paused at a manual approval that is not its production approval. That step is answered in the pipeline, in AWS CodePipeline, and not in the portal. No production approval waits, so there is nothing to decide here.',
+    });
+    // An entry that names only one of the two is still a step, and is said with what it names.
+    expect(pausedSteps(paused({ paused_at: [{ stage: 'RegistryRoles' }, { action: 'GatewayPermissionReady' }] })).map((step) => step.name)).toEqual([
+      'A manual approval in stage RegistryRoles',
+      'GatewayPermissionReady',
+    ]);
+  });
+
+  it('shows no account id of a name in full, and writes its sentences in plain words', () => {
+    const named = pausedSteps(paused({ paused_at: [{ stage: `Deploy-${'1'.repeat(12)}`, action: `Review-of-${'2'.repeat(12)}` }] }))[0].name;
+    expect(named).not.toMatch(/\d{12}/);
+    expect(named.startsWith('Review-of-')).toBe(true);
+    expect(named).toContain(' in stage Deploy-');
+    for (const sentence of [PAUSED_AT_ONE, PAUSED_AT_SEVERAL, PAUSED_ANSWERED_ONE, PAUSED_ANSWERED_SEVERAL, PAUSED_SEVERAL_HEADING, pausedMoreLine(2), stateNote(paused({ paused_at: [], detail: null }))?.body ?? '']) {
+      expect(sentence).not.toMatch(/[\u2013\u2014]/);
+      expect(sentence).not.toMatch(/token/i);
+    }
+  });
+
+  it('offers no decision and builds no request, whatever the answer says the caller may do', () => {
+    const user = { can_approve_release: true };
+    const open = paused({ can_approve: true, can_reject: true });
+    expect(offeredRelease({ features: ON, user, runs: open })).toEqual({ decide: false, approve: false, reject: false, attest: false, note: null, approveNote: null, rejectNote: null });
+    expect(releaseRequest('approve', open, REASON, true)).toBeNull();
+    expect(releaseRequest('reject', open, REASON, false)).toBeNull();
+    expect(pendingApproval(open)).toBeNull();
+    // Nothing a step names can stand in for an approval: the page has no address and no evidence to send.
+    expect(releaseAddress(pendingApproval(open))).toBeNull();
+    expect(evidenceKey(open)).toBeNull();
+  });
+
+  it('is drawn where the Release evidence view draws the panel, and settles a decision that was sent before the pause', () => {
+    expect(showsReleaseApproval(paused())).toBe(true);
+    // An approval through the portal lets the execution go on, and it then stops at a review: no production approval waits.
+    const sent: SentDecision = { executionId: EXECUTION, decidedAt: '2026-11-30T03:05:00Z', sentAt: 1_764_471_900_000, settled: false };
+    expect(afterRead(sent, paused())).toEqual({ ...sent, settled: true });
+    // Twin: a word the page does not know settles nothing.
+    expect(afterRead(sent, runs({ pending_approval: null, release_evidence: null }, { state: 'paused' }))).toBe(sent);
+  });
+
+  it('gives way to a production approval that waits: the page then shows what can be decided', () => {
+    // The API sends no pause beside an approval that waits. Should an answer carry one all the same, nothing is said of it.
+    const both = runs({}, { paused_at: [HAND_OFF], paused_more: 0 });
+    expect(releaseState(both)).toBe('waiting');
+    expect(stateNote(both)).toBeNull();
+    expect(offeredRelease({ features: ON, user: { can_approve_release: true }, runs: both }).decide).toBe(true);
+  });
+});
+
 describe('since when an approval waits', () => {
   it('is the time the API sends, and nothing else', () => {
     expect(waitingSince({ waiting_since: '2026-11-30T03:00:00Z' })).toBe('2026-11-30T03:00:00Z');
@@ -302,7 +424,7 @@ describe('since when an approval waits', () => {
 describe('where the Release evidence view draws the panel', () => {
   it('draws it for an approval that waits, for a state that is worth saying, and for decisions taken before', () => {
     expect(showsReleaseApproval(runs())).toBe(true);
-    for (const state of ['none', 'not_readable', 'not_decidable', 'paused']) {
+    for (const state of ['none', 'not_readable', 'not_decidable', 'paused_elsewhere', 'paused']) {
       expect(showsReleaseApproval(runs({ pending_approval: null }, { state }))).toBe(true);
     }
     const decided = { event_id: 'e1', request_id: 'r1', at: '2026-11-29T10:00:00Z', phase: 'result', action: 'release_reject', outcome: 'allowed' };
@@ -366,7 +488,7 @@ describe('who is offered the decision', () => {
   const user = { can_approve_release: true };
 
   it('offers Approve and Reject where the API says both are open to the caller', () => {
-    expect(offeredRelease({ features: ON, user, runs: runs() })).toEqual({ decide: true, approve: true, reject: true, attest: false, note: null, approveNote: null });
+    expect(offeredRelease({ features: ON, user, runs: runs() })).toEqual({ decide: true, approve: true, reject: true, attest: false, note: null, approveNote: null, rejectNote: null });
   });
 
   it('takes the API’s word for this release over the profile’s, both ways', () => {
@@ -401,6 +523,7 @@ describe('who is offered the decision', () => {
       note: null,
       approveNote:
         'Approving is not open to you: the proposer of a change that was approved for this Workstream in the last 30 days cannot approve its release; another person approves, and the proposer may still reject (REL-03-N).',
+      rejectNote: null,
     });
     // The twin: another person, to whom both are open, is told nothing of the kind.
     expect(offeredRelease({ features: ON, user, runs: runs() }).approveNote).toBeNull();
@@ -413,6 +536,50 @@ describe('who is offered the decision', () => {
     const offered = offeredRelease({ features: ON, user, runs: failed });
     expect(offered).toMatchObject({ decide: true, approve: false, reject: true });
     expect(offered.approveNote).toContain('the evaluation gate of this execution is Failed');
+  });
+
+  it('says that approving is not open through the portal, and what a rejection is there, for a pipeline that takes its approval only with a release receipt (REL-05)', () => {
+    const required = 'this pipeline\'s canary takes a production approval only from the approver the pipeline names, with the release receipt as its summary; an approval given here would fail the execution, so none can be taken; a rejection can (REL-05-N)';
+    const notKnown = 'whether this pipeline takes its production approval only with a release receipt is not known, so no approval can be taken; a rejection can (REL-05-N)';
+    for (const sentence of [required, notKnown]) {
+      // To a person who may decide, the proposer of an approved change included: the rule is about the pipeline.
+      expect(offeredRelease({ features: ON, user, runs: runs({}, { can_approve: false, approve_refusal: sentence }) })).toEqual({
+        decide: true,
+        approve: false,
+        reject: true,
+        attest: false,
+        note: null,
+        approveNote: `Approving is not open through the portal: ${sentence}.`,
+        rejectNote: RECEIPT_REJECTION_NOTE,
+      });
+      // No attestation is asked for an approval that cannot be given.
+      expect(offeredRelease({ features: ON, user, runs: runs({}, { can_approve: false, approve_refusal: sentence, attestation_required: true }) }).attest).toBe(false);
+    }
+    expect(RECEIPT_RULE).toBe('REL-05');
+    expect(RECEIPT_REJECTION_NOTE).toBe(
+      'In a pipeline that takes its production approval only with a release receipt, a rejection is final for the execution: exactly one answer to the approval is taken, so a retry of the stage cannot release it either. A release then starts again as a new execution.',
+    );
+    // Twins. Another rule that keeps Reject open is about the person or the release, and is worded as before.
+    for (const other of [
+      'the proposer of a change that was approved for this Workstream in the last 30 days cannot approve its release; another person approves, and the proposer may still reject (REL-03-N)',
+      'the evaluation gate of this execution is Failed; an approval needs it to have succeeded (REL-04-N)',
+    ]) {
+      expect(offeredRelease({ features: ON, user, runs: runs({}, { can_approve: false, approve_refusal: other }) })).toMatchObject({
+        approveNote: `Approving is not open to you: ${other}.`,
+        rejectNote: null,
+      });
+    }
+    // The rule is read where the API puts it, at the end of the sentence, and nowhere else in it.
+    const elsewhere = 'REL-05 is named here and the sentence ends on another rule (REL-04-N)';
+    expect(offeredRelease({ features: ON, user, runs: runs({}, { can_approve: false, approve_refusal: elsewhere }) }).rejectNote).toBeNull();
+    // An approval the API says is open is offered, whatever sentence comes with it.
+    expect(offeredRelease({ features: ON, user, runs: runs({}, { can_approve: true, approve_refusal: required }) })).toMatchObject({ approve: true, approveNote: null, rejectNote: null });
+    // A person to whom nothing is open is told that, in the API's words, and nothing about a rejection.
+    expect(offeredRelease({ features: ON, user, runs: runs({}, { can_approve: false, can_reject: false, approve_refusal: required }) })).toMatchObject({
+      decide: false,
+      note: `No decision on this release is open to you: ${required}.`,
+      rejectNote: null,
+    });
   });
 
   it('asks for the attestation exactly where the API says an approval needs it', () => {
@@ -429,6 +596,23 @@ describe('who is offered the decision', () => {
       expect(offeredRelease({ features, user, runs: runs() })).toMatchObject({ decide: false, approve: false, reject: false, note: NOT_ENABLED_NOTE });
     }
     expect(NOT_ENABLED_NOTE).toContain('The approval can be answered in AWS CodePipeline.');
+    expect(NOT_ENABLED_NOTE).toBe('No decision is offered here: the configuration of this portal does not switch release approval on. The approval can be answered in AWS CodePipeline.');
+  });
+
+  it('sends nobody to AWS CodePipeline to approve a pipeline that takes its approval only with a release receipt (REL-05)', () => {
+    for (const sentence of [
+      'this pipeline\'s canary takes a production approval only from the approver the pipeline names, with the release receipt as its summary; an approval given here would fail the execution, so none can be taken; a rejection can (REL-05-N)',
+      'whether this pipeline takes its production approval only with a release receipt is not known, so no approval can be taken; a rejection can (REL-05-N)',
+    ]) {
+      const receipt = runs({}, { can_approve: false, approve_refusal: sentence });
+      for (const features of [{ governedActions: true }, { governedActions: false, releaseApproval: true }, {}, null]) {
+        expect(offeredRelease({ features, user, runs: receipt })).toMatchObject({ decide: false, approve: false, reject: false, note: NOT_ENABLED_RECEIPT_NOTE, rejectNote: null });
+      }
+    }
+    expect(NOT_ENABLED_RECEIPT_NOTE).toBe(
+      'No decision is offered here: the configuration of this portal does not switch release approval on. In AWS CodePipeline an approval of this pipeline may be taken only from the approver the pipeline names, with the release receipt as its summary.',
+    );
+    expect(NOT_ENABLED_RECEIPT_NOTE).not.toContain('can be answered');
   });
 
   it('offers nothing when the decision could not be addressed or could not name its evidence', () => {
@@ -516,10 +700,10 @@ describe('who is offered the decision', () => {
   });
 
   it('offers nothing when nothing waits', () => {
-    for (const state of ['none', 'not_readable', 'not_decidable', 'not_active']) {
+    for (const state of ['none', 'not_readable', 'not_decidable', 'paused_elsewhere', 'not_active']) {
       expect(offeredRelease({ features: ON, user, runs: runs({ pending_approval: null, release_evidence: null }, { state, can_approve: true, can_reject: true }) }).decide).toBe(false);
     }
-    expect(offeredRelease({ features: ON, user, runs: NOTHING })).toEqual({ decide: false, approve: false, reject: false, attest: false, note: null, approveNote: null });
+    expect(offeredRelease({ features: ON, user, runs: NOTHING })).toEqual({ decide: false, approve: false, reject: false, attest: false, note: null, approveNote: null, rejectNote: null });
   });
 });
 
@@ -1012,6 +1196,40 @@ describe('the panel as it is drawn', () => {
     expect(textOf(markup)).toContain(`Approving is not open to you: ${refusal}.`);
   });
 
+  it('draws Approve disabled for a pipeline that takes its approval only with a release receipt, says what a rejection is there, and sends nobody to approve elsewhere (REL-05)', () => {
+    const refusal = 'this pipeline\'s canary takes a production approval only from the approver the pipeline names, with the release receipt as its summary; an approval given here would fail the execution, so none can be taken; a rejection can (REL-05-N)';
+    const markup = drawn(runs({}, { can_approve: false, approve_refusal: refusal }));
+    expect(buttons(markup)).toEqual(['Approve release (disabled)', 'Reject release']);
+    const page = textOf(markup);
+    expect(page).toContain(`Approving is not open through the portal: ${refusal}.`);
+    expect(page).not.toContain('Approving is not open to you');
+    expect(page).toContain(RECEIPT_REJECTION_NOTE);
+    // Each button names the paragraph that is about it, and each paragraph is there once.
+    expect(markup).toMatch(/<button\b[^>]*\bdisabled=""[^>]*\baria-describedby="release-approve-unavailable"[^>]*>Approve release<\/button>/);
+    expect(markup).toMatch(/<button\b[^>]*\baria-describedby="release-reject-note"[^>]*>Reject release<\/button>/);
+    expect(markup.match(/id="release-approve-unavailable"/g)).toHaveLength(1);
+    expect(markup.match(/id="release-reject-note"/g)).toHaveLength(1);
+    // Nothing on the page says that the approval can be given somewhere else by whoever reads it.
+    expect(page).not.toMatch(/console/i);
+    expect(page).not.toContain('can be answered in AWS CodePipeline');
+    expect(page).not.toContain('Decide it in');
+    // What a rejection does in every pipeline is still said, and so is whose name the pipeline keeps.
+    expect(page).toContain('Rejecting fails the execution at this approval');
+    expect(page).toContain(RECORD_NOTE);
+    // Twin: for the two-person rule the page says none of it, and Reject names no paragraph.
+    const proposer = drawn(runs({}, { can_approve: false, approve_refusal: 'the proposer of a change that was approved for this Workstream in the last 30 days cannot approve its release; another person approves, and the proposer may still reject (REL-03-N)' }));
+    expect(textOf(proposer)).not.toContain(RECEIPT_REJECTION_NOTE);
+    expect(proposer).not.toContain('release-reject-note');
+    // Twin: with both decisions open neither paragraph is drawn.
+    const open = drawn(runs());
+    expect(open).not.toContain('release-reject-note');
+    expect(open).not.toContain('release-approve-unavailable');
+    // In a portal whose configuration does not switch release approval on, nobody is sent to the pipeline to approve.
+    const off = textOf(drawn(runs({}, { can_approve: false, approve_refusal: refusal }), { governedActions: true }));
+    expect(off).toContain(NOT_ENABLED_RECEIPT_NOTE);
+    expect(off).not.toContain('can be answered in AWS CodePipeline');
+  });
+
   it('asks for the attestation only where the API says an approval needs it', () => {
     const markup = drawn(runs({}, { attestation_required: true }));
     expect(markup.match(/type="checkbox"/g)).toHaveLength(1);
@@ -1038,6 +1256,47 @@ describe('the panel as it is drawn', () => {
     const unread = drawn(runs({ pending_approval: null, release_evidence: null }, { state: 'not_readable', error_code: 'AccessDeniedException' }));
     expect(textOf(unread)).toBe('Release approval Not readable. Whether a production approval of this agent’s pipeline waits could not be read. AccessDeniedException.');
     expect(textOf(unread)).not.toContain('No approval waits');
+  });
+
+  it('says that the pipeline is paused at a step the portal does not decide, with the stage and the step, and draws no button', () => {
+    const step = { stage: 'RegistryRoles', action: 'GatewayPermissionReady', execution_id: EXECUTION, since: null };
+    const answer = (approval: Partial<ReleaseApproval>) => runs({ pending_approval: null, release_evidence: null }, { state: 'paused_elsewhere', can_approve: false, can_reject: false, ...approval });
+    const one = drawn(answer({ paused_at: [step], paused_more: 0 }));
+    expect(textOf(one)).toBe(
+      `Release approval The pipeline is paused at a step the portal does not decide. This agent’s pipeline waits at a manual approval that is not its production approval: GatewayPermissionReady in stage RegistryRoles. Execution ${EXECUTION}. This step is answered in the pipeline, in AWS CodePipeline, and not in the portal. No production approval waits, so there is nothing to decide here.`,
+    );
+    // Nothing to press, to type or to tick, also for a person who may decide a release and in an answer that says so.
+    const open = drawn(answer({ paused_at: [step], can_approve: true, can_reject: true, attestation_required: true }));
+    for (const markup of [one, open]) {
+      expect(buttons(markup)).toEqual([]);
+      expect(markup).not.toMatch(/<(button|textarea|input|select|a)\b/);
+      expect(markup).not.toContain('Waiting for approval');
+      expect(markup).not.toContain('No approval waits');
+    }
+    // Several steps, a time where the API says one, and a count of what is not listed.
+    const hold = { stage: 'Assets', action: 'AssetsQualifiedBeforeRegistryRoles', execution_id: '99999999-2222-4333-8444-555555555555', since: '2026-12-04T09:00:00Z' };
+    const several = textOf(drawn(answer({ paused_at: [hold, step], paused_more: 2 })));
+    expect(several.startsWith('Release approval The pipeline is paused at steps the portal does not decide. This agent’s pipeline waits at manual approvals that are not its production approval: AssetsQualifiedBeforeRegistryRoles in stage Assets, since ')).toBe(true);
+    expect(several).toContain(`. Execution 99999999-2222-4333-8444-555555555555. GatewayPermissionReady in stage RegistryRoles. Execution ${EXECUTION}. 2 more manual approvals, which are not listed here.`);
+    expect(several.endsWith('These steps are answered in the pipeline, in AWS CodePipeline, and not in the portal. No production approval waits, so there is nothing to decide here.')).toBe(true);
+    // Without a list the API's sentence stands, as sent.
+    const said = 'The pipeline is paused at the manual approval GatewayPermissionReady in stage RegistryRoles. That step is not the production approval: it is answered in the pipeline, in AWS CodePipeline, and not in the portal. No production approval waits.';
+    expect(textOf(drawn(answer({ detail: said })))).toBe(`Release approval The pipeline is paused at a step the portal does not decide. ${said}`);
+    // The panel draws the steps through the view rule, and reads the fields nowhere itself.
+    expect(panelSrc).toContain('{note?.steps && note.steps.length > 0 && (');
+    expect(panelSrc).not.toMatch(/paused_at|paused_more/);
+  });
+
+  it('lists the decisions taken before under the note of a pause, the approval that preceded it included', () => {
+    const decisions: ReleaseDecisionEvent[] = [
+      { event_id: 'e1', request_id: 'r1', at: '2026-11-29T10:00:00Z', phase: 'result', action: 'release_approve', outcome: 'allowed', reason: REASON, actor_label: 'lee@example.com', actor_role: 'approver', status_after: 'Approved', execution_id: EXECUTION },
+    ];
+    const review = { stage: 'Prod', action: 'AgenticAI-ws1-orders-prod-ToolGateway.ProdToolGatewayPlanReview', execution_id: EXECUTION, since: null };
+    const markup = drawn(runs({ pending_approval: null, release_evidence: null, release_decisions: decisions }, { state: 'paused_elsewhere', can_approve: false, can_reject: false, paused_at: [review] }));
+    const page = textOf(markup);
+    expect(page).toContain('AgenticAI-ws1-orders-prod-ToolGateway.ProdToolGatewayPlanReview in stage Prod.');
+    expect(page).toContain('lee@example.com approver Approve release Pipeline told: Approved Allowed');
+    expect(buttons(markup)).toEqual([]);
   });
 
   it('lists the decisions taken before, refusals included, also when nothing waits', () => {

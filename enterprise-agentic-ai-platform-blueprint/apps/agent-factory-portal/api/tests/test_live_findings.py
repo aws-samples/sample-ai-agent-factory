@@ -52,7 +52,14 @@ from tests import tokens
 from tests.conftest import BASE_ENV, REGION
 from tests.fakes import client_error
 from tests.read_scope_world import World
-from tests.release_fakes import FakeCodePipeline, blueprint_stages, stack_actions, workload_stages
+from tests.release_fakes import (
+    FakeCodePipeline,
+    blueprint_stages,
+    other_approvals,
+    reviewed_stack_actions,
+    stack_actions,
+    workload_stages,
+)
 from tests.test_release_read import BETA, PIPELINE_WS1, PIPELINE_WS2, Decider, reconfigure, runs
 
 # --- the user pool's own group for an identity provider ------------------------------------------------------
@@ -588,7 +595,7 @@ def test_the_pipeline_of_a_workstream_with_a_tool_gateway_has_deployed_its_produ
     # Not said: the change set that was only made, the deployments to the nonproduction account,
     # and what follows the approval and has not run.
     said = " ".join(found["deployed_before"])
-    for name in (".Prepare", "nonprod", "ToolGateway", "GatewayPermissionReady", "Synth", "FileAsset1"):
+    for name in (".Prepare", "nonprod", "ToolGateway", "GatewayPermissionReady", "Synth", "FileAssets"):
         assert name not in said, name
     ran = {(run.stage, run.action) for run in world.pipelines.pipelines[PIPELINE_WS2].runs}
     assert ("RegistryRoles", f"{ROLES_PROD}.Prepare") in ran and (
@@ -635,7 +642,7 @@ def test_the_two_pipelines_are_ordered_as_the_blueprints_source_orders_them():
         return source.index(marker)
 
     # The roles stage is added before the two deployment stages, and only for a Workstream with a Tool Gateway.
-    roles = at("this.pipeline.addStage(rolesStage, { post: postSteps });")
+    roles = at("this.pipeline.addStage(rolesStage, { post: postSteps, stackSteps:")
     nonprod = at("this.pipeline.addStage(nonprodStage);")
     gateway_approval = at('new ManualApprovalStep("ProdGatewayApproval", {')
     plain_approval = at('new ManualApprovalStep("ProdApproval", {')
@@ -654,6 +661,28 @@ def test_the_two_pipelines_are_ordered_as_the_blueprints_source_orders_them():
     # What stands before each approval in the stage Prod, and what follows it.
     at("pre: evaluationEnabled ? [...promotionGates, gaApproval, canaryDeployStep, canarySoakStep] : [gaApproval],")
     at("pre: [...promotionGates, approvalStep, canaryDeployStep, canarySoakStep],")
+    # The pipeline of a generated agent with Runtime and Memory, which is the one with the evaluation gate,
+    # stops at four more manual approvals: the change set of each production stack is reviewed before it is
+    # executed, and the stage Assets ends with a hold. The portal decides none of them.
+    generated = 'props.enablePipelineRuntimeMemory && props.agentImageVariant === "generated-agent"'
+    at(f"const evaluationEnabled = {generated.replace(' &&', ' === true &&')};")
+    reviewed = "changeSet: [new ManualApprovalStep("
+    roles_review = at(
+        f'stackSteps: {generated} ? [{{ stack: rolesStage.prod, {reviewed}"ProdRegistryRolesPlanReview", {{'
+    )
+    gateway_review = at(f'{{ stack: prodStage.gatewayStack!, {reviewed}"ProdToolGatewayPlanReview", {{')
+    memory_review = at(f'{{ stack: prodStage.runtimeMemoryStack!, {reviewed}"ProdRuntimeMemoryPlanReview", {{')
+    assert roles < roles_review < nonprod < gateway_approval < gateway_review < memory_review < plain_approval
+    assert source.rindex(f"stackSteps: {generated} ? [", 0, gateway_review) > gateway_approval
+    hold = at(
+        'this.pipeline.pipeline.stage("Assets").addAction(new ManualApprovalAction({ '
+        'actionName: "AssetsQualifiedBeforeRegistryRoles", runOrder: 2,'
+    )
+    assert at(f"if (props.gaRegistry && {generated}) {{ this.pipeline.buildPipeline();") < hold
+    # Those are all: the two production approvals, the hand-off after the roles, and these four.
+    assert (source.count("new ManualApprovalStep("), source.count("new ManualApprovalAction(")) == (6, 1)
+    # The files of a release are published by one action, which the hold follows.
+    at("publishAssetsInParallel: false,")
     # No stage is rolled back when it fails: a rejection takes nothing back.
     assert "onFailure" not in source
     # The stand-in's two pipelines are those.
@@ -668,14 +697,49 @@ def test_the_two_pipelines_are_ordered_as_the_blueprints_source_orders_them():
     )
     assert with_gateway["Prod"] == ("ProdGatewayApproval", *stack_actions("AgenticAI-ws1-orders-prod-ToolGateway"))
     assert without["Prod"][:4] == ("EvaluationGate", "ProdApproval", "CanaryDeploy", "CanarySoak")
-    gated = dict(blueprint_stages("ws1", "orders", gateway=True, evaluation=True))["Prod"]
-    assert gated[:4] == ("EvaluationGate", "ProdGatewayApproval", "CanaryDeploy", "CanarySoak")
-    # And the contract says the same of both.
+    # The stand-in's third pipeline is that of a generated agent, action for action and in the order they run.
+    generated_agent = dict(blueprint_stages("ws1", "orders", gateway=True, evaluation=True))
+    assert list(generated_agent) == list(with_gateway)
+    assert generated_agent["Assets"] == ("DockerAssets", "FileAssets", "AssetsQualifiedBeforeRegistryRoles")
+    assert generated_agent["RegistryRoles"] == (
+        "AgenticAI-ws1-orders-nonprod-RegistryRoles.Prepare",
+        "AgenticAI-ws1-orders-prod-RegistryRoles.Prepare",
+        "AgenticAI-ws1-orders-nonprod-RegistryRoles.Deploy",
+        "AgenticAI-ws1-orders-prod-RegistryRoles.ProdRegistryRolesPlanReview",
+        "AgenticAI-ws1-orders-prod-RegistryRoles.Deploy",
+        "GatewayPermissionReady",
+        "RuntimeRolePropagation",
+    )
+    assert generated_agent["Prod"] == (
+        "EvaluationGate",
+        "ProdGatewayApproval",
+        "CanaryDeploy",
+        "CanarySoak",
+        *reviewed_stack_actions("AgenticAI-ws1-orders-prod-ToolGateway", "ProdToolGatewayPlanReview"),
+        *reviewed_stack_actions("AgenticAI-ws1-orders-prod-RuntimeMemory", "ProdRuntimeMemoryPlanReview"),
+    )
+    assert reviewed_stack_actions("s", "Review") == ("s.Prepare", "s.Review", "s.Deploy")
+    paused_at = other_approvals(tuple(generated_agent.items()))
+    assert [(stage, action.rsplit(".", 1)[-1]) for stage, action in paused_at] == [
+        ("Assets", "AssetsQualifiedBeforeRegistryRoles"),
+        ("RegistryRoles", "ProdRegistryRolesPlanReview"),
+        ("RegistryRoles", "GatewayPermissionReady"),
+        ("Prod", "ProdToolGatewayPlanReview"),
+        ("Prod", "ProdRuntimeMemoryPlanReview"),
+    ]
+    assert other_approvals(tuple(with_gateway.items())) == (("RegistryRoles", "GatewayPermissionReady"),)
+    assert other_approvals(tuple(without.items())) == ()
+    # And the contract says the same of each.
     contract = " ".join((API / "RELEASE_CONTRACT.md").read_text(encoding="utf-8").split())
     assert "| `Source`, `Build`, `UpdatePipeline`, `Assets`, `RegistryRoles`, `Nonprod` |" in contract
     assert "| `Source`, `Build`, `UpdatePipeline`, `Assets`, `Nonprod` |" in contract
     assert "the stack `AgenticAI-<tenant>-<agent>-prod-RegistryRoles`" in contract
     assert "the blueprint's Workload pipeline configures no rollback of a stage" in contract
+    # Its table of the steps the portal does not decide lists those five, each with its stage and as the
+    # pipeline service names the action.
+    listed = contract.split("## A pause at a step the portal does not decide", 1)[1].split(" ## ", 1)[0]
+    rows = re.findall(r"\| `([A-Za-z]+)` \| `([A-Za-z<>.-]+)` \|", listed)
+    assert rows == [(stage, action.replace("ws1-orders", "<tenant>-<agent>")) for stage, action in paused_at]
 
 
 def test_what_was_deployed_is_read_from_the_execution_and_never_from_the_name_of_the_approval(monkeypatch):

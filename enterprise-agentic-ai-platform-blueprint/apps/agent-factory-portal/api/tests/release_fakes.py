@@ -3,13 +3,15 @@
 """A stand-in for AWS CodePipeline as release approval uses it. Nothing here touches the network.
 
 It holds pipelines with stages and actions, and executions that stop at a
-manual approval, and answers the four operations the portal calls the way
+manual approval, and answers the five operations the portal calls the way
 the service documents them (AWS CodePipeline API reference):
 
 - ``GetPipelineState``: every stage with its actions; the latest run of each
   action that has run, with the id of that action execution; the execution a
-  stage holds; and, for an approval that is in progress, its token. A
-  pipeline that runs its executions in parallel gives no token there.
+  stage holds; and, for an approval that is in progress, its token. That is
+  every manual approval, the production approval and any other. The state
+  says of no action which category it is of. A pipeline that runs its
+  executions in parallel gives no token there.
 - ``ListActionExecutions`` with an execution id: the action runs of that
   execution, a page at a time, in no order a caller may rely on. Each says
   when it started, what kind of action it is (the category and the provider
@@ -23,6 +25,11 @@ service does: the latest run of an approval that still waits holds no
 the approval began to wait is the ``startTime`` of its action execution in
 ``ListActionExecutions``.
 - ``ListPipelineExecutions``: the execution summaries, newest first.
+- ``GetPipeline``: the declaration of the pipeline: its stages and, of each
+  action, its name, its type, its place in the stage and its settings. The
+  settings of an AWS CodeBuild action hold its environment variables as
+  one JSON text of a list (``EnvironmentVariables``). Nothing in it says
+  what an execution is doing.
 - ``PutApprovalResult``: takes ``Approved`` or ``Rejected`` with a summary of
   at most 512 characters and the token of an approval that is in progress.
   Any other token is refused with ``InvalidApprovalTokenException``: the
@@ -37,6 +44,7 @@ from __future__ import annotations
 
 import datetime as dt
 import itertools
+import json
 import uuid
 from dataclasses import dataclass, field
 from typing import Any
@@ -66,6 +74,22 @@ def workload_stages(approval: str = "ProdApproval", gate: bool = True) -> tuple[
     return (*WORKLOAD_STAGES[:3], ("Prod", prod))
 
 
+# The manual approvals of the blueprint's Workload pipeline that are not its production approval,
+# as ``pipelines/workload-pipeline-stack.ts`` names them. The hold after the assets is an action
+# of that name. The hand-off after the roles is a step of that name. Each review of a production
+# change set is a step of a stack, so CDK Pipelines names its action ``<stack>.<step>``. The
+# stand-in knows them by name because it plays the pipeline. The portal's own code names none.
+ASSETS_HOLD = "AssetsQualifiedBeforeRegistryRoles"
+# The step that starts the canary after the production approval, and the variable in which the
+# pipeline hands it the id of its execution when the canary is the managed one
+# (``runtimeCanary``): that canary takes the approval only with a release receipt.
+CANARY_START = "CanaryDeploy"
+CANARY_EXECUTION_VARIABLE = "CANARY_PIPELINE_EXECUTION_ID"
+PIPELINE_ROLE = "arn:aws:iam::111111111111:role/agenticai-workload-pipeline"
+HAND_OFF = "GatewayPermissionReady"
+PLAN_REVIEWS = ("ProdRegistryRolesPlanReview", "ProdToolGatewayPlanReview", "ProdRuntimeMemoryPlanReview")
+
+
 def action_type(action: str) -> tuple[str, str]:
     """The category and the provider the pipeline service lists for an action of a Workload pipeline, by its name.
 
@@ -76,7 +100,7 @@ def action_type(action: str) -> tuple[str, str]:
     """
     if action == "Source":
         return "Source", "CodeStarSourceConnection"
-    if action.endswith(("Approval", "Ready")):
+    if action.endswith(("Approval", "Ready", "PlanReview")) or action == ASSETS_HOLD:
         return "Approval", "Manual"
     if action == "Deploy" or action.endswith((".Deploy", ".Prepare")):
         return "Deploy", "CloudFormation"
@@ -102,29 +126,85 @@ def blueprint_stages(
     account before it. ``evaluation``: the evaluation gate, the canary and
     its soak stand around the approval. A pipeline without a Tool Gateway
     always has them.
+
+    ``gateway`` with ``evaluation`` is the pipeline of a generated agent
+    with a Runtime and Memory, which the source gates the evaluation on.
+    It stops at five manual approvals beside its production approval, in
+    this order: the hold after the release's assets were published; the
+    review of the production roles' change set; the hand-off after the
+    roles; then ``ProdGatewayApproval``; then the review of the production
+    Tool Gateway's change set and that of the production Runtime and
+    Memory. The order of the actions within a stage is the order of their
+    ``RunOrder`` in the synthesized pipeline.
     """
     name = f"AgenticAI-{tenant}-{agent}"
-    workload = "ToolGateway" if gateway else "WorkloadApp"
     gated = evaluation or not gateway
     approval = "ProdGatewayApproval" if gateway else "ProdApproval"
     before = ("EvaluationGate",) if gated else ()
     after = ("CanaryDeploy", "CanarySoak") if gated else ()
+    if gateway and evaluation:
+        roles_nonprod, roles_prod = f"{name}-nonprod-RegistryRoles", f"{name}-prod-RegistryRoles"
+        reviewed = tuple(
+            action
+            for stack, review in zip(("ToolGateway", "RuntimeMemory"), PLAN_REVIEWS[1:], strict=True)
+            for action in reviewed_stack_actions(f"{name}-prod-{stack}", review)
+        )
+        return (
+            ("Source", ("Source",)),
+            ("Build", ("Synth",)),
+            ("UpdatePipeline", ("SelfMutate",)),
+            ("Assets", ("DockerAssets", "FileAssets", ASSETS_HOLD)),
+            (
+                "RegistryRoles",
+                (
+                    f"{roles_nonprod}.Prepare",
+                    f"{roles_prod}.Prepare",
+                    f"{roles_nonprod}.Deploy",
+                    f"{roles_prod}.{PLAN_REVIEWS[0]}",
+                    f"{roles_prod}.Deploy",
+                    HAND_OFF,
+                    "RuntimeRolePropagation",
+                ),
+            ),
+            (
+                "Nonprod",
+                (*stack_actions(f"{name}-nonprod-ToolGateway"), *stack_actions(f"{name}-nonprod-RuntimeMemory")),
+            ),
+            ("Prod", (*before, approval, *after, *reviewed)),
+        )
+    workload = "ToolGateway" if gateway else "WorkloadApp"
     roles = (
         "RegistryRoles",
         (
             *stack_actions(f"{name}-nonprod-RegistryRoles"),
             *stack_actions(f"{name}-prod-RegistryRoles"),
-            "GatewayPermissionReady",
+            HAND_OFF,
         ),
     )
     return (
         ("Source", ("Source",)),
         ("Build", ("Synth",)),
         ("UpdatePipeline", ("SelfMutate",)),
-        ("Assets", ("FileAsset1",)),
+        ("Assets", ("FileAssets",)),
         *((roles,) if gateway else ()),
         ("Nonprod", stack_actions(f"{name}-nonprod-{workload}")),
         ("Prod", (*before, approval, *after, *stack_actions(f"{name}-prod-{workload}"))),
+    )
+
+
+def reviewed_stack_actions(stack: str, review: str) -> tuple[str, str, str]:
+    """The three actions of a stack whose change set a person reviews before it is executed."""
+    return f"{stack}.Prepare", f"{stack}.{review}", f"{stack}.Deploy"
+
+
+def other_approvals(stages: tuple[tuple[str, tuple[str, ...]], ...]) -> tuple[tuple[str, str], ...]:
+    """The manual approvals of a pipeline that are not its production approval, as (stage, action), in its order."""
+    production = ("ProdGatewayApproval", "ProdApproval")
+    return tuple(
+        (stage, action)
+        for stage, actions in stages
+        for action in actions
+        if action_type(action)[0] == "Approval" and not (stage == "Prod" and action in production)
     )
 
 
@@ -163,6 +243,9 @@ class Pipeline:
     runs: list[Run] = field(default_factory=list)  # in the order they started
     # What the service lists as given to an action, by (stage, action): see ``FakeCodePipeline.describe``.
     given: dict[tuple[str, str], dict[str, Any]] = field(default_factory=dict)
+    # The whole answer of ``GetPipeline``, when a test puts one in the place of the declaration the
+    # stand-in makes from the stages: see ``FakeCodePipeline.get_pipeline``.
+    declared: Any = None
 
 
 class FakeCodePipeline:
@@ -275,19 +358,43 @@ class FakeCodePipeline:
             given["region"] = region
         self.pipelines[name].given[(stage, action)] = given
 
-    def given_to(self, name: str, run: Run) -> dict[str, Any]:
-        """What the service lists as the input of one action execution."""
-        described = self.pipelines[name].given.get((run.stage, run.action))
+    def with_managed_canary(self, name: str, stage: str = "Prod", action: str = CANARY_START) -> None:
+        """Make a pipeline one with the managed runtime canary, as its declaration shows it.
+
+        As ``pipelines/workload-pipeline-stack.ts`` declares the step with
+        ``runtimeCanary``: the step is handed the id of the pipeline's
+        execution in an environment variable, which CDK Pipelines writes
+        into the action's settings as a JSON text of a list.
+        """
+        variables = [
+            {"name": CANARY_EXECUTION_VARIABLE, "type": "PLAINTEXT", "value": "#{codepipeline.PipelineExecutionId}"}
+        ]
+        settings = {"ProjectName": "CanaryDeployProject", "EnvironmentVariables": json.dumps(variables)}
+        self.describe(name, stage, action, configuration=settings)
+
+    def _given(self, name: str, stage: str, action: str) -> dict[str, Any]:
+        """What an action was described as, or else what its name says: its type and no settings."""
+        described = self.pipelines[name].given.get((stage, action))
         if described is not None:
             return described
-        category, provider = action_type(run.action)
+        category, provider = action_type(action)
         kind = {"category": category, "owner": "AWS", "provider": provider, "version": "1"}
         return {"actionTypeId": kind, "configuration": {}}
 
+    def given_to(self, name: str, run: Run) -> dict[str, Any]:
+        """What the service lists as the input of one action execution."""
+        return self._given(name, run.stage, run.action)
+
+    def is_approval(self, name: str, stage: str, action: str) -> bool:
+        """Whether an action is a manual approval: what it was described as, or else what its name says."""
+        described = self.pipelines[name].given.get((stage, action))
+        category = described["actionTypeId"]["category"] if described else action_type(action)[0]
+        return bool(category == "Approval")
+
     def run(self, name: str, execution_id: str, stage: str, action: str, status: str, **more: Any) -> Run:
-        """Record one run of an action in an execution."""
+        """Record one run of an action in an execution. A manual approval that is in progress is given a token."""
         at = self.now(name)
-        token = str(uuid.uuid4()) if status == "InProgress" and action.endswith(("Approval", "Ready")) else None
+        token = str(uuid.uuid4()) if status == "InProgress" and self.is_approval(name, stage, action) else None
         made = Run(execution_id, stage, action, status, at, at, token=token, **more)
         self.pipelines[name].runs.append(made)
         return made
@@ -323,6 +430,65 @@ class FakeCodePipeline:
                     self.run(name, execution_id, stage, action, "InProgress")
         return execution_id
 
+    def pause_at(
+        self,
+        name: str,
+        stage: str,
+        action: str,
+        execution_id: str | None = None,
+        *,
+        gate: str | None = "Succeeded",
+        revision: str | None = "0123456789abcdef0123456789abcdef01234567",
+        summary: str | None = "Add the returns tool",
+    ) -> str:
+        """Start an execution and take it to one manual approval, which then waits. Returns its id.
+
+        Every action the pipeline lists before that one succeeded: a manual
+        approval on the way was approved, the production approval too when
+        it comes first. The execution is in the stage of the approval it
+        waits at. ``gate`` is as for ``start``.
+        """
+        pipeline = self.pipelines[name]
+        if not any((stage, action) == (at, step) for at, steps in pipeline.stages for step in steps):
+            raise AssertionError(f"{name} has no action {stage}/{action}")
+        if not self.is_approval(name, stage, action):
+            raise AssertionError(f"{stage}/{action} of {name} is no manual approval")
+        execution_id = execution_id or str(uuid.uuid4())
+        pipeline.executions.append(Execution(execution_id, "InProgress", self.now(name), revision, summary, stage))
+        for at, steps in pipeline.stages:
+            for step in steps:
+                if (at, step) == (stage, action):
+                    self.run(name, execution_id, at, step, "InProgress")
+                    return execution_id
+                if step != "EvaluationGate":
+                    self.run(name, execution_id, at, step, "Succeeded")
+                elif gate is not None:
+                    self.run(name, execution_id, at, step, gate, summary="regression pass rate 100 %")
+        raise AssertionError("unreachable")
+
+    def move_on(self, name: str, execution_id: str, stage: str, action: str) -> Run:
+        """Take an execution on, within the stage it is in, to a later manual approval, which then waits.
+
+        The approval it waited at was answered, and every action of the
+        stage between that one and this one succeeded. Returns the run of
+        the approval it waits at now.
+        """
+        pipeline = self.pipelines[name]
+        steps = dict(pipeline.stages)[stage]
+        if not self.is_approval(name, stage, action):
+            raise AssertionError(f"{stage}/{action} of {name} is no manual approval")
+        ran = [run for run in pipeline.runs if (run.execution_id, run.stage) == (execution_id, stage)]
+        if not ran or any(run.status == "InProgress" for run in ran):
+            raise AssertionError(f"{execution_id} is not in {stage}, or still waits there")
+        reached = max(steps.index(run.action) for run in ran)
+        for step in steps[reached + 1 : steps.index(action)]:
+            self.run(name, execution_id, stage, step, "Succeeded")
+        return self.run(name, execution_id, stage, action, "InProgress")
+
+    def waiting_at(self, name: str, stage: str, action: str) -> Run:
+        """The newest run of one action, as the pipeline holds it."""
+        return [run for run in self.pipelines[name].runs if (run.stage, run.action) == (stage, action)][-1]
+
     def approval(self, name: str, action: str | None = None) -> Run:
         """The newest run of the pipeline's production approval, as the pipeline holds it."""
         runs = [
@@ -356,12 +522,29 @@ class FakeCodePipeline:
     def operations(self) -> list[str]:
         return [operation for operation, _ in self.calls]
 
+    @staticmethod
+    def _held(pipeline: Pipeline, stage: str) -> Execution | None:
+        """The execution a stage holds, as the state names it.
+
+        The stage ``Prod`` holds the newest execution that is in it. Any
+        other stage holds the execution whose action ran in it last, and a
+        stage in which nothing ran is said to hold the newest execution,
+        as this stand-in always said it.
+        """
+        if stage == "Prod":
+            inside = [execution for execution in pipeline.executions if execution.stage == stage]
+            return inside[-1] if inside else None
+        ran = [run.execution_id for run in pipeline.runs if run.stage == stage]
+        if ran:
+            return next((execution for execution in pipeline.executions if execution.execution_id == ran[-1]), None)
+        return pipeline.executions[-1] if pipeline.executions else None
+
     def get_pipeline_state(self, name: str) -> dict[str, Any]:
         self._enter("get_pipeline_state", {"name": name})
         pipeline = self._pipeline(name, "GetPipelineState")
         stages = []
         for stage, actions in pipeline.stages:
-            inside = [e for e in pipeline.executions if e.stage == stage or stage != "Prod"]
+            held = self._held(pipeline, stage)
             states = []
             for action in actions:
                 runs = [run for run in pipeline.runs if (run.stage, run.action) == (stage, action)]
@@ -380,13 +563,50 @@ class FakeCodePipeline:
                     }
                 states.append(state)
             entry: dict[str, Any] = {"stageName": stage, "actionStates": states}
-            if inside and not pipeline.parallel:
+            if held is not None and not pipeline.parallel:
                 entry["latestExecution"] = {
-                    "pipelineExecutionId": inside[-1].execution_id,
-                    "status": inside[-1].status if stage == "Prod" else "Succeeded",
+                    "pipelineExecutionId": held.execution_id,
+                    # An execution that has left a stage succeeded in it. One that is in it has its own status.
+                    "status": held.status if held.stage == stage else "Succeeded",
                 }
             stages.append(entry)
         return {"pipelineName": name, "pipelineVersion": 1, "stageStates": stages, "created": T0, "updated": T0}
+
+    def get_pipeline(self, name: str) -> dict[str, Any]:
+        """The declaration of a pipeline: its stages and, of each action, its type, its place and its settings."""
+        self._enter("get_pipeline", {"name": name})
+        pipeline = self._pipeline(name, "GetPipeline")
+        if pipeline.declared is not None:
+            return dict(pipeline.declared)
+        stages = []
+        for stage, actions in pipeline.stages:
+            declared = []
+            for order, action in enumerate(actions, start=1):
+                given = self._given(name, stage, action)
+                entry: dict[str, Any] = {
+                    "name": action,
+                    "actionTypeId": dict(given["actionTypeId"]),
+                    "runOrder": order,
+                    "configuration": dict(given["configuration"]),
+                }
+                entry.update({key: given[key] for key in ("roleArn", "region") if key in given})
+                declared.append(entry)
+            stages.append({"name": stage, "actions": declared})
+        return {
+            "pipeline": {
+                "name": name,
+                "roleArn": PIPELINE_ROLE,
+                "stages": stages,
+                "version": 1,
+                "executionMode": "PARALLEL" if pipeline.parallel else "SUPERSEDED",
+                "pipelineType": "V2",
+            },
+            "metadata": {
+                "pipelineArn": f"arn:aws:codepipeline:eu-west-1:111111111111:{name}",
+                "created": T0,
+                "updated": T0,
+            },
+        }
 
     def list_pipeline_executions(self, pipelineName: str, maxResults: int = 100) -> dict[str, Any]:  # noqa: N803
         self._enter("list_pipeline_executions", {"pipelineName": pipelineName, "maxResults": maxResults})

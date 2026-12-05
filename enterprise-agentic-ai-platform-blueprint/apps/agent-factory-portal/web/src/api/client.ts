@@ -1108,6 +1108,22 @@ export interface ReleaseEvidence {
 }
 
 /**
+ * A manual approval the agent's pipeline is paused at and the portal does not decide: a
+ * hand-off before a stage, or the review of a change set. It is shown, and nothing of it is
+ * ever sent back: the step is answered in the pipeline. The token the pipeline service issues
+ * for it is never sent to the browser.
+ */
+export interface ReleasePause {
+  /** The stage and the action as the pipeline names them, for example `RegistryRoles` and `GatewayPermissionReady`. */
+  stage?: string | null;
+  action?: string | null;
+  /** The execution the stage holds. Null where the pipeline's state names none. */
+  execution_id?: string | null;
+  /** Since when the step waits, where the pipeline's state says a time. It usually says none: null. */
+  since?: string | null;
+}
+
+/**
  * Whether a production approval of the agent's pipeline waits, and what the caller may do
  * about it. The two booleans are the API's aid for the page: the release approval function
  * reads the pipeline again and decides itself.
@@ -1116,7 +1132,9 @@ export interface ReleaseApproval {
   /**
    * `not_active` (release approval is not switched on), `no_pipeline`, `not_readable`, `none`
    * (nothing waits), `not_decidable` (one is in progress and cannot be decided through the
-   * portal) or `waiting`. Another word is shown as not known, and nothing is offered.
+   * portal), `paused_elsewhere` (no production approval waits, and the pipeline is paused at a
+   * manual approval the portal does not decide) or `waiting`. Another word is shown as not
+   * known, and nothing is offered.
    */
   state: string;
   /** A sentence for every state but `none` and `waiting`. */
@@ -1130,6 +1148,13 @@ export interface ReleaseApproval {
   reject_refusal?: string | null;
   /** True when an approval needs `evidence_attested`: the pipeline has no evaluation gate. */
   attestation_required?: boolean;
+  /**
+   * With `paused_elsewhere`: the manual approvals the pipeline is paused at, in the pipeline's
+   * own order, at most 20. Empty in every other state, and absent from an API without the field.
+   */
+  paused_at?: ReleasePause[] | null;
+  /** How many more such steps wait than `paused_at` lists. */
+  paused_more?: number | null;
 }
 
 /** One event of the release decisions taken through the portal for the agent's Workstream. */

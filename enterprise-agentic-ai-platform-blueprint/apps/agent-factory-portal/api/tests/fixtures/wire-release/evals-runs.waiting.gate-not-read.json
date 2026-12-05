@@ -221,7 +221,9 @@
     "can_reject": true,
     "approve_refusal": "the evaluation gate of this execution could not be read, so no approval can be taken; a rejection can (REL-04-N)",
     "reject_refusal": null,
-    "attestation_required": false
+    "attestation_required": false,
+    "paused_at": [],
+    "paused_more": 0
   },
   "release_decisions": [
     {

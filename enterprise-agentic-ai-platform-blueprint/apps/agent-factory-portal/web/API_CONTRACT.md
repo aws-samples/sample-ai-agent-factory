@@ -2880,6 +2880,22 @@ section lists what the front end reads and sends. The client is
 answer of endpoint 8 carries something of a release approval. The portal deploys nothing:
 an approval lets the pipeline go on, a rejection fails the execution at the approval.
 
+A pipeline can also be paused at a manual approval that is not its production approval: a
+hand-off before a stage, or the review of a change set. The front end decides none of those
+and sends nothing about them. When the API says that the pipeline is paused at one
+(`release_approval.state: 'paused_elsewhere'`), the panel says so with the stage and the
+step, and draws no button: that step is answered in the pipeline.
+
+One kind of pipeline takes no approval through the portal: a Workload pipeline with the
+managed runtime canary, whose canary takes the production approval only from the approver
+the pipeline names, with the release receipt as the approval's summary. An approval given
+through the portal would fail that execution. The API tells such a pipeline by its
+declaration and says so in `approve_refusal`, with the rule's id `REL-05-N` at the end of
+the sentence. The state stays `waiting`, the evidence is shown as for any pipeline, and no
+field was added. The panel then draws Approve disabled with the API's sentence, keeps
+Reject where the API offers it, says what a rejection is there, and sends nobody to AWS
+CodePipeline to approve.
+
 | # | Method | Path | Body | Response |
 |---|--------|------|------|----------|
 | 52 | POST | `/agents/{cell agent id}/release/approve` | `ReleaseDecisionInput` | `ReleaseDecisionResult` |
@@ -2944,14 +2960,22 @@ interface ReleaseRegistration {
   last_reviewed_at?: string | null;  // "Last reviewed 2026-11-01", or "Not reviewed yet"
 }
 interface ReleaseApproval {
-  state: string;                     // 'not_active' | 'no_pipeline' | 'not_readable' | 'none' | 'not_decidable' | 'waiting'; another word reads as not known
-  detail?: string | null;            // the API's sentence, shown as sent with 'not_readable' and 'not_decidable'
+  state: string;                     // 'not_active' | 'no_pipeline' | 'not_readable' | 'none' | 'not_decidable' | 'paused_elsewhere' | 'waiting'; another word reads as not known
+  detail?: string | null;            // the API's sentence, shown as sent with 'not_readable' and 'not_decidable', and with 'paused_elsewhere' when paused_at lists no step
   error_code?: string | null;        // with 'not_readable', shown when there is no sentence
   can_approve?: boolean;             // only true offers Approve
   can_reject?: boolean;              // only true offers Reject
   approve_refusal?: string | null;   // why approving is not open, shown as sent (it carries the rule's id, for example REL-03-N)
   reject_refusal?: string | null;    // why no decision is open, shown as sent
   attestation_required?: boolean;    // true: Approve needs the attestation, which the page asks for first
+  paused_at?: ReleasePause[] | null; // with 'paused_elsewhere': the steps the pipeline is paused at, listed in the order sent; empty in every other state
+  paused_more?: number | null;       // how many more such steps wait than paused_at lists: "2 more manual approvals, which are not listed here."
+}
+interface ReleasePause {
+  stage?: string | null;             // shown with the action: "GatewayPermissionReady in stage RegistryRoles"; never sent back
+  action?: string | null;
+  execution_id?: string | null;      // shown after the step: "Execution <id>."; left out when null
+  since?: string | null;             // ", since <time>" after the step; null, absent or no time: no time is said
 }
 interface ReleaseDecisionEvent {
   event_id: string; request_id: string; at: string;
@@ -3008,9 +3032,27 @@ interface ReleaseDecisionResult {
   "Whether a production approval of this agent's pipeline waits could not be read."
   followed by `detail`, or by `error_code` when there is no sentence. `not_decidable`:
   `detail` as sent (an approval is in progress and the pipeline gives no token for it, or
-  more than one waits), with the page's own sentence when there is none. A state word the
+  more than one waits), with the page's own sentence when there is none.
+  `paused_elsewhere`: the note below. A state word the
   front end does not know, and `waiting` without an approval, read as not known and offer
   nothing. No state is ever read as "nothing waits" unless it is `none`.
+- **A pause at a step the portal does not decide** (`paused_elsewhere`). The panel reads
+  "The pipeline is paused at a step the portal does not decide. This agent's pipeline waits
+  at a manual approval that is not its production approval:", then one line for each entry
+  of `paused_at` in the order sent, "<action> in stage <stage>. Execution <id>." (with
+  ", since <time>" after the stage where `since` is a time, and without the execution where
+  it is null), then "This step is answered in the pipeline, in AWS CodePipeline, and not in
+  the portal. No production approval waits, so there is nothing to decide here." With more
+  than one step the three sentences are in the plural, and `paused_more` adds a last line
+  "<n> more manual approvals, which are not listed here.". The names are the pipeline's
+  own, shown as sent with any account id masked: the front end holds no list of them. An
+  entry that names neither a stage nor an action is left out. Where `paused_at` lists no
+  step, `detail` is shown as sent, and the page's own sentence when there is none. No
+  button, no reason field and no attestation are drawn in this state, whatever
+  `can_approve` and `can_reject` say, and no request is built from a step: nothing of it
+  is ever sent back. The decisions taken before are listed under the note as in every
+  state. An API that does not send `paused_at` (a build before the field) never sends this
+  state either.
 - **Evidence.** Each fact of `ReleaseEvidence` is a row with fixed wording (above). A fact
   that is not known says so in words, and a list that could not be read is never shown as
   empty. A field the front end has no wording for is shown as a row under its own name, so
@@ -3026,7 +3068,22 @@ interface ReleaseDecisionResult {
   answer carries neither boolean, `can_approve_release` of the profile stands in for both.
   Nothing is offered without `features.releaseApproval` ("the configuration of this portal
   does not switch release approval on"), without a `cell`, or without a well-formed
-  `evidence_sha256`, and each case says why. The tenant rule is not anticipated beyond what
+  `evidence_sha256`, and each case says why.
+- **A pipeline that takes its approval only with a release receipt** (`approve_refusal`
+  ends in `REL-05-N`). The refusal is about the pipeline and not about the person: its
+  canary takes the production approval only from the approver the pipeline names, with
+  the release receipt as its summary, or whether it does is not known. Approve is drawn
+  disabled with `approve_refusal` after "Approving is not open through the portal:", never
+  after "Approving is not open to you:". Under it, tied to the Reject button: "In a
+  pipeline that takes its production approval only with a release receipt, a rejection is
+  final for the execution: exactly one answer to the approval is taken, so a retry of the
+  stage cannot release it either. A release then starts again as a new execution." Without
+  `features.releaseApproval` the note for such a pipeline does not say that the approval
+  can be answered in AWS CodePipeline. It ends "In AWS CodePipeline an approval of this
+  pipeline may be taken only from the approver the pipeline names, with the release
+  receipt as its summary." A test holds `REL-05` equal to the id the API's two sentences
+  end with, and the wire fixtures of the three cases (the pipeline is of that kind, its
+  declaration does not tell, its declaration could not be read) are drawn in a test. The tenant rule is not anticipated beyond what
   the two booleans say.
 - **Who may.** Beside every approval that waits, to every reader: "A release is decided by
   the approver, the platform or the security role, by a person who holds the tenant of
@@ -3087,7 +3144,9 @@ interface ReleaseDecisionResult {
   page says "A decision on this execution was sent from this page, and the pipeline still
   lists its approval as waiting. Read the evidence again to see whether it still does.",
   with a "Read the evidence again" button. That holds only for the approval that was
-  answered: once a read says that nothing waits (`none`) or that another execution waits,
+  answered: once a read says that nothing waits (`none`), that the pipeline is paused at a
+  step the portal does not decide (`paused_elsewhere`: no production approval waits then
+  either) or that another execution waits,
   the decision is behind the page, and the same execution is offered again when it waits
   anew (a stage that was retried). It is offered at once when `waiting_since` is later
   than `decided_at` of the answer. A read that does not say whether an approval waits (it
@@ -3101,17 +3160,22 @@ interface ReleaseDecisionResult {
   - 403: "You do not hold the authority for this action" only where the rule is about who
     asks, by the rule's id at the end of `detail`: `REL-01-N` (the role) and `REL-03-N`
     (the proposer of an approved change). Any other 403 with a `detail` (`REL-04-N`: an
-    evaluation gate that did not succeed, a missing attestation) reads "The API refused
+    evaluation gate that did not succeed, a missing attestation; `REL-05-N`: a pipeline
+    that takes its production approval only with a release receipt) reads "The API refused
     this request". A 403 without a `detail` (the gateway, the firewall) keeps the heading
     of what was asked for, "The release could not be approved" or "The release could not
     be rejected". A test holds the two rule ids equal to the API's `AUTHORITY_RULES`.
   - 409 "The release changed since this page read it" with "Read again" (another execution
-    waits, the approval was answered or has expired, or who proposed the approved changes
-    could not be established).
+    waits, the approval was answered or has expired, no production approval waits while
+    the pipeline is paused at another step, which the API's sentence then names, who
+    proposed the approved changes could not be established, or the declaration of the
+    pipeline does not tell whether it takes its production approval only with a release
+    receipt, `REL-05-N`).
   - 404 "This release was not found" (a cell that is not configured, or one whose pipeline
     belongs to a tenant the caller does not hold: the API answers both alike).
-  - 502 "The decision was not confirmed" (the pipeline could not be read, refused the
-    answer, or did not say whether it took it: the sentence says which).
+  - 502 "The decision was not confirmed" (the pipeline could not be read, which is its
+    state, its declaration or its evaluation gate, it refused the answer, or it did not
+    say whether it took it: the sentence says which).
   - 503 "Nothing was changed"; 422 "The API did not accept this decision" with the field
     and the message.
 - **After a refusal the evidence is read again at once** when the answer says, or may

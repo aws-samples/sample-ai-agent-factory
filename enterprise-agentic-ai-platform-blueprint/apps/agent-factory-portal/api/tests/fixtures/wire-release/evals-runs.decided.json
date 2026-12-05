@@ -168,7 +168,9 @@
     "can_reject": false,
     "approve_refusal": null,
     "reject_refusal": null,
-    "attestation_required": false
+    "attestation_required": false,
+    "paused_at": [],
+    "paused_more": 0
   },
   "release_decisions": [
     {
@@ -217,7 +219,7 @@
       "phase": "intent",
       "action": "release_approve",
       "outcome": "allowed",
-      "reason": "approval of the production release by a person who holds the role and the pipeline's tenants (REL-01-P), for the execution that waits (REL-02-P), who proposed no change that was approved for the Workstream in the last 30 days (REL-03-P), with the evaluation gate of that execution succeeded (REL-04-P)",
+      "reason": "approval of the production release by a person who holds the role and the pipeline's tenants (REL-01-P), for the execution that waits (REL-02-P), who proposed no change that was approved for the Workstream in the last 30 days (REL-03-P), with the evaluation gate of that execution succeeded (REL-04-P), in a pipeline that asks for no release receipt with its production approval (REL-05-P)",
       "actor_subject": "sub-appr1",
       "actor_label": "sub-appr1",
       "actor_role": "approver",

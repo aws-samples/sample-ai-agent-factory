@@ -22,7 +22,12 @@ import {
 } from './releaseClient';
 import {
   DEPLOYED_BEFORE_LEAD,
+  HISTORY_SCOPE_NOTE,
   NOTHING_DEPLOYED_BEFORE,
+  PAUSED_ANSWERED_ONE,
+  PAUSED_ANSWERED_SEVERAL,
+  RECEIPT_REJECTION_NOTE,
+  RECEIPT_RULE,
   WAITING_SINCE_NOT_KNOWN,
   beforeApproval,
   evidenceRows,
@@ -100,7 +105,7 @@ describe.skipIf(!hasApi)('the release evidence the API answers', () => {
   it('offers both decisions to a person the API says may take them, and addresses the request to the cell', () => {
     const answer = read('waiting.approver');
     expect(releaseState(answer)).toBe('waiting');
-    expect(offered(answer)).toEqual({ decide: true, approve: true, reject: true, attest: false, note: null, approveNote: null });
+    expect(offered(answer)).toEqual({ decide: true, approve: true, reject: true, attest: false, note: null, approveNote: null, rejectNote: null });
     const pending = answer.pending_approval!;
     expect(releaseRequest('approve', answer, 'Reviewed the evidence with the owners.', false)).toEqual({
       agentId: pending.cell!.agent_id,
@@ -159,6 +164,72 @@ describe.skipIf(!hasApi)('the release evidence the API answers', () => {
     const unread = read('waiting.gate-not-read');
     expect(offered(unread)).toMatchObject({ decide: true, approve: false, reject: true });
     expect(row(unread, 'evaluation_gate')).toMatchObject({ lines: ['The runs of the gate in this execution could not be read, so its result is not known.'], attention: true });
+  });
+
+  it('keeps Reject open in a pipeline that takes its production approval only with a release receipt, and says that approving is not open through the portal (REL-05)', () => {
+    // The same person and the same pipeline as `waiting.approver`, but for what the declaration of the pipeline says.
+    const open = read('waiting.approver');
+    const receiptReads = reads.filter(([, answer]) => refusalRule(answer.release_approval?.approve_refusal) === RECEIPT_RULE);
+    // Three answers: the pipeline is of that kind, its declaration could not be read, and it was read and does not tell.
+    expect(receiptReads.map(([name]) => name).sort()).toEqual([
+      'evals-runs.waiting.receipt-not-read.json',
+      'evals-runs.waiting.receipt-not-told.json',
+      'evals-runs.waiting.receipt.json',
+    ]);
+    for (const [name, answer] of receiptReads) {
+      const refusal = answer.release_approval!.approve_refusal!;
+      expect(releaseState(answer)).toBe('waiting');
+      expect(answer.release_approval).toMatchObject({ can_approve: false, can_reject: true, reject_refusal: null });
+      expect(offered(answer)).toEqual({
+        decide: true,
+        approve: false,
+        reject: true,
+        attest: false,
+        note: null,
+        approveNote: `Approving is not open through the portal: ${refusal}.`,
+        rejectNote: RECEIPT_REJECTION_NOTE,
+      });
+      const markup = drawn(answer);
+      const page = textOf(markup);
+      expect(buttons(markup)).toEqual(['Approve release (disabled)', 'Reject release']);
+      expect(page).toContain(`Approving is not open through the portal: ${refusal}.`);
+      expect(page).toContain(RECEIPT_REJECTION_NOTE);
+      // Nobody is sent to the pipeline's console to approve there. The one sentence of the page that names the
+      // console says what the history under the panel does not list, and sends nobody anywhere.
+      expect(page).toContain(HISTORY_SCOPE_NOTE);
+      expect(page.split(HISTORY_SCOPE_NOTE).join('')).not.toMatch(/console/i);
+      expect(page).not.toContain('can be answered in AWS CodePipeline');
+      // What waits and the evidence beside it are what every other person is shown.
+      expect(answer.pending_approval).toEqual(open.pending_approval);
+      expect(answer.release_evidence).toEqual(open.release_evidence);
+      // A rejection is addressed like any other; an approval is not built into a request the page would send.
+      expect(releaseRequest('reject', answer, 'Reviewed the evidence with the owners.', false)?.body.execution_id).toBe(answer.pending_approval!.execution_id);
+      expect(name).toContain('receipt');
+    }
+    // Where the declaration could not be read, the API says so in a note of its own, which the view shows under the panel.
+    const unread = read('waiting.receipt-not-read');
+    expect((unread.warnings ?? []).filter((note) => note.startsWith('Whether this pipeline takes its production approval only with a release receipt is not known')).length).toBe(1);
+    for (const name of ['waiting.receipt', 'waiting.receipt-not-told']) expect((read(name).warnings ?? []).filter((note) => note.includes('release receipt')).length).toBe(0);
+    // An approval that is sent all the same is refused, and none of the three is headed as a matter of the person's
+    // authority. A pipeline that is of that kind: a refusal about the request, in the sentence the read gave.
+    const heads = (name: string) => {
+      const answer = answers[`release-refusal.${name}.json`] as { status: number; body: ApiError };
+      const failure = classifyReleaseFailure(thrown(answer), 'The release could not be approved');
+      return { status: answer.status, title: failure.title, rule: refusalRule(failure.message), message: failure.message };
+    };
+    expect(heads('receipt')).toEqual({ status: 403, title: REFUSED_TITLE, rule: 'REL-05', message: read('waiting.receipt').release_approval!.approve_refusal });
+    // A declaration that does not tell: refused by the same rule, as a release the page has to read again.
+    expect(heads('receipt-not-told')).toEqual({
+      status: 409,
+      title: RELEASE_CHANGED_TITLE,
+      rule: 'REL-05',
+      message: read('waiting.receipt-not-told').release_approval!.approve_refusal,
+    });
+    // A declaration the function could not read: nothing was decided, like a state or a gate that could not be read.
+    const notRead = heads('receipt-not-read');
+    expect([notRead.status, notRead.title, notRead.rule]).toEqual([502, RELEASE_NOT_CONFIRMED_TITLE, null]);
+    expect(notRead.message).toMatch(/^The declaration of the pipeline could not be read \(AccessDeniedException\), .* Nothing was decided\. A rejection can still be taken\.$/);
+    expect(AUTHORITY_RULES.has(RECEIPT_RULE)).toBe(false);
   });
 
   it('asks for the attestation in a pipeline that has no evaluation gate, and sends it only with an approval that carries it', () => {
@@ -277,6 +348,44 @@ describe.skipIf(!hasApi)('the release evidence the API answers', () => {
     }
   });
 
+  it('says where the pipeline is paused at a step the portal does not decide, in the pipeline’s own names, and offers nothing', () => {
+    const pausedReads = reads.filter(([, answer]) => answer.release_approval?.state === 'paused_elsewhere');
+    expect(pausedReads.map(([name]) => name).sort()).toEqual(['evals-runs.paused-elsewhere.json', 'evals-runs.paused-elsewhere.two-steps.json']);
+    for (const [name, answer] of pausedReads) {
+      const listed = answer.release_approval!.paused_at!;
+      expect(listed.length).toBeGreaterThan(0);
+      const note = stateNote(answer);
+      // Every step the API lists is said, by its stage and its action, in the API's order.
+      expect(note?.steps?.map((step) => step.name)).toEqual(listed.map((step) => `${step.action} in stage ${step.stage}`));
+      expect(note?.steps?.map((step) => step.execution)).toEqual(listed.map((step) => step.execution_id));
+      expect(note?.after).toBe(listed.length === 1 ? PAUSED_ANSWERED_ONE : PAUSED_ANSWERED_SEVERAL);
+      const markup = drawn(answer);
+      const page = textOf(markup);
+      for (const step of listed) expect(page).toContain(`${step.action} in stage ${step.stage}. Execution ${step.execution_id}.`);
+      expect(page).toContain('answered in the pipeline, in AWS CodePipeline, and not in the portal. No production approval waits, so there is nothing to decide here.');
+      // No decision, no form, and nothing that reads as an approval that waits or as nothing at all.
+      expect(offered(answer)).toEqual({ decide: false, approve: false, reject: false, attest: false, note: null, approveNote: null, rejectNote: null });
+      expect(releaseRequest('approve', answer, 'Reviewed the evidence with the owners.', true)).toBeNull();
+      expect(buttons(markup)).toEqual([]);
+      expect(markup).not.toMatch(/<(button|textarea|input)\b/);
+      expect(page).not.toContain('Waiting for approval');
+      expect(page).not.toContain('No approval waits');
+      // The API holds no time for such a step, and the page then says none.
+      for (const step of listed) expect(step.since).toBeNull();
+      expect(page).not.toContain(', since ');
+      expect(name).toContain('paused-elsewhere');
+    }
+    // After an approval through the portal the execution went on to a review: that approval is listed under the note.
+    const after = read('paused-elsewhere');
+    expect(releaseHistoryRows(after.release_decisions)[0]).toMatchObject({ action: 'release_approve', outcome: 'allowed', told: 'Approved' });
+    // A decision sent while the pipeline is paused is refused as a release that changed, and the sentence says where it is.
+    const refusal = answers['release-refusal.paused-elsewhere.json'] as { status: number; body: ApiError };
+    const failure = classifyReleaseFailure(thrown(refusal), 'The release could not be approved');
+    expect(failure.title).toBe(RELEASE_CHANGED_TITLE);
+    expect(failure.message).toContain(`the pipeline is paused at the manual approval ${after.release_approval!.paused_at![0].action} in stage Prod`);
+    expect(refusalRule(failure.message)).toBe('REL-02');
+  });
+
   it('draws nothing where release approval is not switched on, or the agent has no pipeline', () => {
     for (const name of ['not-active', 'no-pipeline']) {
       const answer = read(name);
@@ -326,14 +435,14 @@ describe.skipIf(!hasApi)('the answers to a decision the API gives', () => {
     expect([...new Set(refusals.map(([, answer]) => answer.status))].sort()).toEqual([403, 404, 409, 422, 502, 503]);
   });
 
-  it('heads the refusals of the role and of the proposer as a matter of authority, and those of the evaluation gate and the attestation as a refusal (W5R-05)', () => {
+  it('heads the refusals of the role and of the proposer as a matter of authority, and those of the evaluation gate, the attestation and the release receipt as a refusal (W5R-05)', () => {
     const heading = (name: string) => {
       const answer = answers[`release-refusal.${name}.json`] as { status: number; body: ApiError } | undefined;
       return answer ? classifyReleaseFailure(thrown(answer), 'The release could not be approved').title : null;
     };
     // Each file is looked at only when the API has it: its name is the API's.
     for (const name of ['role', 'proposer']) if (heading(name) !== null) expect(heading(name)).toBe(FORBIDDEN_TITLE);
-    for (const name of ['gate-failed', 'not-attested']) {
+    for (const name of ['gate-failed', 'not-attested', 'receipt']) {
       // The API answers these 403 today. Should it answer them with another status, the heading is that status's own.
       const answer = answers[`release-refusal.${name}.json`] as { status: number } | undefined;
       if (answer?.status === 403) expect(heading(name)).toBe(REFUSED_TITLE);
@@ -342,6 +451,7 @@ describe.skipIf(!hasApi)('the answers to a decision the API gives', () => {
     // Every rule the API's refusals name is one this page sorts: about who asks, or about what is asked.
     const rules = refusals.map(([, answer]) => refusalRule(typeof answer.body.detail === 'string' ? answer.body.detail : '')).filter((rule): rule is string => rule !== null);
     expect(rules.length).toBeGreaterThan(0);
-    for (const rule of rules) expect(['REL-01', 'REL-02', 'REL-03', 'REL-04']).toContain(rule);
+    for (const rule of rules) expect(['REL-01', 'REL-02', 'REL-03', 'REL-04', 'REL-05']).toContain(rule);
+    expect(new Set(rules)).toEqual(new Set(['REL-01', 'REL-02', 'REL-03', 'REL-04', 'REL-05']));
   });
 });

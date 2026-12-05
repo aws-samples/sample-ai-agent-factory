@@ -31,6 +31,7 @@ import {
   enteredFor,
   evidenceRows,
   offeredRelease,
+  pausedMoreLine,
   pendingApproval,
   releaseActionLabel,
   releaseHistoryRows,
@@ -125,6 +126,9 @@ function Decisions({ runs }: { runs: EvalRuns }) {
  * caller and the deployment takes it. Part of the governed actions feature: the Release
  * evidence view loads it only then, and only when the API's answer carries something of a
  * release approval.
+ *
+ * A pipeline that is paused at a manual approval the portal does not decide is said as a note,
+ * with the stage and the step: it is answered in the pipeline, and no button is drawn for it.
  *
  * `onDecided` is called after a decision was sent, and after a refusal that can mean that
  * what waits is no longer what was shown, so that the view reads the evidence again. `reading`
@@ -262,10 +266,29 @@ export default function ReleaseApprovalPanel({ runs, reading = false, onDecided 
         <div>
           <h2 id="release-approval" className="text-sm font-semibold text-slate-900">Release approval</h2>
           {note && (
-            <p className="text-sm text-slate-700 mt-1">
+            <p className="text-sm text-slate-700 mt-1 break-words">
               <span className="font-medium text-slate-900">{note.heading}.</span> {note.body}
             </p>
           )}
+          {/* A pause at a step the portal does not decide: where the pipeline waits. It is shown, and nothing here answers it. */}
+          {note?.steps && note.steps.length > 0 && (
+            <ul className="mt-1 list-disc list-inside text-sm text-slate-700 space-y-0.5">
+              {note.steps.map((step, index) => (
+                // The place in the list keeps the keys apart should the API name a step twice.
+                <li key={`${index}:${step.name}`} className="break-words">
+                  {step.name}
+                  {step.since ? `, since ${formatDate(step.since)}` : ''}.
+                  {step.execution && (
+                    <>
+                      {' '}Execution <span className="font-mono text-xs break-all">{step.execution}</span>.
+                    </>
+                  )}
+                </li>
+              ))}
+              {(note.more ?? 0) > 0 && <li>{pausedMoreLine(note.more ?? 0)}</li>}
+            </ul>
+          )}
+          {note?.after && <p className="text-sm text-slate-700 mt-1">{note.after}</p>}
         </div>
         {outcome}
         {history}
@@ -401,13 +424,21 @@ export default function ReleaseApprovalPanel({ runs, reading = false, onDecided 
               </button>
             )}
             {offered.reject && (
-              <button type="button" className={DANGER} disabled={busy || reading} onClick={() => void decide('reject')}>
+              <button
+                type="button"
+                className={DANGER}
+                disabled={busy || reading}
+                aria-describedby={offered.rejectNote ? 'release-reject-note' : undefined}
+                onClick={() => void decide('reject')}
+              >
                 Reject release
               </button>
             )}
           </div>
           {reading && <p className="text-sm text-slate-800 mt-2" role="status">{READING_AGAIN_NOTE}</p>}
           {offered.approveNote && <p id="release-approve-unavailable" className="text-sm text-slate-800 mt-2">{offered.approveNote}</p>}
+          {/* Only for a pipeline whose approval the API refuses for what the pipeline is: what a rejection is there. */}
+          {offered.rejectNote && <p id="release-reject-note" className="text-sm text-slate-800 mt-2">{offered.rejectNote}</p>}
         </div>
       )}
 

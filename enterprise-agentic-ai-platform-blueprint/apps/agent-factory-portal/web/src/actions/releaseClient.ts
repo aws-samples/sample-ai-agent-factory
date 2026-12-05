@@ -72,18 +72,21 @@ export const RELEASE_INVALID_TITLE = 'The API did not accept this decision';
  *
  * - 409: what waits is no longer what the person was shown (another execution waits, the
  *   approval was answered or has expired), or who proposed the approved changes could not be
- *   established.
+ *   established, or the declaration of the pipeline does not tell whether it takes its
+ *   production approval only with a release receipt (`REL-05-N`).
  * - 404: the cell is not configured, or its pipeline belongs to a tenant the caller does not
  *   hold. The API answers both with the same body.
- * - 502: the pipeline could not be read, refused the answer, or did not say whether it took
- *   it. The sentence says which, and whether anything was decided.
+ * - 502: the pipeline could not be read (its state, its declaration or its evaluation gate),
+ *   refused the answer, or did not say whether it took it. The sentence says which, and
+ *   whether anything was decided.
  * - 422: the request was not well-formed. The page checks a decision before it sends one, so
  *   this is not expected; what the API objects to is shown with the field it names.
  * - 403: headed as a matter of authority only where the rule is about who asks (the role,
  *   `REL-01-N`; the proposer of an approved change, `REL-03-N`). An evaluation gate that did
- *   not succeed and a missing attestation (`REL-04-N`) are about the release, and are headed
- *   as a refusal. A 403 the API did not send (its gateway, the firewall) keeps the heading of
- *   what was asked for.
+ *   not succeed and a missing attestation (`REL-04-N`) are about the release, and a pipeline
+ *   that takes its production approval only with a release receipt (`REL-05-N`) is about the
+ *   pipeline: all three are headed as a refusal. A 403 the API did not send (its gateway,
+ *   the firewall) keeps the heading of what was asked for.
  */
 export function classifyReleaseFailure(err: unknown, fallback: string): ActionFailure {
   const failure = classifyFailure(err, fallback);

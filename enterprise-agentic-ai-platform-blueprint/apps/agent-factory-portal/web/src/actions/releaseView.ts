@@ -3,7 +3,7 @@
 import type { EvalRuns, PendingApproval, ReleaseApproval, ReleaseDecisionEvent, ReleaseEvidence } from '../api/client';
 import { maskAccountIds } from '../components/shared/arnDisplay';
 import { asSentence } from '../components/shared/sentence';
-import { reasonError, rolesPhrase, shortSha256 } from './decisionRules';
+import { reasonError, refusalRule, rolesPhrase, shortSha256 } from './decisionRules';
 import { statusView as registrationStatusView } from './registrationView';
 import type { ReleaseDecisionInput, ReleaseDecisionResult } from './releaseClient';
 
@@ -26,9 +26,9 @@ export function releaseEnabled(features: ReleaseFeatures | null | undefined): bo
 
 // --- Whether an approval waits ------------------------------------------------------------------
 
-export type ReleaseState = 'waiting' | 'none' | 'not_readable' | 'not_decidable' | 'not_active' | 'no_pipeline' | 'unknown';
+export type ReleaseState = 'waiting' | 'none' | 'not_readable' | 'not_decidable' | 'paused_elsewhere' | 'not_active' | 'no_pipeline' | 'unknown';
 
-const STATES: ReadonlySet<string> = new Set(['waiting', 'none', 'not_readable', 'not_decidable', 'not_active', 'no_pipeline']);
+const STATES: ReadonlySet<string> = new Set(['waiting', 'none', 'not_readable', 'not_decidable', 'paused_elsewhere', 'not_active', 'no_pipeline']);
 
 /** The approval that waits, or null: nothing waits, or the answer does not name the execution. */
 export function pendingApproval(runs: Pick<EvalRuns, 'pending_approval'> | null | undefined): PendingApproval | null {
@@ -51,12 +51,28 @@ export function releaseState(runs: Pick<EvalRuns, 'pending_approval' | 'release_
   return word as ReleaseState;
 }
 
+/** A manual approval the pipeline is paused at and the portal does not decide, as the page lists it. */
+export interface PausedStep {
+  /** The step as the pipeline names it: "GatewayPermissionReady in stage RegistryRoles". An account id inside a name is masked. */
+  name: string;
+  /** The execution the stage holds. Empty where the API names none. */
+  execution: string;
+  /** Since when the step waits, where the API says a time (`waitingSince`). Null where it does not: no time is then said. */
+  since: string | null;
+}
+
 export interface StateNote {
   heading: string;
   body: string;
+  /** With a pause at a step the portal does not decide: the steps, listed under the body in the pipeline's order. */
+  steps?: PausedStep[];
+  /** How many more such steps wait than `steps` lists. */
+  more?: number;
+  /** Said under the list of steps. */
+  after?: string;
 }
 
-const FALLBACK_NOTE: Record<'none' | 'not_readable' | 'not_decidable' | 'unknown', StateNote> = {
+const FALLBACK_NOTE: Record<'none' | 'not_readable' | 'not_decidable' | 'paused_elsewhere' | 'unknown', StateNote> = {
   none: { heading: 'No approval waits', body: 'No production approval of this agent’s pipeline waits for a decision.' },
   not_readable: {
     heading: 'Not readable',
@@ -66,11 +82,70 @@ const FALLBACK_NOTE: Record<'none' | 'not_readable' | 'not_decidable' | 'unknown
     heading: 'An approval is in progress and cannot be decided here',
     body: 'A production approval of this agent’s pipeline is in progress, and it cannot be decided through the portal. Decide it in the AWS CodePipeline console.',
   },
+  paused_elsewhere: {
+    heading: 'The pipeline is paused at a step the portal does not decide',
+    body: 'This agent’s pipeline is paused at a manual approval that is not its production approval. That step is answered in the pipeline, in AWS CodePipeline, and not in the portal. No production approval waits, so there is nothing to decide here.',
+  },
   unknown: {
     heading: 'State of the approval not known',
     body: 'The API gave a state of the release approval this portal does not know, so it does not say whether an approval waits, and offers no decision.',
   },
 };
+
+/** The most steps of a pause the page lists. The API lists at most as many, and counts the rest itself. */
+export const PAUSED_STEPS_SHOWN = 20;
+
+/** Said above the steps of a pause, and under them: where the step is answered, and that nothing is decided here. */
+export const PAUSED_AT_ONE = 'This agent’s pipeline waits at a manual approval that is not its production approval:';
+export const PAUSED_AT_SEVERAL = 'This agent’s pipeline waits at manual approvals that are not its production approval:';
+export const PAUSED_ANSWERED_ONE =
+  'This step is answered in the pipeline, in AWS CodePipeline, and not in the portal. No production approval waits, so there is nothing to decide here.';
+export const PAUSED_ANSWERED_SEVERAL =
+  'These steps are answered in the pipeline, in AWS CodePipeline, and not in the portal. No production approval waits, so there is nothing to decide here.';
+export const PAUSED_SEVERAL_HEADING = 'The pipeline is paused at steps the portal does not decide';
+
+/** The last line of the list when more steps wait than are listed. */
+export function pausedMoreLine(more: number): string {
+  return more === 1 ? 'One more manual approval, which is not listed here.' : `${more} more manual approvals, which are not listed here.`;
+}
+
+/** Every step of a pause the API lists that names a stage or an action, in the API's order. */
+function listedSteps(runs: Pick<EvalRuns, 'release_approval'> | null | undefined): PausedStep[] {
+  const raw = runs?.release_approval?.paused_at;
+  if (!Array.isArray(raw)) return [];
+  const word = (value: unknown): string => (typeof value === 'string' ? value.trim() : '');
+  const steps: PausedStep[] = [];
+  for (const entry of raw) {
+    if (typeof entry !== 'object' || entry === null) continue;
+    const stage = word(entry.stage);
+    const action = word(entry.action);
+    // An entry that names neither says nothing of where the pipeline waits.
+    if (stage === '' && action === '') continue;
+    steps.push({
+      name: maskAccountIds(approvalName({ stage, action })),
+      execution: word(entry.execution_id),
+      since: waitingSince({ waiting_since: entry.since }),
+    });
+  }
+  return steps;
+}
+
+/**
+ * The manual approvals the pipeline is paused at, as the API lists them (`paused_at`), in the
+ * API's order: each with its stage and action as the pipeline names them. An entry that names
+ * neither is left out: there is nothing to say of it. Nothing here is ever sent back. The page
+ * shows the steps and offers no way to answer one.
+ */
+export function pausedSteps(runs: Pick<EvalRuns, 'release_approval'> | null | undefined): PausedStep[] {
+  return listedSteps(runs).slice(0, PAUSED_STEPS_SHOWN);
+}
+
+/** How many more steps wait than `pausedSteps` lists: what the API counted beyond its list, and what the page cut. */
+export function pausedMore(runs: Pick<EvalRuns, 'release_approval'> | null | undefined): number {
+  const said = runs?.release_approval?.paused_more;
+  const counted = typeof said === 'number' && Number.isInteger(said) && said > 0 ? said : 0;
+  return counted + Math.max(listedSteps(runs).length - PAUSED_STEPS_SHOWN, 0);
+}
 
 /** Said when the API says that an approval waits and names none: there is nothing to show or to decide. */
 export const WAITING_UNNAMED_NOTE: StateNote = {
@@ -82,6 +157,10 @@ export const WAITING_UNNAMED_NOTE: StateNote = {
  * What the panel says in a state other than `waiting`. The API's own sentence is shown where
  * it sent one. Null for `waiting`, and for the two states in which release approval is not at
  * work for this agent (`not_active`, `no_pipeline`): nothing is said for them.
+ *
+ * A pause at a step the portal does not decide is said with the steps the API lists, each by
+ * its stage and action. Where the API lists none, its sentence stands, and without one the
+ * page's own. The note offers nothing: such a step is answered in the pipeline.
  */
 export function stateNote(runs: Pick<EvalRuns, 'pending_approval' | 'release_approval'> | null | undefined): StateNote | null {
   const state = releaseState(runs);
@@ -92,6 +171,19 @@ export function stateNote(runs: Pick<EvalRuns, 'pending_approval' | 'release_app
   const code = (runs?.release_approval?.error_code ?? '').trim();
   if (state === 'none') return note;
   if (state === 'not_decidable') return detail ? { heading: note.heading, body: detail } : note;
+  if (state === 'paused_elsewhere') {
+    const steps = pausedSteps(runs);
+    const more = pausedMore(runs);
+    if (steps.length === 0) return detail ? { heading: note.heading, body: detail } : note;
+    const several = steps.length + more > 1;
+    return {
+      heading: several ? PAUSED_SEVERAL_HEADING : note.heading,
+      body: several ? PAUSED_AT_SEVERAL : PAUSED_AT_ONE,
+      steps,
+      more,
+      after: several ? PAUSED_ANSWERED_SEVERAL : PAUSED_ANSWERED_ONE,
+    };
+  }
   // Not readable, or not known: the page's sentence first, then the API's, then the error code.
   const why = detail || (code ? `${code}.` : '');
   return { heading: note.heading, body: why ? `${note.body} ${why}` : note.body };
@@ -198,8 +290,32 @@ export const WHO_DECIDES_RELEASE = `A release is decided by ${rolesPhrase(RELEAS
 export const TWO_PERSON_NOTE =
   'Two people: whoever proposed a change that was approved for this Workstream in the last 30 days cannot approve the release, because it may carry that change. Another person approves it. Rejecting is open to everyone who may decide.';
 
-export const NOT_ENABLED_NOTE =
-  'No decision is offered here: the configuration of this portal does not switch release approval on. The approval can be answered in AWS CodePipeline.';
+const NOT_ENABLED_LEAD = 'No decision is offered here: the configuration of this portal does not switch release approval on.';
+export const NOT_ENABLED_NOTE = `${NOT_ENABLED_LEAD} The approval can be answered in AWS CodePipeline.`;
+
+/**
+ * The rule by which the API takes no approval for what the pipeline is (`REL-05-N` at the end
+ * of `approve_refusal`): its canary takes the production approval only from the approver the
+ * pipeline names, with the release receipt as the approval's summary, or whether it does is
+ * not known. An approval is then open to nobody through the portal, whoever asks. A rejection
+ * is.
+ */
+export const RECEIPT_RULE = 'REL-05';
+
+/**
+ * Said in place of `NOT_ENABLED_NOTE` for such a pipeline. Nobody is sent to AWS CodePipeline
+ * to approve there: an approval by anyone but that approver fails the execution.
+ */
+export const NOT_ENABLED_RECEIPT_NOTE = `${NOT_ENABLED_LEAD} In AWS CodePipeline an approval of this pipeline may be taken only from the approver the pipeline names, with the release receipt as its summary.`;
+
+/**
+ * Said beside Reject where the API refuses the approval by that rule. A rejection weighs more
+ * there than in another pipeline: the canary takes exactly one answer to the approval of an
+ * execution, so a stage that is retried after a rejection cannot be released either. Worded so
+ * that it holds in both cases of the rule: the pipeline is of that kind, and that is not known.
+ */
+export const RECEIPT_REJECTION_NOTE =
+  'In a pipeline that takes its production approval only with a release receipt, a rejection is final for the execution: exactly one answer to the approval is taken, so a retry of the stage cannot release it either. A release then starts again as a new execution.';
 export const NO_AUTHORITY_NOTE = `Deciding a release needs the release approval authority, which you do not hold. ${WHO_DECIDES_RELEASE}`;
 export const NO_EVIDENCE_NOTE =
   'The API sent no evidence reference for this approval, so no decision can be taken here: a decision names the evidence it was taken on.';
@@ -228,9 +344,11 @@ export interface OfferedRelease {
   note: string | null;
   /** Why Approve is not open while Reject is, in the API's words. */
   approveNote: string | null;
+  /** What a rejection is in this pipeline beyond what it is in every pipeline. Null where there is nothing more to say. */
+  rejectNote: string | null;
 }
 
-const NOT_OFFERED: OfferedRelease = { decide: false, approve: false, reject: false, attest: false, note: null, approveNote: null };
+const NOT_OFFERED: OfferedRelease = { decide: false, approve: false, reject: false, attest: false, note: null, approveNote: null, rejectNote: null };
 
 /** A decision that was sent from this page and that the pipeline took. */
 export interface SentDecision {
@@ -283,15 +401,17 @@ export function afterHold(sent: SentDecision | null, now: number): SentDecision 
 
 /**
  * The decision that was sent, as it stands after a read of the evidence. It is settled once
- * the read says that nothing waits, or that what waits is not the approval that was answered.
- * A read that does not say whether an approval waits (it failed, the state is not readable or
- * not known, an approval is in progress that cannot be told from this one) settles nothing.
+ * the read says that no production approval waits (nothing waits, or the pipeline is paused at
+ * a step the portal does not decide), or that what waits is not the approval that was
+ * answered. A read that does not say whether an approval waits (it failed, the state is not
+ * readable or not known, an approval is in progress that cannot be told from this one)
+ * settles nothing.
  */
 export function afterRead(sent: SentDecision | null, runs: Pick<EvalRuns, 'pending_approval' | 'release_approval'> | null | undefined): SentDecision | null {
   if (!sent || sent.settled) return sent;
-  // Only these two states say whether an approval waits, and which.
+  // Only these three states say whether a production approval waits, and which.
   const state = releaseState(runs);
-  if (state !== 'none' && state !== 'waiting') return sent;
+  if (state !== 'none' && state !== 'waiting' && state !== 'paused_elsewhere') return sent;
   return awaitsSentDecision(sent, runs) ? sent : { ...sent, settled: true };
 }
 
@@ -306,6 +426,10 @@ function refusal(lead: string, raw: string | null | undefined): string | null {
  * the profile's own (`can_approve_release`) stands in only when the answer carries neither
  * boolean. This only decides what is shown: the function decides again, on the pipeline as it
  * is when the request arrives, and its refusal is displayed.
+ *
+ * An approval the API refuses by `RECEIPT_RULE` is refused for what the pipeline is. The page
+ * then says that approving is not open through the portal, and not that it is not open to the
+ * person, says what a rejection is there, and sends nobody to AWS CodePipeline to approve.
  */
 export function offeredRelease(input: {
   features: ReleaseFeatures | null | undefined;
@@ -318,8 +442,9 @@ export function offeredRelease(input: {
   const pending = pendingApproval(runs);
   if (releaseState(runs) !== 'waiting' || !pending) return NOT_OFFERED;
   if (awaitsSentDecision(input.sent, runs)) return { ...NOT_OFFERED, note: JUST_DECIDED_NOTE };
-  if (!releaseEnabled(features)) return { ...NOT_OFFERED, note: NOT_ENABLED_NOTE };
   const approval: Partial<ReleaseApproval> = runs?.release_approval ?? {};
+  const byReceipt = refusalRule(approval.approve_refusal) === RECEIPT_RULE;
+  if (!releaseEnabled(features)) return { ...NOT_OFFERED, note: byReceipt ? NOT_ENABLED_RECEIPT_NOTE : NOT_ENABLED_NOTE };
   const said = typeof approval.can_approve === 'boolean' || typeof approval.can_reject === 'boolean';
   // Only the boolean `true` opens a decision.
   const approve = said ? approval.can_approve === true : user?.can_approve_release === true;
@@ -335,7 +460,10 @@ export function offeredRelease(input: {
     reject,
     attest: approve && approval.attestation_required === true,
     note: null,
-    approveNote: approve ? null : (refusal('Approving is not open to you:', approval.approve_refusal) ?? 'Approving is not open to you. Rejecting is.'),
+    approveNote: approve
+      ? null
+      : (refusal(byReceipt ? 'Approving is not open through the portal:' : 'Approving is not open to you:', approval.approve_refusal) ?? 'Approving is not open to you. Rejecting is.'),
+    rejectNote: !approve && reject && byReceipt ? RECEIPT_REJECTION_NOTE : null,
   };
 }
 

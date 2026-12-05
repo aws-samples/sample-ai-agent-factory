@@ -286,6 +286,13 @@ class _ReleaseFacts:
     # pipeline, whoever asked: which of them ran in production is said for the agent's own
     # Workstream when the answer is made.
     deployments: tuple[release_approval.ActionRun, ...] | None = None
+    # Whether the pipeline takes its production approval only with a release receipt, as its
+    # declaration says it (``release.declares_receipt``). None when nothing waits, because the
+    # declaration is read only while a production approval does, and when it is not known.
+    needs_receipt: bool | None = None
+    # The error code when the declaration could not be read. None when it was read, whatever
+    # could be told from it.
+    declaration_error: str | None = None
 
 
 @dataclass
@@ -1697,7 +1704,8 @@ class PortalService:
         """Add to ``runs`` what the pipeline's production approval is doing, for an agent the caller reads.
 
         Nothing is read unless release approval is switched on: the read
-        role holds ``codepipeline:GetPipelineState`` only then. The state is
+        role holds ``codepipeline:GetPipelineState`` and
+        ``codepipeline:GetPipeline`` only then. The state is
         that of the pipeline the agent's cell names, read with the read
         function's own role and kept like the executions beside it. A state
         that cannot be read is said (``not_readable``) and never fails the
@@ -1707,6 +1715,14 @@ class PortalService:
         token of an approval is dropped where the pipeline's answer is read
         (``aws/pipeline_state.read``), so it is in nothing this service
         keeps and in no answer.
+
+        When no production approval waits and the pipeline is paused at
+        another manual approval, the answer says so (``paused_elsewhere``)
+        with the stage and the action, from the same read of the state and
+        with no other request. Nothing can be decided about such a step
+        here, so the answer offers no decision and names no evidence. A
+        production approval that waits wins: the answer is then what it
+        is without the pause.
 
         Since when the approval waits, and which deployment actions of its
         execution succeeded before it, come from the action executions of
@@ -1721,6 +1737,16 @@ class PortalService:
         asked for, not from the cache, and a decision that is newer than
         what was read of the pipeline makes it be read again, once: a
         person who has just decided is not shown the approval as waiting.
+
+        A pipeline that takes its production approval only with a release
+        receipt (the managed runtime canary of a Workload pipeline) is
+        not approved through the portal: the approval would end the
+        release. Whether the pipeline is one is read from its
+        declaration while an approval waits. The state stays ``waiting``,
+        the approval and its evidence are shown as always, and for a
+        caller who may decide ``can_approve`` is false with the sentence
+        of REL-05, also when the declaration could not be read. A
+        rejection stays what it is.
 
         What the caller may do is what the release approval function would
         decide on the same facts (``release.evaluate``): it is an aid for
@@ -1761,6 +1787,10 @@ class PortalService:
         if waiting is None:
             if state.undecidable:
                 view.state, view.detail = "not_decidable", release_mapper.NOT_DECIDABLE
+            elif state.pauses:
+                # Paused at a manual approval the portal does not decide: said, with nothing to decide.
+                view.state, view.detail = "paused_elsewhere", release_mapper.paused_elsewhere(state)
+                view.paused_at, view.paused_more = release_mapper.release_pauses(state), state.pauses_more
             else:
                 view.state = "none"
             return
@@ -1772,6 +1802,8 @@ class PortalService:
             runs.warnings.append(release_mapper.WAITING_NOT_READ.format(code=facts.actions_error))
         elif waiting.waiting_since is None:
             runs.warnings.append(release_mapper.WAITING_NOT_LISTED)
+        if facts.declaration_error:
+            runs.warnings.append(release_mapper.DECLARATION_NOT_READ.format(code=facts.declaration_error))
 
         # The approved proposals of every Workstream the pipeline releases: the rule about the
         # proposer reads them all. The evidence lists those of the agent's own Workstream.
@@ -1821,6 +1853,8 @@ class PortalService:
             "gate": facts.gate,
             # Whether an approval is open to a caller who attests where that is asked for.
             "evidence_attested": True,
+            # Not known refuses an approval, like a pipeline that is known to need a receipt.
+            "needs_receipt": facts.needs_receipt,
         }
         approve = release_approval.evaluate(action="approve", **caller)
         reject = release_approval.evaluate(action="reject", **caller)
@@ -1830,10 +1864,14 @@ class PortalService:
     def _release_facts(self, pipeline_name: str) -> _ReleaseFacts:
         """What the pipeline says about its production approval, kept for the cache's lifetime.
 
-        Of the pipeline, whoever asked first. Two reads at most: the state
-        of its stages and, when an approval waits, the action executions of
-        that execution. The state says which approval waits and holds no
-        time for it. The action executions say when it began to wait (the
+        Of the pipeline, whoever asked first. Three reads at most: the
+        state of its stages and, when a production approval waits, the
+        declaration of the pipeline and the action executions of that
+        execution. The declaration says whether the pipeline takes its
+        production approval only with a release receipt, and nothing else
+        of it is kept. The state says which approval waits
+        and holds no time for it, and at which other manual approval the
+        pipeline is paused. The action executions say when it began to wait (the
         start of the approval's own), what the evaluation gate ended with
         in a pipeline that has one, and which deployment actions succeeded
         before the approval.
@@ -1842,7 +1880,8 @@ class PortalService:
         executions that cannot be read do not fail the state: the approval
         is still shown, the facts say what is not known, and they are not
         kept either, so that the next request asks again. The same holds
-        when the list does not hold the approval that waits.
+        when the list does not hold the approval that waits, and for a
+        declaration that could not be read.
         """
 
         def load() -> _ReleaseFacts:
@@ -1852,12 +1891,20 @@ class PortalService:
             waiting = state.waiting
             if waiting is None:
                 return _ReleaseFacts(state, None, None, read_at)
+            # Asked only now that a production approval waits: whether the pipeline takes it only
+            # with a release receipt. A failure leaves that not known, which refuses an approval.
+            said: dict[str, Any] = {"needs_receipt": None, "declaration_error": None}
+            try:
+                said["needs_receipt"] = pipeline_state.needs_receipt(client, pipeline_name)
+            except Exception as exc:  # noqa: BLE001 - the approval is still shown, and an approval is refused
+                said["declaration_error"] = error_code(exc)
+                logger.warning("The declaration of a pipeline could not be read: %s", said["declaration_error"])
             try:
                 listing = pipeline_state.action_runs(client, pipeline_name, waiting.execution_id)
             except Exception as exc:  # noqa: BLE001 - the approval is still shown, and an approval is refused
                 code = error_code(exc)
                 logger.warning("The action executions of an execution could not be read: %s", code)
-                return _ReleaseFacts(state, None, code, read_at)
+                return _ReleaseFacts(state, None, code, read_at, **said)
             approval = release_approval.waiting_run(listing, waiting)
             since = release_approval.began_to_wait(approval)
             return _ReleaseFacts(
@@ -1866,11 +1913,13 @@ class PortalService:
                 None,
                 read_at,
                 release_approval.deployments_before(listing, approval),
+                **said,
             )
 
         def lifetime(facts: _ReleaseFacts) -> float:
             waiting = facts.state.waiting
-            gap = facts.actions_error or (waiting is not None and waiting.waiting_since is None)
+            unread = facts.actions_error or facts.declaration_error
+            gap = unread or (waiting is not None and waiting.waiting_since is None)
             return 0.0 if gap else self.settings.cache_ttl_seconds
 
         key = ("release-approval", pipeline_name)

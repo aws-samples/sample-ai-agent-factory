@@ -1,6 +1,6 @@
 # Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 # SPDX-License-Identifier: MIT-0
-"""Release approval, the pure part: the rules REL-01 to REL-04, what a pipeline's state says, and what a release reads.
+"""Release approval, the pure part: the rules REL-01 to REL-05, what a pipeline's state says, and what a release reads.
 
 Every refusal has its positive twin beside it.
 """
@@ -17,12 +17,13 @@ from typing import Any
 
 import boto3
 import pytest
-from botocore.exceptions import ClientError
+from botocore.exceptions import ClientError, ParamValidationError
 from botocore.stub import Stubber
 
 from portal_api import authorities, release
 from portal_api.actions import audit_writer
 from portal_api.actions import release as release_calls
+from portal_api.actions.engine import rule_of
 from portal_api.aws import audit as audit_reader
 from portal_api.aws import pipeline_state, pipelines
 from portal_api.config import RELEASE_APPROVER_ROLE, ConfigError, load_settings
@@ -30,9 +31,17 @@ from portal_api.models.portal import AuditEvent
 from portal_api.models.release import ReleaseDecisionInput
 from tests.conftest import BASE_ENV, CELL_ACCOUNT, OTHER_ACCOUNT, REGION
 from tests.fakes import FakeDynamo
-from tests.release_fakes import FakeCodePipeline, workload_stages
+from tests.release_fakes import (
+    ASSETS_HOLD,
+    HAND_OFF,
+    FakeCodePipeline,
+    blueprint_stages,
+    other_approvals,
+    workload_stages,
+)
 
 TABLE = BASE_ENV["PORTAL_AUDIT_TABLE"]
+API = Path(__file__).resolve().parents[1]
 EXECUTION = "0a1b2c3d-0000-4000-8000-00000000000a"
 OTHER_EXECUTION = "0a1b2c3d-0000-4000-8000-00000000000b"
 APPROVAL_RUN = "0a1b2c3d-0000-4000-8000-0000000000aa"  # the action execution of an approval that waits
@@ -54,6 +63,8 @@ def decide(**overrides: Any) -> release.ReleaseDecision:
         "has_gate": True,
         "gate": GATE_OK,
         "evidence_attested": False,
+        # The pipeline's declaration was read, and it asks for no release receipt with the approval.
+        "needs_receipt": False,
     }
     values.update(overrides)
     return release.evaluate(**values)
@@ -191,6 +202,221 @@ def test_a_pipeline_without_a_gate_is_approved_only_with_the_attestation():
     assert decide(action="reject", has_gate=False, gate=None).allowed
 
 
+# --- REL-05: a pipeline that takes its production approval only with a release receipt -------------------
+
+
+def test_a_pipeline_that_takes_its_approval_only_with_a_receipt_is_not_approved_and_can_be_rejected():
+    refused = decide(needs_receipt=True)
+    assert (refused.allowed, refused.status, refused.reason) == (False, 403, release.RECEIPT_REQUIRED)
+    assert decide(needs_receipt=False).allowed  # twin: a pipeline that asks for no receipt
+    # It is the pipeline that refuses, so it refuses everybody who may decide: every role, and the
+    # platform role with every tenant.
+    for role in sorted(authorities.RELEASE_APPROVER_ROLES):
+        assert decide(role=role, needs_receipt=True).reason == release.RECEIPT_REQUIRED
+        assert decide(role=role, needs_receipt=False).allowed  # twin
+    assert decide(role="platform", held_tenants=(), holds_all_tenants=True, needs_receipt=True).status == 403
+    # A rejection is what it is in every pipeline: the rule is not asked of it.
+    assert decide(action="reject", needs_receipt=True).allowed
+    # The refusal sends nobody to the pipeline's console to approve there, and names no person.
+    assert "console" not in release.RECEIPT_REQUIRED.lower() and "ann-1" not in refused.reason
+    assert release.RECEIPT_REQUIRED.endswith("a rejection can (REL-05-N)")
+    # Neither the evidence that was attested nor a gate that succeeded stands in for the receipt.
+    assert decide(needs_receipt=True, evidence_attested=True, has_gate=False).reason == release.RECEIPT_REQUIRED
+
+
+def test_a_pipeline_of_which_that_is_not_known_is_not_approved_either():
+    not_known = decide(needs_receipt=None)
+    assert (not_known.allowed, not_known.status, not_known.reason) == (False, 409, release.RECEIPT_NOT_KNOWN)
+    assert decide(action="reject", needs_receipt=None).allowed  # a rejection stays open
+    # Left out, it is not known: a caller that forgets to say it gets no approval.
+    facts = {
+        "action": "approve",
+        "role": "approver",
+        "principal_id": "ann-1",
+        "pipeline_tenants": {"ws1"},
+        "held_tenants": ("ws1",),
+        "holds_all_tenants": False,
+        "waiting_execution_id": EXECUTION,
+        "reviewed_execution_id": EXECUTION,
+        "approved_proposers": frozenset(),
+        "has_gate": True,
+        "gate": GATE_OK,
+    }
+    assert release.evaluate(**facts).reason == release.RECEIPT_NOT_KNOWN
+    assert release.evaluate(**facts, needs_receipt=False).allowed  # twin: said, and no receipt is asked for
+    assert release.evaluate(**{**facts, "action": "reject"}).allowed
+    # The rule on its own.
+    assert release.receipt_refusal(needs_receipt=False) is None
+    assert release.receipt_refusal(needs_receipt=True).reason == release.RECEIPT_REQUIRED
+    assert release.receipt_refusal(needs_receipt=None).reason == release.RECEIPT_NOT_KNOWN
+
+
+def test_the_receipt_rule_is_about_the_pipeline_and_not_about_who_asks():
+    """A front end heads a refusal by its rule: this one is about the release, like the gate."""
+    assert release.AUTHORITY_RULES == frozenset({"REL-01", "REL-03"})
+    for said in (release.RECEIPT_REQUIRED, release.RECEIPT_NOT_KNOWN):
+        assert release.refusal_rule(said) == "REL-05-N" == rule_of(said)
+        assert release.refusal_rule(said)[:6] not in release.AUTHORITY_RULES
+    # It comes before the two rules about the person, so the proposer of an approved change is
+    # told what holds for everybody, and after the two that say who has a part in the release.
+    proposer = {"approved_proposers": frozenset({"ann-1"}), "needs_receipt": True}
+    assert decide(**proposer).reason == release.RECEIPT_REQUIRED
+    assert "REL-03-N" in decide(**{**proposer, "needs_receipt": False}).reason  # twin
+    failed = {"gate": release.GateRun(found=True, status="Failed"), "needs_receipt": True}
+    assert decide(**failed).reason == release.RECEIPT_REQUIRED
+    assert "REL-04-N" in decide(**{**failed, "needs_receipt": False}).reason  # twin
+    assert "REL-01-N" in decide(role="developer", needs_receipt=True).reason
+    assert "REL-02-N" in decide(waiting_execution_id=None, needs_receipt=True).reason
+    assert "REL-02-N" in decide(reviewed_execution_id=OTHER_EXECUTION, needs_receipt=True).reason
+
+
+def _declaration(*stages: tuple[str, list[dict[str, Any]]]) -> dict[str, Any]:
+    """An answer of ``GetPipeline`` with these stages, each a name and its actions."""
+    declared = [{"name": name, "actions": actions} for name, actions in stages]
+    return {"pipeline": {"name": "p", "stages": declared, "version": 3, "pipelineType": "V2"}, "metadata": {}}
+
+
+def _build(name: str, variables: Any = None, **settings: Any) -> dict[str, Any]:
+    """An AWS CodeBuild action as the service declares one, with these environment variables when any are given."""
+    configuration: dict[str, Any] = {"ProjectName": f"{name}Project", **settings}
+    if variables is not None:
+        configuration["EnvironmentVariables"] = variables if isinstance(variables, str) else json.dumps(variables)
+    return {
+        "name": name,
+        "actionTypeId": {"category": "Build", "owner": "AWS", "provider": "CodeBuild", "version": "1"},
+        "runOrder": 3,
+        "configuration": configuration,
+    }
+
+
+def _variable(name: str) -> dict[str, str]:
+    return {"name": name, "type": "PLAINTEXT", "value": "#{codepipeline.PipelineExecutionId}"}
+
+
+APPROVAL = {
+    "name": "ProdGatewayApproval",
+    "actionTypeId": {"category": "Approval", "provider": "Manual"},
+    "runOrder": 2,
+}
+MARKER = [_variable("CANARY_PIPELINE_EXECUTION_ID")]
+
+
+def test_a_pipeline_with_the_managed_canary_is_told_by_its_declaration():
+    """True: the stage Prod has an action CanaryDeploy whose environment variables name the execution id."""
+    canary = _declaration(
+        ("Source", []), ("Prod", [APPROVAL, _build("CanaryDeploy", MARKER), _build("CanarySoak", MARKER)])
+    )
+    assert release.declares_receipt(canary) is True
+    # Beside other variables, in any place of the list.
+    among = [_variable("CANARY_PERCENT"), *MARKER, _variable("OTHER")]
+    assert release.declares_receipt(_declaration(("Prod", [_build("CanaryDeploy", among)]))) is True
+    # The names are the ones the pipeline's source and the stack use, and this module holds them once.
+    assert (release.RECEIPT_ACTION, release.RECEIPT_VARIABLE) == ("CanaryDeploy", "CANARY_PIPELINE_EXECUTION_ID")
+    assert release.ENVIRONMENT_SETTING == "EnvironmentVariables" and release.APPROVAL_STAGE == "Prod"
+
+
+@pytest.mark.parametrize(
+    ("case", "stages"),
+    [
+        ("the canary step with no environment variables", (("Prod", [APPROVAL, _build("CanaryDeploy")]),)),
+        ("the canary step with other variables", (("Prod", [_build("CanaryDeploy", [_variable("CANARY_PERCENT")])]),)),
+        ("the canary step with an empty list", (("Prod", [_build("CanaryDeploy", [])]),)),
+        ("no canary step", (("Prod", [APPROVAL, _build("Deploy")]),)),
+        (
+            "an action of that name in another stage",
+            (("Canary", [_build("CanaryDeploy", MARKER)]), ("Prod", [APPROVAL])),
+        ),
+        (
+            "the variable on another action",
+            (("Prod", [APPROVAL, _build("CanarySoak", MARKER), _build("CanaryDeploy")]),),
+        ),
+        ("a name that differs in case", (("Prod", [_build("canarydeploy", MARKER)]),)),
+        (
+            "a variable that differs in case",
+            (("Prod", [_build("CanaryDeploy", [_variable("canary_pipeline_execution_id")])]),),
+        ),
+        ("a stage that differs in case", (("prod", [_build("CanaryDeploy", MARKER)]),)),
+        ("no production stage", (("Source", []), ("Build", [_build("Synth")]))),
+        ("no stage at all", ()),
+        ("an action with no settings", (("Prod", [{"name": "CanaryDeploy", "runOrder": 3}]),)),
+    ],
+)
+def test_a_declaration_that_was_read_and_has_no_such_step_says_so(case, stages):
+    assert release.declares_receipt(_declaration(*stages)) is False, case
+
+
+@pytest.mark.parametrize(
+    ("case", "declaration"),
+    [
+        ("no answer", None),
+        ("an answer that is no object", "pipeline"),
+        ("an answer with no pipeline", {"metadata": {}}),
+        ("a pipeline that is no object", {"pipeline": "p"}),
+        ("a pipeline with no stages", {"pipeline": {"name": "p"}}),
+        ("stages that are no list", {"pipeline": {"stages": {"Prod": []}}}),
+        ("a stage that is no object", {"pipeline": {"stages": ["Prod"]}}),
+        ("a stage with no name", {"pipeline": {"stages": [{"actions": []}]}}),
+        ("a production stage with no actions", {"pipeline": {"stages": [{"name": "Prod"}]}}),
+        ("actions that are no list", {"pipeline": {"stages": [{"name": "Prod", "actions": {}}]}}),
+        ("an action that is no object", _declaration(("Prod", ["CanaryDeploy"]))),  # type: ignore[list-item]
+        ("an action with no name", _declaration(("Prod", [{"configuration": {}}]))),
+        ("settings that are no object", _declaration(("Prod", [{"name": "CanaryDeploy", "configuration": "x"}]))),
+        ("variables that are no text", _declaration(("Prod", [_build("CanaryDeploy", EnvironmentVariables=MARKER)]))),
+        (
+            "variables that are no JSON",
+            _declaration(("Prod", [_build("CanaryDeploy", "CANARY_PIPELINE_EXECUTION_ID")])),
+        ),
+        ("variables that are cut short", _declaration(("Prod", [_build("CanaryDeploy", json.dumps(MARKER)[:-2])]))),
+        (
+            "variables that are an object",
+            _declaration(("Prod", [_build("CanaryDeploy", {"CANARY_PIPELINE_EXECUTION_ID": "x"})])),
+        ),
+        (
+            "a variable that is no object",
+            _declaration(("Prod", [_build("CanaryDeploy", ["CANARY_PIPELINE_EXECUTION_ID"])])),
+        ),
+        ("a variable with no name", _declaration(("Prod", [_build("CanaryDeploy", [{"value": "x"}])]))),
+        ("a variable whose name is no text", _declaration(("Prod", [_build("CanaryDeploy", [{"name": 7}])]))),
+        ("variables nested too deep to read", _declaration(("Prod", [_build("CanaryDeploy", "[" * 100_000)]))),
+    ],
+)
+def test_a_declaration_that_cannot_be_read_is_not_known_and_never_taken_for_no_canary(case, declaration):
+    assert release.declares_receipt(declaration) is None, case
+    # Not known refuses an approval exactly as a pipeline that is known to need a receipt, and no rejection.
+    assert not decide(needs_receipt=release.declares_receipt(declaration)).allowed
+    assert decide(action="reject", needs_receipt=release.declares_receipt(declaration)).allowed
+
+
+def test_a_variable_list_that_cannot_be_read_is_not_outweighed_by_one_that_can():
+    """One part of the declaration that cannot be read leaves the whole not known, whatever the rest says."""
+    broken = {"name": "CanaryDeploy", "configuration": "x"}
+    assert release.declares_receipt(_declaration(("Prod", [APPROVAL, broken]))) is None
+    # A stage that is not the production stage is not looked into: what it holds decides nothing.
+    assert (
+        release.declares_receipt(_declaration(("Canary", [broken]), ("Prod", [_build("CanaryDeploy", MARKER)]))) is True
+    )
+    assert release.declares_receipt(_declaration(("Canary", [broken]), ("Prod", [APPROVAL]))) is False
+
+
+def test_the_declaration_is_read_with_one_request_and_only_the_answer_leaves():
+    fake = FakeCodePipeline()
+    fake.add("plain")
+    fake.add("canary")
+    fake.with_managed_canary("canary")
+    assert pipeline_state.needs_receipt(fake, "plain") is False
+    assert pipeline_state.needs_receipt(fake, "canary") is True
+    assert fake.calls == [("get_pipeline", {"name": "plain"}), ("get_pipeline", {"name": "canary"})]
+    # What the stand-in declares is what the function is given: stages, actions, and the variables as one text.
+    prod = fake.get_pipeline(name="canary")["pipeline"]["stages"][-1]
+    step = next(action for action in prod["actions"] if action["name"] == "CanaryDeploy")
+    assert prod["name"] == "Prod" and isinstance(step["configuration"]["EnvironmentVariables"], str)
+    # A declaration that is there and cannot be read is not known. One that was not returned raises.
+    fake.pipelines["canary"].declared = {"pipeline": {"name": "canary"}}
+    assert pipeline_state.needs_receipt(fake, "canary") is None
+    with pytest.raises(ClientError):
+        pipeline_state.needs_receipt(fake, "absent")
+
+
 # --- the order of the rules, and what an allowed decision records ----------------------------------------
 
 
@@ -199,6 +425,7 @@ def test_the_rules_are_applied_in_their_order_and_the_first_that_fails_decides()
         "role": "developer",
         "held_tenants": ("ws2",),
         "waiting_execution_id": None,
+        "needs_receipt": True,
         "approved_proposers": frozenset({"ann-1"}),
         "gate": release.GateRun(found=True, status="Failed"),
     }
@@ -208,6 +435,12 @@ def test_the_rules_are_applied_in_their_order_and_the_first_that_fails_decides()
     everything_wrong["held_tenants"] = ("ws1",)
     assert "REL-02-N" in decide(**everything_wrong).reason
     everything_wrong["waiting_execution_id"] = EXECUTION
+    # The third: the pipeline takes no approval from the portal. The proposer is told that, and
+    # not that the proposer may not approve.
+    assert decide(**everything_wrong).reason == release.RECEIPT_REQUIRED
+    everything_wrong["needs_receipt"] = None
+    assert decide(**everything_wrong).reason == release.RECEIPT_NOT_KNOWN
+    everything_wrong["needs_receipt"] = False
     assert "REL-03-N" in decide(**everything_wrong).reason
     everything_wrong["approved_proposers"] = frozenset()
     assert "REL-04-N" in decide(**everything_wrong).reason
@@ -217,12 +450,13 @@ def test_the_rules_are_applied_in_their_order_and_the_first_that_fails_decides()
 
 def test_an_allowed_decision_names_each_rule_that_held():
     approved = decide().reason
-    for rule in ("REL-01-P", "REL-02-P", "REL-03-P", "REL-04-P"):
+    for rule in ("REL-01-P", "REL-02-P", "REL-03-P", "REL-04-P", "REL-05-P"):
         assert rule in approved
     assert approved.startswith("approval of the production release") and "evaluation gate" in approved
     rejected = decide(action="reject").reason
     assert rejected.startswith("rejection of the production release")
     assert "REL-01-P" in rejected and "REL-02-P" in rejected and "REL-03" not in rejected and "REL-04" not in rejected
+    assert "REL-05" not in rejected and "receipt" not in rejected  # the rule is not asked of a rejection
     # No refusal and no allowed reason carries a dash that is not a hyphen.
     texts = [value for name, value in vars(release).items() if name.isupper() and isinstance(value, str)]
     assert len(texts) > 12 and all(
@@ -275,24 +509,35 @@ def test_an_approval_that_is_answered_no_longer_waits():
 
 
 def test_only_the_production_approval_counts():
-    """An approval that waits in another stage, or under another name, is not the one the portal decides."""
+    """An approval that waits in another stage, or under another name, is not the one the portal decides.
+
+    It is not taken for the production approval and not for one that cannot
+    be decided. It is read as a pause, which says where the pipeline waits.
+    """
     stages = (("RegistryRoles", ("GatewayPermissionReady",)), ("Prod", ("EvaluationGate", "ProdApproval")))
     service = FakeCodePipeline()
     service.add("p", stages)
     service.pipelines["p"].executions.append(_execution("e-1", "RegistryRoles"))
     service.run("p", "e-1", "RegistryRoles", "GatewayPermissionReady", "InProgress")
     assert service.pipelines["p"].runs[-1].token  # it does wait, with a token
-    assert release.approval_state(state_of(service)) == release.ApprovalState(None, False, True)
+    # The stage names an execution that is no execution id: the pause is read, and names none.
+    hand_off = release.Pause("RegistryRoles", "GatewayPermissionReady", None, None)
+    assert release.approval_state(state_of(service)) == release.ApprovalState(None, False, True, (hand_off,))
     # A manual approval of another name in the production stage.
-    service.add("q", (("Prod", ("SecurityReview",)),))
-    service.pipelines["q"].executions.append(_execution("e-2", "Prod"))
-    service.run("q", "e-2", "Prod", "SecurityReviewApproval", "InProgress")
-    assert release.approval_state(state_of(service, "q")).waiting is None
+    service.add("q", (("Prod", ("SecurityReviewApproval",)),))
+    service.pipelines["q"].executions.append(_execution(EXECUTION, "Prod"))
+    service.run("q", EXECUTION, "Prod", "SecurityReviewApproval", "InProgress")
+    review = release.Pause("Prod", "SecurityReviewApproval", EXECUTION, None)
+    assert release.approval_state(state_of(service, "q")) == release.ApprovalState(None, False, False, (review,))
     # And a stage of another name that holds an action of the right one.
     service.add("r", (("Staging", ("ProdApproval",)),))
-    service.pipelines["r"].executions.append(_execution("e-3", "Staging"))
-    service.run("r", "e-3", "Staging", "ProdApproval", "InProgress")
-    assert release.approval_state(state_of(service, "r")).waiting is None
+    service.pipelines["r"].executions.append(_execution(EXECUTION, "Staging"))
+    service.run("r", EXECUTION, "Staging", "ProdApproval", "InProgress")
+    staged = release.Pause("Staging", "ProdApproval", EXECUTION, None)
+    assert release.approval_state(state_of(service, "r")) == release.ApprovalState(None, False, False, (staged,))
+    # No token is handed out for any of the three.
+    for name in ("p", "q", "r"):
+        assert pipeline_state.read_for_decision(service, name)[1] is None
 
 
 def _execution(execution_id: str, stage: str) -> Any:
@@ -352,6 +597,325 @@ def test_a_state_of_any_shape_is_read_without_an_error():
 
 def _waiting_action() -> dict[str, Any]:
     return {"actionName": "ProdApproval", "latestExecution": {"status": "InProgress", "token": str(uuid.uuid4())}}
+
+
+# --- a pipeline that is paused at a manual approval the portal does not decide ---------------------------
+
+# The blueprint's Workload pipeline of a generated agent with a Tool Gateway, a Runtime and Memory,
+# and its manual approvals that are not the production approval, as (stage, action), in its order.
+GENERATED = blueprint_stages("ws1", "orders", gateway=True, evaluation=True)
+OTHER_APPROVALS = other_approvals(GENERATED)
+BY_STEP = [action.rsplit(".", 1)[-1] for _stage, action in OTHER_APPROVALS]
+
+
+def test_the_pipeline_of_a_generated_agent_stops_at_five_manual_approvals_beside_its_production_approval():
+    assert OTHER_APPROVALS == (
+        ("Assets", "AssetsQualifiedBeforeRegistryRoles"),
+        ("RegistryRoles", "AgenticAI-ws1-orders-prod-RegistryRoles.ProdRegistryRolesPlanReview"),
+        ("RegistryRoles", "GatewayPermissionReady"),
+        ("Prod", "AgenticAI-ws1-orders-prod-ToolGateway.ProdToolGatewayPlanReview"),
+        ("Prod", "AgenticAI-ws1-orders-prod-RuntimeMemory.ProdRuntimeMemoryPlanReview"),
+    )
+    assert (ASSETS_HOLD, HAND_OFF) == (OTHER_APPROVALS[0][1], OTHER_APPROVALS[2][1])
+    # The two in the stage Prod follow the production approval: an execution reaches them once it was approved.
+    prod = dict(GENERATED)["Prod"]
+    assert prod.index("ProdGatewayApproval") < min(prod.index(action) for stage, action in OTHER_APPROVALS[3:])
+    # The pipelines without a generated agent have the hand-off alone, or none.
+    assert other_approvals(blueprint_stages("ws1", "orders", gateway=True)) == (("RegistryRoles", HAND_OFF),)
+    assert other_approvals(blueprint_stages("ws1", "orders", gateway=False)) == ()
+    # None of these names is written in the portal's code: they are read from the pipeline's state.
+    code = "".join(path.read_text(encoding="utf-8") for path in sorted((API / "portal_api").rglob("*.py")))
+    assert len(code) > 1_000_000
+    for name in ("AssetsQualified", "GatewayPermissionReady", "PlanReview"):
+        assert name not in code, name
+    assert 'APPROVAL_ACTIONS = ("ProdGatewayApproval", "ProdApproval")' in code  # twin: the two it does decide
+
+
+@pytest.mark.parametrize(("stage", "action"), OTHER_APPROVALS, ids=BY_STEP)
+def test_a_pause_at_each_of_them_is_read_from_the_state_with_its_stage_and_its_action(stage, action):
+    service = FakeCodePipeline()
+    service.add("p", GENERATED)
+    assert release.approval_state(state_of(service)) == release.ApprovalState(None, False, True)  # nothing ran yet
+    service.pause_at("p", stage, action, EXECUTION)
+    state = state_of(service)
+    found = release.approval_state(state)
+    assert found == release.ApprovalState(None, False, True, (release.Pause(stage, action, EXECUTION, None),), 0)
+    # The pipeline does hold a token for it. It is in nothing that was read, and none is handed out.
+    token = service.waiting_at("p", stage, action).token
+    assert token and token in json.dumps(state, default=str)
+    assert token not in repr(found) and token not in repr(pipeline_state.read(service, "p"))
+    assert pipeline_state.read_for_decision(service, "p") == (found, None)
+    assert release.approval_token(state, release.Waiting(stage, action, EXECUTION, None)) is None
+    # Once it was answered in the pipeline, nothing is paused there.
+    answered = service.waiting_at("p", stage, action)
+    answered.status, answered.token = "Succeeded", None
+    assert release.approval_state(state_of(service)) == release.ApprovalState(None, False, True)
+
+
+@pytest.mark.parametrize(("stage", "action"), OTHER_APPROVALS, ids=BY_STEP)
+def test_a_production_approval_that_waits_is_read_as_before_beside_a_pause(stage, action):
+    """With a production approval waiting at the same time: that one waits, and its token is the one handed out."""
+    service = FakeCodePipeline()
+    service.add("p", GENERATED)
+    ahead = service.start("p", OTHER_EXECUTION)
+    alone = release.approval_state(state_of(service))
+    assert alone.waiting == release.Waiting("Prod", "ProdGatewayApproval", ahead, None, service.approval("p").run_id)
+    assert alone.pauses == ()
+    if stage != "Prod":
+        # A later execution is paused in a stage before the one that holds the production approval.
+        service.pause_at("p", stage, action, EXECUTION)
+        state, paused = state_of(service), EXECUTION
+    else:
+        # A stage holds one execution, and these two reviews follow the production approval in it:
+        # the pipeline service does not show both at once. A state that did is read the same way.
+        state, paused = state_of(service), ahead
+        prod = next(part for part in state["stageStates"] if part["stageName"] == "Prod")
+        review = next(part for part in prod["actionStates"] if part["actionName"] == action)
+        review["latestExecution"] = {"status": "InProgress", "token": str(uuid.uuid4())}
+    found = release.approval_state(state)
+    assert (found.waiting, found.undecidable, found.has_gate) == (alone.waiting, False, True)
+    assert found.pauses == (release.Pause(stage, action, paused, None),)
+    assert release.approval_token(state, found.waiting) == service.approval("p").token
+    # What may be decided is what it is without the pause: the production approval, for its own execution.
+    facts = {"pauses": found.pauses, "pauses_more": found.pauses_more}
+    assert decide(waiting_execution_id=ahead, reviewed_execution_id=ahead, **facts).allowed
+    assert decide(waiting_execution_id=ahead, reviewed_execution_id=ahead, **facts).reason == decide().reason
+    assert decide(waiting_execution_id=ahead, **facts).reason == release.ANOTHER_EXECUTION
+
+
+def test_two_pauses_at_once_are_both_read_in_the_order_of_the_pipelines_stages():
+    service = FakeCodePipeline()
+    service.add("p", GENERATED)
+    service.pause_at("p", "RegistryRoles", HAND_OFF, OTHER_EXECUTION)  # the execution that is further along
+    service.pause_at("p", "Assets", ASSETS_HOLD, EXECUTION)
+    found = release.approval_state(state_of(service))
+    assert (found.waiting, found.undecidable, found.pauses_more) == (None, False, 0)
+    assert found.pauses == (
+        release.Pause("Assets", ASSETS_HOLD, EXECUTION, None),
+        release.Pause("RegistryRoles", HAND_OFF, OTHER_EXECUTION, None),
+    )
+    assert release.nothing_waits(found.pauses) == (
+        "no production approval of this agent's pipeline waits for a decision; the pipeline is paused at the manual "
+        "approval AssetsQualifiedBeforeRegistryRoles in stage Assets and the manual approval GatewayPermissionReady "
+        "in stage RegistryRoles, which are answered in the pipeline and not in the portal (REL-02-N)"
+    )
+    # Two in one stage, which a pipeline can run side by side, are two pauses as well.
+    side_by_side = {
+        "stageStates": [
+            {
+                "stageName": "Checks",
+                "latestExecution": {"pipelineExecutionId": EXECUTION, "status": "InProgress"},
+                "actionStates": [_paused("Legal"), {"actionName": "Scan"}, _paused("Finance")],
+            }
+        ]
+    }
+    assert release.approval_state(side_by_side).pauses == (
+        release.Pause("Checks", "Legal", EXECUTION, None),
+        release.Pause("Checks", "Finance", EXECUTION, None),
+    )
+
+
+def _paused(action: Any, **more: Any) -> dict[str, Any]:
+    """A manual approval that waits, as the state shows one: in progress, with a token."""
+    return {"actionName": action, "latestExecution": {"status": "InProgress", "token": str(uuid.uuid4()), **more}}
+
+
+def _stage(name: Any, *actions: dict[str, Any], execution: Any = EXECUTION) -> dict[str, Any]:
+    return {"stageName": name, "latestExecution": {"pipelineExecutionId": execution}, "actionStates": list(actions)}
+
+
+def test_what_marks_a_pause_is_a_run_in_progress_that_holds_a_token_and_the_token_is_not_looked_at():
+    def pauses(*actions: dict[str, Any]) -> tuple[release.Pause, ...]:
+        return release.approval_state({"stageStates": [_stage("Hold", *actions)]}).pauses
+
+    assert pauses(_paused("Review")) == (release.Pause("Hold", "Review", EXECUTION, None),)
+    # In progress without a token is any action that runs: a build, a deployment. It is no pause.
+    assert pauses({"actionName": "Build", "latestExecution": {"status": "InProgress"}}) == ()
+    # A token on a run that ended is no pause either: the approval was answered.
+    for status in ("Succeeded", "Failed", "Abandoned", None):
+        assert pauses({"actionName": "Review", "latestExecution": {"status": status, "token": "t"}}) == ()
+    # Whatever the token holds, the pause is read the same, and nothing of the token is in what was read.
+    for value in ("not-a-token", "", 7777777, str(uuid.uuid4())):
+        found = release.approval_state({"stageStates": [_stage("Hold", _paused("Review", token=value))]})
+        assert found.pauses == (release.Pause("Hold", "Review", EXECUTION, None),), value
+        assert str(value) == "" or str(value) not in repr(found)
+    # A pipeline that runs its executions in parallel gives no token in its state: its pause is not seen.
+    service = FakeCodePipeline()
+    service.add("p", GENERATED, parallel=True)
+    service.pause_at("p", "Assets", ASSETS_HOLD)
+    assert release.approval_state(state_of(service)) == release.ApprovalState(None, False, True)
+    # Twin: the same pipeline with its executions one after the other.
+    service.add("q", GENERATED)
+    service.pause_at("q", "Assets", ASSETS_HOLD)
+    assert [pause.action for pause in release.approval_state(state_of(service, "q")).pauses] == [ASSETS_HOLD]
+
+
+def test_since_when_a_pause_waits_is_said_only_when_the_state_says_it():
+    def since(**more: Any) -> str | None:
+        (pause,) = release.approval_state({"stageStates": [_stage("Hold", _paused("Review", **more))]}).pauses
+        return pause.since
+
+    # As measured for the production approval: an approval that still waits holds no time. Not known.
+    assert since() is None
+    # A state that holds one is believed, to the second and in UTC.
+    assert since(lastStatusChange=NOW) == "2026-11-30T12:00:00Z"
+    plus_two = dt.timezone(dt.timedelta(hours=2))
+    assert since(lastStatusChange=dt.datetime(2026, 11, 30, 14, 0, tzinfo=plus_two)) == "2026-11-30T12:00:00Z"
+    # Anything that is not a time says nothing.
+    for odd in ("2026-11-30T12:00:00Z", "yesterday", 1764504000, None):
+        assert since(lastStatusChange=odd) is None, odd
+    # No other request is made for it: the read is the one request it was.
+    service = FakeCodePipeline()
+    service.add("p", GENERATED)
+    service.pause_at("p", "Assets", ASSETS_HOLD)
+    assert pipeline_state.read(service, "p").pauses[0].since is None
+    assert service.operations() == ["get_pipeline_state"]
+
+
+def test_the_names_and_the_execution_of_a_pause_are_shown_as_names_and_as_an_id_or_not_at_all():
+    def read(stage: Any, action: Any, execution: Any = EXECUTION) -> release.Pause:
+        (pause,) = release.approval_state({"stageStates": [_stage(stage, _paused(action), execution=execution)]}).pauses
+        return pause
+
+    # The characters the pipeline service allows in a name are kept, every one.
+    allowed = "AgenticAI-ws1-orders-prod-ToolGateway.Prod_Plan@Review"
+    assert read(allowed, allowed) == release.Pause(allowed, allowed, EXECUTION, None)
+    # Anything else is dropped, so a name cannot bring a sentence, a line or markup of its own.
+    assert read("Hold", "Review (REL-01-N)\n<b>now</b>").action == "ReviewREL-01-Nbnowb"
+    assert read("Pro d", "x").stage == "Prod"
+    assert len(read("Hold", "a" * 300).action) == release.MAX_NAME == 100
+    # A name that is none is said to be none, and the pause is still read.
+    for odd in (None, 7, "", "()", ["Review"]):
+        assert read("Hold", odd).action == release.NOT_NAMED == "not named"
+        assert read(odd, "Review").stage == release.NOT_NAMED
+    # An execution is shown when it is an execution id, and never as whatever else the state holds.
+    for odd in ("e-1", "", None, 7, EXECUTION.upper(), f"{EXECUTION} and more"):
+        assert read("Hold", "Review", odd).execution_id is None, odd
+    assert release.approval_state(
+        {"stageStates": [{"stageName": "Hold", "actionStates": [_paused("Review")]}]}
+    ).pauses == (release.Pause("Hold", "Review", None, None),)
+
+
+def test_no_more_than_twenty_pauses_are_listed_and_the_rest_are_counted():
+    many = {"stageStates": [_stage(f"Stage{at:02d}", _paused(f"Review{at:02d}")) for at in range(25)]}
+    found = release.approval_state(many)
+    assert (len(found.pauses), found.pauses_more, release.MAX_PAUSES) == (20, 5, 20)
+    assert [pause.stage for pause in found.pauses] == [f"Stage{at:02d}" for at in range(20)]
+    said = release.nothing_waits(found.pauses, found.pauses_more)
+    assert said == (
+        "no production approval of this agent's pipeline waits for a decision; the pipeline is paused at the manual "
+        "approval Review00 in stage Stage00, the manual approval Review01 in stage Stage01, the manual approval "
+        "Review02 in stage Stage02 and 22 more, which are answered in the pipeline and not in the portal (REL-02-N)"
+    )
+    # Twenty exactly: none is counted beyond the list.
+    exact = release.approval_state({"stageStates": many["stageStates"][:20]})
+    assert (len(exact.pauses), exact.pauses_more) == (20, 0)
+
+
+def test_the_refusal_names_where_the_pipeline_is_paused_and_is_the_same_rule_with_the_same_status():
+    hold = release.Pause("Assets", ASSETS_HOLD, EXECUTION)
+    for action in release.ACTIONS:
+        refused = decide(action=action, waiting_execution_id=None, pauses=(hold,))
+        assert (refused.allowed, refused.status) == (False, 409)
+        assert refused.reason == (
+            "no production approval of this agent's pipeline waits for a decision; the pipeline is paused at the "
+            "manual approval AssetsQualifiedBeforeRegistryRoles in stage Assets, which is answered in the pipeline "
+            "and not in the portal (REL-02-N)"
+        )
+        # Twin: with nothing paused the sentence is the one it was.
+        assert decide(action=action, waiting_execution_id=None).reason == release.NOTHING_WAITS
+    assert release.nothing_waits() == release.nothing_waits(()) == release.NOTHING_WAITS
+    assert release.nothing_waits((hold,)).startswith(release.NOTHING_WAITS.removesuffix(" (REL-02-N)") + "; ")
+    # A production approval that cannot be decided here is still said as that: it is the one in progress.
+    assert decide(waiting_execution_id=None, undecidable=True, pauses=(hold,)).reason == release.NOT_DECIDABLE
+    # REL-01 is asked first, so a caller it refuses is told nothing of the pause.
+    for stranger in ({"role": "developer"}, {"held_tenants": ("ws2",)}, {"role": "", "principal_id": ""}):
+        refused = decide(waiting_execution_id=None, pauses=(hold,), **stranger)
+        assert refused.status == 403 and "Assets" not in refused.reason and "paused" not in refused.reason
+    # The execution of the pause is in no refusal, and the caller's own is not either.
+    assert EXECUTION not in release.nothing_waits((hold,))
+    # The longest refusal there can be is within what the audit trail keeps of a reason, with the rule at its end.
+    long = release.Pause("s" * 100, "a" * 100)
+    longest = release.nothing_waits((long,) * 20, 999)
+    assert len(longest) < 1000 and longest.endswith(
+        "and 1016 more, which are answered in the pipeline and not in the portal (REL-02-N)"
+    )
+
+
+def test_the_rule_of_a_refusal_is_the_one_its_sentence_ends_with():
+    """What a refusal is recorded once under: its rule, whatever names of the pipeline its sentence holds."""
+    refusals = (
+        release.ROLE_REFUSED,
+        release.TENANT_REFUSED,
+        release.NOTHING_WAITS,
+        release.ANOTHER_EXECUTION,
+        release.NOT_DECIDABLE,
+        release.ANSWERED_MEANWHILE,
+        release.PROPOSER_REFUSED,
+        release.PROPOSERS_NOT_KNOWN,
+        release.GATE_NOT_READ,
+        release.GATE_DID_NOT_RUN,
+        release.GATE_NOT_SUCCEEDED,
+        release.NOT_ATTESTED,
+        release.RECEIPT_REQUIRED,
+        release.RECEIPT_NOT_KNOWN,
+    )
+    # Every refusal of the rules ends with its rule, and is filed under what it was filed under before.
+    for said in refusals:
+        assert release.refusal_rule(said) == rule_of(said) and re.fullmatch(r"REL-0[1-5]-N", rule_of(said)), said
+    assert {name for name, value in vars(release).items() if name.isupper() and "-N)" in str(value)} == {
+        "ROLE_REFUSED",
+        "TENANT_REFUSED",
+        "NOTHING_WAITS",
+        "NOTHING_WAITS_PAUSED",
+        "ANOTHER_EXECUTION",
+        "NOT_DECIDABLE",
+        "ANSWERED_MEANWHILE",
+        "PROPOSER_REFUSED",
+        "PROPOSERS_NOT_KNOWN",
+        "GATE_NOT_READ",
+        "GATE_DID_NOT_RUN",
+        "GATE_NOT_SUCCEEDED",
+        "NOT_ATTESTED",
+        "RECEIPT_REQUIRED",
+        "RECEIPT_NOT_KNOWN",
+    }
+    # A stage or an action can be named like a rule. Read from the start that name would be the rule.
+    named_like_a_rule = release.nothing_waits((release.Pause("QA-01-X", "REL-01-N"),))
+    assert rule_of(named_like_a_rule) == "REL-01-N"
+    assert release.refusal_rule(named_like_a_rule) == "REL-02-N"
+    # A sentence that ends with no rule has none here, and is filed by its own text as before.
+    for said in ("unknown action 'x' - fail closed", "", "REL-02-N", "(REL-02-N) and more", "(REL-02-N)\n"):
+        assert release.refusal_rule(said) is None, said
+
+
+def test_the_state_as_the_pinned_sdk_models_it_names_no_category_and_holds_a_token_for_an_approval_alone():
+    """Why a pause is known by its token: the state says of no action what it is. Read from the service model."""
+    client = _sdk_client()
+    model = client.meta.service_model
+    members = set(model.shape_for("ActionState").members) | set(model.shape_for("ActionExecution").members)
+    assert not {name for name in members if "category" in name.lower() or "type" in name.lower()}
+    said = model.shape_for("ActionExecution").members["token"].documentation
+    assert "identify a unique approval request" in said and "open approval request" in said
+    # The names of a stage and of an action, as the model bounds them, are what a pause is held to.
+    for shape in ("StageName", "ActionName"):
+        bounds = model.shape_for(shape).metadata
+        assert (bounds["pattern"], bounds["max"]) == (r"[A-Za-z0-9.@\-_]+", release.MAX_NAME)
+    assert release._NOT_IN_A_NAME.pattern == "[^A-Za-z0-9.@_-]"
+    # A state with a pause, as the model takes it, is read through the client the portal uses.
+    token, review = str(uuid.uuid4()), "AgenticAI-ws1-orders-prod-ToolGateway.ProdToolGatewayPlanReview"
+    state = _state_as_the_sdk_returns_it(token)
+    prod = state["stageStates"][1]
+    prod["actionStates"][1]["latestExecution"] = {"status": "Succeeded", "lastStatusChange": NOW, "summary": "ok"}
+    prod["actionStates"].append({"actionName": review, "latestExecution": {"status": "InProgress", "token": token}})
+    with Stubber(client) as stubber:
+        stubber.add_response("get_pipeline_state", state, {"name": "p"})
+        found = pipeline_state.read(client, "p")
+        stubber.add_response("get_pipeline_state", state, {"name": "p"})
+        again, handed = pipeline_state.read_for_decision(client, "p")
+        stubber.assert_no_pending_responses()
+    assert found == again == release.ApprovalState(None, False, True, (release.Pause("Prod", review, EXECUTION, None),))
+    assert handed is None and token not in repr(found)
 
 
 def test_the_token_is_handed_out_only_for_the_approval_that_was_read():
@@ -488,6 +1052,53 @@ def test_the_state_of_a_pipeline_is_asked_for_and_read_as_the_pinned_sdk_models_
     assert re.fullmatch(pattern, token) and release._TOKEN.pattern == pattern
     assert client.meta.service_model.shape_for("PipelineExecutionId").metadata["pattern"] == pattern
     assert release.EXECUTION_ID_PATTERN == f"^{pattern}$"
+
+
+def test_the_declaration_of_a_pipeline_is_asked_for_and_read_as_the_pinned_sdk_models_it():
+    """The stubber refuses a request or an answer that is not of the service model."""
+    client = _sdk_client()
+    model = client.meta.service_model
+    # The settings of an action are text by text in the model: its environment variables arrive as one text.
+    settings = model.shape_for("ActionDeclaration").members["configuration"]
+    assert (settings.type_name, settings.key.type_name, settings.value.type_name) == ("map", "string", "string")
+    # What the reading asks of a declaration is what the model requires of one.
+    assert {"name", "stages"} <= set(model.shape_for("PipelineDeclaration").required_members)
+    assert set(model.shape_for("StageDeclaration").required_members) == {"name", "actions"}
+    assert "name" in model.shape_for("ActionDeclaration").required_members
+    # The declaration holds more than the reading keeps: the role of the pipeline and where its files lie.
+    assert {"roleArn", "artifactStore"} <= set(model.shape_for("PipelineDeclaration").members)
+
+    def declared(*production: dict[str, Any]) -> dict[str, Any]:
+        manual = {"category": "Approval", "owner": "AWS", "provider": "Manual", "version": "1"}
+        source = {"category": "Source", "owner": "AWS", "provider": "S3", "version": "1"}
+        return {
+            "pipeline": {
+                "name": "p",
+                "roleArn": f"arn:aws:iam::{CELL_ACCOUNT}:role/pipeline",
+                "artifactStore": {"type": "S3", "location": "artifacts"},
+                "stages": [
+                    {"name": "Source", "actions": [{"name": "Source", "actionTypeId": source, "runOrder": 1}]},
+                    {"name": "Prod", "actions": [{**APPROVAL, "actionTypeId": manual}, *production]},
+                ],
+                "version": 3,
+                "executionMode": "SUPERSEDED",
+                "pipelineType": "V2",
+            },
+            "metadata": {"pipelineArn": f"arn:aws:codepipeline:{REGION}:{CELL_ACCOUNT}:p", "created": NOW},
+        }
+
+    canary, plain = declared(_build("CanaryDeploy", MARKER)), declared(_build("CanaryDeploy"))
+    with Stubber(client) as stubber:
+        stubber.add_response("get_pipeline", canary, {"name": "p"})
+        assert pipeline_state.needs_receipt(client, "p") is True
+        stubber.add_response("get_pipeline", plain, {"name": "p"})
+        assert pipeline_state.needs_receipt(client, "p") is False
+        stubber.assert_no_pending_responses()
+    # Twin: the model does not take the variables as a list, which is how the reading knows them unreadable.
+    as_a_list = declared(_build("CanaryDeploy", EnvironmentVariables=MARKER))
+    with Stubber(client) as stubber, pytest.raises(ParamValidationError):
+        stubber.add_response("get_pipeline", as_a_list, {"name": "p"})
+    assert release.declares_receipt(as_a_list) is None
 
 
 def test_the_actions_of_an_execution_are_asked_for_and_paged_as_the_pinned_sdk_models_them(monkeypatch):

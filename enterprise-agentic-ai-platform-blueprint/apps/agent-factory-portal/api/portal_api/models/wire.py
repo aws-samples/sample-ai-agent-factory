@@ -382,7 +382,8 @@ class EvalRuns(BaseModel):
     # portal additions: release approval. The production approval of the pipeline that waits for
     # an answer, the evidence beside it, and whether one waits at all and what the caller may do
     # about it. Both are null unless ``release_approval.state`` is "waiting". The token the
-    # pipeline service issues for an approval is in none of them.
+    # pipeline service issues for an approval is in none of them. ``release_approval`` also says
+    # when the pipeline is paused at a manual approval that the portal does not decide.
     pending_approval: PendingApproval | None = None
     release_evidence: ReleaseEvidence | None = None
     release_approval: ReleaseApproval = Field(default_factory=ReleaseApproval)

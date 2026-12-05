@@ -2083,6 +2083,20 @@ FIXTURE_CATEGORIES = frozenset({"Source", "Approval"})
 # portal_api/release.py), so a fixture is made with them.
 RELEASE_APPROVAL_STAGE = "Prod"
 RELEASE_APPROVAL_ACTIONS = ("ProdApproval", "ProdGatewayApproval")
+# The receipt marker: the one action besides sources and manual approvals that a fixture may hold. A Workload
+# pipeline with the managed runtime canary takes its production approval only from the approver it names, with
+# a release receipt as the approval's summary, and the portal tells such a pipeline by its declaration: the
+# stage of the production approval holds an action of this name that is handed the execution's id in this
+# environment variable (apps/agent-factory-portal/api/portal_api/release.py, RECEIPT_ACTION and
+# RECEIPT_VARIABLE). A fixture carries the same mark on an AWS CodeBuild action that names this build project,
+# which nothing creates. Whatever makes a fixture takes the three names from here, so that it and the guard
+# below use the same words.
+RELEASE_CANARY_ACTION = "CanaryDeploy"
+RELEASE_RECEIPT_VARIABLE = "CANARY_PIPELINE_EXECUTION_ID"
+RELEASE_FIXTURE_ABSENT_PROJECT = "agenticai-portal-release-fixture-absent"
+# Of what type that action is, and the setting of it that holds its environment variables as a JSON text.
+RECEIPT_MARKER_TYPE = {"category": "Build", "owner": "AWS", "provider": "CodeBuild"}
+ENVIRONMENT_SETTING = "EnvironmentVariables"
 APPROVAL_TOKEN_PLACEHOLDER = "<approval token>"
 PIPELINE_NAME = re.compile(r"[A-Za-z0-9.@_-]{1,100}", re.ASCII)
 EXECUTION_ID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", re.ASCII)
@@ -2098,6 +2112,87 @@ STOP_REASON_LIMIT = 200
 UNANSWERED_START_SECONDS = 300
 
 
+def _run_order(action: dict[str, Any]) -> int:
+    """Where an action stands in its stage. One that names no place stands first, as the pipeline service has it."""
+    order = action.get("runOrder")
+    return order if isinstance(order, int) and not isinstance(order, bool) else 1
+
+
+def _why_not_the_marker(stage: dict[str, Any], action: dict[str, Any]) -> str | None:
+    """Why an action is not the receipt marker a fixture may hold. None when it is that action."""
+    if action.get("name") != RELEASE_CANARY_ACTION:
+        return f"it is not named {RELEASE_CANARY_ACTION}"
+    kind = action.get("actionTypeId") or {}
+    if {key: kind.get(key) for key in RECEIPT_MARKER_TYPE} != RECEIPT_MARKER_TYPE:
+        return "it is not an AWS CodeBuild action of the category Build"
+    settings = action.get("configuration")
+    if not isinstance(settings, dict) or settings.get("ProjectName") != RELEASE_FIXTURE_ABSENT_PROJECT:
+        return f"its build project is not {RELEASE_FIXTURE_ABSENT_PROJECT}, the one that nothing creates"
+    if action.get("roleArn"):
+        return "it names a role of its own, and a fixture's action runs as the pipeline's role"
+    if stage.get("name") != RELEASE_APPROVAL_STAGE:
+        return f"it does not stand in the stage {RELEASE_APPROVAL_STAGE}"
+    approvals = [
+        other
+        for other in stage.get("actions", [])
+        if (other.get("actionTypeId") or {}).get("category") == "Approval" and other.get("name") in RELEASE_APPROVAL_ACTIONS
+    ]
+    if not approvals or any(_run_order(other) >= _run_order(action) for other in approvals):
+        return "it is not placed after the production approval of its stage, so an execution would reach it without an approval"
+    return None
+
+
+def receipt_marker(declaration: dict[str, Any], name: str | None = None) -> dict[str, Any] | None:
+    """The receipt marker of a fixture pipeline, as it is declared. None when the fixture holds none.
+
+    Refuses a declaration that holds anything else besides sources and
+    manual approvals: an action of another category, of another name or
+    of another build project, the marker in another stage or not after
+    the production approval, one with a role of its own, and a second
+    one. `name` is the pipeline's name for the refusal.
+    """
+    others = [
+        (stage, action)
+        for stage in declaration.get("stages", [])
+        for action in stage.get("actions", [])
+        if (action.get("actionTypeId") or {}).get("category") not in FIXTURE_CATEGORIES
+    ]
+    if not others:
+        return None
+    if len(others) == 1:
+        stage, action = others[0]
+        why = _why_not_the_marker(stage, action)
+        if why is None:
+            return action
+        why = f"{stage.get('name')}/{action.get('name')} is not it: {why}"
+    else:
+        why = f"this pipeline holds {len(others)} actions that are neither a source nor a manual approval"
+    categories = sorted({str((action.get("actionTypeId") or {}).get("category")) for _stage, action in others})
+    raise Refused(
+        f"refusing to touch the pipeline {name or declaration.get('name')}: it carries the tag and holds actions of the categories "
+        f"{', '.join(categories)}. A fixture holds a source and manual approvals, and nothing an approval would release. Besides those it "
+        f"may hold one action, the receipt marker {RELEASE_APPROVAL_STAGE}/{RELEASE_CANARY_ACTION}, and {why}"
+    )
+
+
+def names_the_receipt_variable(marker: dict[str, Any]) -> bool:
+    """Whether a marker action is handed the execution's id in the variable the portal looks for.
+
+    Read as the portal reads it: the setting is a JSON text of a list of
+    objects that each have a name, and one of them has that name. A
+    setting of any other shape names nothing here: the portal cannot
+    tell from it what the pipeline is.
+    """
+    setting = (marker.get("configuration") or {}).get(ENVIRONMENT_SETTING)
+    try:
+        variables = json.loads(setting) if isinstance(setting, str) else None
+    except (ValueError, RecursionError):
+        return False
+    if not isinstance(variables, list) or not all(isinstance(entry, dict) and isinstance(entry.get("name"), str) for entry in variables):
+        return False
+    return any(entry["name"] == RELEASE_RECEIPT_VARIABLE for entry in variables)
+
+
 def require_fixture_pipeline(codepipeline: Any, name: str) -> dict[str, Any]:
     """Refuse a pipeline that is not a fixture for the release approval checks. Its declaration when it is one.
 
@@ -2106,6 +2201,28 @@ def require_fixture_pipeline(codepipeline: Any, name: str) -> dict[str, Any]:
     approvals (so that an approval releases nothing), and does not run its
     executions in parallel: for such a pipeline the pipeline service hands
     out no approval token where the portal reads it.
+
+    One action more is taken, and only as it is described here: the
+    receipt marker (`receipt_marker`). It stands in the stage of the
+    production approval and after that approval, is named
+    `CanaryDeploy`, is an AWS CodeBuild action of the category Build,
+    runs as the pipeline's own role, and names the build project
+    `agenticai-portal-release-fixture-absent`. Another name, another
+    project, another stage, a place before the approval or beside it, a
+    second such action, and an action of any other category are refused
+    as before.
+
+    Why that action is inert. It names a build project that nothing
+    creates, so there is no build for it to start. A fixture is made
+    with a role that holds Amazon S3 permissions on its own bucket and
+    no AWS CodeBuild permission, so the action fails before a build
+    starts even if it is reached. And an execution reaches it only
+    after its production approval was approved: with the marker in
+    place the live module approves nothing, by any path, and ends with
+    a rejection. Of this, the declaration is what is checked here: the
+    name of the project, the kind of the action, its role and its
+    place. That no project of that name exists, and what the
+    pipeline's role may do, is not asked of AWS here.
     """
     if not isinstance(name, str) or not PIPELINE_NAME.fullmatch(name):
         raise Refused(f"{name!r} is not the name of a pipeline")
@@ -2122,14 +2239,8 @@ def require_fixture_pipeline(codepipeline: Any, name: str) -> dict[str, Any]:
             "Point this module at a fixture pipeline, never at one that releases an agent."
         )
     declaration = found["pipeline"]
-    others = sorted(
-        {action["actionTypeId"]["category"] for stage in declaration.get("stages", []) for action in stage.get("actions", [])} - FIXTURE_CATEGORIES
-    )
-    if others:
-        raise Refused(
-            f"refusing to touch the pipeline {name}: it carries the tag and holds actions of the categories {', '.join(others)}. "
-            "A fixture holds a source and manual approvals, and nothing an approval would release."
-        )
+    # Refused unless every action is a source or a manual approval, or the one receipt marker.
+    receipt_marker(declaration, name)
     if declaration.get("executionMode") == "PARALLEL":
         raise Refused(f"the pipeline {name} runs its executions in parallel: the pipeline service hands out no approval token for it in its state")
     return declaration
@@ -2239,6 +2350,43 @@ def waiting_approval(codepipeline: Any, name: str, stage: str, action: str, exec
     return found if execution_id in (None, found["execution_id"]) else None
 
 
+def approvals_that_wait(codepipeline: Any, name: str) -> list[dict[str, Any]]:
+    """Every approval of a pipeline that waits now, by the names its state gives and in the state's order.
+
+    The state of a pipeline does not say of which category an action is.
+    What marks an approval that waits is that its latest run is in
+    progress and holds a token: the pipeline service issues one for an
+    open approval request and for no other action. Nothing here is
+    looked up by a name, so this says where a pipeline is paused
+    whatever its stages and actions are called.
+
+    Each entry holds `stage` and `action` and what `approval_of` gives
+    for an approval that waits. The tokens are withheld from everything
+    this file prints, as there.
+    """
+    found = []
+    for stage_state in codepipeline.get_pipeline_state(name=name).get("stageStates", []):
+        for action_state in stage_state.get("actionStates", []):
+            latest = action_state.get("latestExecution") or {}
+            if latest.get("status") != "InProgress" or not latest.get("token"):
+                continue
+            withhold(latest["token"], APPROVAL_TOKEN_PLACEHOLDER)
+            found.append(
+                {
+                    "stage": stage_state.get("stageName"),
+                    "action": action_state.get("actionName"),
+                    "status": "InProgress",
+                    "execution_id": (stage_state.get("latestExecution") or {}).get("pipelineExecutionId"),
+                    "token": latest["token"],
+                    "summary": latest.get("summary"),
+                    "last_updated_by": latest.get("lastUpdatedBy"),
+                    "changed_at": latest.get("lastStatusChange"),
+                    "action_execution_id": latest.get("actionExecutionId"),
+                }
+            )
+    return found
+
+
 def start_execution(codepipeline: Any, name: str, request_token: str) -> str:
     """Start one execution of a fixture pipeline. Its id.
 
@@ -2326,7 +2474,8 @@ def stop_executions(
     alone is stopped with `reason_by_start`, where one is given, so that
     the pipeline's history says how it was taken for the run's.
     An execution that waits at an approval is abandoned: nothing follows the
-    approval in a fixture, so nothing is left half done. One that has ended
+    approval in a fixture but, at most, the receipt marker, which an execution
+    that is abandoned never reaches, so nothing is left half done. One that has ended
     by itself is left as it ended. Raises when one of them is still on its
     way after `timeout` seconds, so that the caller tries again.
     """

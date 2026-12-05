@@ -184,10 +184,10 @@ const RELEASE_APPROVAL_OFF: ReadonlySet<string> = new Set(['', 'not_active', 'no
 
 /**
  * Whether the release evidence carries anything of a release approval to show: an approval
- * that waits, a state to state (nothing waits, not readable, not decidable), or decisions that
- * were taken through the portal. False against an API without release approval, in a
- * deployment that has it switched off, and for an agent with no pipeline: the view then reads
- * as it did before.
+ * that waits, a state to state (nothing waits, paused at a step the portal does not decide,
+ * not readable, not decidable), or decisions that were taken through the portal. False
+ * against an API without release approval, in a deployment that has it switched off, and for
+ * an agent with no pipeline: the view then reads as it did before.
  */
 export function showsReleaseApproval(
   runs: Pick<EvalRuns, 'pending_approval' | 'release_approval' | 'release_decisions'> | null | undefined,

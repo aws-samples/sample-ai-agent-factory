@@ -232,7 +232,9 @@
     "can_reject": false,
     "approve_refusal": "a release decision needs the tenant of the agent's cell, and of every other cell that uses the same pipeline; the principal does not hold them all (REL-01-N)",
     "reject_refusal": "a release decision needs the tenant of the agent's cell, and of every other cell that uses the same pipeline; the principal does not hold them all (REL-01-N)",
-    "attestation_required": false
+    "attestation_required": false,
+    "paused_at": [],
+    "paused_more": 0
   },
   "release_decisions": [
     {

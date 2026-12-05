@@ -231,7 +231,9 @@
     "can_reject": true,
     "approve_refusal": "the evaluation gate of this execution is Failed; an approval needs it to have succeeded (REL-04-N)",
     "reject_refusal": null,
-    "attestation_required": false
+    "attestation_required": false,
+    "paused_at": [],
+    "paused_more": 0
   },
   "release_decisions": [
     {

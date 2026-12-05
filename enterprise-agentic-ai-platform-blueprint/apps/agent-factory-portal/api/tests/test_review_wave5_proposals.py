@@ -437,9 +437,11 @@ def test_w5r_05_every_403_names_its_rule_and_the_rules_about_the_caller_are_list
     released = refusals_of("wire-release", "release-refusal.")
     forbidden = {name: rule_of(detail) for name, (status, detail) in released.items() if status == 403}
     assert {name for name, rule in forbidden.items() if rule in release.AUTHORITY_RULES} == {"role", "proposer"}
+    # The gate, and a pipeline that takes its production approval only with a release receipt: whoever asks.
     assert {name: rule for name, rule in forbidden.items() if rule not in release.AUTHORITY_RULES} == {
         "gate-failed": "REL-04",
         "not-attested": "REL-04",
+        "receipt": "REL-05",
     }
 
 

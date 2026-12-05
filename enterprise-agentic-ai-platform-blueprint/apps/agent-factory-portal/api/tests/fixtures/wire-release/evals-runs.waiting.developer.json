@@ -231,7 +231,9 @@
     "can_reject": false,
     "approve_refusal": "a release decision requires the approver, security or platform role; principal holds 'developer' (REL-01-N)",
     "reject_refusal": "a release decision requires the approver, security or platform role; principal holds 'developer' (REL-01-N)",
-    "attestation_required": false
+    "attestation_required": false,
+    "paused_at": [],
+    "paused_more": 0
   },
   "release_decisions": [
     {

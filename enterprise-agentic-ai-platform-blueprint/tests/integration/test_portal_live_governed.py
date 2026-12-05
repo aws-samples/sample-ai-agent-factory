@@ -237,6 +237,130 @@ def test_a_tagged_pipeline_that_would_release_something_is_refused(pipelines):
     assert support.require_fixture_pipeline(pipelines, "two-approvals")["name"] == "two-approvals"
 
 
+# --- the one action a fixture may hold besides: the receipt marker -------------------------------
+
+VARIABLES = json.dumps(
+    [{"name": support.RELEASE_RECEIPT_VARIABLE, "type": "PLAINTEXT", "value": "#{codepipeline.PipelineExecutionId}"}], separators=(",", ":")
+)
+CODEBUILD = {"category": "Build", "owner": "AWS", "provider": "CodeBuild", "version": "1"}
+
+
+def _marker(order: int | None = 2, **changed) -> dict:
+    """The receipt marker as a fixture carries it: after the approval, a build action of a project that nothing creates."""
+    marker = {
+        "name": support.RELEASE_CANARY_ACTION,
+        "actionTypeId": dict(CODEBUILD),
+        "runOrder": order,
+        "configuration": {"ProjectName": support.RELEASE_FIXTURE_ABSENT_PROJECT, "EnvironmentVariables": VARIABLES},
+        "inputArtifacts": [{"name": "SourceArtifact"}],
+        "outputArtifacts": [],
+    }
+    marker.update(changed)
+    if order is None:
+        del marker["runOrder"]
+    return marker
+
+
+def _holding(name: str, *more: dict, extra: list | None = None, approval: str = ACTION, approval_order: int = 1) -> dict:
+    """A fixture whose production stage holds more than its approval, and whose approval has a place in that stage."""
+    declaration = _declaration(name, extra)
+    production = declaration["stages"][-1]["actions"]
+    production[0].update(name=approval, runOrder=approval_order)
+    production.extend(more)
+    return declaration
+
+
+def test_a_fixture_may_hold_the_receipt_marker_after_its_production_approval(pipelines):
+    """One action besides sources and approvals: the mark of a pipeline that takes its approval only with a release receipt."""
+    pipelines.create_pipeline(pipeline=_holding("with-marker", _marker()), tags=TAGS)
+    declaration = support.require_fixture_pipeline(pipelines, "with-marker")
+    marker = support.receipt_marker(declaration)
+    assert (marker["name"], marker["configuration"]["ProjectName"]) == ("CanaryDeploy", "agenticai-portal-release-fixture-absent")
+    assert support.names_the_receipt_variable(marker)
+    # Such a fixture is started like any other.
+    assert support.start_execution(pipelines, "with-marker", "request-1") and _calls(pipelines, "StartPipelineExecution") == 1
+    # With a hold before the stage, with the approval of a Workstream that has a Tool Gateway, and behind a second approval.
+    hold = _stage("RegistryRoles", "GatewayPermissionReady", "Approval", "Manual")
+    review = {"name": "PlanReview", "actionTypeId": {"category": "Approval", "owner": "AWS", "provider": "Manual", "version": "1"}, "runOrder": 3}
+    pipelines.create_pipeline(pipeline=_holding("hold-and-marker", _marker(order=4), review, extra=[hold], approval=support.RELEASE_APPROVAL_ACTIONS[1], approval_order=2), tags=TAGS)
+    assert support.receipt_marker(support.require_fixture_pipeline(pipelines, "hold-and-marker"))["runOrder"] == 4
+    # Twin: a fixture without the action holds no marker, and is a fixture as before.
+    assert support.receipt_marker(support.require_fixture_pipeline(pipelines, FIXTURE)) is None
+    # The marker without the variable is still inert, so the guard takes it: what it is handed is asked separately.
+    for setting in (None, "", "[]", "{}", '[{"name":"OTHER"}]', '[{"value":"x"}]', '["CANARY_PIPELINE_EXECUTION_ID"]', "not json"):
+        settings = {"ProjectName": support.RELEASE_FIXTURE_ABSENT_PROJECT, **({} if setting is None else {"EnvironmentVariables": setting})}
+        assert not support.names_the_receipt_variable(support.receipt_marker(_holding("unnamed", _marker(configuration=settings))))
+    both = json.dumps([{"name": "OTHER", "value": "x"}, {"name": support.RELEASE_RECEIPT_VARIABLE, "value": "y"}])
+    assert support.names_the_receipt_variable(_marker(configuration={"ProjectName": support.RELEASE_FIXTURE_ABSENT_PROJECT, "EnvironmentVariables": both}))
+
+
+def _settings(**changed) -> dict:
+    return {"ProjectName": support.RELEASE_FIXTURE_ABSENT_PROJECT, "EnvironmentVariables": VARIABLES, **changed}
+
+
+def _elsewhere(behind: bool) -> dict:
+    """A fixture with the marker in a stage of its own: behind the production stage, or before it."""
+    declaration = _declaration("p")
+    declaration["stages"].insert(len(declaration["stages"]) if behind else 1, {"name": "Canary", "actions": [_marker(order=1)]})
+    return declaration
+
+
+NOT_THE_MARKER = {
+    "another name": (lambda: _holding("p", _marker(name="CanaryStart")), "Prod/CanaryStart is not it: it is not named CanaryDeploy"),
+    "another project": (lambda: _holding("p", _marker(configuration=_settings(ProjectName="agenticai-workload-canary"))), "its build project is not"),
+    "a project that only begins like it": (
+        lambda: _holding("p", _marker(configuration=_settings(ProjectName=support.RELEASE_FIXTURE_ABSENT_PROJECT + "-2"))),
+        "its build project is not",
+    ),
+    "no project": (lambda: _holding("p", _marker(configuration={"EnvironmentVariables": VARIABLES})), "its build project is not"),
+    "no settings": (lambda: _holding("p", _marker(configuration=None)), "its build project is not"),
+    "a test action": (lambda: _holding("p", _marker(actionTypeId={**CODEBUILD, "category": "Test"})), "holds actions of the categories Test.*not an AWS CodeBuild"),
+    "another provider": (lambda: _holding("p", _marker(actionTypeId={**CODEBUILD, "provider": "Jenkins"})), "not an AWS CodeBuild action of the category Build"),
+    "another owner": (lambda: _holding("p", _marker(actionTypeId={**CODEBUILD, "owner": "Custom"})), "not an AWS CodeBuild action of the category Build"),
+    "a deployment of that name": (
+        lambda: _holding("p", _marker(actionTypeId={"category": "Deploy", "owner": "AWS", "provider": "CloudFormation", "version": "1"})),
+        "holds actions of the categories Deploy.*not an AWS CodeBuild",
+    ),
+    "a function of that name": (
+        lambda: _holding("p", _marker(actionTypeId={"category": "Invoke", "owner": "AWS", "provider": "Lambda", "version": "1"})),
+        "holds actions of the categories Invoke.*not an AWS CodeBuild",
+    ),
+    "a role of its own": (lambda: _holding("p", _marker(roleArn=f"arn:aws:iam::{ACCOUNT}:role/builds")), "names a role of its own"),
+    "a stage behind": (lambda: _elsewhere(behind=True), "Canary/CanaryDeploy is not it: it does not stand in the stage Prod"),
+    "a stage before": (lambda: _elsewhere(behind=False), "Canary/CanaryDeploy is not it: it does not stand in the stage Prod"),
+    "before the approval": (lambda: _holding("p", _marker(order=1), approval_order=2), "not placed after the production approval"),
+    "beside the approval": (lambda: _holding("p", _marker(order=1)), "not placed after the production approval"),
+    "no place of its own": (lambda: _holding("p", _marker(order=None)), "not placed after the production approval"),
+    "after an approval that is not the production approval": (lambda: _holding("p", _marker(), approval="Review"), "not placed after the production approval"),
+    "a second one": (lambda: _holding("p", _marker(), _marker(order=3)), "holds 2 actions that are neither a source nor a manual approval"),
+    "a deployment behind it": (
+        lambda: _holding("p", _marker(), {"name": "Deploy", "actionTypeId": {"category": "Deploy", "owner": "AWS", "provider": "CloudFormation", "version": "1"}, "runOrder": 3}),
+        "holds actions of the categories Build, Deploy.*holds 2 actions",
+    ),
+    "a function before it": (
+        lambda: _holding("p", _marker(), extra=[_stage("Hook", "Notify", "Invoke", "Lambda")]),
+        "holds actions of the categories Build, Invoke.*holds 2 actions",
+    ),
+}
+
+
+@pytest.mark.parametrize("case", sorted(NOT_THE_MARKER))
+def test_anything_but_the_receipt_marker_in_its_place_is_refused_as_before(pipelines, case):
+    """Each case differs in one thing from the marker that is taken: nothing of it is started, decided or stopped."""
+    declared, said = NOT_THE_MARKER[case]
+    pipelines.create_pipeline(pipeline=declared(), tags=TAGS)
+    with pytest.raises(support.Refused, match=said):
+        support.require_fixture_pipeline(pipelines, "p")
+    with pytest.raises(support.Refused, match="refusing to touch the pipeline p: it carries the tag and holds actions of the categories"):
+        support.start_execution(pipelines, "p", "request-1")
+    with pytest.raises(support.Refused):
+        support.stop_executions(pipelines, "p", since=0)
+    assert _calls(pipelines, "StartPipelineExecution") == 0 and _calls(pipelines, "StopPipelineExecution") == 0
+    # Twin: the same pipeline with the marker as it is described is taken.
+    pipelines.create_pipeline(pipeline=_holding("q", _marker()), tags=TAGS)
+    assert support.receipt_marker(support.require_fixture_pipeline(pipelines, "q")) is not None
+
+
 # --- the approval, and its token -----------------------------------------------------------------
 
 
@@ -257,6 +381,31 @@ def test_the_names_of_the_approval_a_fixture_is_made_with_are_the_ones_the_porta
     assert set(names["APPROVAL_ACTIONS"]) == set(support.RELEASE_APPROVAL_ACTIONS) and len(support.RELEASE_APPROVAL_ACTIONS) == 2
     # The fixture's own default is the approval of a Workstream that has no Tool Gateway.
     assert support.RELEASE_APPROVAL_ACTIONS[0] == "ProdApproval"
+
+
+def test_the_receipt_marker_of_a_fixture_is_the_mark_the_portal_reads():
+    """The portal tells a pipeline that takes its approval only with a release receipt by an action and a variable of these names.
+
+    Read from the product's own source as text, like the names of the
+    approval: a fixture marked with any other name is, to the portal, a
+    pipeline like any other, and its approval would be offered.
+    """
+    import ast
+
+    wanted = ("APPROVAL_STAGE", "RECEIPT_ACTION", "RECEIPT_VARIABLE", "ENVIRONMENT_SETTING")
+    names = {}
+    for node in ast.parse((support.API_SOURCE / "portal_api" / "release.py").read_text()).body:
+        if isinstance(node, ast.Assign) and isinstance(node.targets[0], ast.Name) and node.targets[0].id in wanted:
+            names[node.targets[0].id] = ast.literal_eval(node.value)
+    assert names == {
+        "APPROVAL_STAGE": support.RELEASE_APPROVAL_STAGE,
+        "RECEIPT_ACTION": support.RELEASE_CANARY_ACTION,
+        "RECEIPT_VARIABLE": support.RELEASE_RECEIPT_VARIABLE,
+        "ENVIRONMENT_SETTING": support.ENVIRONMENT_SETTING,
+    }
+    # What makes a fixture reads the three names from the support module: they are these, and the project is no Workload's.
+    assert (support.RELEASE_CANARY_ACTION, support.RELEASE_RECEIPT_VARIABLE) == ("CanaryDeploy", "CANARY_PIPELINE_EXECUTION_ID")
+    assert support.RELEASE_FIXTURE_ABSENT_PROJECT == "agenticai-portal-release-fixture-absent"
 
 
 def test_the_approval_token_is_handed_on_for_a_check_and_never_printed(pipelines, capsys):
@@ -283,6 +432,35 @@ def test_the_approval_token_is_handed_on_for_a_check_and_never_printed(pipelines
     # The token decides one approval once.
     with pytest.raises(stand_ins.ServiceFailure, match="InvalidApprovalTokenException"):
         portal.put_approval_result(pipelineName=FIXTURE, stageName=STAGE, actionName=ACTION, result={"status": "Rejected", "summary": "again"}, token=token)
+
+
+def test_where_a_pipeline_waits_is_read_from_its_state_by_the_names_the_state_gives(pipelines, capsys):
+    """Every approval that waits, whatever it is called, and nothing that does not wait. No token is printed."""
+    hold = _stage("RegistryRoles", "GatewayPermissionReady", "Approval", "Manual")
+    review = {"name": "Stack.PlanReview", "actionTypeId": {"category": "Approval", "owner": "AWS", "provider": "Manual", "version": "1"}, "runOrder": 2}
+    pipelines.create_pipeline(pipeline=_holding("with-hold", review, extra=[hold]), tags=TAGS)
+    first = pipelines.pipelines["with-hold"]["executions"][0]["id"]  # the one of the pipeline's creation
+    waits = support.approvals_that_wait(pipelines, "with-hold")
+    assert [(entry["stage"], entry["action"], entry["execution_id"]) for entry in waits] == [("RegistryRoles", "GatewayPermissionReady", first)]
+    assert waits[0] == {"stage": "RegistryRoles", "action": "GatewayPermissionReady", **support.approval_of(pipelines, "with-hold", "RegistryRoles", "GatewayPermissionReady")}
+    support.tell(f"where it waits: {waits}")
+    assert waits[0]["token"] not in capsys.readouterr().out and support.redact(json.dumps(waits, default=str)).count("<approval token>") == 1
+    # Answered in the pipeline: the same execution waits at its production approval, and a second one at the hold behind it.
+    operator = pipelines.client(f"arn:aws:iam::{ACCOUNT}:user/operator")
+    operator.put_approval_result(pipelineName="with-hold", stageName="RegistryRoles", actionName="GatewayPermissionReady", result={"status": "Approved", "summary": "let on"}, token=waits[0]["token"])
+    second = support.start_execution(pipelines, "with-hold", "request-1")
+    waits = support.approvals_that_wait(pipelines, "with-hold")
+    assert [(entry["stage"], entry["action"], entry["execution_id"]) for entry in waits] == [("RegistryRoles", "GatewayPermissionReady", second), (STAGE, ACTION, first)]
+    assert len({entry["token"] for entry in waits}) == 2
+    # The production approval is approved: its execution waits at the review in the same stage, by that review's dotted name.
+    operator.put_approval_result(pipelineName="with-hold", stageName=STAGE, actionName=ACTION, result={"status": "Approved", "summary": "approved"}, token=waits[1]["token"])
+    assert [(entry["stage"], entry["action"], entry["execution_id"]) for entry in support.approvals_that_wait(pipelines, "with-hold")] == [
+        ("RegistryRoles", "GatewayPermissionReady", second),
+        (STAGE, "Stack.PlanReview", first),
+    ]
+    # Twin: a pipeline at whose approvals nothing waits names none.
+    support.stop_executions(pipelines, "with-hold", since=0)
+    assert support.approvals_that_wait(pipelines, "with-hold") == []
 
 
 def test_a_start_that_is_repeated_with_the_same_request_token_starts_one_execution(pipelines):

@@ -127,12 +127,15 @@ ORGANIZATIONS_OPERATIONS = {
     "describe_policy": {"organizations:DescribePolicy"},
 }
 # Release approval: what the read API reads of a pipeline where the deployment switched it on
-# (IAM_ACTIONS.md, section 1c). The release approval function makes the same two reads before it
+# (IAM_ACTIONS.md, section 1c). The release approval function makes the same three reads before it
 # decides (section 15).
 RELEASE_STATE_FILE = PACKAGE / "aws" / "pipeline_state.py"
 RELEASE_STATE_OPERATIONS = {
     "get_pipeline_state": {"codepipeline:GetPipelineState"},
     "list_action_executions": {"codepipeline:ListActionExecutions"},
+    # The declaration, while a production approval waits: whether the pipeline takes that approval
+    # only with a release receipt (REL-05).
+    "get_pipeline": {"codepipeline:GetPipeline"},
 }
 OPT_IN_FILES = (POSTURE_FILE, DATA_ACCESS_FILE, ORGANIZATIONS_FILE, RELEASE_STATE_FILE)
 OPT_IN_OPERATIONS = (POSTURE_OPERATIONS, DATA_ACCESS_OPERATIONS, ORGANIZATIONS_OPERATIONS, RELEASE_STATE_OPERATIONS)
@@ -204,6 +207,7 @@ RELEASE_FILES = [
 RELEASE_APPROVER_OPERATIONS = {
     "get_pipeline_state": {"codepipeline:GetPipelineState"},
     "list_action_executions": {"codepipeline:ListActionExecutions"},
+    "get_pipeline": {"codepipeline:GetPipeline"},
     "put_approval_result": {"codepipeline:PutApprovalResult"},
     "query": {"dynamodb:Query"},
     "put_item": {"dynamodb:PutItem"},
@@ -317,8 +321,10 @@ def test_each_opt_in_calls_exactly_the_operations_its_section_lists():
         assert documented(section) == actions_of(mapping), section
         for action in documented(section):
             assert action.split(":")[1].startswith(("List", "Get", "Describe")), action
-    # The sizes of the two policies a cell attaches, and of the two statements of the read role.
-    assert [len(actions_of(mapping)) for mapping in OPT_IN_OPERATIONS] == [12, 10, 3, 2]
+    # The sizes of the two policies a cell attaches, and of the two statements of the read role. The
+    # last counts the three reads of release approval: the state, the action executions, and since
+    # REL-05 the declaration.
+    assert [len(actions_of(mapping)) for mapping in OPT_IN_OPERATIONS] == [12, 10, 3, 3]
     # No other module of the read API calls a security service, IAM, Amazon S3 or AWS Organizations:
     # what is not opted in to is not called.
     for mapping in OPT_IN_OPERATIONS:

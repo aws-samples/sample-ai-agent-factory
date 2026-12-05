@@ -427,21 +427,43 @@ export const PORTAL_API_PIPELINE_ACTIONS: readonly string[] = [
 ];
 
 /**
- * The one more read of those pipelines the read API holds while release
- * approval is on: the state of a pipeline's stages, which says whether a
- * production approval waits and for which execution. It does not say since
- * when: measured live on 2026-11-30, the state holds no time of the last
- * status change for a manual approval that still waits. The action
- * executions hold that time (see {@link PORTAL_API_PIPELINE_ACTIONS}).
+ * The two more reads of those pipelines the read API holds while release
+ * approval is on.
+ *
+ * The state of a pipeline's stages says whether a production approval waits
+ * and for which execution. It does not say since when: measured live on
+ * 2026-11-30, the state holds no time of the last status change for a manual
+ * approval that still waits. The action executions hold that time (see
+ * {@link PORTAL_API_PIPELINE_ACTIONS}).
  *
  * The answer to `GetPipelineState` also holds the token of an approval that
  * waits. The token is not a credential: AWS CodePipeline asks for it together
  * with `codepipeline:PutApprovalResult` on the approval action, which the
  * read role never holds, and the read function hands the token to nobody.
- * The read is still granted only with the opt-in: without release approval
- * the read role is what it was, and holds no action that returns a token.
+ *
+ * The declaration of a pipeline (`GetPipeline`) says whether the pipeline
+ * takes its production approval only with a release receipt: a Workload
+ * pipeline with the managed runtime canary, whose action `CanaryDeploy` of
+ * the stage `Prod` is handed the id of the execution in the environment
+ * variable `CANARY_PIPELINE_EXECUTION_ID`. Neither the state of a pipeline
+ * nor the action executions say that. The read function asks for the
+ * declaration only while a production approval waits, and offers no approval
+ * of such a pipeline (REL-05). The answer holds more than that one fact: the
+ * pipeline's service role, its artifact store and the settings of every
+ * action, the plain environment variables of a build action among them. The
+ * read function keeps the one fact and hands nothing of the rest to anybody.
+ * AWS CodePipeline authorizes the action against the pipeline (Service
+ * Authorization Reference, read 2026-12-04), so it is held on exactly the
+ * pipelines the cells name.
+ *
+ * Both reads are granted only with the opt-in: without release approval the
+ * read role is what it was, holds no action that returns a token, and reads
+ * no declaration.
  */
-export const PORTAL_API_RELEASE_STATE_ACTIONS: readonly string[] = ["codepipeline:GetPipelineState"];
+export const PORTAL_API_RELEASE_STATE_ACTIONS: readonly string[] = [
+  "codepipeline:GetPipelineState",
+  "codepipeline:GetPipeline",
+];
 
 /**
  * A pipeline name as AWS CodePipeline accepts one, which is also what the
@@ -659,8 +681,9 @@ export interface PortalApiProps {
    * Release approval is on (`PortalActions.releaseApproval`). The read
    * function is told (`PORTAL_RELEASE_APPROVAL`), so that it shows a waiting
    * production approval, and offers a decision on it, only where a function
-   * can take one. Its role gains one read, the state of the pipelines the
-   * cells name ({@link PORTAL_API_RELEASE_STATE_ACTIONS}), and no write.
+   * can take one. Its role gains two reads of the pipelines the cells name,
+   * their state and their declaration
+   * ({@link PORTAL_API_RELEASE_STATE_ACTIONS}), and no write.
    */
   readonly releaseApproval?: boolean;
   /**
@@ -861,8 +884,9 @@ export class PortalApi extends Construct {
         }),
       );
       if (props.releaseApproval) {
-        // With release approval: whether a production approval waits. A statement of its own,
-        // so that the statement above is what it was, with or without the opt-in.
+        // With release approval: whether a production approval waits, and whether the pipeline
+        // takes it only with a release receipt. A statement of its own, so that the statement
+        // above is what it was, with or without the opt-in.
         policy.addStatements(
           new PolicyStatement({
             sid: "PortalReadReleaseApprovalState",

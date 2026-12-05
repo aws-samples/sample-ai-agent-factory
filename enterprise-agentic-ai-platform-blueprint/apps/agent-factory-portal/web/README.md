@@ -168,6 +168,17 @@ and the Release evidence page) then shows, above the evaluation runs:
   When nothing waits the panel says so; when the pipeline's state could not be read, or an
   approval is in progress that the pipeline gives no token for, it says that, with the API's
   sentence. It never reads one of these as "nothing waits".
+- **A pause at a step the portal does not decide.** A pipeline can stop at a manual approval
+  that is not its production approval: a hand-off before a stage, or the review of a change
+  set. When the API says so (`release_approval.state: "paused_elsewhere"`), the panel reads
+  "The pipeline is paused at a step the portal does not decide", lists each step by its
+  action and stage as the pipeline names them, with the execution and, where the API says a
+  time, since when, and says that the step is answered in the pipeline, in AWS CodePipeline,
+  and not in the portal. It draws no button and builds no request: nothing about such a
+  step is ever sent to the API. The names come from the API's answer, and the front end
+  holds no list of them. Not validated live: the note is tested on the answers the API's
+  own suite produces from a stand-in of the pipeline service, and has not been looked at
+  against a deployed pipeline.
 - **The evidence beside the decision**: the revision the execution releases, the evaluation
   gate of that execution, the agent's registration, risk level and containment, and the
   changes approved for its Workstream in the last 30 days, with what the evidence does not
@@ -182,6 +193,21 @@ and the Release evidence page) then shows, above the evaluation runs:
   its release, and can still reject it. A pipeline without an evaluation gate needs a
   statement that the evidence was reviewed, which the page asks for before it sends an
   approval.
+- **A pipeline that takes its approval only with a release receipt.** With the managed
+  runtime canary, the canary of a Workload pipeline takes the production approval only
+  from the approver the pipeline names, with the release receipt as the approval's
+  summary, so an approval given through the portal would fail the execution. The API
+  tells such a pipeline by its declaration and refuses the approval for everybody
+  (`approve_refusal` ends in `REL-05-N`). The panel then draws Approve disabled and reads
+  "Approving is not open through the portal:" with the API's sentence, where it would
+  otherwise read "Approving is not open to you:". Reject stays where the API offers it,
+  and the panel says beside it that a rejection of such a pipeline is final for the
+  execution: exactly one answer to the approval is taken, so a release starts again as a
+  new execution. The panel sends nobody to AWS CodePipeline to approve such a pipeline:
+  only that approver can. The same is drawn when the API does not know whether the
+  pipeline is of that kind. Not validated live: tested on the answers the API's own suite
+  produces from a stand-in of the pipeline service, not against a deployed pipeline, and
+  not against a pipeline with a real canary.
 - **What was entered belongs to the approval it was entered for.** The statement that the
   evidence was reviewed counts only for the execution and the evidence it was ticked for,
   and the reason only for its execution. When the evidence, read again, shows another
@@ -208,8 +234,9 @@ and the Release evidence page) then shows, above the evaluation runs:
 A decision is addressed to the cell of the approval (`pending_approval.cell`), not to the
 agent's id in the inventory. A 409 reads "The release changed since this page read it". A
 403 is headed "You do not hold the authority for this action" only where the API's rule is
-about who asks (the role, the proposer of an approved change); a gate that did not succeed
-reads "The API refused this request". After a refusal that can mean that what waits is no
+about who asks (the role, the proposer of an approved change); a gate that did not succeed,
+and a pipeline that takes its approval only with a release receipt, read "The API refused
+this request". After a refusal that can mean that what waits is no
 longer what was shown (409, 502, and a 403 or 404 of the API) the evidence is read again at
 once, the refusal stays on screen, and no decision can be sent while it is read. After a
 decision the evidence is read again and what the decision did stays on screen, also when

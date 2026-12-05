@@ -459,8 +459,10 @@ describe("Phase 34 — the release approval function (Platform account, with age
       },
       Tracing: { actions: ["xray:PutTelemetryRecords", "xray:PutTraceSegments"], resources: ["*"], condition: null },
       // Each pipeline once, however many cells name it; the cell without a pipeline adds nothing.
+      // The state, the declaration (whether the pipeline takes its production approval only
+      // with a release receipt) and the actions of an execution.
       ReadReleasePipelines: {
-        actions: ["codepipeline:GetPipelineState", "codepipeline:ListActionExecutions"],
+        actions: ["codepipeline:GetPipeline", "codepipeline:GetPipelineState", "codepipeline:ListActionExecutions"],
         resources: [pipelineArn(TRAVEL_PIPELINE), pipelineArn(CLAIMS_PIPELINE)].sort(),
         condition: null,
       },
@@ -489,7 +491,11 @@ describe("Phase 34 — the release approval function (Platform account, with age
       ]),
     );
     expect([...PORTAL_RELEASE_APPROVER_DECISION_ACTIONS]).toEqual(["codepipeline:PutApprovalResult"]);
-    expect(sorted(PORTAL_RELEASE_APPROVER_PIPELINE_READ_ACTIONS)).toEqual(["codepipeline:GetPipelineState", "codepipeline:ListActionExecutions"]);
+    expect(sorted(PORTAL_RELEASE_APPROVER_PIPELINE_READ_ACTIONS)).toEqual([
+      "codepipeline:GetPipeline",
+      "codepipeline:GetPipelineState",
+      "codepipeline:ListActionExecutions",
+    ]);
     expect([...PORTAL_RELEASE_APPROVER_AUDIT_KEYS]).toEqual(["RELEASE#*"]);
     expect([...PORTAL_RELEASE_APPROVER_AUDIT_READ_KEYS]).toEqual(["PROPOSALS#*"]);
   });
@@ -543,10 +549,60 @@ describe("Phase 34 — the release approval function (Platform account, with age
     expect([read.Resource].flat().map(text).join(" ")).not.toMatch(/[*?]/);
   });
 
+  it("cannot answer any other manual approval the Workload pipeline declares, under whatever name the pipeline shows it", () => {
+    const answer = statements.find((statement) => statement.Sid === "AnswerProductionApproval")!;
+    const resources = [answer.Resource].flat().map(text);
+    // Every manual approval the pipeline source declares, in the two ways it declares one.
+    const pipeline = fs.readFileSync(path.join(BLUEPRINT, "pipelines", "workload-pipeline-stack.ts"), "utf8");
+    const declared = [
+      ...[...pipeline.matchAll(/new ManualApprovalStep\(\s*"([^"]+)"/g)].map((match) => match[1]),
+      ...[...pipeline.matchAll(/new ManualApprovalAction\(\{\s*actionName: "([^"]+)"/g)].map((match) => match[1]),
+    ];
+    // Each declaration was read with its name: one that names its action another way is not passed over.
+    expect(declared).toHaveLength(pipeline.match(/new ManualApproval(?:Step|Action)\(/g)!.length);
+    for (const action of PORTAL_RELEASE_APPROVAL_ACTIONS) expect(declared).toContain(action);
+    const others = sorted(declared.filter((name) => !PORTAL_RELEASE_APPROVAL_ACTIONS.includes(name)));
+    // The portal says when a pipeline is paused at one of these, from the pipeline's state and
+    // without a list of them. The list is here so that the documents that name them follow the
+    // pipeline: the hand-off, the hold at the end of the assets, and the review of each
+    // production change set.
+    expect(others).toEqual([
+      "AssetsQualifiedBeforeRegistryRoles",
+      "GatewayPermissionReady",
+      "ProdRegistryRolesPlanReview",
+      "ProdRuntimeMemoryPlanReview",
+      "ProdToolGatewayPlanReview",
+    ]);
+    // None of them is among what the role may answer: not under its own name, not with a
+    // stack's name in front (as the pipeline shows the review of a change set), in no stage.
+    const stacks = ["RegistryRoles", "ToolGateway", "RuntimeMemory"].map((stack) => `AgenticAI-ws1-travel-agent-prod-${stack}`);
+    for (const name of others) {
+      for (const stage of ["Assets", "RegistryRoles", "Nonprod", "Prod"]) {
+        for (const shown of [name, ...stacks.map((stack) => `${stack}.${name}`)]) {
+          expect(covers(resources, `${pipelineArn(TRAVEL_PIPELINE)}/${stage}/${shown}`)).toBe(false);
+        }
+      }
+    }
+    // Twin: the same loop finds the production approval, so it can tell an action the role answers.
+    expect(covers(resources, `${pipelineArn(TRAVEL_PIPELINE)}/Prod/ProdGatewayApproval`)).toBe(true);
+    // No other statement of the role answers an approval, and no role of the portal but this one does.
+    const answering = statements.filter((statement) => [statement.Action].flat().includes("codepipeline:PutApprovalResult"));
+    expect(answering.map((statement) => statement.Sid)).toEqual(["AnswerProductionApproval"]);
+    expect(actionsOf(roleNamed(template, READ_ROLE).statements)).not.toContain("codepipeline:PutApprovalResult");
+  });
+
   it("cannot start, stop, retry or change a pipeline, and holds no Registry action, no role of a cell and no secret", () => {
     const actions = actionsOf(statements);
     expect(actions.filter((action) => PIPELINE_WRITES.includes(action))).toEqual(["codepipeline:PutApprovalResult"]);
-    for (const read of ["codepipeline:GetPipeline", "codepipeline:GetPipelineExecution", "codepipeline:ListPipelines", "codepipeline:ListPipelineExecutions"]) {
+    // Of a pipeline it reads three things and no fourth: the state, the declaration (REL-05:
+    // whether the pipeline takes its production approval only with a release receipt) and the
+    // actions of an execution. All three in one statement, on the pipelines the cells name.
+    const reads = actions.filter((action) => action.startsWith("codepipeline:") && !PIPELINE_WRITES.includes(action));
+    expect(sorted(reads)).toEqual(["codepipeline:GetPipeline", "codepipeline:GetPipelineState", "codepipeline:ListActionExecutions"]);
+    expect(statements.filter((statement) => [statement.Action].flat().includes("codepipeline:GetPipeline")).map((statement) => statement.Sid)).toEqual([
+      "ReadReleasePipelines",
+    ]);
+    for (const read of ["codepipeline:GetPipelineExecution", "codepipeline:ListPipelines", "codepipeline:ListPipelineExecutions"]) {
       expect(actions).not.toContain(read);
     }
     for (const prefix of ["agent-registry:", "bedrock", "sts:", "iam:", "secretsmanager:", "sqs:", "kms:", "lambda:", "cloudwatch:", "ce:", "organizations:", "s3:"]) {
@@ -724,28 +780,36 @@ describe("Phase 34 — the read API with release approval", () => {
   const off = Template.fromStack(portal(CELLS));
   const on = Template.fromStack(portal(CELLS, { releaseApproval: true }));
 
-  it("gains one read, the state of the pipelines the cells name, and still holds no write", () => {
+  it("gains two reads of the pipelines the cells name, their state and their declaration, and still holds no write", () => {
     const before = roleNamed(off, READ_ROLE).statements;
     const after = roleNamed(on, READ_ROLE).statements;
     const added = after.filter((statement) => !before.some((other) => other.Sid === statement.Sid));
     expect(added.map((statement) => statement.Sid)).toEqual(["PortalReadReleaseApprovalState"]);
     expect(after.filter((statement) => statement.Sid !== "PortalReadReleaseApprovalState")).toEqual(before);
     expect(allows(added[0])).toEqual({
-      actions: ["codepipeline:GetPipelineState"],
+      actions: ["codepipeline:GetPipeline", "codepipeline:GetPipelineState"],
       resources: [pipelineArn(TRAVEL_PIPELINE), pipelineArn(CLAIMS_PIPELINE)].sort(),
       condition: null,
     });
-    expect([...PORTAL_API_RELEASE_STATE_ACTIONS]).toEqual(["codepipeline:GetPipelineState"]);
+    expect([...PORTAL_API_RELEASE_STATE_ACTIONS]).toEqual(["codepipeline:GetPipelineState", "codepipeline:GetPipeline"]);
     // The same pipelines as the release evidence it already reads, and no pattern.
     const evidence = after.find((statement) => statement.Sid === "PortalReadReleaseEvidence")!;
     expect(allows(evidence).resources).toEqual(allows(added[0]).resources);
     expect(sorted([evidence.Action].flat())).toEqual(sorted(PORTAL_API_PIPELINE_ACTIONS));
-    // It reads which approval waits. It cannot answer one, and holds no other pipeline action.
+    // It reads which approval waits, and whether the pipeline takes it only with a release
+    // receipt. It cannot answer one, and holds no other pipeline action.
     const pipelineActions = actionsOf(after).filter((action) => action.startsWith("codepipeline:"));
-    expect(sorted(pipelineActions)).toEqual(["codepipeline:GetPipelineState", "codepipeline:ListActionExecutions", "codepipeline:ListPipelineExecutions"]);
+    expect(sorted(pipelineActions)).toEqual([
+      "codepipeline:GetPipeline",
+      "codepipeline:GetPipelineState",
+      "codepipeline:ListActionExecutions",
+      "codepipeline:ListPipelineExecutions",
+    ]);
     expect(actionsOf(after).filter((action) => PIPELINE_WRITES.includes(action))).toEqual([]);
-    // Twin: without the opt-in the read role holds no action that returns an approval token.
+    // Twin: without the opt-in the read role holds no action that returns an approval token,
+    // and none that returns the declaration of a pipeline.
     expect(actionsOf(before)).not.toContain("codepipeline:GetPipelineState");
+    expect(actionsOf(before)).not.toContain("codepipeline:GetPipeline");
   });
 
   it("can read when a waiting approval began: the actions of an execution, on the pipelines the cells name and on no other", () => {
@@ -823,6 +887,8 @@ describe("Phase 34 — the opt-in: without agenticai/portalReleaseApproval the s
     for (const trace of [
       "PutApprovalResult",
       "GetPipelineState",
+      // The declaration of a pipeline is read by nothing either (the word is also the beginning of the one above).
+      "codepipeline:GetPipeline",
       "AnswerProductionApproval",
       "ReadReleasePipelines",
       "PortalReadReleaseApprovalState",
@@ -2064,6 +2130,131 @@ describe("Phase 34 — the stack and the portal API mean the same thing by relea
       called.includes("put_approval_result") ? ["codepipeline:PutApprovalResult"] : [],
     );
   });
+
+  whereApiHas(apiFile("portal_api", "release.py"), "class Pause:")(
+    "tells a pause at another manual approval from the state the read role already reads, by no name and with no token read",
+    () => {
+      const rules = apiSource("portal_api", "release.py");
+      // What marks a manual approval that waits: its latest run is in progress and the state
+      // holds a token for it. Only whether that member is there is looked at.
+      expect(rules).toContain('if latest.get("status") != IN_PROGRESS or "token" not in latest:');
+      // The production approval is told apart by the names the role may answer, and by nothing else.
+      expect(rules).toContain('if stage_name == APPROVAL_STAGE and action.get("actionName") in APPROVAL_ACTIONS:');
+      // The value of a token is read in one place of the whole package: where the token of the
+      // production approval is taken for the release approval function.
+      expect(packageSource.match(/\.get\("token"\)/g)).toHaveLength(1);
+      expect(packageSource.match(/\["token"\]/g)).toBeNull();
+      expect(rules).toContain('def _token_of(run: Mapping[str, Any]) -> str | None:\n    token = run.get("token")\n');
+      // No name of such an approval is in the package: the names are the pipeline's own, as its state gives them.
+      for (const name of ["GatewayPermissionReady", "AssetsQualified", "PlanReview", "SecurityReview"]) {
+        expect(packageSource).not.toContain(name);
+      }
+      // The state has a word of its own, which the read model lists.
+      expect(apiSource("portal_api", "models", "release.py")).toContain('"paused_elsewhere"');
+      // It is read from the state of the pipeline, which the read role reads with release
+      // approval: the role gained no action for it, and still holds no write. The one read the
+      // role holds beside it, the declaration of a pipeline, answers another question (REL-05,
+      // below) and a pause is found without it: the two functions that find one take the state
+      // and nothing else.
+      expect([...PORTAL_API_RELEASE_STATE_ACTIONS]).toEqual(["codepipeline:GetPipelineState", "codepipeline:GetPipeline"]);
+      expect(sorted(PORTAL_API_PIPELINE_ACTIONS)).toEqual(["codepipeline:ListActionExecutions", "codepipeline:ListPipelineExecutions"]);
+      const read = actionsOf(roleNamed(on, READ_ROLE).statements).filter((action) => action.startsWith("codepipeline:"));
+      expect(sorted(read)).toEqual([
+        "codepipeline:GetPipeline",
+        "codepipeline:GetPipelineState",
+        "codepipeline:ListActionExecutions",
+        "codepipeline:ListPipelineExecutions",
+      ]);
+      expect(rules).toContain("def _other_approvals(state: Mapping[str, Any]) -> list[Pause]:");
+      expect(rules).toContain("def approval_state(state: Mapping[str, Any]) -> ApprovalState:");
+    },
+  );
+
+  whereApiHas(apiFile("portal_api", "release.py"), "def declares_receipt(")(
+    "tells a pipeline that takes its production approval only with a release receipt by what the pipeline source sets only with the managed canary",
+    () => {
+      const rules = apiSource("portal_api", "release.py");
+      const pipeline = fs.readFileSync(path.join(BLUEPRINT, "pipelines", "workload-pipeline-stack.ts"), "utf8");
+      const publication = fs.readFileSync(path.join(BLUEPRINT, "pipelines", "runtime_canary_publication.py"), "utf8");
+      const named = (name: string): string => {
+        const found = new RegExp(`^${name} = "([^"]+)"$`, "m").exec(rules);
+        expect(found).not.toBeNull();
+        return found![1];
+      };
+      // What the API looks for in the declaration of a pipeline: one action of one stage, and
+      // one environment variable among the settings AWS CodePipeline keeps for that action.
+      const stage = named("APPROVAL_STAGE");
+      const action = named("RECEIPT_ACTION");
+      const variable = named("RECEIPT_VARIABLE");
+      expect([stage, action, variable]).toEqual(["Prod", "CanaryDeploy", "CANARY_PIPELINE_EXECUTION_ID"]);
+      expect(named("ENVIRONMENT_SETTING")).toBe("EnvironmentVariables");
+      expect(stage).toBe(PORTAL_RELEASE_APPROVAL_STAGE);
+
+      // 1. The pipeline source gives that step that variable, and only with the managed canary
+      //    (`runtimeCanary`). Without it the step is there all the same, after the approval,
+      //    and has no such variable: the name of the step alone tells nothing.
+      const step = new RegExp(`new CodeBuildStep\\("${action}", \\{\\n([\\s\\S]*?)\\n    \\}\\);`).exec(pipeline);
+      expect(step).not.toBeNull();
+      expect(step![1]).toContain(
+        `      ...(props.runtimeCanary ? {\n        env: { ${variable}: "#{codepipeline.PipelineExecutionId}" },\n      } : {}),\n`,
+      );
+      // Wherever the source gives a step that variable, it does so under the same condition:
+      // the start of the canary and its soak, and nowhere else.
+      const given = pipeline.match(new RegExp(`\\b${variable}: `, "g")) ?? [];
+      const underTheCanary = pipeline.match(new RegExp(`\\.\\.\\.\\(props\\.runtimeCanary \\? \\{\\n\\s+env: \\{\\s*${variable}: `, "g")) ?? [];
+      expect(given).toHaveLength(2);
+      expect(underTheCanary).toHaveLength(2);
+      // The step follows the production approval, in the stage the role may answer in.
+      expect(pipeline).toContain("const canaryDeployStep = new CodeBuildStep(\"CanaryDeploy\", {");
+      expect(pipeline).toContain("canaryDeployStep.addStepDependency(gaApproval);");
+      expect(pipeline).toContain("? [...promotionGates, gaApproval, canaryDeployStep, canarySoakStep]");
+      expect(pipeline).toContain("pre: [...promotionGates, approvalStep, canaryDeployStep, canarySoakStep],");
+      expect(pipeline).toContain(`new WorkloadDeploymentStage(this, "${stage}", {`);
+
+      // 2. The managed canary asks for the Registry pipeline and the evaluation gate, so the
+      //    approval it reads is `ProdGatewayApproval`, and for an IAM user of the pipeline's
+      //    account as the approver. The portal answers under a role.
+      expect(pipeline).toContain("          !props.gaRegistry ||\n");
+      expect(pipeline).toContain('throw new Error("WorkloadPipelineStack: runtimeCanary requires the generated-agent evaluation gate.");');
+      expect(pipeline).toContain("!new RegExp(`^arn:aws:iam::${this.account}:user/[A-Za-z0-9+=,.@_/-]+$`).test(cfg.approverArn) ||");
+      expect(pipeline).toContain('`--pipeline-execution-id "$CANARY_PIPELINE_EXECUTION_ID" --approver-arn ${shellQuote(cfg.approverArn)} ` +');
+      expect(pipeline).toContain('return this.runtimeCanaryCommands(props, "start", canaryPercent);');
+
+      // 3. What the canary then takes: exactly one attempt of that approval in the execution,
+      //    which succeeded, was given by the approver the pipeline names, and has the pointer to
+      //    the release receipt as its summary. An approval through the portal is given by the
+      //    release approver's role with the portal's own summary, and a second attempt is one
+      //    too many: that is why the portal takes no approval of such a pipeline (REL-05).
+      expect(PORTAL_RELEASE_APPROVAL_ACTIONS).toContain("ProdGatewayApproval");
+      expect(publication).toContain(
+        'approvals = [row for row in rows if row.get("stageName") == "Prod"\n                 and row.get("actionName") == "ProdGatewayApproval"]',
+      );
+      expect(publication).toContain('require(len(approvals) == 1, "exactly one production approval attempt is required")');
+      expect(publication).toContain('require(approval.get("status") == "Succeeded" and approval.get("updatedBy") == approver_arn');
+      expect(publication).toContain('require(isinstance(pointer, dict) and set(pointer) == {"v", "b", "k", "i", "h"}');
+      expect(publication).toContain('approval.get("output", {}).get("executionResult", {}).get("externalExecutionSummary"),');
+
+      // 4. The rule is asked of an approval before the two that are about the person and the
+      //    gate, and the function refuses by it before it reads who proposed and before it
+      //    answers anything.
+      expect(rules).toContain("            receipt_refusal(needs_receipt=needs_receipt)\n            or proposer_refusal(");
+      const flow = apiSource("portal_api", "actions", "release_flow.py");
+      const asked = flow.indexOf("refusal = release.receipt_refusal(needs_receipt=facts[\"needs_receipt\"])");
+      expect(asked).toBeGreaterThan(-1);
+      expect(flow.indexOf("self._approved_proposers(", asked)).toBeGreaterThan(asked);
+      expect(flow.indexOf(".put_approval_result(")).toBeGreaterThan(asked);
+      expect(flow.lastIndexOf(".put_approval_result(")).toBe(flow.indexOf(".put_approval_result("));
+      // The declaration is asked for in one place of the whole package, and what leaves that
+      // place is the one fact.
+      expect(packageSource.match(/\.get_pipeline\(/g)).toHaveLength(1);
+      expect(apiSource("portal_api", "aws", "pipeline_state.py")).toContain(
+        "    return release.declares_receipt(client.get_pipeline(name=pipeline_name))\n",
+      );
+      // Both roles that ask hold the action, on the pipelines the cells name.
+      expect(PORTAL_API_RELEASE_STATE_ACTIONS).toContain("codepipeline:GetPipeline");
+      expect(PORTAL_RELEASE_APPROVER_PIPELINE_READ_ACTIONS).toContain("codepipeline:GetPipeline");
+    },
+  );
 
   whereApiSays('"RELEASE#')("writes a release decision under the partition the release approval role is held to", () => {
     const prefixes = [...new Set([...packageSource.matchAll(/["'](RELEASE[A-Z-]*)#/g)].map((match) => match[1]))];

@@ -2,27 +2,38 @@
 # SPDX-License-Identifier: MIT-0
 """What release approval reads of a Workload pipeline: whether its production approval waits, and for what.
 
-Two reads of AWS CodePipeline, both of the pipeline a cell names and both
+Three reads of AWS CodePipeline, each of the pipeline a cell names and each
 with the role of the function that asks:
 
 - the state of the pipeline's stages (``GetPipelineState``): which approval
   is in progress, and for which execution. Not since when: the state holds
   no time for an approval that still waits (measured on a deployed pipeline
-  on 2026-11-30);
+  on 2026-11-30). The same answer says at which other manual approval the
+  pipeline is paused, which the portal says and does not decide;
 - the action executions of one execution (``ListActionExecutions``): when
   its approval began to wait, which is the start of the approval's own
   action execution; the newest run of its ``EvaluationGate`` action; and
-  the deployment actions that succeeded in it before the approval.
+  the deployment actions that succeeded in it before the approval;
+- the declaration of the pipeline (``GetPipeline``), only while a
+  production approval waits: whether the pipeline takes that approval only
+  with a release receipt, which an approval through the portal would not
+  be (``release.declares_receipt``). Of the declaration nothing else is
+  read and nothing is kept.
 
 The read API makes them only where release approval is switched on (its role
-holds ``GetPipelineState`` only then), and the release approval function
-makes them before it decides.
+holds ``GetPipelineState`` and ``GetPipeline`` only then), and the release
+approval function makes them before it decides: the declaration only
+before an approval, which is what the answer bears on.
 
 The answer of ``GetPipelineState`` also holds the token of an approval that
 waits. ``read`` drops it before it returns: the read API has no use for it,
 keeps nothing that holds it and sends it to nobody. ``read_for_decision``
 hands it on, and only the release approval function calls that. The answer
 of ``ListActionExecutions`` holds no token.
+
+The token of a manual approval that is not the production approval is never
+read by either: that its latest run holds one is what marks it as a manual
+approval that waits, and only that is looked at (``release._other_approvals``).
 """
 
 from __future__ import annotations
@@ -49,7 +60,10 @@ _STACK_NAME = re.compile(r"[A-Za-z][A-Za-z0-9-]{0,127}", re.ASCII)
 
 
 def read(client: Any, pipeline_name: str) -> release.ApprovalState:
-    """What the pipeline's state says about its production approval. The token is not in what is returned."""
+    """What the pipeline's state says about its production approval, and about a pause elsewhere.
+
+    No token is in what is returned.
+    """
     return release.approval_state(client.get_pipeline_state(name=pipeline_name))
 
 
@@ -62,6 +76,18 @@ def read_for_decision(client: Any, pipeline_name: str) -> tuple[release.Approval
     found = release.approval_state(state)
     token = release.approval_token(state, found.waiting) if found.waiting is not None else None
     return found, token
+
+
+def needs_receipt(client: Any, pipeline_name: str) -> bool | None:
+    """Whether the pipeline takes its production approval only with a release receipt. ``None``: not known.
+
+    One read of the pipeline's declaration, to be made only while a
+    production approval waits. Only this answer leaves here: no role, no
+    bucket and no setting of an action that the declaration holds. Any
+    failure raises. The read API then says that it is not known and
+    offers no approval, and the function decides nothing.
+    """
+    return release.declares_receipt(client.get_pipeline(name=pipeline_name))
 
 
 def _part(value: Any) -> Mapping[str, Any]:

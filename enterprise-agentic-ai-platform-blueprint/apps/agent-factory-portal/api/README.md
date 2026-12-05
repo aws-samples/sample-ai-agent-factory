@@ -2648,14 +2648,18 @@ approval function does not exist.
   | --- | --- |
   | REL-01 | The role is `approver`, `security` or `platform`, and the caller holds the tenant of every cell that names the pipeline |
   | REL-02 | A production approval waits, and it is for the execution the caller reviewed |
+  | REL-05 | Approve only, and asked third: the pipeline does not take its production approval only with a release receipt, and its declaration tells. It is about the pipeline and the same for everybody, the `platform` role and the proposer of a change included |
   | REL-03 | Approve only: the caller did not propose a change that was approved for the Workstream in the last 30 days. The `platform` role does not bypass it |
   | REL-04 | Approve only: the `EvaluationGate` action of that execution succeeded. A pipeline with no such action is approved only with `evidence_attested` |
 
-  Anyone who passes the first two may reject.
+  They are applied in the order of the table. Anyone who passes the first
+  two may reject.
 - **The read** (`GET /agents/{id}/evals/runs`). `release_approval.state` is
   `not_active`, `no_pipeline`, `not_readable` (with the error code), `none`,
   `not_decidable` (an approval is in progress and the pipeline gives no
-  token for it, or more than one waits) or `waiting`. With `waiting`,
+  token for it, or more than one waits), `paused_elsewhere` (no production
+  approval waits, and the pipeline is paused at a manual approval the portal
+  does not decide) or `waiting`. With `waiting`,
   `pending_approval` names the execution, the stage, the action, since when
   it waits, and the cell a decision is addressed to, and `release_evidence`
   holds what stands beside the decision: the revision, the evaluation gate
@@ -2665,8 +2669,8 @@ approval function does not exist.
   `evidence_sha256` is the SHA-256 of the document as canonical JSON.
   `can_approve`, `can_reject` and the two refusal sentences say what the
   function would decide for the caller, by the same rules.
-- **Since when it waits, and what preceded it.** Two reads of the pipeline:
-  the state of its stages, which says which approval waits, and, while one
+- **Since when it waits, and what preceded it.** Two of the reads of the
+  pipeline say it: the state of its stages, which says which approval waits, and, while one
   does, the action executions of that execution
   (`portal_api/aws/pipeline_state.py`). The state holds no time for an
   approval that still waits (measured on a deployed pipeline), so
@@ -2684,12 +2688,60 @@ approval function does not exist.
   tell. When the action executions cannot be read, the approval is still
   shown, both are `null`, `warnings` says why, and the next request asks
   again.
+- **A pause at a step the portal does not decide.** A Workload pipeline
+  holds more manual approvals than its production approval: the hand-off
+  after the roles stage (`GatewayPermissionReady`) and, in the pipeline of a
+  generated agent, a hold at the end of the stage `Assets` and a review of
+  each production change set before it is executed. The portal decides none
+  of them, and its roles can answer none of them. When no production
+  approval waits and such an action is in progress, the read says
+  `paused_elsewhere`, lists the stage and the action of each in
+  `paused_at`, in the pipeline's order, and offers nothing. The names are
+  taken from the pipeline's state: `portal_api/release.py` holds no list of
+  them, and takes any action in progress that holds an approval token, other
+  than the production approval, for such a step. Only whether the state
+  holds the token is looked at. `since` is the time the state gives, which
+  for an approval that still waits is usually none. A production approval
+  that waits comes first: the answer is then `waiting`, as without the
+  pause. Everyone who reads the agent is told, and a caller who does not
+  read it is answered 404 before anything of the pipeline is read. A
+  decision sent while the pipeline is paused and no production approval
+  waits is refused by REL-02 with 409, and the sentence says where the
+  pipeline is paused. The read role needs nothing new for this: it is the
+  one answer of `GetPipelineState` it already reads with the opt-in.
+- **A pipeline that takes its approval only with a release receipt.** With
+  the managed runtime canary (`agenticai/runtimeCanary`) the canary deploy
+  of a Workload pipeline takes the production approval only from the IAM
+  user the pipeline names, with the pointer to the release receipt as the
+  approval's summary, and it takes exactly one attempt of the approval in
+  an execution (`pipelines/runtime_canary_publication.py`). The function
+  answers with its own role and its own summary, so an approval through
+  the portal would fail that execution, and a retry of the stage would not
+  release it. The portal therefore takes no approval of such a pipeline
+  (REL-05) and takes a rejection. What it reads to tell is the declaration
+  of the pipeline (`GetPipeline`), while a production approval waits and
+  at no other time, and one thing in it: whether the stage `Prod` holds an
+  action `CanaryDeploy` whose setting `EnvironmentVariables` names
+  `CANARY_PIPELINE_EXECUTION_ID`, which the pipeline's source sets only
+  with the managed canary (`portal_api/release.py`, `declares_receipt`).
+  Nothing else of the declaration is kept, sent or logged. The state stays
+  `waiting` and the evidence is what it is for any pipeline. For a caller
+  who may decide, `can_approve` is false with the sentence of REL-05 and
+  `can_reject` is unchanged. The function answers an approval 403. When
+  the declaration was read and does not tell, the read says that it is not
+  known and the function answers an approval 409, both with REL-05. When
+  the declaration could not be read, the read says the same, adds a
+  warning with the error code and does not keep the answer, and the
+  function, whose own read failed, answers 502 and decides nothing. A
+  rejection reads no declaration and is taken in every case. In such a
+  pipeline it is final for the execution: exactly one attempt of the
+  approval is taken, so a release starts again as a new execution.
 - **The decision** (`POST /agents/{agent_id}/release/approve` and
   `/reject`, release approval function). `agent_id` is the agent id of the
   cell (`pending_approval.cell.agent_id`), not a registration's record id:
   the function reads no registry and no cell account, and decides on what
-  its own configuration names. It reads the state of the pipeline, applies
-  the rules, writes an `intent` event, sends the answer once, and writes a
+  its own configuration names. It reads the state of the pipeline and, for
+  an approval, its declaration, applies the rules, writes an `intent` event, sends the answer once, and writes a
   `result` event. A role that may not decide is refused with 403 before
   anything is looked up. A cell of a tenant the caller does not hold
   answers 404, as a cell that is not configured does.
@@ -2707,11 +2759,14 @@ approval function does not exist.
 - **The token of an approval** is in no answer, no log line and no audit
   event. The read API drops it where it reads the state
   (`portal_api/aws/pipeline_state.py`), and keeps nothing that holds one.
+  The token of a manual approval the portal does not decide is not taken
+  from the state at all, by the read or by the function.
   The SDK would write the whole answer of the pipeline service to the log
   at `DEBUG`, so its loggers are never set below `INFO`
   (`PORTAL_LOG_LEVEL`).
 - **How fresh the read is.** The state of a pipeline is kept for
-  `PORTAL_CACHE_TTL_SECONDS`, like the executions. The release decisions are
+  `PORTAL_CACHE_TTL_SECONDS`, like the executions, and with it what its
+  declaration said while an approval waited. The release decisions are
   read when they are asked for, and a decision that is newer than what was
   kept of the pipeline makes it be read again, once. So a decision taken in
   the portal shows on the next read, and an answer given in the console
@@ -2729,6 +2784,31 @@ Service Authorization Reference, and what is still to be measured on a
 deployed portal, is listed at the end of
 [RELEASE_CONTRACT.md](RELEASE_CONTRACT.md). The actions each role needs are
 in [IAM_ACTIONS.md](IAM_ACTIONS.md), sections 1c and 15.
+
+Not validated live: the pause at a step the portal does not decide
+(`paused_elsewhere`). It is held by tests on a stand-in of the pipeline
+service and has run against no deployed pipeline. The live module
+(`tests/integration/test_agent_factory_portal_release.py` of the blueprint)
+holds one check for it, the first of its run, which runs only when
+`PORTAL_RELEASE_HOLD_STAGE` and `PORTAL_RELEASE_HOLD_ACTION` name a second
+manual approval of the fixture pipeline, in a stage before `Prod`
+(`PORTAL_RELEASE_OTHER_APPROVAL=<stage>/<action>` says the same).
+
+Not validated live either: the refusal of an approval of a pipeline that
+takes it only with a release receipt (REL-05). It is held by tests on a
+stand-in that declares a pipeline as the pinned SDK's model describes a
+declaration, and has run against no deployed pipeline. The live module
+holds a check for it, which runs only when `PORTAL_RELEASE_RECEIPT=1` says
+that the fixture pipeline holds a marker action: an action `CanaryDeploy`
+behind its approval, with that environment variable, of a build project
+that does not exist. That check says what the portal does with a pipeline
+that declares the mark. No canary runs in it, and that a real canary
+refuses an approval given through the portal rests on the blueprint's
+source, which a conformance test holds
+(`tests/conformance/phase-34-portal-governed-decisions.test.ts`). On a
+fixture that holds the marker the module has no approval taken by any
+path, with that variable and without it, and ends with a rejection
+through the portal.
 
 ## Change proposals
 
@@ -4102,7 +4182,7 @@ a key while a page is open.
 | `PORTAL_READ_SCOPE` | no | `tenant` (the default, also when unset): reads are scoped by the caller's tenants. `fleet`: every mapped role reads the fleet. Any other value is a configuration error |
 | `PORTAL_DATA_CLASSIFICATION_TAG` | no | The key of the tag that carries a data store's classification, read for `/agents/{id}/data-access`. Default `data-classification`, also when the value is empty. One to 128 characters of letters, digits, spaces and `_ . : / = + @ -`, beginning with a letter or a digit, and not beginning with `aws:` in any case; anything else is a configuration error |
 | `PORTAL_COST_TABLE` | no | The name of the table the cost collector stores its snapshot in. Set: `/cost/summary` and `/cost/agents/{id}` serve billed cost from it. Unset: both answer that billed cost is not switched on (`disabled`). The read function never writes that table |
-| `PORTAL_RELEASE_APPROVAL` | no | `true`: release approval is switched on, so `/agents/{id}/evals/runs` reads the state of the pipeline of the agent's cell and says whether its production approval waits, and `/users/me` reports `can_approve_release`. The read role then needs `codepipeline:GetPipelineState` on the pipelines the cells name. While an approval waits the read also lists the action executions of that execution, with `codepipeline:ListActionExecutions`, which the role holds on those pipelines already. Unset, empty or `false`: nothing of a pipeline's state is read, and the answer says `not_active`. Any other value is a configuration error ([Release approval](#release-approval)) |
+| `PORTAL_RELEASE_APPROVAL` | no | `true`: release approval is switched on, so `/agents/{id}/evals/runs` reads the state of the pipeline of the agent's cell and says whether its production approval waits, and `/users/me` reports `can_approve_release`. The read role then needs `codepipeline:GetPipelineState` and `codepipeline:GetPipeline` on the pipelines the cells name. While an approval waits the read also reads the declaration of the pipeline, for whether it takes its production approval only with a release receipt, and lists the action executions of that execution, with `codepipeline:ListActionExecutions`, which the role holds on those pipelines already. Unset, empty or `false`: nothing of a pipeline's state is read, and the answer says `not_active`. Any other value is a configuration error ([Release approval](#release-approval)) |
 | `PORTAL_CHANGE_PROPOSALS` | no | `true`: change proposals are switched on, so `/proposals`, `/proposals/{proposal_id}` and `/proposals/{proposal_id}/descriptor` read the proposals from the audit table, and `/users/me` reports `can_propose` and `can_decide_proposals`. It needs `PORTAL_AUDIT_TABLE`. Unset, empty or `false`: nothing of a proposal is read, and the three reads answer 404 with a sentence that says so. Any other value is a configuration error ([Change proposals](#change-proposals)) |
 | `PORTAL_DEV_AUTH` | no | Local development only, see below |
 
@@ -4276,8 +4356,8 @@ sections 1b and 12 to 14).
 The release approver differs in two ways: at most two requests run side by
 side (reserved concurrency 2), and each of its two routes has a request
 budget of its own at the API (25 requests per second, burst 50). Its role
-needs `codepipeline:GetPipelineState` and `codepipeline:ListActionExecutions`
-on the pipelines the cells name, `codepipeline:PutApprovalResult` on the two
+needs `codepipeline:GetPipelineState`, `codepipeline:GetPipeline` and
+`codepipeline:ListActionExecutions` on the pipelines the cells name, `codepipeline:PutApprovalResult` on the two
 production approval actions of each (`<pipeline>/Prod/ProdGatewayApproval`
 and `<pipeline>/Prod/ProdApproval`), and of the audit table
 `dynamodb:PutItem` under the leading key `RELEASE#*` and `dynamodb:Query`
@@ -4446,27 +4526,43 @@ tests of the function's entry point set the function's clock
 collection and the moment they are asked for.
 
 Release approval has four files, and one helper. `tests/test_release_rules.py`:
-the four rules, each refusal beside the case that is allowed, what a
+the five rules and their order, each refusal beside the case that is
+allowed, what a pipeline's declaration says (the managed canary, a
+declaration without it, one that cannot be read, an action of that name
+in another stage, the variable on another action), what a
 pipeline's state says (an approval that waits, one in another stage, one
-with no token, two at once), the newest run of the evaluation gate, whose a
+with no token, two at once; a pause at each of the five other manual
+approvals of the blueprint's pipeline, with and without a production
+approval that waits, and two pauses at once), the refusal that names a
+pause, the newest run of the evaluation gate, whose a
 pipeline is, the summary, the hash of the evidence, the request body, the
 proposals a release reads and how far back, and that the names agree with
 the infrastructure package. `tests/test_release.py`: the function through
 its handler, with every refusal and the request that is taken beside it,
 what is written to the history and what is only logged, an answer the
 pipeline did not take or may not have taken, the leading keys of its role,
-that the token of an approval is in no answer, log line or audit event, and
-that no other function serves its routes. `tests/test_release_read.py`: every
-state of the read, the evidence and its hash, what each caller may do, the
+that the token of an approval is in no answer, log line or audit event, a
+decision while the pipeline is paused at a step the portal does not decide,
+an approval of a pipeline that takes it only with a release receipt (refused
+with nothing sent to the pipeline, for every person who may decide, beside
+the rejection that is taken; a declaration that does not tell; one that
+could not be read), and that no other function serves its routes. `tests/test_release_read.py`:
+every state of the read, a pause at each of those five steps as every reader
+of the agent is shown it, a pipeline that takes its approval only with a
+release receipt (and that its declaration is read only while an approval
+waits), the evidence and its hash, what each caller may do, the
 read together with the function over one pipeline service, and the
 properties of the read scope on every route with release approval switched
 on. `tests/release_fakes.py` holds the stand-in for AWS CodePipeline: it
-answers the four operations as the API reference documents them, and plays
+answers the five operations as the API reference documents them, and plays
 the part of the role's policy for the answer to an approval. Where the
 service was measured to do otherwise it follows the measurement: an approval
 that waits holds no time in the state of the pipeline. It also builds the
-blueprint's two Workload pipelines, with and without a Tool Gateway, as
-`pipelines/workload-pipeline-stack.ts` orders their stages.
+blueprint's Workload pipelines as `pipelines/workload-pipeline-stack.ts`
+orders their stages: without a Tool Gateway, with one, and that of a
+generated agent, action for action, with its five manual approvals beside
+the production approval. `tests/test_live_findings.py` holds that order
+against the pipeline's source.
 `tests/test_release_wire.py` holds `tests/fixtures/wire-release/*.json` equal
 to what the read and the function answer, in every state and for every
 refusal, for the front end to take its fixtures from; write them again with

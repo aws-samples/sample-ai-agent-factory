@@ -15,14 +15,23 @@ One request, in this order:
    cells another tenant has. The function reads no registry and no cell
    account, so a registration plays no part in what is decided.
 3. The pipeline's state, with the function's own role: which production
-   approval waits, for which execution, and its token.
+   approval waits, for which execution, and its token. When none waits and
+   the pipeline is paused at another manual approval, the refusal says at
+   which. The function answers no such step and reads no token of one.
 4. The rules (``portal_api/release.py``): the approval that waits is for the
-   execution the caller reviewed (REL-02), and for an approval the caller did
-   not propose a change that was approved for the Workstream in the last 30
-   days (REL-03) and the evaluation gate of that execution succeeded
-   (REL-04). A refusal from here on is one of a caller who has a part in the
-   release, and is written to the Workstream's history once for each person,
-   rule and execution, then logged.
+   execution the caller reviewed (REL-02), and for an approval three more.
+   The pipeline does not take its production approval only with a release
+   receipt (REL-05): that is read from the pipeline's declaration, for an
+   approval alone, and an approval of a pipeline that does, or whose
+   declaration does not tell, is refused for everybody before anything else
+   is looked up. The caller did not propose a change that was approved for
+   the Workstream in the last 30 days (REL-03). The evaluation gate of that
+   execution succeeded (REL-04). A refusal from here on is one of a caller
+   who has a part in the release, and is written to the Workstream's history
+   once for each person, rule and execution, then logged. A read that
+   failed (the declaration, the proposals, the gate) is no refusal by a
+   rule: nothing is decided, the answer says what could not be read, and it
+   is in the function's log and not in the history.
 5. An ``intent`` event. If it cannot be written, nothing is sent: 503.
 6. The answer to the pipeline (``PutApprovalResult``), sent once, with the
    token that step 3 read. The stage and the action are the ones the state
@@ -66,6 +75,10 @@ NOT_FOUND = "Agent not found"
 NO_PIPELINE = "No pipeline is configured for this agent's cell, so there is no release to decide here."
 STATE_NOT_READ = "The state of the pipeline could not be read ({code}). Nothing was decided."
 GATE_NOT_READ = "The evaluation gate of the execution could not be read ({code}). Nothing was decided."
+DECLARATION_NOT_READ = (
+    "The declaration of the pipeline could not be read ({code}), so it is not known whether the pipeline takes "
+    "its production approval only with a release receipt. Nothing was decided. A rejection can still be taken."
+)
 TRAIL_NOT_READ = "The audit trail could not be read, so no decision was taken"
 TRAIL_NOT_WRITTEN = "The audit trail could not be written, so the decision was not sent to the pipeline"
 PROPOSERS_NOT_FOUND = (
@@ -112,7 +125,7 @@ class ReleaseService:
         self, settings: ActionSettings, pipelines: Any, approvals: Any, dynamodb: Any, principal: Principal
     ) -> None:
         self.settings = settings
-        self.pipelines = pipelines  # the pipeline service, for the two reads
+        self.pipelines = pipelines  # the pipeline service, for the reads
         self.approvals = approvals  # the same service through a client that sends an answer once
         self.dynamodb = dynamodb
         self.principal = principal
@@ -206,7 +219,9 @@ class ReleaseService:
                 target.execution_id or "",
                 self.principal.subject,
                 target.event_action,
-                rule_of(refusal.reason),
+                # The rule the sentence ends with. A refusal that names where the pipeline is
+                # paused holds names of the pipeline before it, and those are not the rule.
+                release.refusal_rule(refusal.reason) or rule_of(refusal.reason),
                 request_id,
             )
         except Exception as exc:  # noqa: BLE001 - logged; the refusal stands either way
@@ -297,14 +312,32 @@ class ReleaseService:
             "waiting_execution_id": target.execution_id,
             "undecidable": state.undecidable or (state.waiting is not None and token is None),
             "reviewed_execution_id": body.execution_id,
+            # Where the pipeline is paused when no production approval waits. It words the
+            # refusal and is no part of any rule: nothing of such a step is decided here.
+            "pauses": state.pauses,
+            "pauses_more": state.pauses_more,
         }
         refusal = release.pending_refusal(**facts)
         if refusal is not None or waiting is None or token is None:
-            raise self._deny(target, refusal or release.ReleaseDecision(False, release.NOTHING_WAITS, 409))
+            nothing = release.nothing_waits(state.pauses, state.pauses_more)
+            raise self._deny(target, refusal or release.ReleaseDecision(False, nothing, 409))
 
         facts.update(has_gate=state.has_gate, evidence_attested=body.evidence_attested)
         if action == "approve":
-            # The two rules of an approval, each asked only of a caller who passed the one before.
+            # The three rules of an approval, each asked only of a caller who passed the one before.
+            # First the one that holds for everybody: a pipeline that takes its production approval
+            # only with a release receipt is not approved here, and neither is one whose declaration
+            # does not tell. Nothing was sent to the pipeline, and nothing is.
+            try:
+                facts["needs_receipt"] = pipeline_state.needs_receipt(self.pipelines, target.pipeline_name)
+            except Exception as exc:  # noqa: BLE001 - an approval is not taken of a pipeline that was not read
+                logger.error("The declaration of a pipeline could not be read: %s", error_code(exc))
+                raise self._refuse(
+                    502, event_action, agent_id, body, DECLARATION_NOT_READ.format(code=error_code(exc))
+                ) from exc
+            refusal = release.receipt_refusal(needs_receipt=facts["needs_receipt"])
+            if refusal is not None:
+                raise self._deny(target, refusal)
             facts["approved_proposers"] = self._approved_proposers(target, agent_id, body)
             refusal = release.proposer_refusal(
                 principal_id=principal.subject, approved_proposers=facts["approved_proposers"]

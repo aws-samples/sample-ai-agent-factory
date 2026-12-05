@@ -31,7 +31,7 @@ from portal_api.config import ConfigError, load_action_settings
 from portal_api.models.portal import AuditEvent
 from tests.conftest import BASE_ENV, CELL_ACCOUNT, OTHER_ACCOUNT, REGION
 from tests.fakes import FakeDynamo, client_error
-from tests.release_fakes import FUNCTION_ROLE, FakeCodePipeline, workload_stages
+from tests.release_fakes import FUNCTION_ROLE, FakeCodePipeline, blueprint_stages, other_approvals, workload_stages
 from tests.test_api import event
 from tests.test_sweeper_role import LeadingKeys
 
@@ -229,8 +229,15 @@ def test_an_approver_of_the_tenant_approves_and_the_pipeline_is_told(world):
     assert (approval.status, approval.summary, approval.updated_by) == ("Succeeded", summary, FUNCTION_ROLE)
     # The summary names the request and the role, never the person.
     assert "ann-1" not in summary and "ann@example.com" not in summary
-    # What it read: the state, the proposals of the Workstream, the gate of the execution.
-    assert world.pipelines.operations() == ["get_pipeline_state", "list_action_executions", "put_approval_result"]
+    # What it read: the state, the declaration (an approval alone asks for it), the proposals of the
+    # Workstream, the gate of the execution.
+    assert world.pipelines.operations() == [
+        "get_pipeline_state",
+        "get_pipeline",
+        "list_action_executions",
+        "put_approval_result",
+    ]
+    assert world.pipelines.calls[1] == ("get_pipeline", {"name": PIPELINE_ONE})
     assert world.dynamo.queried == ["PROPOSALS#ws1/travel-agent"]
     assert world.dynamo.calls == ["query", "put_item", "put_item"]
 
@@ -279,7 +286,7 @@ def test_a_rejection_fails_the_execution_and_is_recorded_like_an_approval(world)
     assert world.trail() == [("release_reject", "intent", "allowed"), ("release_reject", "result", "allowed")]
     intent, result = world.dynamo.events()
     assert intent["reason"] == release.allow_reason("reject", True) and result["status_after"] == "Rejected"
-    # A rejection reads neither the proposals nor the evaluation gate.
+    # A rejection reads neither the declaration, nor the proposals, nor the evaluation gate.
     assert world.pipelines.operations() == ["get_pipeline_state", "put_approval_result"]
     assert world.dynamo.calls == ["put_item", "put_item"]
 
@@ -443,7 +450,14 @@ def test_an_approval_that_waits_in_another_stage_is_not_the_one_the_portal_answe
         PIPELINE_ONE, "0d0d0d0d-0000-4000-8000-00000000000d", "RegistryRoles", "GatewayPermissionReady", "InProgress"
     )
     code, body = world.post("approve", execution_id="0d0d0d0d-0000-4000-8000-00000000000d")
-    assert (code, body["detail"]) == (409, release.NOTHING_WAITS)
+    # Refused as when nothing waits, by the same rule, and told where the pipeline is paused instead.
+    paused = release.Pause("RegistryRoles", "GatewayPermissionReady", "0d0d0d0d-0000-4000-8000-00000000000d")
+    assert (code, body["detail"]) == (409, release.nothing_waits((paused,)))
+    assert body["detail"] == (
+        "no production approval of this agent's pipeline waits for a decision; the pipeline is paused at the manual "
+        "approval GatewayPermissionReady in stage RegistryRoles, which is answered in the pipeline and not in the "
+        "portal (REL-02-N)"
+    )
     assert world.puts() == [] and hand_off.status == "InProgress" and hand_off.token
 
 
@@ -465,6 +479,280 @@ def test_an_approval_the_pipeline_gives_no_token_for_cannot_be_decided_here(monk
     assert world.post("approve", execution_id=execution)[0] == 200
 
 
+# --- REL-02: the pipeline is paused at a manual approval the portal does not decide ----------------------
+
+# The blueprint's Workload pipeline of a generated agent, and its manual approvals that are not the
+# production approval, as (stage, action), in the pipeline's order.
+GENERATED = blueprint_stages("ws1", "travel-agent", gateway=True, evaluation=True)
+OTHER_APPROVALS = other_approvals(GENERATED)
+BY_STEP = [action.rsplit(".", 1)[-1] for _stage, action in OTHER_APPROVALS]
+
+
+def paused_world(monkeypatch: pytest.MonkeyPatch, stage: str, action: str) -> tuple[World, str]:
+    """The function over the pipeline of a generated agent, with one execution paused at a manual approval."""
+    world = World(monkeypatch, start=False)
+    world.pipelines.add(PIPELINE_ONE, GENERATED)
+    return world, world.pipelines.pause_at(PIPELINE_ONE, stage, action)
+
+
+@pytest.mark.parametrize(("stage", "action"), OTHER_APPROVALS, ids=BY_STEP)
+def test_a_decision_while_the_pipeline_is_paused_elsewhere_is_refused_and_told_where(
+    monkeypatch, caplog, stage, action
+):
+    caplog.set_level("DEBUG")
+    assert len(OTHER_APPROVALS) == 5
+    world, execution = paused_world(monkeypatch, stage, action)
+    said = release.nothing_waits((release.Pause(stage, action, execution),))
+    assert f"the manual approval {action} in stage {stage}" in said and said.endswith("(REL-02-N)")
+    for decision in ("approve", "reject"):
+        code, body = world.post(decision, execution_id=execution)
+        assert (code, body["detail"]) == (409, said)
+        assert body["action"] == f"release_{decision}" and body["request_id"]
+    # Nothing was sent to the pipeline, which the function asked for its state and for nothing else.
+    assert world.puts() == [] and set(world.pipelines.operations()) == {"get_pipeline_state"}
+    held = world.pipelines.waiting_at(PIPELINE_ONE, stage, action)
+    assert held.status == "InProgress" and held.token
+    # On record once for the person and each decision, by the rule. No execution is named: none waits to be decided.
+    denied = world.releases()
+    assert [(row["action"], row["outcome"], row["reason"]) for row in denied] == [
+        ("release_approve", "denied", said),
+        ("release_reject", "denied", said),
+    ]
+    assert all("execution_id" not in row and "approval_action" not in row for row in denied)
+    assert world.post("approve", execution_id=execution)[0] == 409 and len(world.releases()) == 2
+    # The token of the step the pipeline waits at is in no answer, no log line and nothing that is kept.
+    everything = "\n".join([*world.answers, caplog.text, world.stored()])
+    assert len(everything) > 1500 and held.token not in everything
+    # Twin: the pipeline service did hand the function that token, in the state it read.
+    assert held.token in json.dumps(world.pipelines.get_pipeline_state(name=PIPELINE_ONE), default=str)
+
+
+def test_a_caller_with_no_part_in_the_release_learns_nothing_of_the_pause(monkeypatch, caplog):
+    """REL-01 is decided before the pipeline is asked: the answer is that of a pipeline which is not paused."""
+    stage, action = OTHER_APPROVALS[0]
+    paused, execution = paused_world(monkeypatch, stage, action)
+    idle = World(monkeypatch, start=False)
+    for claims, status in ((DEV, 403), (SRE, 403), (VIEW, 403), (ANN2, 404)):
+        for decision in ("approve", "reject"):
+            code, body = paused.post(decision, claims=claims, execution_id=execution)
+            twin = idle.post(decision, claims=claims, execution_id=execution)
+            assert code == status == twin[0]
+            assert {**body, "request_id": None} == {**twin[1], "request_id": None}
+            assert not [word for word in ("paused", stage, action) if word in json.dumps(body)]
+    # Nothing was read of the pipeline for them, nothing was written, and no log line of theirs names the step.
+    assert paused.pipelines.calls == [] and paused.dynamo.calls == []
+    assert len(refusals_logged(caplog)) == 16 and not [line for line in refusals_logged(caplog) if action in line]
+    # Twin: a person who may decide the pipeline's releases is told where it is paused.
+    code, body = paused.post("approve", execution_id=execution)
+    assert code == 409 and f"the manual approval {action} in stage {stage}" in body["detail"]
+
+
+def test_the_production_approval_is_decided_as_before_while_another_execution_is_paused_elsewhere(monkeypatch):
+    world = World(monkeypatch, start=False)
+    world.pipelines.add(PIPELINE_ONE, GENERATED)
+    ahead = world.pipelines.start(PIPELINE_ONE)
+    stage, action = OTHER_APPROVALS[0]
+    behind = world.pipelines.pause_at(PIPELINE_ONE, stage, action)
+    hold = world.pipelines.waiting_at(PIPELINE_ONE, stage, action)
+    # The execution that is paused elsewhere is not the one that can be decided.
+    code, body = world.post("approve", execution_id=behind)
+    assert (code, body["detail"]) == (409, release.ANOTHER_EXECUTION)
+    code, body = world.post("approve", execution_id=ahead)
+    assert code == 200 and (body["approval_action"], body["execution_id"]) == ("Prod/ProdGatewayApproval", ahead)
+    (sent,) = world.puts()
+    assert (sent["stageName"], sent["actionName"]) == ("Prod", "ProdGatewayApproval")
+    # The token that was sent was the production approval's. The hold still waits, with its own.
+    assert hold.status == "InProgress" and hold.token and hold.token not in world.pipelines.spent
+    # Now only the hold waits, and a decision is told so.
+    code, body = world.post("approve", claims=ANN3, execution_id=ahead)
+    assert (code, body["detail"]) == (409, release.nothing_waits((release.Pause(stage, action, behind),)))
+    assert len(world.puts()) == 1
+
+
+def test_after_the_production_approval_the_pipeline_stops_at_a_review_and_a_second_decision_is_told_so(monkeypatch):
+    world = World(monkeypatch, start=False)
+    world.pipelines.add(PIPELINE_ONE, GENERATED)
+    world.execution = world.pipelines.start(PIPELINE_ONE)
+    assert world.post("approve")[0] == 200
+    # The pipeline goes on to the canary and stops at the review of the production Tool Gateway's change set.
+    stage, action = OTHER_APPROVALS[3]
+    assert (stage, action.rsplit(".", 1)[-1]) == ("Prod", "ProdToolGatewayPlanReview")
+    review = world.pipelines.move_on(PIPELINE_ONE, world.execution, stage, action)
+    ran = [run.action for run in world.pipelines.pipelines[PIPELINE_ONE].runs if run.stage == "Prod"]
+    assert ran[-4:-1] == ["CanaryDeploy", "CanarySoak", "AgenticAI-ws1-travel-agent-prod-ToolGateway.Prepare"]
+    # A second person, whose page still shows the approval, decides for the same execution.
+    for decision, claims in (("reject", SEC), ("approve", ANN3)):
+        code, body = world.post(decision, claims=claims)
+        paused = release.Pause(stage, action, world.execution)
+        assert (code, body["detail"]) == (409, release.nothing_waits((paused,)))
+    assert len(world.puts()) == 1 and review.status == "InProgress" and review.token not in world.pipelines.spent
+    # The role of the function is held to the two production approvals: this review is not among them.
+    assert f"{PIPELINE_ONE}/{stage}/{action}" not in ALLOWED and len(ALLOWED) == 6
+
+
+def test_a_refusal_is_recorded_under_its_rule_whatever_the_pipeline_calls_its_stages_and_actions(monkeypatch, caplog):
+    """A stage or an action can be named like a rule. The refusal that names it is still one by REL-02."""
+    world = World(monkeypatch, start=False)
+    world.pipelines.add(PIPELINE_ONE, (("QA-01-X", ("REL-01-N",)), ("Prod", ("ProdApproval",))))
+    world.pipelines.describe(PIPELINE_ONE, "QA-01-X", "REL-01-N", category="Approval", provider="Manual")
+    execution = world.pipelines.pause_at(PIPELINE_ONE, "QA-01-X", "REL-01-N")
+    code, body = world.post("approve", execution_id=execution)
+    assert code == 409 and "the manual approval REL-01-N in stage QA-01-X" in body["detail"]
+    # The step is answered in the pipeline. Nothing waits now, and the same person is refused by the same rule.
+    held = world.pipelines.waiting_at(PIPELINE_ONE, "QA-01-X", "REL-01-N")
+    held.status, held.token = "Succeeded", None
+    code, body = world.post("approve", execution_id=execution)
+    assert (code, body["detail"]) == (409, release.NOTHING_WAITS)
+    # One person, one rule, no execution that waits: on record once, and filed under REL-02-N.
+    (denied,) = world.releases()
+    assert "REL-01-N in stage QA-01-X" in denied["reason"]
+    marks = [item for item in world.dynamo.items.values() if item.get("kind") == {"S": "once"}]
+    assert [mark["rule"] for mark in marks] == [{"S": "REL-02-N"}]
+    assert sum("already on record" in r.getMessage() for r in caplog.records) == 1
+
+
+# --- REL-05: a pipeline that takes its production approval only with a release receipt -------------------
+
+
+def test_an_approval_of_a_pipeline_with_the_managed_canary_is_refused_and_nothing_is_sent(world):
+    world.pipelines.with_managed_canary(PIPELINE_ONE)
+    code, body = world.post("approve")
+    assert (code, body["detail"]) == (403, release.RECEIPT_REQUIRED) and body["detail"].endswith("(REL-05-N)")
+    assert body["action"] == "release_approve" and body["request_id"]
+    # Nothing was sent to the pipeline: the approval waits as it did, for the same execution, as the
+    # same action execution, with the token it had.
+    assert world.puts() == [] and world.waits()
+    assert world.pipelines.operations() == ["get_pipeline_state", "get_pipeline"]
+    # It is a refusal of a person who has a part in the release: on record, once.
+    (denied,) = world.releases()
+    assert (denied["action"], denied["phase"], denied["outcome"]) == ("release_approve", "result", "denied")
+    assert (denied["reason"], denied["execution_id"]) == (release.RECEIPT_REQUIRED, world.execution)
+    assert denied["request_id"] == body["request_id"] and denied["approval_action"] == "Prod/ProdApproval"
+    assert world.post("approve")[0] == 403 and len(world.releases()) == 1
+    # Everybody who may decide is told the same, whatever their role.
+    for claims in (ANN3, SEC, PAT):
+        code, said = world.post("approve", claims=claims)
+        assert (code, said["detail"], said["action"]) == (403, release.RECEIPT_REQUIRED, "release_approve")
+    # Once for each person: four people asked.
+    assert [row["actor_subject"] for row in world.releases()] == ["ann-1", "ann-3", "sec-1", "pat-1"]
+    assert world.puts() == [] and world.waits()
+    # The token of the approval that still waits is in no answer and in nothing that was stored.
+    token = world.pipelines.approval(PIPELINE_ONE).token
+    assert token and token not in "\n".join([*world.answers, world.stored()])
+
+
+def test_the_same_pipeline_without_the_canary_is_approved_and_one_with_it_is_rejected(monkeypatch):
+    """The two twins of the refusal: what the marker changes, and what it leaves open."""
+    plain = World(monkeypatch)
+    assert plain.post("approve")[0] == 200 and len(plain.puts()) == 1
+    canary = World(monkeypatch)
+    canary.pipelines.with_managed_canary(PIPELINE_ONE)
+    assert canary.post("approve")[0] == 403 and canary.puts() == []
+    code, body = canary.post("reject")
+    assert code == 200 and (body["decision"], body["outcome"]) == ("Rejected", "allowed")
+    assert canary.puts()[0]["result"]["status"] == "Rejected" and not canary.waits()
+    # The rejection asked nothing of the declaration: the one read of it was the refused approval's.
+    assert canary.pipelines.operations().count("get_pipeline") == 1
+    # The marker is the step of that name in the production stage. The same variable on the step that
+    # follows it, or the step in another stage, marks nothing.
+    elsewhere = World(monkeypatch)
+    elsewhere.pipelines.with_managed_canary(PIPELINE_ONE, action="CanarySoak")
+    assert elsewhere.post("approve")[0] == 200
+
+
+@pytest.mark.parametrize(
+    ("unread", "named"),
+    [
+        (client_error("AccessDeniedException"), "AccessDeniedException"),
+        (client_error("ThrottlingException"), "ThrottlingException"),
+        (ReadTimeoutError(endpoint_url="https://codepipeline.eu-west-1.amazonaws.com/"), "ReadTimeoutError"),
+    ],
+    ids=["denied", "throttled", "no-reply"],
+)
+def test_no_approval_is_taken_while_the_declaration_cannot_be_read_and_a_rejection_is(world, caplog, unread, named):
+    world.pipelines.fail["get_pipeline"] = unread
+    code, body = world.post("approve")
+    # Like the state and the gate: a read that failed decides nothing, and the answer names what failed.
+    assert (code, body["detail"]) == (502, release_flow.DECLARATION_NOT_READ.format(code=named))
+    assert "A rejection can still be taken." in body["detail"] and body["action"] == "release_approve"
+    assert world.puts() == [] and world.waits()
+    assert world.pipelines.operations() == ["get_pipeline_state", "get_pipeline"]
+    # It is no refusal by a rule: in the log with its reference, and not in the Workstream's history.
+    assert world.releases() == [] and world.dynamo.calls == []
+    assert len(refusals_logged(caplog)) == 1 and body["request_id"] in refusals_logged(caplog)[0]
+    assert "The declaration of a pipeline could not be read" in caplog.text
+    # Twin: the same pipeline, once its declaration is read, is approved.
+    del world.pipelines.fail["get_pipeline"]
+    assert world.post("approve", claims=ANN3)[0] == 200
+    # And a rejection never asks: it is taken while the declaration still cannot be read.
+    world.execution = world.pipelines.start(PIPELINE_ONE)
+    world.pipelines.fail["get_pipeline"] = unread
+    assert world.post("reject")[0] == 200
+    assert world.pipelines.operations().count("get_pipeline") == 2
+
+
+def test_a_declaration_that_was_read_and_does_not_tell_is_refused_by_the_rule_and_on_record(world, caplog):
+    world.pipelines.pipelines[PIPELINE_ONE].declared = {"pipeline": {"name": PIPELINE_ONE, "stages": "none"}}
+    code, body = world.post("approve")
+    assert (code, body["detail"]) == (409, release.RECEIPT_NOT_KNOWN) and body["detail"].endswith("(REL-05-N)")
+    assert world.puts() == [] and world.waits()
+    # What was read is a fact about the pipeline, and the refusal is one of a person who has a part
+    # in the release: on record once, as the refusal of a pipeline that is known to ask for a receipt is.
+    (denied,) = world.releases()
+    assert (denied["outcome"], denied["reason"], denied["execution_id"]) == (
+        "denied",
+        release.RECEIPT_NOT_KNOWN,
+        world.execution,
+    )
+    assert denied["request_id"] == body["request_id"]
+    assert world.post("approve")[0] == 409 and len(world.releases()) == 1
+    assert refusals_logged(caplog) == [] and sum("already on record" in r.getMessage() for r in caplog.records) == 1
+    # A rejection is open, and asks nothing of the declaration.
+    asked = world.pipelines.operations().count("get_pipeline")
+    assert world.post("reject")[0] == 200 and world.pipelines.operations().count("get_pipeline") == asked
+    # Twin: the same pipeline with a declaration that tells is approved.
+    world.execution = world.pipelines.start(PIPELINE_ONE)
+    world.pipelines.pipelines[PIPELINE_ONE].declared = None
+    assert world.post("approve", claims=ANN3)[0] == 200
+
+
+def test_the_receipt_rule_comes_before_the_proposer_and_the_gate_and_after_who_has_a_part(monkeypatch, caplog):
+    world = World(monkeypatch, start=False)
+    world.pipelines.with_managed_canary(PIPELINE_ONE)
+    world.execution = world.pipelines.start(PIPELINE_ONE, gate="Failed")
+    world.proposal("ann-1")
+    # The proposer of an approved change, on an execution whose gate failed: told what holds for
+    # everybody. Neither the proposals nor the gate were read for it.
+    code, body = world.post("approve")
+    assert (code, body["detail"]) == (403, release.RECEIPT_REQUIRED)
+    assert world.pipelines.operations() == ["get_pipeline_state", "get_pipeline"] and world.dynamo.queried == []
+    # A role that may not decide is refused before anything is looked up, and learns nothing of it.
+    code, body = world.post("approve", claims=DEV)
+    assert code == 403 and "REL-01-N" in body["detail"] and "receipt" not in body["detail"]
+    # A decider of another tenant is answered as for a cell that does not exist.
+    assert world.post("approve", claims=ANN2) == NOT_FOUND
+    # Another execution than the one that waits: the second rule, before the declaration is asked for.
+    code, body = world.post("approve", claims=ANN3, execution_id=str(uuid.uuid4()))
+    assert (code, body["detail"]) == (409, release.ANOTHER_EXECUTION)
+    assert world.pipelines.operations().count("get_pipeline") == 1
+    assert world.puts() == [] and world.waits()
+    # Twin: without the marker the same requests meet the rules that follow, in their order.
+    plain = World(monkeypatch, start=False)
+    plain.execution = plain.pipelines.start(PIPELINE_ONE, gate="Failed")
+    plain.proposal("ann-1")
+    assert plain.post("approve")[1]["detail"] == release.PROPOSER_REFUSED
+    assert "REL-04-N" in plain.post("approve", claims=ANN3)[1]["detail"]
+
+
+def test_the_declaration_is_asked_for_only_when_a_production_approval_waits_for_what_was_reviewed(monkeypatch):
+    world = World(monkeypatch, start=False)
+    world.pipelines.with_managed_canary(PIPELINE_ONE)
+    # Nothing waits: refused by the second rule, and the declaration was not asked for.
+    code, body = world.post("approve", execution_id=str(uuid.uuid4()))
+    assert (code, body["detail"]) == (409, release.NOTHING_WAITS)
+    assert world.pipelines.operations() == ["get_pipeline_state"]
+
+
 # --- REL-03: the proposer of an approved change -----------------------------------------------------------
 
 
@@ -474,7 +762,7 @@ def test_the_proposer_of_an_approved_change_is_refused_the_approval_and_another_
     assert (code, body["detail"]) == (403, release.PROPOSER_REFUSED) and "REL-03-N" in body["detail"]
     assert world.puts() == [] and world.waits()
     # The gate was not read for a caller the rule before it refuses.
-    assert world.pipelines.operations() == ["get_pipeline_state"]
+    assert world.pipelines.operations() == ["get_pipeline_state", "get_pipeline"]
     (denied,) = world.releases()
     assert (denied["outcome"], denied["actor_subject"], denied["execution_id"]) == ("denied", "ann-1", world.execution)
     # Repeated, it is not written again.

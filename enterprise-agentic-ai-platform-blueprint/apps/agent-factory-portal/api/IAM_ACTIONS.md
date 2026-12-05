@@ -186,20 +186,26 @@ One read, made with the read function's own role, and only when
 
 ## 1c. Release approval read of the read role (only with release approval)
 
-Two reads of AWS CodePipeline, made with the read function's own role, and
+Three reads of AWS CodePipeline, made with the read function's own role, and
 only when `PORTAL_RELEASE_APPROVAL` is `true`
 (`portal_api/aws/pipeline_state.py`). They say whether the production
 approval of an agent's Workload pipeline waits, for which execution and
 since when, what the evaluation gate of that execution ended with, and
 which deployment actions of the execution succeeded before the approval.
+When none waits, the first of them also says at which other manual
+approval the pipeline is paused: no action and no resource was added for
+that. While one waits, the third says whether the pipeline takes that
+approval only with a release receipt. The answer then offers no approval
+(REL-05).
 
 | Action | Resource it can be narrowed to | Needed by |
 | --- | --- | --- |
 | `codepipeline:GetPipelineState` | `arn:aws:codepipeline:REGION:PLATFORM:<pipelineName>` for each `pipelineName` in `PORTAL_CELLS` | `/agents/{id}/evals/runs`: the state of the stages of the pipeline the agent's cell names. One request, kept in the process for `PORTAL_CACHE_TTL_SECONDS`. It is made again, once, when a release decision is on record that is newer than what was kept |
 | `codepipeline:ListActionExecutions` | Same pipeline ARNs. The read role holds this action already (section 1), with release approval and without, so nothing is added for it | `/agents/{id}/evals/runs`, only while an approval waits: the action executions of the execution that waits, asked for by execution (`filter.pipelineExecutionId`), at most 1000 of them. One list for a pipeline, kept like the state. From it: when the approval began to wait (`startTime` of the approval's own action execution; the state of a pipeline holds no time for an approval that still waits), the runs of the `EvaluationGate` action in a pipeline that has one, and the deployment actions that succeeded before the approval (the category and the provider of an action's type, the account of its role, and for an AWS CloudFormation action its mode and its stack's name). Before, the list was asked for only in a pipeline that has an `EvaluationGate` action |
+| `codepipeline:GetPipeline` | Same pipeline ARNs. New with the rule REL-05: the read role did not hold it before | `/agents/{id}/evals/runs`, only while a production approval waits: the declaration of the pipeline. One request, kept like the state. One fact is taken from it: whether the stage `Prod` has an action named `CanaryDeploy` whose `EnvironmentVariables` name `CANARY_PIPELINE_EXECUTION_ID`. That is the managed runtime canary of a Workload pipeline, which takes the production approval only from the approver the pipeline names, with the release receipt as its summary. For such a pipeline, and for one whose declaration does not tell or could not be read, the answer offers no approval (`can_approve: false`, with the sentence of REL-05 in `approve_refusal`) and still offers the rejection |
 
-- Without the variable neither request is made, the read role does not need
-  `GetPipelineState`, and the answer says so
+- Without the variable none of the three requests is made, the read role
+  needs neither `GetPipelineState` nor `GetPipeline`, and the answer says so
   (`release_approval.state: "not_active"`).
 - AWS CodePipeline authorizes `ListActionExecutions` against the pipeline
   (Service Authorization Reference: resource type `pipeline`, no condition
@@ -217,6 +223,33 @@ which deployment actions of the execution succeeded before the approval.
   to nobody, which `tests/test_readonly.py` and `tests/test_release_read.py`
   hold. The token is not a credential on its own: AWS CodePipeline asks for
   it together with `codepipeline:PutApprovalResult` on the approval action.
+- The same answer holds a token for every other manual approval that waits
+  in the pipeline. The read says where the pipeline is paused
+  (`release_approval.state: "paused_elsewhere"`) from the stage and the
+  action of such a step. That the step's latest run holds a token tells the
+  read that it is an approval that waits. The token's value is not taken
+  from the answer, so it is in nothing the read keeps, logs or sends.
+- AWS CodePipeline authorizes `GetPipeline` against the pipeline as well
+  (Service Authorization Reference, read 2026-12-04: resource type
+  `pipeline`, access level Read, no condition key but `aws:ResourceTag`). So
+  it is held on exactly the pipelines the cells name, in the statement that
+  holds `GetPipelineState`, and only with the opt-in.
+- The declaration holds more than the read takes from it: the role each
+  action runs with, the artifact bucket and its key, and the settings of
+  every action, among them the environment variables of the build actions
+  in plain text. The read takes the one fact above
+  (`release.declares_receipt`). It keeps nothing else of the answer, logs
+  none of it and sends none of it. A pipeline whose build actions carry a
+  secret in a plain-text environment variable shows it to every principal
+  that may read the declaration, and with this action the read role is one
+  of them.
+- A read role that does not hold `GetPipeline` (a stack that was deployed
+  before this read existed, or a role that was narrowed) loses the approval
+  through the portal and nothing else: the approval is still shown with its
+  evidence, `can_approve` is `false` with the sentence that says it is not
+  known whether the pipeline asks for a receipt, `warnings` says that the
+  declaration could not be read and gives the error code, the answer is
+  not kept, and the rejection is still offered.
 - The read role holds no `codepipeline:PutApprovalResult`, with release
   approval or without. The one function that answers an approval has a role
   of its own (section 15).
@@ -959,7 +992,8 @@ Actions considered for these roles that this code does not call (not needed
 for milestone 1):
 
 - Portal role: agent-registry GetRegistry; codepipeline GetPipelineExecution.
-  `GetPipelineState` is called only with release approval (section 1c).
+  `GetPipelineState` and `GetPipeline` are called only with release approval
+  (section 1c).
 - Cell reader role: bedrock-agentcore ListAgentRuntimeEndpoints,
   GetPolicyEngine, ListPolicyEngines, ListMemories; logs StopQuery and
   DescribeLogGroups. `GetMemory` is called only in a cell that grants the
@@ -1154,22 +1188,30 @@ with a person's decision, and records the decision
 
 | Action | Resource it can be narrowed to | Needed by |
 | --- | --- | --- |
-| `codepipeline:GetPipelineState` | `arn:aws:codepipeline:REGION:PLATFORM:<pipelineName>` for each `pipelineName` in `PORTAL_CELLS` | Both routes: which production approval waits, for which execution, and the token the answer needs |
+| `codepipeline:GetPipelineState` | `arn:aws:codepipeline:REGION:PLATFORM:<pipelineName>` for each `pipelineName` in `PORTAL_CELLS` | Both routes: which production approval waits, for which execution, and the token the answer needs. When none waits: the stage and the action of every other manual approval the pipeline is paused at, for the sentence of the refusal |
 | `codepipeline:ListActionExecutions` | Same pipeline ARNs | `POST /agents/{agent_id}/release/approve`, in a pipeline that has an `EvaluationGate` action: the runs of that action in the execution that waits (REL-04). A rejection does not call it |
+| `codepipeline:GetPipeline` | Same pipeline ARNs | `POST /agents/{agent_id}/release/approve`, once a production approval waits for the execution that was reviewed: the declaration of the pipeline, for the one fact REL-05 rests on (section 1c). An approval of a pipeline that takes its production approval only with a release receipt is refused before anything is sent to the pipeline (403), and so is one whose declaration does not tell (409). When the declaration could not be read, nothing is decided (502). A rejection does not call it |
 | `codepipeline:PutApprovalResult` | `arn:aws:codepipeline:REGION:PLATFORM:<pipelineName>/Prod/ProdGatewayApproval` and `arn:aws:codepipeline:REGION:PLATFORM:<pipelineName>/Prod/ProdApproval` for each of those pipelines: exact action ARNs, no wildcard | Both routes: the answer to the approval, `Approved` or `Rejected` with a summary. Sent once: the SDK does not send it a second time |
 | `dynamodb:Query` | `arn:aws:dynamodb:REGION:PLATFORM:table/AUDIT_TABLE`, with the leading key `PROPOSALS#*` | Approve: the approvals of the proposals of each Workstream the pipeline releases, back 30 days (REL-03; strongly consistent read). A rejection does not query |
 | `dynamodb:PutItem` | The same table, with the leading key `RELEASE#*` | Both routes: the intent and the result of a decision, the refusal of a person who may decide, and the mark that records such a refusal once |
 
 - AWS CodePipeline authorizes `PutApprovalResult` against the approval
-  action, `<pipeline>/<stage>/<action>`, and the two reads against the
+  action, `<pipeline>/<stage>/<action>`, and the three reads against the
   pipeline (Service Authorization Reference for AWS CodePipeline: resource
   types `action` and `pipeline`). So the role can be held to the production
   approval of the pipelines the cells name: it cannot answer
-  `GatewayPermissionReady` of the same pipeline, the `SecurityReview` of the
+  `GatewayPermissionReady` of the same pipeline, the hold of the stage
+  `Assets` or a review of a production change set in the pipeline of a
+  generated agent, the `SecurityReview` of the
   Platform pipeline, or any approval of a pipeline no cell names. The code
   names the stage and the action the same way (`portal_api/release.py`,
   `APPROVAL_STAGE` and `APPROVAL_ACTIONS`): it takes them from the state of
   the pipeline, among those two names, and never from the request.
+- Of the declaration the function takes one fact and keeps nothing: what
+  section 1c says of the read role's use of `GetPipeline` holds here too.
+  A role that does not hold the action takes no approval (the answer is
+  502 and says that the declaration could not be read) and still takes a
+  rejection.
 - The role cannot start, stop, retry, roll back or change a pipeline, and
   cannot switch a stage transition. It reads no registry, assumes no role in
   a cell, and holds no `bedrock-agentcore` permission.
