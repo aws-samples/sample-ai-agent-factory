@@ -207,9 +207,19 @@
   transition: left .9s ease, right .9s ease;
 }
 
+/* The Build and Scale drawings fill their box, so the box has to end before the text column on the
+   right starts. Its right edge is therefore measured the way that column is placed: the page padding,
+   the margin that centres the page, and the widest the column gets. A share of the window width would
+   not follow the column, which stops growing at its maximum while the window does not. */
 .visualLeft {
   left: 3.5%;
-  right: 41%;
+  right: calc(var(--page-padding-x) + max(0px, (100vw - var(--max-width)) / 2) + min(38vw, 490px) + var(--space-4));
+}
+
+/* The Govern drawing fills its box as well, with the text column on its left: the same measure,
+   from the other side. The intro and Learn drawings keep clear of their box's left edge. */
+.visualRight {
+  left: calc(var(--page-padding-x) + max(0px, (100vw - var(--max-width)) / 2) + min(38vw, 490px) + var(--space-4));
 }
 
 .scenes,
@@ -218,6 +228,19 @@
   width: 100%;
   height: 100%;
   overflow: visible;
+}
+
+/* The shared gradients and filters. It takes no room, and it is never `display: none`, so that a
+   scene can refer to them whatever is displayed. */
+.sceneDefs {
+  position: absolute;
+  width: 0;
+  height: 0;
+}
+
+/* The intro has a drawing for a narrow window; the wide one is the default. */
+.sceneCompact {
+  display: none;
 }
 
 .sceneLayer {
@@ -358,17 +381,25 @@
 
 .accentFill { fill: var(--story-accent); }
 .accentStroke { stroke: var(--story-accent); }
-.coreAmbient { fill: var(--color-link); opacity: .12; }
-.core { fill: url(#story-core-gradient); }
-.coreStopLight { stop-color: var(--stage-scale-on-dark); }
-.coreStopMid { stop-color: var(--color-link); }
-.coreStopDark { stop-color: var(--color-midnight-light); }
-.coreMark { stroke: var(--color-text-inverse); }
-.coreLabel { fill: var(--stage-scale-on-dark); font: 600 10px var(--font-mono); letter-spacing: 1.5px; }
-.dormantLinks { stroke: var(--color-text-inverse-muted); stroke-opacity: .45; }
-.dormantNodes { fill: var(--color-band-raised); stroke: var(--color-text-inverse-muted); stroke-opacity: .5; }
-.dormantLabels { fill: var(--color-text-inverse-muted); font: 500 10px var(--font-mono); letter-spacing: .7px; }
 .shadowColor { flood-color: var(--color-band); }
+
+/* Intro picture: three uses, the platform they land on, the data under it, security around all of it. */
+.secureWrap { stroke: var(--stage-govern-on-dark); stroke-opacity: .7; stroke-dasharray: 6 7; }
+.secureTab { fill: var(--color-band); }
+.secureLabel { fill: var(--stage-govern-on-dark); font: 600 10px var(--font-mono); letter-spacing: 1.5px; }
+.useCard { fill: var(--color-band-raised); stroke: var(--color-text-inverse-muted); stroke-opacity: .6; }
+.useTitle { fill: var(--color-text-inverse); font: 650 19px var(--font-sans); }
+.platformBar { fill: var(--color-band-raised); stroke: var(--stage-scale-on-dark); stroke-width: 1.75; }
+.platformKicker { fill: var(--story-accent); font: 600 10px var(--font-mono); letter-spacing: 1.3px; }
+.platformTitle { fill: var(--color-text-inverse); font: 650 27px var(--font-sans); }
+.hereBadge { fill: var(--color-band); stroke: var(--stage-scale-on-dark); }
+.hereText { fill: var(--stage-scale-on-dark); font: 600 10px var(--font-mono); letter-spacing: 1.2px; }
+.dataBar { fill: var(--color-band-raised); stroke: var(--stage-build-on-dark); stroke-opacity: .6; }
+.dataLabel { fill: var(--stage-build-on-dark); font: 600 10px var(--font-mono); letter-spacing: 1.3px; }
+.compactTitle { fill: var(--color-text-inverse); font: 650 13px var(--font-sans); }
+.compactPlatform { fill: var(--color-text-inverse); font: 650 18px var(--font-sans); }
+.compactCode { fill: var(--color-text-inverse-muted); font: 500 8.5px var(--font-mono); }
+.compactTag { font-size: 7.5px; letter-spacing: 1px; }
 
 .infoPanel,
 .workflowPanel,
@@ -545,6 +576,14 @@
   .motionToggle {
     display: none;
   }
+
+  .sceneWide {
+    display: none;
+  }
+
+  .sceneCompact {
+    display: block;
+  }
 }
 
 @media (max-width: 520px) {
@@ -560,6 +599,61 @@
   .intro,
   .chapter[data-story-stage='govern'] {
     padding-top: 48vh;
+  }
+}
+
+/* Narrow windows, where the text scrolls over the pinned picture: what keeps the two apart.
+
+   The intro's drawing is as wide as the window lets it be, and its height follows (258 of 390 units).
+   The picture box and the place where the intro text begins are both taken from that height, so the
+   two cannot meet, however tall the window is. On a very short window the drawing gives way first,
+   down to 180px, so that the page title stays on the first screen. */
+@media (max-width: 820px) {
+  .story {
+    /* Under the chapter links: the header, their offset, their height, and room to breathe. */
+    --intro-picture-top: calc(var(--header-height) + var(--space-2) + var(--target-min) + var(--space-8));
+    --intro-picture-width: min(100vw - 2 * var(--space-3), 520px);
+    --intro-picture-height: min(var(--intro-picture-width) * 258 / 390, max(180px, 100svh - 390px));
+    /* The pinned stage is never shorter than 600px, and the chapters begin one window height above its
+       end: on a shorter window they begin that much below its top. */
+    --stage-overhang: max(0px, 600px - 100svh);
+  }
+
+  .visualIntro {
+    top: var(--intro-picture-top);
+    left: calc((100% - var(--intro-picture-width)) / 2);
+    right: calc((100% - var(--intro-picture-width)) / 2);
+    height: var(--intro-picture-height);
+  }
+
+  .intro {
+    align-items: flex-start;
+    padding-top: calc(var(--intro-picture-top) + var(--intro-picture-height) + var(--space-8) - var(--stage-overhang));
+  }
+
+  /* A sheet in the band's colour travels with the text of every chapter, so a line of text never sits
+     on a line of a drawing while it passes over the picture. Its upper and lower edges are soft, and
+     above it the picture shows as before. It is as wide as the window; the chapters clip what a
+     scrollbar adds to that width. */
+  .chapters {
+    overflow-x: clip;
+  }
+
+  .chapterContent {
+    position: relative;
+  }
+
+  .chapterContent::before {
+    content: '';
+    position: absolute;
+    z-index: 0;
+    top: calc(-1 * var(--space-8));
+    bottom: calc(-1 * var(--space-8));
+    left: 50%;
+    width: 100vw;
+    background: linear-gradient(180deg, transparent, var(--color-band) var(--space-8), var(--color-band) calc(100% - var(--space-8)), transparent);
+    transform: translateX(-50%);
+    pointer-events: none;
   }
 }
 

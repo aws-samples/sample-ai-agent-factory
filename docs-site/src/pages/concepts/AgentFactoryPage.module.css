@@ -10,6 +10,73 @@
   color: var(--color-text-primary);
 }
 
+/* Why the platform comes first: one card per question, three controls each */
+.questions {
+  list-style: none;
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(18rem, 100%), 1fr));
+  gap: var(--space-4);
+  margin: 0 0 var(--space-5);
+  padding: 0;
+}
+
+.question {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+}
+
+.questionHead {
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+}
+
+/* `--stage-color` comes from Card. */
+.questionIcon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 2.25rem;
+  height: 2.25rem;
+  flex-shrink: 0;
+  border-radius: var(--radius-md);
+  background: color-mix(in srgb, var(--stage-color) 16%, transparent);
+  color: var(--stage-color);
+}
+
+.questions .questionTitle {
+  margin: 0;
+  font-size: var(--text-lg);
+  line-height: 1.3;
+}
+
+.controls {
+  list-style: none;
+  display: grid;
+  gap: var(--space-3);
+  margin: 0;
+  padding: 0;
+  font-size: 0.9375rem;
+}
+
+.control {
+  display: flex;
+  gap: var(--space-2);
+}
+
+.controlIcon {
+  flex-shrink: 0;
+  margin-top: 0.3rem;
+  color: var(--stage-color);
+}
+
+.controlWhere {
+  margin-top: 2px;
+  font-size: 0.8125rem;
+  color: var(--color-text-secondary);
+}
+
 /* How this site groups the four projects */
 .partsGrid {
   list-style: none;

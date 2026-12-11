@@ -5,6 +5,7 @@ import { PageHeader } from '../../components/PageHeader';
 import { PageMeta } from '../../components/PageMeta';
 import { projects, type JourneyStage } from '../../content/data';
 import { getFacts } from '../../content/facts';
+import { homeIntro, storyChapters } from '../../content/platformPicture';
 import { PATHS } from '../../paths';
 import { StoryScene } from './StoryScenes';
 import styles from './JourneyStory.module.css';
@@ -13,11 +14,11 @@ type StoryStage = JourneyStage | 'intro';
 type ChapterStage = Exclude<StoryStage, 'intro'>;
 type CSSVars = CSSProperties & { '--story-accent': string };
 
+/** A chapter's frame. Its sentences, its caption and its sourced facts come from `storyChapters`. */
 interface Chapter {
   stage: ChapterStage;
   eyebrow: string;
   title: string;
-  description: string;
   cta: string;
   route: string;
   meta: string[];
@@ -29,7 +30,6 @@ const CHAPTERS: Chapter[] = [
     stage: 'learn',
     eyebrow: '01 / Learn · Workshop',
     title: 'Learn the platform patterns hands-on.',
-    description: 'Understand the foundation and build the LLM Gateway, registries, and Tools Gateway module by module.',
     cta: 'Start with the Workshop',
     route: '/projects/workshop/',
     meta: ['Platform & ML engineers', 'First deploy'],
@@ -39,7 +39,6 @@ const CHAPTERS: Chapter[] = [
     stage: 'build',
     eyebrow: '02 / Build · Self-Service',
     title: 'Build and ship agents visually.',
-    description: 'Build and ship agents fast on top of AgentCore, from a template to a working workflow on a visual canvas.',
     cta: 'Start with Self-Service',
     route: '/projects/self-service/',
     meta: ['AI/ML engineers', 'First deploy'],
@@ -49,7 +48,6 @@ const CHAPTERS: Chapter[] = [
     stage: 'govern',
     eyebrow: '03 / Govern · MCP Gateway',
     title: 'Govern every tool call.',
-    description: 'See Cedar ENFORCE, JWT authentication, interceptors, and a Guardrail on a live MCP endpoint, with per-tool-call authorization and audit.',
     cta: 'Start with the MCP Gateway',
     route: '/projects/mcp-gateway/',
     meta: ['Platform & security engineers', 'First deploy'],
@@ -59,7 +57,6 @@ const CHAPTERS: Chapter[] = [
     stage: 'scale',
     eyebrow: '04 / Scale · Blueprint',
     title: 'Evaluate the enterprise reference.',
-    description: 'Evaluate a multi-account reference blueprint for building enterprise-scale infrastructure with shared platform capabilities.',
     cta: 'Explore the Blueprint',
     route: '/projects/blueprint/',
     meta: ['Platform & security engineers', 'Multi-account'],
@@ -68,12 +65,30 @@ const CHAPTERS: Chapter[] = [
 ];
 
 const CAPTIONS: Record<StoryStage, string> = {
-  intro: 'Shared capabilities · One connected journey',
-  learn: 'Learn · Platform patterns hands-on',
-  build: 'Build · Agents on a visual canvas',
-  govern: 'Govern · Identity + policy + audit',
-  scale: 'Scale · Multi-account reference blueprint',
+  intro: homeIntro.caption,
+  learn: storyChapters.learn.caption,
+  build: storyChapters.build.caption,
+  govern: storyChapters.govern.caption,
+  scale: storyChapters.scale.caption,
 };
+
+/**
+ * Where the picture's box sits for a stage, so that it stays clear of the text. Build and Scale have
+ * their text on the right, and Govern's drawing reaches the left edge of its box: the box ends before
+ * the text column. The intro's place matters on a narrow window, where the box is measured from the
+ * drawing made for it and the text begins below it.
+ */
+const SCENE_PLACE: Partial<Record<StoryStage, string>> = {
+  intro: styles.visualIntro,
+  build: styles.visualLeft,
+  govern: styles.visualRight,
+  scale: styles.visualLeft,
+};
+
+/** The short labels under a chapter: its audience and scope, then the facts that carry a source. */
+function chapterFacts(chapter: Chapter): string[] {
+  return [...chapter.meta, ...storyChapters[chapter.stage].facts.map((fact) => fact.label)];
+}
 
 function projectName(stage: ChapterStage) {
   return projects.find((project) => project.stage === stage)?.name ?? '';
@@ -163,7 +178,7 @@ export function JourneyStory({ backdrop }: { backdrop?: React.ReactNode }) {
       <div ref={viewportRef} className={styles.sticky} data-story-viewport><span className={styles.backgroundControl} />
 
         <div className={styles.storyCaption}>{CAPTIONS[active]}</div>
-        <div className={`${styles.sceneWrap} ${active === 'build' || active === 'scale' ? styles.visualLeft : ''}`}>
+        <div className={`${styles.sceneWrap} ${SCENE_PLACE[active] ?? ''}`}>
           <StoryScene stage={active} progress={progress} />
         </div>
 
@@ -197,10 +212,10 @@ export function JourneyStory({ backdrop }: { backdrop?: React.ReactNode }) {
         <section className={`${styles.chapter} ${styles.intro}`} data-story-stage="intro" aria-label="Agentic AI Factory introduction">
           <div className={styles.chapterContent}>
             <PageHeader
-              eyebrow="Enterprise agentic AI samples on AWS"
+              eyebrow={homeIntro.eyebrow}
               className={styles.hero}
               title={<>Agentic AI<br /><span className={styles.titleAccent}>Factory</span></>}
-              lead="Enterprise samples for building, governing, and operating agentic AI on AWS with Amazon Bedrock and Amazon Bedrock AgentCore. One journey. Four starting points. Scroll to explore."
+              lead={homeIntro.lead}
               backdrop={backdrop}
               backdropContainer={viewport}
               actions={
@@ -226,12 +241,12 @@ export function JourneyStory({ backdrop }: { backdrop?: React.ReactNode }) {
             <div className={styles.chapterContent}>
               <p className={styles.eyebrow}>{chapter.eyebrow}</p>
               <h2 id={`story-${chapter.stage}-title`}>{chapter.title}</h2>
-              <p className={styles.chapterBody}><strong>{projectName(chapter.stage)}.</strong> {chapter.description}</p>
+              <p className={styles.chapterBody}><strong>{projectName(chapter.stage)}.</strong> {storyChapters[chapter.stage].description}</p>
               <div className={styles.chapterActions}>
                 <Button to={chapter.route} variant="secondary" iconEnd={<ArrowRight size={17} />}>{chapter.cta}</Button>
               </div>
               <div className={styles.facts}>
-                {chapter.meta.map((fact) => <span key={fact}>{fact}</span>)}
+                {chapterFacts(chapter).map((fact) => <span key={fact}>{fact}</span>)}
               </div>
             </div>
           </section>
@@ -240,7 +255,7 @@ export function JourneyStory({ backdrop }: { backdrop?: React.ReactNode }) {
 
       {/* The full source-backed comparison stays directly after the story. */}
       <div className={styles.storyEnd} aria-hidden="true" />
-      <span className={styles.srOnly}>The illustrations are conceptual, not live AWS resources. Deployment facts: {CHAPTERS.map((chapter) => `${chapter.eyebrow}: ${chapter.meta.join(', ')}${chapter.stage === 'scale' ? '' : `; ${getFacts(projects.find((project) => project.stage === chapter.stage)!.id).firstDeploy.value}`}`).join('; ')}.</span>
+      <span className={styles.srOnly}>The illustrations are conceptual, not live AWS resources. Deployment facts: {CHAPTERS.map((chapter) => `${chapter.eyebrow}: ${chapterFacts(chapter).join(', ')}${chapter.stage === 'scale' ? '' : `; ${getFacts(projects.find((project) => project.stage === chapter.stage)!.id).firstDeploy.value}`}`).join('; ')}.</span>
     </section>
   );
 }

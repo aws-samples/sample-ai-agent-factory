@@ -1,0 +1,192 @@
+/* The larger picture on the concept page: three uses, one platform, data under it, security around all of it. */
+
+.picture {
+  display: grid;
+  gap: var(--space-3);
+  margin-bottom: var(--space-6);
+}
+
+/* Security is the frame, not a box beside the others: a dashed rule around everything else. */
+.frame {
+  display: grid;
+  gap: var(--space-3);
+  padding: var(--space-4);
+  border: 1.5px dashed color-mix(in srgb, var(--color-violet) 55%, var(--color-border));
+  border-radius: var(--radius-xl);
+}
+
+@media (min-width: 640px) {
+  .frame {
+    padding: var(--space-5);
+  }
+}
+
+.frameHead {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: var(--space-1) var(--space-3);
+  font-size: var(--text-sm);
+  color: var(--color-text-secondary);
+}
+
+.frameLabel {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+  font: 700 var(--text-xs) / 1.4 var(--font-mono);
+  letter-spacing: 0.1em;
+  text-transform: uppercase;
+  color: var(--tint-heading-violet);
+}
+
+.frameLabel > svg {
+  flex-shrink: 0;
+  align-self: center;
+}
+
+.uses {
+  list-style: none;
+  display: grid;
+  gap: var(--space-3);
+  margin: 0;
+  padding: 0;
+}
+
+.use {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+}
+
+.kicker {
+  font: 600 var(--text-xs) / 1.4 var(--font-mono);
+  letter-spacing: 0.1em;
+  text-transform: uppercase;
+  color: var(--color-text-secondary);
+}
+
+.uses .useTitle {
+  margin: 0;
+  font-size: var(--text-lg);
+  line-height: 1.3;
+}
+
+.useText {
+  font-size: 0.9375rem;
+  color: var(--color-text-secondary);
+}
+
+.needs {
+  margin-top: auto;
+  padding-top: var(--space-2);
+  font-size: var(--text-sm);
+  line-height: 1.9;
+  color: var(--color-text-secondary);
+}
+
+/* The capability names flow after their label, as words do. */
+.chips {
+  display: inline;
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+
+.chip {
+  display: inline-block;
+  margin-left: var(--space-1);
+  padding: 0.0625rem var(--space-2);
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-pill);
+  font-size: var(--text-xs);
+  font-weight: 600;
+  line-height: 1.5;
+  white-space: nowrap;
+}
+
+.joins {
+  display: none;
+}
+
+@media (min-width: 900px) {
+  .uses {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+
+  .joins {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    height: var(--space-5);
+  }
+
+  .joins > span {
+    justify-self: center;
+    border-left: 2px solid var(--stage-scale);
+  }
+}
+
+.platform {
+  display: grid;
+  gap: var(--space-3) var(--space-6);
+  align-items: center;
+}
+
+@media (min-width: 720px) {
+  .platform {
+    grid-template-columns: minmax(0, 1fr) auto;
+  }
+}
+
+.platform .kicker {
+  color: var(--tint-heading-blue);
+}
+
+.platform .platformTitle {
+  margin: 0;
+  font-size: var(--font-size-h3);
+}
+
+.platformText {
+  max-width: 70ch;
+  margin-top: var(--space-2);
+}
+
+.here {
+  display: inline-flex;
+  align-items: center;
+  justify-self: start;
+  gap: var(--space-2);
+  padding: var(--space-1) var(--space-3);
+  border: 1px solid color-mix(in srgb, var(--color-blue) 45%, transparent);
+  border-radius: var(--radius-pill);
+  background: var(--color-surface);
+  color: var(--tint-heading-blue);
+  font: 700 var(--text-xs) / 1.4 var(--font-mono);
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  white-space: nowrap;
+}
+
+.data {
+  display: grid;
+  gap: var(--space-1);
+  padding: var(--space-4) var(--space-5);
+  border: 1px solid color-mix(in srgb, var(--color-green) 40%, var(--color-border));
+  border-radius: var(--radius-lg);
+  background: var(--tint-green);
+}
+
+.data .kicker {
+  color: var(--tint-heading-green);
+}
+
+.dataText {
+  font-size: 0.9375rem;
+}
+
+.caption {
+  max-width: 72ch;
+  font-size: var(--text-sm);
+  color: var(--color-text-secondary);
+}

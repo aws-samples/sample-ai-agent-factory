@@ -1,3 +1,4 @@
+import { Check, Coins, Gauge, ShieldCheck, type LucideIcon } from 'lucide-react';
 import { Link } from 'react-router-dom';
 import { Card } from '../../components/Card';
 import { NumberedSteps } from '../../components/NumberedSteps';
@@ -9,12 +10,21 @@ import { StageBadge } from '../../components/StageBadge';
 import { FactStat } from '../../components/StatTile';
 import { getProjectById, projects, type ProjectId } from '../../content/data';
 import { facts, type Fact, type Source } from '../../content/facts';
+import {
+  conceptLead,
+  platformQuestions,
+  platformQuestionsLead,
+  platformQuestionsNote,
+  readmeIntroSource,
+  readmeWhatThisIsSource,
+  type PlatformQuestion,
+} from '../../content/platformPicture';
 import { PATHS, projectPath } from '../../paths';
 import { STAGE_ICONS } from '../../stage';
 import { ConceptsNav } from './ConceptsNav';
+import { PlatformPicture } from './PlatformPicture';
 import styles from './AgentFactoryPage.module.css';
 
-const ROOT_README = 'README.md';
 const BLUEPRINT_README = 'enterprise-agentic-ai-platform-blueprint/README.md';
 
 const SHIPPING_SOURCE: Source = {
@@ -22,15 +32,11 @@ const SHIPPING_SOURCE: Source = {
   heading: '1.2 How an engineer ships an agent',
 };
 
-const INDEPENDENCE_SOURCE: Source = {
-  file: ROOT_README,
-  heading: 'What This Is',
-};
-
-/** The one-line description under the root README's title. */
-const README_INTRO_SOURCE: Source = {
-  file: ROOT_README,
-  heading: 'Agentic AI Factory',
+/** One icon per question, always rendered aria-hidden beside its title. */
+const QUESTION_ICONS: Record<PlatformQuestion['id'], LucideIcon> = {
+  readiness: Gauge,
+  cost: Coins,
+  governance: ShieldCheck,
 };
 
 const BLUEPRINT_NAME = projects.find((project) => project.id === 'blueprint')?.name ?? 'Blueprint';
@@ -141,18 +147,19 @@ export function AgentFactoryPage() {
     <div className={styles.page}>
       <PageMeta
         title="The Agent Factory"
-        description="What an Agent Factory is, how this site groups the four projects, the Blueprint's step-by-step path from template to production, and how each of the four projects actually ships an agent."
+        description="What an Agent Factory is, where it sits in the larger picture, why the platform comes first, how this site groups the four projects, and how each of the four projects actually ships an agent."
       />
       <PageHeader
         eyebrow="Concepts"
         title="The Agent Factory"
-        lead="What an Agent Factory is, how this site groups the four projects, and how each project in this repository actually gets an agent running."
+        lead="What an Agent Factory is, where it sits in the larger picture, how this site groups the four projects, and how each project in this repository actually gets an agent running."
       />
 
       <div className="container">
         <ConceptsNav />
 
-        <Section id="concept" title="The Agent Factory concept" flush>
+        <Section id="concept" title="The Agent Factory concept" lead={conceptLead} flush>
+          <PlatformPicture />
           <p className={styles.prose}>
             An <strong>Agentic AI Factory</strong> is the people, patterns, and platform that let an organization turn
             ideas into production agents reliably and at scale. The hard part is everything around the model:
@@ -162,10 +169,52 @@ export function AgentFactoryPage() {
           <p className={styles.prose}>
             This repository&apos;s README describes its four projects as enterprise samples for building, governing,
             and operating agentic AI on AWS, centered on Amazon Bedrock and Amazon Bedrock AgentCore (
-            <SourceLink source={README_INTRO_SOURCE}>README introduction</SourceLink>). Together, it says, they show
+            <SourceLink source={readmeIntroSource}>README introduction</SourceLink>). Together, it says, they show
             how enterprises move from learning to agent operations at scale (
-            <SourceLink source={INDEPENDENCE_SOURCE}>What This Is</SourceLink>).
+            <SourceLink source={readmeWhatThisIsSource}>What This Is</SourceLink>).
           </p>
+        </Section>
+
+        <Section id="platform-first" title="Why the platform comes first" lead={platformQuestionsLead}>
+          <ul className={styles.questions}>
+            {platformQuestions.map((question) => {
+              const Icon = QUESTION_ICONS[question.id];
+              return (
+                <Card as="li" key={question.id} stage={question.stage} reveal className={styles.question} data-question={question.id}>
+                  <div className={styles.questionHead}>
+                    <span className={styles.questionIcon} aria-hidden="true">
+                      <Icon size={18} />
+                    </span>
+                    <h3 className={styles.questionTitle}>{question.title}</h3>
+                  </div>
+                  <ul className={styles.controls}>
+                    {question.controls.map((control) => (
+                      <li key={control.text} className={styles.control}>
+                        <Check size={14} aria-hidden="true" className={styles.controlIcon} />
+                        <div>
+                          <p>{control.text}</p>
+                          <p className={styles.controlWhere}>
+                            {control.projectIds.map((id, index) => (
+                              <span key={id}>
+                                {index > 0 && ', '}
+                                <Link to={projectPath(id)}>{getProjectById(id)?.shortName ?? id}</Link>
+                              </span>
+                            ))}
+                            {control.condition && `, ${control.condition}`}
+                            {' · '}
+                            <SourceLink source={control.source}>
+                              source<span className="visually-hidden"> for: {control.text}</span>
+                            </SourceLink>
+                          </p>
+                        </div>
+                      </li>
+                    ))}
+                  </ul>
+                </Card>
+              );
+            })}
+          </ul>
+          <p className={styles.prose}>{platformQuestionsNote}</p>
         </Section>
 
         <Section
@@ -246,7 +295,7 @@ export function AgentFactoryPage() {
           <p className={styles.prose}>
             The projects are independent. Each is self-contained with its own deployment instructions and can be
             adopted in any order; none requires another to be deployed first (
-            <SourceLink source={INDEPENDENCE_SOURCE}>root README</SourceLink>). To pick one, use{' '}
+            <SourceLink source={readmeWhatThisIsSource}>root README</SourceLink>). To pick one, use{' '}
             <Link to={PATHS.whichProject}>Which project is for me</Link>.
           </p>
         </Section>

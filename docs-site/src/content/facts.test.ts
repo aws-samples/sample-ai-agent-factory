@@ -21,6 +21,7 @@ import * as glossary from './glossary';
 import * as limitations from './limitations';
 import * as links from './links';
 import * as matrix from './matrix';
+import * as platformPicture from './platformPicture';
 import * as quickstarts from './quickstarts';
 import * as tracks from './tracks';
 
@@ -34,6 +35,7 @@ const MODULES: Record<string, unknown> = {
   glossary,
   limitations,
   matrix,
+  platformPicture,
   quickstarts,
   tracks,
 };
