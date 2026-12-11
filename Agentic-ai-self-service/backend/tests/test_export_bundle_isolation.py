@@ -525,6 +525,8 @@ DYNAMIC_ATTR_INVENTORY = {
         (1, _EXC_ATTR),
     ('services/hitl_store.py', 'to_item', 'getattr(self, fld)'):
         (1, _RECORD_FIELD),
+    ('services/outbound_http.py', '__getattr__', 'getattr(self._response, name)'):
+        (1, "forwards to the urllib response the pinned HTTPS transport wraps, not a client"),
     ('services/resource_ownership.py', 'assert_agentcore_resource_owned.<lambda>', 'getattr(client, method_name)'):
         (1, _ATTR_TABLE),
     ('services/resource_ownership.py', 'assert_aoss_policy_owned.<lambda>', 'getattr(client, method_name)'):

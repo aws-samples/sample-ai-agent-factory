@@ -28,6 +28,8 @@ export interface MatrixCell {
   text: string;
   /** Where the statement comes from. */
   source?: Source;
+  /** Additional sources that back the text; checked like any other source and linked beside it. */
+  evidence?: Source[];
 }
 
 /** A capability row: one cell per project. */
@@ -61,6 +63,7 @@ const WORKSHOP_MODULE_3B = 'workshop-building-agentic-ai-platform/content/module
 const WORKSHOP_MODULE_3B_STEP_7 = 'workshop-building-agentic-ai-platform/content/module-3b/step-7/index.en.md';
 const WORKSHOP_MODULE_4 = 'workshop-building-agentic-ai-platform/content/module-4/index.en.md';
 const WORKSHOP_REGISTRY_DATA_STACK = 'workshop-building-agentic-ai-platform/static/cfn/registry/data-stack.yaml';
+const WORKSHOP_TOOLS_GATEWAY_README = 'workshop-building-agentic-ai-platform/source/module-4a-tools-gateway/README.md';
 const SELF_SERVICE_README = 'Agentic-ai-self-service/README.md';
 const SELF_SERVICE_COSTS = 'Agentic-ai-self-service/docs/COSTS.md';
 const SELF_SERVICE_CAPABILITIES = 'Agentic-ai-self-service/docs/ENTERPRISE_CAPABILITIES.md';
@@ -68,8 +71,10 @@ const SELF_SERVICE_SECURITY = 'Agentic-ai-self-service/docs/SECURITY_HARDENING.m
 const SELF_SERVICE_RETENTION = 'Agentic-ai-self-service/docs/DATA_RETENTION.md';
 const SELF_SERVICE_INTERNALS = 'Agentic-ai-self-service/docs/DEPLOYMENT_INTERNALS.md';
 const SELF_SERVICE_RBAC_ROLLOUT = 'Agentic-ai-self-service/docs/RBAC_ROLLOUT.md';
+const SELF_SERVICE_REMEDIATION = 'Agentic-ai-self-service/docs/SECURITY_REMEDIATION_2026-11-25.md';
 const GATEWAY_README = 'enterprise-mcp-governance-gateway/README.md';
 const GATEWAY_MANIFEST = 'enterprise-mcp-governance-gateway/policies/manifest.json';
+const GATEWAY_STACK = 'enterprise-mcp-governance-gateway/cdk/enterprise_gateway/gateway_stack.py';
 const BLUEPRINT_README = 'enterprise-agentic-ai-platform-blueprint/README.md';
 const BLUEPRINT_VPC_CONSTRUCT = 'enterprise-agentic-ai-platform-blueprint/packages/agentic-vpc/src/agentic-vpc-construct.ts';
 
@@ -333,12 +338,19 @@ export const capabilityMatrix: CapabilityRow[] = [
       },
       'self-service': {
         posture: 'enforced',
-        text: 'Cedar ENFORCE per Policy node (fail-closed, converge-in-place); scope-based RBAC is advisory by default.',
+        text: 'Cedar ENFORCE per Policy node (fail-closed, converge-in-place); scope-based RBAC is enforced by default.',
         source: {
           file: SELF_SERVICE_CAPABILITIES,
           heading: 'Agent lifecycle & quality',
           quote: 'When a Policy node runs in `ENFORCE` mode, the policy step builds a schema-correct Cedar policy set',
         },
+        evidence: [
+          {
+            file: SELF_SERVICE_RBAC_ROLLOUT,
+            heading: 'RBAC Enforcement Rollout Runbook',
+            quote: 'Scope-based RBAC (`services/rbac.py`) ships **enforcing by default**',
+          },
+        ],
       },
       'mcp-gateway': {
         posture: 'enforced',
@@ -507,12 +519,19 @@ export const securityMatrix: SecurityRow[] = [
       },
       'mcp-gateway': {
         posture: 'enforced',
-        text: 'CUSTOM_JWT authorizer validates Cognito access tokens against the OIDC discovery URL; the demo app client allows only the IAM-gated ADMIN_USER_PASSWORD_AUTH flow.',
+        text: 'CUSTOM_JWT authorizer validates Cognito access tokens against the OIDC discovery URL; the demo app client allows only the IAM-gated ADMIN_USER_PASSWORD_AUTH flow. Each local user has an independently generated password, held in an owner-bound Secrets Manager record.',
         source: {
           file: GATEWAY_README,
           heading: 'Identity & secrets',
           quote: 'The app client enables **only `ADMIN_USER_PASSWORD_AUTH`** (IAM-gated',
         },
+        evidence: [
+          {
+            file: GATEWAY_README,
+            heading: 'Identity & secrets',
+            quote: "Each local user's password is independently generated into an owner-bound Secrets",
+          },
+        ],
       },
       blueprint: {
         posture: 'enforced',
@@ -540,12 +559,19 @@ export const securityMatrix: SecurityRow[] = [
       },
       'self-service': {
         posture: 'enforced',
-        text: 'Scope-based RBAC ships enforcing by default (RBAC_ENFORCE=true); owner-scoped tenant isolation is always enforced; Cedar ENFORCE applies per Policy node.',
+        text: 'Scope-based RBAC ships enforcing by default (RBAC_ENFORCE=true); owner-scoped tenant isolation is always enforced; Cedar ENFORCE applies per Policy node. Subscriptions to the shared event bus of the account require the admin scope, regardless of the advisory RBAC flags.',
         source: {
           file: SELF_SERVICE_RBAC_ROLLOUT,
           heading: 'RBAC Enforcement Rollout Runbook',
           quote: 'Scope-based RBAC (`services/rbac.py`) ships **enforcing by default**',
         },
+        evidence: [
+          {
+            file: SELF_SERVICE_REMEDIATION,
+            heading: 'Shared EventBridge and S3 subscriptions',
+            quote: "Subscriptions to the account's shared event bus require the server-resolved",
+          },
+        ],
       },
       'mcp-gateway': {
         posture: 'enforced',
@@ -575,7 +601,7 @@ export const securityMatrix: SecurityRow[] = [
         text: 'The registry data stack creates a customer-managed KMS key for the DocumentDB store; see the CloudFormation templates under static/cfn for the other stores.',
         source: {
           file: WORKSHOP_REGISTRY_DATA_STACK,
-          quote: '  DocumentDBKmsKey:\n    Type: AWS::KMS::Key',
+          quote: '# KMS key for DocumentDB encryption',
         },
       },
       'self-service': {
@@ -589,12 +615,24 @@ export const securityMatrix: SecurityRow[] = [
       },
       'mcp-gateway': {
         posture: 'enforced',
-        text: 'One customer-managed KMS key with annual rotation for the gateway, the policy engine and its policies, and the demo credential secret.',
+        text: "One customer-managed KMS key with annual rotation for the gateway, the policy engine and its policies, and the stack's legacy demo credential secret, which the registration and authentication helpers do not use. Each local user's password is in a Secrets Manager record that the seed and registration scripts create.",
         source: {
           file: GATEWAY_README,
           heading: 'Identity & secrets',
           quote: '**Encryption at rest uses a customer-managed KMS key** (one CMK, annual rotation',
         },
+        evidence: [
+          {
+            file: GATEWAY_README,
+            heading: 'Identity & secrets',
+            quote: "Each local user's password is independently generated into an owner-bound Secrets",
+          },
+          {
+            file: GATEWAY_README,
+            heading: 'Identity & secrets',
+            quote: 'secret is not consumed by registration or authentication helpers.',
+          },
+        ],
       },
       blueprint: {
         posture: 'enforced',
@@ -613,12 +651,24 @@ export const securityMatrix: SecurityRow[] = [
     cells: {
       workshop: {
         posture: 'illustrative',
-        text: 'Two VPCs (LLM gateway and registry), each with its own NAT gateway; public load balancers and CloudFront for the IDE.',
+        text: 'Two VPCs (LLM gateway and registry), each with its own NAT gateway. The Registry load balancer and the IDE sit in public subnets as CloudFront origins, and the origin security groups accept only CloudFront on port 80. Where account VPC Block Public Access blocks ingress, the deploy stops at the preflight unless subnet exceptions are opted in.',
         source: {
           file: WORKSHOP_SELF_PACED_PAGE,
           heading: 'Service quota headroom',
           quote: 'each with its own NAT gateway',
         },
+        evidence: [
+          {
+            file: WORKSHOP_SELF_PACED_PAGE,
+            heading: 'Deploy the platform',
+            quote: 'The origin security groups still accept only CloudFront on port 80.',
+          },
+          {
+            file: WORKSHOP_README,
+            heading: 'Quick start (self-paced)',
+            quote: 'If account VPC Block Public Access blocks ingress, the preflight stops before provisioning.',
+          },
+        ],
       },
       'self-service': {
         posture: 'enforced',
@@ -694,12 +744,19 @@ export const securityMatrix: SecurityRow[] = [
     cells: {
       workshop: {
         posture: 'illustrative',
-        text: 'Module 3b step 7 wires a Bedrock guardrail to the response interceptor to screen tool output; the Module 2 LLM Gateway carries guardrails too.',
+        text: 'Module 3b step 7 wires a Bedrock guardrail to the response interceptor to screen tool output; the Module 2 LLM Gateway carries guardrails too. The Tools Gateway README states that, when a guardrail is configured, an unavailable or invalid decision withholds the whole response.',
         source: {
           file: WORKSHOP_MODULE_3B_STEP_7,
           heading: 'Part A: Bedrock Guardrails on tool output',
           quote: '## Part A: Bedrock Guardrails on tool output',
         },
+        evidence: [
+          {
+            file: WORKSHOP_TOOLS_GATEWAY_README,
+            heading: 'Response sanitization',
+            quote: 'when configured, unavailable or invalid decisions withhold the whole response using a static JSON-RPC error',
+          },
+        ],
       },
       'self-service': {
         posture: 'enforced',
@@ -711,12 +768,20 @@ export const securityMatrix: SecurityRow[] = [
       },
       'mcp-gateway': {
         posture: 'enforced',
-        text: 'Managed Bedrock Guardrail via ApplyGuardrail on requests (prompt attack, content filters) and responses (PII anonymized). It uses the unpinned DRAFT version, and a guardrail API error is logged while the local regex controls still apply.',
+        text: 'Managed Bedrock Guardrail via ApplyGuardrail on requests (prompt attack, content filters) and responses (PII anonymized). It uses the unpinned DRAFT version. The stack sets the guardrail id on both interceptors; with it set, guardrail API errors or unvalidated decisions refuse requests and withhold responses.',
         source: {
           file: GATEWAY_README,
           heading: 'Managed guardrail (Amazon Bedrock Guardrails)',
-          quote: 'A guardrail API error on the request path is',
+          quote: 'unvalidated decisions refuse requests and withhold responses.',
         },
+        evidence: [
+          {
+            file: GATEWAY_README,
+            heading: 'Managed guardrail (Amazon Bedrock Guardrails)',
+            quote: 'they fall back to the local rules. When configured, guardrail API errors or',
+          },
+          { file: GATEWAY_STACK, quote: 'fn.add_environment("GUARDRAIL_ID", guardrail_id)' },
+        ],
       },
       blueprint: {
         posture: 'enforced',

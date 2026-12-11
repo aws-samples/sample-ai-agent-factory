@@ -15,6 +15,7 @@ refuse the MCP runtime without leaving a trigger row.
 
 from __future__ import annotations
 
+import base64
 import json
 import os
 import re
@@ -24,8 +25,10 @@ from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from typing import Any, Literal
 
+import boto3
 import pytest
 import requests
+from app.services.resource_ownership import owner_sub_hash
 from app.services.runtime_mcp import MCP_PROTOCOL_VERSION
 
 from tests.integration.conftest import (
@@ -60,14 +63,13 @@ def _is_web_search_payload(value: Any) -> bool:
     return bool(
         isinstance(results, list)
         and results
-        and any(
+        and all(
             isinstance(item, dict)
-            and isinstance(item.get("title"), str)
-            and item.get("title")
-            and isinstance(item.get("url"), str)
-            and item.get("url", "").startswith("http")
             and isinstance(item.get("text"), str)
-            and item.get("text")
+            and item.get("text", "").strip()
+            # AWS's managed connector requires text only. Its source metadata
+            # fields are optional strings, including knowledge-graph results.
+            and all(field not in item or isinstance(item[field], str) for field in ("title", "url", "publishedDate"))
             for item in results
         )
     )
@@ -204,7 +206,10 @@ def _tool_call(
 ) -> ToolInvocation:
     return ToolInvocation(
         tool_name=tool_name,
-        prompt=(f"Please use {tool_name} with {arguments}, then present the tool result as JSON."),
+        prompt=(
+            f"Please use {tool_name} with {arguments}, then return the exact JSON supplied by the tool. "
+            "Preserve its field names and values without summarizing or renaming them."
+        ),
         response_label=response_label,
         response_oracle=response_oracle,
     )
@@ -246,7 +251,7 @@ _DYNAMIC_WEB_INVOCATIONS = (
     ),
     _tool_call(
         "wikipedia_search",
-        "query Python programming language",
+        "query Python (programming language)",
         "Wikipedia search tool",
         _is_wikipedia_payload,
     ),
@@ -427,7 +432,7 @@ def _runtime_config(
         return operational
 
     default_model = (
-        "us.anthropic.claude-sonnet-5"
+        "global.anthropic.claude-sonnet-4-6"
         if case.template_id == "customer-support-blueprint"
         else "us.anthropic.claude-haiku-4-5-20251001-v1:0"
     )
@@ -450,8 +455,6 @@ def _runtime_config(
 def _gateway_config(name: str) -> dict[str, Any]:
     return {
         "name": name,
-        "targetType": "lambda",
-        "targetConfig": {"type": "lambda"},
         "enableSemanticSearch": True,
         # DeployPanel.mapGatewayDeployTargets always writes the transformed
         # non-MCP target list back into gatewayConfig, even when it is empty.
@@ -522,7 +525,12 @@ def _template_request_payload(
                             "type": "semantic",
                             "name": "support_semantic",
                             "description": "Long-term facts about the customer and their orders, recalled across sessions",
-                        }
+                        },
+                        {
+                            "type": "user_preferences",
+                            "name": "support_preferences",
+                            "description": "Preferred delivery update channels and weekdays, recalled across sessions",
+                        },
                     ],
                 },
                 "observabilityConfig": {
@@ -552,7 +560,12 @@ def _template_request_payload(
                             "type": "semantic",
                             "name": "support_semantic",
                             "description": "Long-term facts about the customer and their orders, recalled across sessions",
-                        }
+                        },
+                        {
+                            "type": "user_preferences",
+                            "name": "support_preferences",
+                            "description": "Preferred delivery update channels and weekdays, recalled across sessions",
+                        },
                     ],
                 },
             }
@@ -568,7 +581,7 @@ def _template_request_payload(
         # hosted MCP path deliberately defaults an empty tools array to its four
         # canonical order tools; the matrix must prove that frontend fallback.
         payload["mcpServerConfig"] = {
-            "name": "mcp_server_agent",
+            "name": runtime_name + "_mcp",
             "framework": "strands_agents",
             "systemPrompt": _MCP_SERVER_PROMPT,
             "model": _model(
@@ -751,7 +764,7 @@ def _structured_error(value: Any) -> str | None:
 
 _EXPECTED_TOOL_ARGUMENTS: dict[str, tuple[dict[str, Any], ...]] = {
     "WebSearch": ({"query": "Amazon Bedrock AgentCore", "maxResults": 5},),
-    "wikipedia_search": ({"query": "Python programming language"},),
+    "wikipedia_search": ({"query": "Python (programming language)"},),
     "get_weather": ({"location": "Dublin"},),
     "fetch_webpage": ({"url": "https://example.com"},),
     "get_order": ({"order_id": "ORD-12345"},),
@@ -870,23 +883,148 @@ def _invoke_http(
             time.sleep(2)
         else:
             raise AssertionError(f"{case.template_id}: {label} exceeded the 9 minute async limit")
+        assert body.get("success") is True, f"{case.template_id}: {label} invocation failed"
+        returned_session = body.get("sessionId")
+        if returned_session is not None:
+            assert returned_session == session_id, f"{case.template_id}: {label} changed the bound session"
+        if invocation is not None:
+            _require_exact_tool_receipt(body, invocation)
+        text = body.get("response")
+        assert isinstance(text, str) and text.strip(), f"{case.template_id}: {label} returned no response text"
+        return text
+    except Exception as exc:
+        # The hook receives an allowlist before the row and fixture logs disappear.
+        # Never retain prompts, outputs, tool arguments, exception text or tokens.
+        diagnostic = {
+            "event": "gallery_invocation_failure",
+            "templateId": case.template_id,
+            "runtimeId": status.get("runtime_id"),
+            "testId": test_id,
+            "tool": invocation.tool_name if invocation else "memory",
+            "failureClass": type(exc).__name__,
+            "asyncState": body.get("status"),
+            "requestId": body.get("requestId"),
+            "attempt": 1,
+        }
+        capture = getattr(api_session, "capture_failure_metadata", None)
+        if callable(capture):
+            capture(diagnostic)
+        raise
     finally:
         cleaned = api_session.delete(poll_url, timeout=30)
         assert cleaned.status_code in {200, 404}, (
-            f"{case.template_id}: {label} async-result cleanup failed: {cleaned.status_code} {cleaned.text}"
+            f"{case.template_id}: {label} async-result cleanup failed: HTTP {cleaned.status_code}"
         )
 
-    assert body.get("success") is True, f"{case.template_id}: {label} invocation failed: {body.get('error') or body}"
-    returned_session = body.get("sessionId")
-    if returned_session is not None:
-        assert returned_session == session_id, (
-            f"{case.template_id}: {label} changed session {session_id!r} to {returned_session!r}"
+
+def _token_subject(token: str) -> str:
+    claims = token.split(".")[1]
+    subject = json.loads(base64.urlsafe_b64decode(claims + "=" * (-len(claims) % 4)))["sub"]
+    assert isinstance(subject, str) and subject
+    return subject
+
+
+def _delivery_preference_recalled(text: str) -> bool:
+    lowered = text.casefold()
+    return ("text message" in lowered or re.search(r"\bsms\b", lowered) is not None) and "thursday" in lowered
+
+
+def _verify_persistent_memory(api_session, *, case: TemplateCase, status: dict[str, Any], write_session: str) -> None:
+    """Prove extracted owner records, cross-session recall and foreign isolation."""
+    memory_id = status["memory_result"]["memory_id"]
+    owner_token = api_session.headers["Authorization"].removeprefix("Bearer ")
+    foreign_token = os.environ.get("INTEGRATION_FOREIGN_BEARER_TOKEN", "")
+    assert foreign_token, "Persistent-memory isolation requires a second real authenticated user"
+    owner_actor = owner_sub_hash(_token_subject(owner_token))
+    foreign_actor = owner_sub_hash(_token_subject(foreign_token))
+    assert foreign_actor != owner_actor
+    region = os.environ.get("AWS_REGION", "us-east-1")
+    control = boto3.client("bedrock-agentcore-control", region_name=region)
+    memory = control.get_memory(memoryId=memory_id)["memory"]
+    strategies = memory.get("strategies", [])
+    namespaces: list[tuple[str, str]] = []
+    for strategy in strategies:
+        strategy_id = strategy["strategyId"]
+        for template in strategy.get("namespaces", []) or strategy.get("namespaceTemplates", []):
+            # An actorless namespace would make the test's isolation claim false.
+            assert "{actorId}" in template, "Persistent strategy namespace must be actor scoped"
+            owner_ns = template.replace("{memoryStrategyId}", strategy_id).replace("{actorId}", owner_actor)
+            foreign_ns = template.replace("{memoryStrategyId}", strategy_id).replace("{actorId}", foreign_actor)
+            if "{sessionId}" in owner_ns:
+                continue
+            assert "{" not in owner_ns and "{" not in foreign_ns
+            namespaces.append((owner_ns, foreign_ns))
+    assert namespaces, "Gallery persistent-memory strategy has no namespace spanning sessions"
+    client = boto3.client("bedrock-agentcore", region_name=region)
+    query = "The customer's preferred delivery update channel and weekday"
+    deadline = time.monotonic() + 5 * 60
+    extracted = False
+    while time.monotonic() < deadline:
+        texts: list[str] = []
+        for owner_ns, _foreign_ns in namespaces:
+            response = client.retrieve_memory_records(
+                memoryId=memory_id,
+                namespace=owner_ns,
+                searchCriteria={"searchQuery": query, "topK": 10},
+                maxResults=10,
+            )
+            texts.extend(str(record.get("content", {}).get("text", "")) for record in response["memoryRecordSummaries"])
+        joined = " ".join(texts).casefold()
+        if _delivery_preference_recalled(joined):
+            extracted = True
+            break
+        time.sleep(10)
+    assert extracted, "Persistent owner records were not extracted within five minutes"
+    for _owner_ns, foreign_ns in namespaces:
+        foreign_records = client.retrieve_memory_records(
+            memoryId=memory_id,
+            namespace=foreign_ns,
+            searchCriteria={"searchQuery": query, "topK": 10},
+            maxResults=10,
         )
-    if invocation is not None:
-        _require_exact_tool_receipt(body, invocation)
-    text = body.get("response")
-    assert isinstance(text, str) and text.strip(), f"{case.template_id}: {label} returned no response text"
-    return text
+        assert not foreign_records["memoryRecordSummaries"], "Foreign actor namespace contains this fixture's memories"
+    foreign_events = client.list_events(
+        memoryId=memory_id, actorId=foreign_actor, sessionId=write_session, includePayloads=False, maxResults=10
+    )
+    assert not foreign_events["events"], "Foreign actor can see the owner session events"
+    denied = requests.post(
+        f"{api_session.base_url}/api/test-runtime-async",
+        headers={"Authorization": f"Bearer {foreign_token}"},
+        json={
+            "endpoint": status["runtime_endpoint"],
+            "runtimeId": status["runtime_id"],
+            "sessionId": write_session,
+            "input": query,
+        },
+        timeout=30,
+    )
+    assert denied.status_code == 404, (
+        f"Foreign user invocation must fail before dispatch, got HTTP {denied.status_code}"
+    )
+    recall = _invoke_http(
+        api_session,
+        case=case,
+        status=status,
+        prompt="What delivery update channel and weekday does this customer prefer? Use remembered customer facts.",
+        session_id=f"integration-memory-new-{case.name_token}-{uuid.uuid4().hex}",
+        label="new-session persistent recall",
+    )
+    assert _delivery_preference_recalled(recall), (
+        f"{case.template_id}: new session did not recall the extracted preference"
+    )
+    record_proof = getattr(api_session, "record_memory_proof", None)
+    if callable(record_proof):
+        record_proof(
+            {
+                "templateId": case.template_id,
+                "memoryId": memory_id,
+                "ownerExtraction": True,
+                "newSessionRecall": True,
+                "foreignNamespaceEmpty": True,
+                "foreignSessionEmpty": True,
+                "foreignInvokeHttpStatus": denied.status_code,
+            }
+        )
 
 
 def _invoke_http_template(
@@ -911,25 +1049,78 @@ def _invoke_http_template(
             label=invocation.response_label,
             invocation=invocation,
         )
-        _require_json_oracle(
-            text,
-            oracle=invocation.response_oracle,
-            label=invocation.response_label,
-        )
+        try:
+            _require_json_oracle(
+                text,
+                oracle=invocation.response_oracle,
+                label=invocation.response_label,
+            )
+        except AssertionError:
+            diagnostic = {
+                "event": "gallery_tool_oracle_failure",
+                "templateId": case.template_id,
+                "runtimeId": status.get("runtime_id"),
+                "tool": invocation.tool_name,
+                "failureClass": "AssertionError",
+                "asyncState": "completed",
+                "attempt": 1,
+            }
+            values = list(_json_values(text))
+            diagnostic["jsonPayloadCount"] = min(len(values), 50)
+            diagnostic["oracleReason"] = (
+                "no_json_payload"
+                if not values
+                else "structured_tool_error"
+                if any(_structured_error(value) for value in values)
+                else "json_payload_schema_mismatch"
+            )
+            if invocation.tool_name == "WebSearch":
+                candidates = [value.get("results") if isinstance(value, dict) else value for value in values]
+                result_lists = [value for value in candidates if isinstance(value, list)]
+                items = [item for value in result_lists for item in value[:50] if isinstance(item, dict)]
+                diagnostic.update(
+                    webResultLists=min(len(result_lists), 50),
+                    webResultItems=min(len(items), 100),
+                    webTextFields=min(sum(isinstance(item.get("text"), str) for item in items), 100),
+                    webTitleFields=min(sum(isinstance(item.get("title"), str) for item in items), 100),
+                    webUrlFields=min(sum(isinstance(item.get("url"), str) for item in items), 100),
+                    webSnippetFields=min(sum(isinstance(item.get("snippet"), str) for item in items), 100),
+                )
+            for value in values:
+                if not isinstance(value, dict):
+                    continue
+                error = value.get("error")
+                if isinstance(error, str) and error in {
+                    "tool_unavailable",
+                    "invalid_tool_input",
+                    "tool_execution_failed",
+                }:
+                    diagnostic["toolError"] = error
+                http_status = value.get("httpStatus")
+                if type(http_status) is int and 100 <= http_status <= 599:
+                    diagnostic["httpStatus"] = http_status
+                detail = value.get("detail")
+                if error == "tool_unavailable" and isinstance(detail, str):
+                    match = re.fullmatch(r"The read-only dependency returned HTTP ([1-5][0-9]{2})", detail)
+                    if match:
+                        diagnostic["httpStatus"] = int(match.group(1))
+            capture = getattr(api_session, "capture_failure_metadata", None)
+            if callable(capture):
+                capture(diagnostic)
+            raise
 
     if not case.verify_memory_recall:
         return
 
-    # Memory itself remains a same-session, two-turn customer journey. Use a
-    # normal support preference rather than a secret-like nonce that the
-    # production PII Guardrail correctly anonymizes as a password.
+    # A mundane synthetic preference avoids secret-like values that the PII
+    # Guardrail correctly anonymizes. Distinct facts prevent generic guessing.
     memory_session_id = f"integration-memory-{case.name_token}-{uuid.uuid4().hex}"
     memory_fact = "text message"
     _invoke_http(
         api_session,
         case=case,
         status=status,
-        prompt="The customer prefers to receive delivery updates by text message in this support conversation.",
+        prompt="This customer prefers delivery updates by text message on Thursday mornings. Please remember this customer preference for future support conversations.",
         session_id=memory_session_id,
         label="memory write",
     )
@@ -948,6 +1139,7 @@ def _invoke_http_template(
     assert memory_fact in recall.casefold(), (
         f"{case.template_id}: same-session memory did not recall {memory_fact!r}. Actual response: {recall[:1200]!r}"
     )
+    _verify_persistent_memory(api_session, case=case, status=status, write_session=memory_session_id)
 
 
 def _mcp_text(body: dict[str, Any]) -> str:

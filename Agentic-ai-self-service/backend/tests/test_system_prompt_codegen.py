@@ -50,6 +50,12 @@ HOSTILE_PROMPTS = [
     "Braces {} matter",
     "Line one\nLine two",  # a real newline is legal here and must survive
     'A "quoted" phrase mid-sentence',
+    "Null\x00byte",
+    "Carriage\rreturn",
+    "Terminal\x1bescape",
+    "".join(chr(codepoint) for codepoint in range(32)),
+    "Literal backslash sequence \\x00 \\n \\uD800",
+    "Non-BMP rocket \U0001f680",
 ]
 
 
@@ -101,7 +107,7 @@ MULTI_AGENT_GENERATORS = pytest.mark.parametrize(
 
 
 @MULTI_AGENT_GENERATORS
-@pytest.mark.parametrize("prompt", HOSTILE_PROMPTS)
+@pytest.mark.parametrize("prompt", [*HOSTILE_PROMPTS, "Lone surrogate \ud800"])
 def test_a_per_agent_prompt_survives_the_multi_agent_templates(generator_name, prompt):
     """Graph, swarm and workflow each emit one prompt per agent in the canvas.
 
@@ -124,6 +130,11 @@ def test_a_per_agent_prompt_survives_the_multi_agent_templates(generator_name, p
         if isinstance(node, ast.Constant) and isinstance(node.value, str)
     }
     assert prompt in constants, f"the per-agent prompt did not survive {generator_name}"
+
+
+def test_lone_surrogate_survives_the_shared_literal_helper():
+    prompt = "Lone surrogate \ud800"
+    assert ast.literal_eval('"""' + code_generator._as_triple_quoted_body(prompt) + '"""') == prompt
 
 
 @GENERATORS

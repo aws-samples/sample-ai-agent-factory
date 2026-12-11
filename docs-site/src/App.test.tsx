@@ -224,4 +224,20 @@ describe('content model', () => {
     expect(docs.filter((d) => d.project === 'self-service' && d.kind === 'doc')).toHaveLength(12);
     expect(docs.some((d) => d.sourcePath.includes('MCP_CATALOG'))).toBe(false);
   });
+
+  it('indexes the Agent Factory Portal guide and its evidence records as Blueprint docs', () => {
+    const blueprintDocs = docs.filter((d) => d.project === 'blueprint' && d.kind === 'doc');
+    expect(blueprintDocs.map((d) => d.sourcePath)).toEqual([
+      'enterprise-agentic-ai-platform-blueprint/docs/AGENT_FACTORY_PORTAL.md',
+      'enterprise-agentic-ai-platform-blueprint/docs/evidence/agent-factory-portal-read-only-milestone.md',
+      'enterprise-agentic-ai-platform-blueprint/docs/evidence/agent-factory-portal-inventory-and-containment.md',
+      'enterprise-agentic-ai-platform-blueprint/docs/evidence/agent-factory-portal-open-items.md',
+    ]);
+    for (const doc of blueprintDocs) {
+      expect(doc.route.startsWith('/projects/blueprint/docs/'), doc.route).toBe(true);
+      expect(ROUTES).toContain(doc.route);
+    }
+    // No other project's documents, and nothing outside docs/, come in with them.
+    expect(docs.filter((d) => d.project === 'blueprint')).toHaveLength(blueprintDocs.length + 1);
+  });
 });

@@ -1,0 +1,229 @@
+{
+  "schema": "agenticai.tenant-tag-guard/1.0",
+  "description": "The statements of the tenant-tag guard (SCP-14), exactly as the management stage attaches them. Written from tenantTagGuardStatements() in packages/organizations by the phase 30 conformance suite (run it with AGENTICAI_WRITE_VECTORS=1 to rewrite the file after a change); never edited by hand. The same content stands in packages/organizations/src/scps/scp-14-tenant-tag-guard.statements.json, which the build of the portal API packages, and in tests/conformance/fixtures/tenant-tag-guard.json. The portal reports a shared account as guarded when every one of them is found in a service control policy on the account or on one of its parents.",
+  "policyName": "AgenticAI-SCP-14-TenantTagGuard",
+  "tagKey": "tenant-id",
+  "statements": [
+    {
+      "Sid": "TheTenantTagStaysWithItsTenant",
+      "Effect": "Deny",
+      "Action": [
+        "bedrock-agentcore:TagResource",
+        "bedrock-agentcore:UntagResource"
+      ],
+      "Resource": [
+        "arn:aws:bedrock-agentcore:*:*:runtime/*",
+        "arn:aws:bedrock-agentcore:*:*:gateway/*"
+      ],
+      "Condition": {
+        "ForAnyValue:StringEquals": {
+          "aws:TagKeys": [
+            "tenant-id"
+          ]
+        },
+        "Null": {
+          "aws:ResourceTag/tenant-id": "false"
+        },
+        "StringNotEquals": {
+          "aws:ResourceTag/tenant-id": "${aws:PrincipalTag/tenant-id}",
+          "aws:RequestTag/tenant-id": "${aws:ResourceTag/tenant-id}"
+        }
+      }
+    },
+    {
+      "Sid": "TheTenantTagIsSetToItsOwnTenant",
+      "Effect": "Deny",
+      "Action": "bedrock-agentcore:TagResource",
+      "Resource": [
+        "arn:aws:bedrock-agentcore:*:*:runtime/*",
+        "arn:aws:bedrock-agentcore:*:*:gateway/*"
+      ],
+      "Condition": {
+        "Null": {
+          "aws:PrincipalTag/tenant-id": "false",
+          "aws:RequestTag/tenant-id": "false"
+        },
+        "StringNotEquals": {
+          "aws:RequestTag/tenant-id": "${aws:PrincipalTag/tenant-id}"
+        }
+      }
+    },
+    {
+      "Sid": "OnlyATenantPrincipalChangesTheTenantTag",
+      "Effect": "Deny",
+      "Action": [
+        "bedrock-agentcore:TagResource",
+        "bedrock-agentcore:UntagResource"
+      ],
+      "Resource": [
+        "arn:aws:bedrock-agentcore:*:*:runtime/*",
+        "arn:aws:bedrock-agentcore:*:*:gateway/*"
+      ],
+      "Condition": {
+        "ForAnyValue:StringEquals": {
+          "aws:TagKeys": [
+            "tenant-id"
+          ]
+        },
+        "Null": {
+          "aws:PrincipalTag/tenant-id": "true",
+          "aws:ResourceTag/tenant-id": "false"
+        },
+        "StringNotEquals": {
+          "aws:RequestTag/tenant-id": "${aws:ResourceTag/tenant-id}"
+        }
+      }
+    },
+    {
+      "Sid": "TheTenantTagHasOneSpelling",
+      "Effect": "Deny",
+      "Action": [
+        "bedrock-agentcore:TagResource",
+        "bedrock-agentcore:UntagResource"
+      ],
+      "Resource": [
+        "arn:aws:bedrock-agentcore:*:*:runtime/*",
+        "arn:aws:bedrock-agentcore:*:*:gateway/*"
+      ],
+      "Condition": {
+        "ForAnyValue:StringEqualsIgnoreCase": {
+          "aws:TagKeys": [
+            "tenant-id"
+          ]
+        },
+        "ForAllValues:StringNotEquals": {
+          "aws:TagKeys": [
+            "tenant-id"
+          ]
+        }
+      }
+    },
+    {
+      "Sid": "TheTenantTagIsSetInOneSpellingOnly",
+      "Effect": "Deny",
+      "Action": [
+        "bedrock-agentcore:TagResource",
+        "bedrock-agentcore:CreateAgentRuntime",
+        "bedrock-agentcore:CreateHarness",
+        "bedrock-agentcore:CreateGateway"
+      ],
+      "Resource": "*",
+      "Condition": {
+        "ForAnyValue:StringEqualsIgnoreCase": {
+          "aws:TagKeys": [
+            "tenant-id"
+          ]
+        },
+        "ForAnyValue:StringLike": {
+          "aws:TagKeys": [
+            "T?????-??",
+            "tE????-??",
+            "teN???-??",
+            "tenA??-??",
+            "tenaN?-??",
+            "tenanT-??",
+            "tenant-I?",
+            "tenant-iD"
+          ]
+        }
+      }
+    },
+    {
+      "Sid": "NoTenantPrincipalClaimsWhatNamesNoTenant",
+      "Effect": "Deny",
+      "Action": [
+        "bedrock-agentcore:TagResource",
+        "bedrock-agentcore:UntagResource"
+      ],
+      "Resource": [
+        "arn:aws:bedrock-agentcore:*:*:runtime/??*",
+        "arn:aws:bedrock-agentcore:*:*:gateway/??*"
+      ],
+      "Condition": {
+        "ForAnyValue:StringEquals": {
+          "aws:TagKeys": [
+            "tenant-id"
+          ]
+        },
+        "Null": {
+          "aws:PrincipalTag/tenant-id": "false",
+          "aws:ResourceTag/tenant-id": "true"
+        }
+      }
+    },
+    {
+      "Sid": "ATenantPrincipalCreatesOnlyForItsOwnTenant",
+      "Effect": "Deny",
+      "Action": [
+        "bedrock-agentcore:CreateAgentRuntime",
+        "bedrock-agentcore:CreateHarness",
+        "bedrock-agentcore:CreateGateway"
+      ],
+      "Resource": "*",
+      "Condition": {
+        "Null": {
+          "aws:PrincipalTag/tenant-id": "false",
+          "aws:RequestTag/tenant-id": "false"
+        },
+        "StringNotEquals": {
+          "aws:RequestTag/tenant-id": "${aws:PrincipalTag/tenant-id}"
+        }
+      }
+    },
+    {
+      "Sid": "ATenantPrincipalNamesOnlyItsOwnTenant",
+      "Effect": "Deny",
+      "Action": [
+        "iam:TagRole",
+        "iam:TagUser",
+        "sts:TagSession"
+      ],
+      "Resource": "*",
+      "Condition": {
+        "Null": {
+          "aws:PrincipalTag/tenant-id": "false",
+          "aws:RequestTag/tenant-id": "false"
+        },
+        "StringNotEquals": {
+          "aws:RequestTag/tenant-id": "${aws:PrincipalTag/tenant-id}"
+        }
+      }
+    },
+    {
+      "Sid": "ATenantPrincipalDoesNotRemoveATenant",
+      "Effect": "Deny",
+      "Action": [
+        "iam:UntagRole",
+        "iam:UntagUser"
+      ],
+      "Resource": "*",
+      "Condition": {
+        "ForAnyValue:StringEqualsIgnoreCase": {
+          "aws:TagKeys": [
+            "tenant-id"
+          ]
+        },
+        "Null": {
+          "aws:PrincipalTag/tenant-id": "false"
+        }
+      }
+    },
+    {
+      "Sid": "WhatATenantPrincipalCreatesIsItsTenants",
+      "Effect": "Deny",
+      "Action": [
+        "iam:CreateRole",
+        "iam:CreateUser"
+      ],
+      "Resource": "*",
+      "Condition": {
+        "Null": {
+          "aws:PrincipalTag/tenant-id": "false"
+        },
+        "StringNotEquals": {
+          "aws:RequestTag/tenant-id": "${aws:PrincipalTag/tenant-id}"
+        }
+      }
+    }
+  ]
+}

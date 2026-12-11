@@ -1,0 +1,8 @@
+{
+  "status": 409,
+  "body": {
+    "detail": "the proposal starts from ENFORCE, and the reader reports another mode now: ws1-tools (nonprod): LOG_ONLY; a change of mode is proposed from the mode every Tool Gateway of the Workstream is in (PRO-08-N)",
+    "action": "proposal_create",
+    "request_id": "00000000-0000-4000-8000-000000000020"
+  }
+}

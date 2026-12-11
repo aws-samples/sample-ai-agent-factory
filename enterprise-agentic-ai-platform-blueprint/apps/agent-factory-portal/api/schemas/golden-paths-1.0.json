@@ -1,0 +1,113 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "agenticai.golden-paths/1.0",
+  "title": "Golden-path catalog",
+  "description": "The golden paths a Platform team publishes, with their versions and support windows. The blueprint's own file is blueprints/golden-paths.json. The Agent Factory Portal API bundles one such file and serves it, with a support status computed per version, at GET /catalog/golden-paths. The API also refuses what this schema cannot state: a date that is not a day of the calendar, an end of support before the release date, a golden path listed twice, a version listed twice in one golden path, and a directory with a '..' segment.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema",
+    "paths"
+  ],
+  "properties": {
+    "schema": {
+      "const": "agenticai.golden-paths/1.0"
+    },
+    "paths": {
+      "type": "array",
+      "maxItems": 100,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "name",
+          "title",
+          "framework",
+          "kind",
+          "bestFit",
+          "directory",
+          "versions"
+        ],
+        "properties": {
+          "name": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$",
+            "description": "The value a registration puts in goldenPath.name. In the blueprint it is the name of the golden path's directory."
+          },
+          "title": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          },
+          "framework": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 64
+          },
+          "kind": {
+            "type": "string",
+            "enum": [
+              "task",
+              "chatbot",
+              "langgraph",
+              "crewai",
+              "multi-agent"
+            ],
+            "description": "The --kind of 'agenticai init' that scaffolds a repository from this golden path."
+          },
+          "bestFit": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 256
+          },
+          "directory": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9._/-]{0,255}$",
+            "description": "Where the golden path lives, relative to the root of the repository that publishes it."
+          },
+          "versions": {
+            "type": "array",
+            "minItems": 1,
+            "maxItems": 100,
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "version",
+                "released"
+              ],
+              "properties": {
+                "version": {
+                  "type": "string",
+                  "pattern": "^[A-Za-z0-9][A-Za-z0-9._+-]{0,63}$",
+                  "description": "The value a registration puts in goldenPath.version."
+                },
+                "released": {
+                  "type": "string",
+                  "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$",
+                  "description": "The day the version is released (YYYY-MM-DD). A day that has not come yet announces the version: until then it is not released, cannot be started from, and is never the latest of its golden path."
+                },
+                "supportedUntil": {
+                  "type": [
+                    "string",
+                    "null"
+                  ],
+                  "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$",
+                  "description": "The last day the version is supported (YYYY-MM-DD). Null or absent: no end of support is published."
+                },
+                "deprecated": {
+                  "type": "boolean",
+                  "description": "True for a version that is still supported and marked for replacement. Absent means false."
+                },
+                "notes": {
+                  "type": "string",
+                  "maxLength": 500
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}

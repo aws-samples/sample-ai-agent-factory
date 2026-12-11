@@ -126,6 +126,35 @@ def test_operator_delete_claims_and_uses_the_stored_owner(monkeypatch):
     )
 
 
+@pytest.mark.parametrize("owner", [None, "", " \t", False, 0])
+@pytest.mark.parametrize("delete_status", [None, "deleted"])
+def test_ownerless_operator_cleanup_is_quarantined_before_any_mutation(monkeypatch, owner, delete_status):
+    record = {"deployment_id": DEPLOYMENT_ID, "runtime_id": "runtime-1", "user_id": owner}
+    if delete_status is not None:
+        record["delete_status"] = delete_status
+    store = MagicMock()
+    store.get.return_value = _state(record)
+    monkeypatch.setattr(dh, "stack_id", lambda region: STACK_OWNER)
+    monkeypatch.setattr(dh, "_get_state_store", lambda: store)
+    claim = MagicMock()
+    cleanup = MagicMock()
+    status = MagicMock()
+    reconcile = MagicMock()
+    monkeypatch.setattr(dh, "_claim_delete_status", claim)
+    monkeypatch.setattr(dh, "_run_delete_cleanup", cleanup)
+    monkeypatch.setattr(dh, "_set_delete_status", status)
+    monkeypatch.setattr(dh, "_deleted_is_final", reconcile)
+
+    result = dh._handle_stack_cleanup_delete(_event())
+
+    assert result["success"] is False
+    assert "ownership" in result["message"].lower()
+    claim.assert_not_called()
+    cleanup.assert_not_called()
+    status.assert_not_called()
+    reconcile.assert_not_called()
+
+
 def test_partial_deployment_uses_its_uuid_as_the_cleanup_identifier(monkeypatch):
     record = {
         "deployment_id": DEPLOYMENT_ID,

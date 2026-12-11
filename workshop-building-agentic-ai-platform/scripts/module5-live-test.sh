@@ -72,7 +72,11 @@ for key in OmniSpaceAccessRoleArn OmniDatasetIntegrationRoleArn AgentCoreEvaluat
   v=$(aws cloudformation describe-stacks --stack-name workshop-agentcore-stack --query "Stacks[0].Outputs[?OutputKey=='$key'].OutputValue" --output text 2>/dev/null)
   [ -n "$v" ] && [ "$v" != "None" ] && record "preflight.output.$key" ok "$v" || record "preflight.output.$key" fail "missing from workshop-agentcore-stack"
 done
-RUNTIME_GROUPS=$(aws logs describe-log-groups --log-group-name-prefix /aws/bedrock-agentcore/runtimes/FAST_stack_FASTAgent --query 'length(logGroups)' --output text 2>/dev/null || echo 0)
+RUNTIME_ARN=$(aws cloudformation describe-stacks --stack-name FAST-stack --query "Stacks[0].Outputs[?OutputKey=='RuntimeArn'].OutputValue" --output text 2>/dev/null || true)
+RUNTIME_GROUPS=0
+if [ -n "$RUNTIME_ARN" ] && [ "$RUNTIME_ARN" != "None" ]; then
+  RUNTIME_GROUPS=$(aws logs describe-log-groups --log-group-name-prefix "/aws/bedrock-agentcore/runtimes/${RUNTIME_ARN##*/}-DEFAULT" --query 'length(logGroups)' --output text 2>/dev/null || echo 0)
+fi
 [ "${RUNTIME_GROUPS:-0}" -gt 0 ] && record "preflight.fast_deployed" ok "$RUNTIME_GROUPS FAST runtime log group(s)" || record "preflight.fast_deployed" fail "no FAST runtime log group; Part B needs Module 4"
 
 # ---------------------------------------------------------------- CLI path
@@ -85,7 +89,7 @@ import re, sys
 text = open(sys.argv[1]).read()
 blocks = re.findall(r'^:::code\{[^}]*language=bash[^}]*\}\n(.*?)\n:::\s*$', text, re.S | re.M)
 with open(sys.argv[2], 'w') as out:
-    out.write('#!/usr/bin/env bash\nset -o pipefail\n')
+    out.write('#!/usr/bin/env bash\nset -e -o pipefail\n')
     for i, b in enumerate(blocks, 1):
         out.write(f'\necho "--- block {i} ---"\n{b}\n')
 print(len(blocks))
@@ -133,19 +137,23 @@ fi
 
 # ---------------------------------------------------------------- signals in Omni
 # Does the space actually hold the traffic the module says it does?
-python3 - "$REGION" "$WORK/signals.json" <<'PYEOF' > "$WORK/signals.log" 2>&1
+python3 - "$REGION" "$WORK/signals.json" "$REPO" <<'PYEOF' > "$WORK/signals.log" 2>&1
 import json, sys, time
 from datetime import datetime, timedelta, timezone
 import boto3
-region, out = sys.argv[1], sys.argv[2]
+region, out, repo = sys.argv[1:]
+sys.path.insert(0, repo + "/scripts")
+from module5_binding import current_omni_space, current_fast_runtime, require_matching_online_evaluation, online_evaluation_name
 omni = boto3.client("cloudwatchomni", region_name=region)
 logs = boto3.client("logs", region_name=region)
 control = boto3.client("bedrock-agentcore-control", region_name=region)
 sig = {}
-domains = omni.list_domains().get("items", [])
-sig["domain"] = domains[0]["name"] if domains else None
-spaces = omni.list_spaces(domainId=domains[0]["domainId"]).get("items", []) if domains else []
-sig["space_status"] = spaces[0]["status"] if spaces else None
+domain, space = current_omni_space(
+    omni, boto3.client("cloudformation", region_name=region),
+    account=boto3.client("sts", region_name=region).get_caller_identity()["Account"], region=region,
+)
+sig["domain"], sig["domain_id"] = domain["name"], domain["domainId"]
+sig["space_status"], sig["space_id"] = space["status"], space["spaceId"]
 sid = omni.start_telemetry_query_session(sessionName=f"m5-live-{int(time.time())}")["sessionId"]
 now = datetime.now(timezone.utc)
 rng = (f"`@timestamp` BETWEEN to_timestamp('{(now - timedelta(hours=6)):%Y-%m-%dT%H:%M:%SZ}') "
@@ -167,8 +175,24 @@ try:
     omni.stop_telemetry_query_session(sessionId=sid)
 except Exception:
     pass
-configs = [c for c in control.list_online_evaluation_configs().get("onlineEvaluationConfigs", []) if c["onlineEvaluationConfigName"] == "workshop_travel_agent"]
-sig["online_evaluation"] = {"status": configs[0]["status"], "execution": configs[0]["executionStatus"], "id": configs[0]["onlineEvaluationConfigId"]} if configs else None
+import os
+config_name = online_evaluation_name(os.environ.get("WORKSHOP_ONLINE_EVALUATION_CONFIG_NAME", "workshop_travel_agent"))
+configs = [c for c in control.list_online_evaluation_configs().get("onlineEvaluationConfigs", []) if c["onlineEvaluationConfigName"] == config_name]
+sig["online_evaluation"] = None
+if configs:
+    cfn = boto3.client("cloudformation", region_name=region)
+    _, runtime_group = current_fast_runtime(cfn, boto3.client("ssm", region_name=region),
+                                           account=boto3.client("sts", region_name=region).get_caller_identity()["Account"], region=region)
+    state = {}
+    # CLI and notebook paths save the service emitted by the current Runtime.
+    for line in open(__import__("pathlib").Path.home() / ".workshop-omni.env"):
+        if line.startswith("export ") and "=" in line:
+            key, value = line[len("export "):].strip().split("=", 1)
+            state[key] = value
+    details = control.get_online_evaluation_config(onlineEvaluationConfigId=configs[0]["onlineEvaluationConfigId"])
+    require_matching_online_evaluation(details, role_arn=state["OMNI_EVAL_ROLE_ARN"],
+                                       log_groups=["aws/spans", runtime_group], service_names=[state["OMNI_SERVICE_NAME"]])
+    sig["online_evaluation"] = {"status": details["status"], "execution": details["executionStatus"], "id": details["onlineEvaluationConfigId"]}
 sig["evaluation_results"] = 0
 if configs:
     try:

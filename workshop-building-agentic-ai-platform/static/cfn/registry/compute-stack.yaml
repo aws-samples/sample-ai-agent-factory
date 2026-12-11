@@ -340,6 +340,8 @@ Resources:
                     Fn::Sub: ${EnvironmentName}-CognitoM2MClientSecretArn
                   - !ImportValue
                     Fn::Sub: ${EnvironmentName}-RegistryApiTokenSecretArn
+                  - !ImportValue
+                    Fn::Sub: ${EnvironmentName}-MetricsApiKeySecretArn
               - Effect: Allow
                 Action:
                   - ssm:GetParameters

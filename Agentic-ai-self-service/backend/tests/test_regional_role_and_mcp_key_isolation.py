@@ -148,6 +148,10 @@ def test_gateway_reports_the_exact_regional_role_iam_acknowledged(monkeypatch):
                 "provider": "custom",
                 "client_id": "client",
                 "discovery_url": "https://idp.example/.well-known/openid-configuration",
+                "client_secret_ref": (
+                    f"arn:aws:secretsmanager:{OTHER_REGION}:123456789012:"
+                    "secret:agentcore-connector/test-owner/idp-abcdef"
+                ),
             },
         )
 

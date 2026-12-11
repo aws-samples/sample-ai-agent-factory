@@ -608,6 +608,24 @@ def _nothing_happened(route) -> None:
     assert not route.trigger_store.create_trigger.called
 
 
+@pytest.mark.parametrize("trigger_type", [TYPE_EVENTBRIDGE, TYPE_S3])
+@pytest.mark.parametrize("admin", [False, True])
+def test_shared_event_sources_require_server_admin_authority_before_side_effects(
+    route, monkeypatch, trigger_type, admin
+):
+    monkeypatch.setattr(
+        triggers, "caller_scopes", lambda request: {"trigger:write", "admin"} if admin else {"trigger:write"}
+    )
+    source = "aws.s3" if trigger_type == TYPE_S3 else "foreign.application"
+    response = _post(route, {"type": trigger_type, "pattern": {"source": [source]}, "event_source_authorized": True})
+    if admin:
+        assert route.trigger_store.create_trigger.called, response.text
+        assert route.trigger_store.create_trigger.call_args.kwargs["event_source_authorized"] is True
+    else:
+        assert response.status_code == 403, response.text
+        _nothing_happened(route)
+
+
 def test_flag_off_leaves_the_route_exactly_as_it_was(route, monkeypatch):
     _flags(monkeypatch, {"workspacePolicy": False})
     route.claim = _claim(admission=_admission(WRITER))

@@ -204,11 +204,9 @@ describe('Regional inference profiles', () => {
     );
   });
 
-  it('regionalizes the default runtime config model', () => {
-    // The default is what a user gets if they never open the model picker; a
-    // `us.` profile does not exist in eu-central-1.
+  it('preserves the verified global default in other deployment regions', () => {
     vi.stubEnv('VITE_AWS_REGION', 'eu-central-1');
-    expect(createDefaultRuntimeConfig().model?.modelId).toBe('eu.anthropic.claude-sonnet-5');
+    expect(createDefaultRuntimeConfig().model?.modelId).toBe('global.anthropic.claude-sonnet-4-6');
   });
 
   it('regionalizes the whole bedrock catalog at import time', async () => {

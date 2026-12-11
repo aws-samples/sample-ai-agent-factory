@@ -147,15 +147,32 @@ From the repository root, run the self-paced deployer:
 ./scripts/self-service-deploy.sh
 :::
 
+If the preflight reports VPC Block Public Access blocking ingress, explicitly enable the workshop origin subnet exceptions:
+
+:::code{showCopyAction=true showLineNumbers=false language=bash}
+./scripts/self-service-deploy.sh --allow-cloudfront-origin-bpa-exclusions
+:::
+
+This adds exceptions only for the Registry's three public ALB subnets and the IDE's selected public subnet. The account-wide block remains enabled. The origin security groups still accept only CloudFront on port 80. If your account prohibits exclusions, ask its administrator for an approved network design before deploying.
+
+With scoped deployment permissions, the deploying principal or CloudFormation executor also needs exclusion create, modify, delete and creation-time tag permissions for these workshop subnets and tagged exclusions. The workshop participant roles do not receive those write permissions.
+
+The deployer also checks Transaction Search before creating any stacks. If an
+active CloudWatchLogs destination already exists outside the AgentCore stack, it
+reuses that configuration and preserves its indexing percentage and ownership.
+A configuration the workshop created remains managed on later updates. Direct
+CloudFormation deployments can set `ManageTransactionSearch=false` to reuse an
+existing active configuration.
+
 This script:
 
 1. Confirms your AWS credentials, required tools (`aws`, `yq`), and resolves your configured region (warning you if it is outside the supported-region allow-list).
 2. Deploys all workshop CloudFormation stacks in dependency order — LLM Gateway, MCP Gateway & Registry, Tools Gateway, AgentCore, and the Code Editor IDE.
-3. Prints the IDE **URL** and **IdePassword** when it finishes.
+3. Prints the IDE **URL** and **password secret ARN** when it finishes.
 
 The AgentCore stack also pre-provisions the CloudWatch Omni domain and space that Module 5 uses. The identity running the deploy creates the space, and Omni makes the creator its first Space Admin (an IAM user as itself, an assumed role as its role ARN), so you can open Omni from the CloudWatch console later with no extra grant; the script prints `CloudWatch Omni: … creates the space and becomes its Space Admin`. If you deploy with one identity but use the console as another, set `OMNI_CONSOLE_PRINCIPAL_ARN` to that role or user ARN (and `OMNI_CONSOLE_PRINCIPAL_TYPE=IAM_USER` for a user) before running the script, and the stack grants it Space Admin too — or add the grant later from the IDE, as Module 5 step 1 shows.
 
-::alert[The full deployment takes approximately **30–45 minutes** (the Registry stack alone is 20–30 minutes). Keep the terminal open — the script runs synchronously and reports each stack as it completes. If a stack fails, the script prints the failure reason and stops. A stack left in `CREATE_FAILED` or `UPDATE_FAILED` keeps the resources it did create (rollback is disabled), so fix the cause and run the deploy again to update it in place; only a stack in `ROLLBACK_COMPLETE`, `ROLLBACK_FAILED` or `DELETE_FAILED` has to be removed first with `./deploy-cfn.sh cleanup`.]{type="info"}
+::alert[The full deployment takes approximately **30–45 minutes** (the Registry stack alone is 20–30 minutes). Keep the terminal open — the script runs synchronously and reports each stack as it completes. If a stack fails, the script prints the failure reason and stops. A stack left in `CREATE_FAILED` or `UPDATE_FAILED` keeps the resources it did create (rollback is disabled), so fix the cause and run the deploy again to update it in place; only a stack in `ROLLBACK_COMPLETE`, `ROLLBACK_FAILED` or `DELETE_FAILED` has to be removed first with `./deploy-cfn.sh cleanup`. `cleanup` deletes every stack that is in a failed state, a `CREATE_FAILED` or `UPDATE_FAILED` stack that you meant to update in place included, each together with what CloudFormation alone retains of it: for the Registry stack that is the DocumentDB cluster with its records and automated backups, so read `docs/data-recovery.md` in the repository first if the cluster holds records you want to keep. It also takes a stack whose delete is already running, and one that holds nothing but a change set that was never executed (`REVIEW_IN_PROGRESS`). It leaves a healthy stack alone, and one that CloudFormation is still creating, updating or rolling back.]{type="info"}
 
 When the script finishes it prints a table like this — keep these values handy:
 
@@ -164,12 +181,12 @@ When the script finishes it prints a table like this — keep these values handy
 |                      DescribeStacks                       |
 +--------------+--------------------------------------------+
 |  URL         |  https://dxxxxxxxxxxxxx.cloudfront.net     |
-|  IdePassword |  <randomly-generated-password>             |
+|  IdePasswordSecretArn |  <Secrets Manager ARN>             |
 +--------------+--------------------------------------------+
 ```
 
 ::alert[If you ever lose these values, retrieve them again with:
-`aws cloudformation describe-stacks --stack-name code-editor --region "$(aws configure get region)" --query "Stacks[0].Outputs[?OutputKey=='URL' || OutputKey=='IdePassword']" --output table`]{type="info"}
+`aws cloudformation describe-stacks --stack-name code-editor --region "$(aws configure get region)" --query "Stacks[0].Outputs[?OutputKey=='URL' || OutputKey=='IdePasswordSecretArn']" --output table`]{type="info"}
 
 ## Open the workshop IDE
 
@@ -183,12 +200,12 @@ Open the **`URL`** value printed by the deploy script (the `code-editor` stack's
 
 The first time you open the IDE URL you will see a password prompt from code-server. This gates the IDE so only you — not anyone who happens to stumble on the CloudFront URL — can reach it.
 
-Paste the **`IdePassword`** value (the `code-editor` stack's `IdePassword` output) into the login form:
+Retrieve the secret referenced by the `code-editor` stack's **`IdePasswordSecretArn`** output using your authorized Secrets Manager console session. Copy its **password** field and paste that password into the login form. With the CLI, use `aws secretsmanager get-secret-value --secret-id <IdePasswordSecretArn> --query SecretString --output text` and copy the returned password:
 
 | Output key | What to do with it |
 |---|---|
 | `URL` | Click to open the IDE (you did this already) |
-| `IdePassword` | Copy and paste into the code-server "Welcome to code-server" password field |
+| `IdePasswordSecretArn` | Retrieve the secret with authorized Secrets Manager access; paste its password field into code-server |
 
 ::alert[The password is **randomly generated** on every fresh deploy and is not shared across deployments. code-server remembers your session via a cookie, so you won't be prompted again unless you close the browser.]{type="info"}
 
@@ -222,7 +239,7 @@ When you are finished, tear everything down to stop charges. From the repository
 ./deploy-cfn.sh destroy
 :::
 
-This removes all five stacks in reverse dependency order (including the GuardDuty VPC-endpoint pre-cleanup that otherwise blocks VPC deletion). If you completed **Module 4**, tear down its FAST CDK resources **first** — see the [Cleanup](../../cleanup/) page for the complete teardown order and a verification checklist.
+This removes all five stacks in reverse dependency order (including the GuardDuty VPC-endpoint pre-cleanup that otherwise blocks VPC deletion). It also deletes what the Registry stack retains when CloudFormation alone deletes it: the DocumentDB cluster with its records and automated backups, its two credential secrets and, after a 30-day waiting period, its encryption key. To keep the records, take a manual snapshot first, as `docs/data-recovery.md` in the repository describes. `./deploy-cfn.sh cleanup` deletes a failed Registry stack in the same way. If you completed **Module 4**, tear down its FAST CDK resources **first** — see the [Cleanup](../../cleanup/) page for the complete teardown order and a verification checklist.
 
 ## What's next
 

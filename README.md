@@ -87,6 +87,8 @@ Deployable governance layer placing AgentCore Gateway in front of MCP tool serve
 
 Multi-account CDK reference blueprint with AWS Organizations, SCPs, per-tenant Application Inference Profiles, a private VPC with interface endpoints, AgentCore Runtime/Gateway/Memory, Registry integration, CDK Pipelines with evaluation gates, and CloudWatch OAM observability.
 
+An optional Agent Factory Portal, read-only by default, adds one inventory of every agent, governed registration and approval, and incident containment, and it is validated separately and more narrowly than the rest of the blueprint ([section 15 of the project README](enterprise-agentic-ai-platform-blueprint/README.md#15-known-limitations-and-support-envelope)). Three further opt-ins add billed cost by allocation tag, the answer to the production approval of a pipeline, and change proposals that end in a change descriptor for a pull request. The portal changes a Workstream cell only through incident containment that the cell grants, and it holds no repository credential.
+
 This is an enterprise-scale reference blueprint with a bounded reviewed support envelope — not universal readiness for all environments. See the project README for tested configurations and known limitations.
 
 **Prerequisites:** AWS Organizations, Node.js 20+, Python 3.12+, CDK experience.

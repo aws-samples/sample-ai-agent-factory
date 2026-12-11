@@ -1,0 +1,8 @@
+{
+  "status": 403,
+  "body": {
+    "detail": "only the person who made a proposal can withdraw it (PRO-07-N)",
+    "action": "proposal_withdraw",
+    "request_id": "00000000-0000-4000-8000-000000000006"
+  }
+}

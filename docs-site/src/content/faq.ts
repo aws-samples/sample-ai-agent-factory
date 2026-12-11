@@ -36,6 +36,7 @@ const WORKSHOP_INTRO = 'workshop-building-agentic-ai-platform/content/introducti
 const WORKSHOP_SELF_PACED_PAGE = 'workshop-building-agentic-ai-platform/content/introduction/getting-started/self-service.en.md';
 const SELF_SERVICE_README = 'Agentic-ai-self-service/README.md';
 const SELF_SERVICE_COSTS = 'Agentic-ai-self-service/docs/COSTS.md';
+const SELF_SERVICE_DATA_RECOVERY = 'Agentic-ai-self-service/docs/data-recovery.md';
 const GATEWAY_README = 'enterprise-mcp-governance-gateway/README.md';
 
 export const faq: FaqEntry[] = [
@@ -54,10 +55,11 @@ export const faq: FaqEntry[] = [
     id: 'costs',
     question: 'What does it cost to run these projects?',
     answer:
-      'All four deploy real, billable AWS resources. The workshop estimates about $15 to $30 for a one-day self-paced run in us-west-2. The Self-Service platform infrastructure is estimated at about $0.02 to $0.39 per month at low to moderate usage, excluding agent inference, AgentCore usage, vector stores and the WAF web ACL. The MCP Gateway and the Blueprint publish no cost figure. Tear down when you finish.',
+      'All four deploy real, billable AWS resources. The workshop estimates about $15 to $30 for a one-day self-paced run in us-west-2. The Self-Service platform infrastructure is estimated at about $0.02 to $0.39 per month at low to moderate usage, excluding agent inference, AgentCore usage, vector stores, the WAF web ACL and the daily table backups that the stack schedules by default. The MCP Gateway and the Blueprint publish no cost figure. Tear down when you finish; the Costs and cleanup page lists what each project documents as staying behind.',
     sources: [
       { file: WORKSHOP_INTRO, heading: 'Cost', quote: 'expect roughly **$15-30 for a one-day run** in `us-west-2`' },
       { file: SELF_SERVICE_COSTS, heading: 'Monthly Cost Estimates', quote: '| **Total** | **~$0.02/mo** | **~$0.39/mo** |' },
+      { file: SELF_SERVICE_DATA_RECOVERY, quote: 'by default, including environments named `dev`. The stack schedules daily backups' },
       { file: ROOT_README, heading: 'Costs', quote: '**Tear down resources when finished** using each project\'s cleanup commands.' },
     ],
     projectIds: ['workshop', 'self-service', 'mcp-gateway', 'blueprint'],

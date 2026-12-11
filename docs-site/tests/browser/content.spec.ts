@@ -91,6 +91,106 @@ test.describe('project facts', () => {
   }
 });
 
+/** The pages rendered from the Agent Factory Portal guide and its three evidence records. */
+const PORTAL_DOC_ROUTES = [
+  '/projects/blueprint/docs/agent-factory-portal/',
+  '/projects/blueprint/docs/evidence/portal-read-only-milestone/',
+  '/projects/blueprint/docs/evidence/portal-inventory-and-containment/',
+  '/projects/blueprint/docs/evidence/portal-open-items/',
+];
+
+test.describe('agent factory portal section', () => {
+  test('/projects/blueprint/ states the portal envelope with a source on every row, and what is not validated', async ({ page }) => {
+    await page.goto(href('/projects/blueprint/'));
+    const section = page.locator('section#agent-factory-portal');
+    await expect(section).toHaveCount(1);
+    await expect(section.getByRole('heading', { level: 2, name: 'Agent Factory Portal (opt-in)' })).toBeVisible();
+
+    const envelope = section.getByRole('region', { name: 'Agent Factory Portal: validated envelope' });
+    await expect(envelope).toHaveCount(1);
+    const rows = envelope.locator('tbody tr');
+    const count = await rows.count();
+    expect(count, 'rows of the envelope table').toBeGreaterThanOrEqual(10);
+    for (let index = 0; index < count; index += 1) {
+      const links = await rows.nth(index).locator('a[href^="https://github.com/"]').count();
+      expect(links, `row ${index + 1} of the envelope table links a github.com source`).toBeGreaterThan(0);
+    }
+
+    // The bounds a reader must not miss, and the list of what is not validated.
+    const text = ((await section.textContent()) ?? '').replace(/\s+/g, ' ');
+    expect(text).toMatch(/One nonproduction environment/);
+    expect(text).toMatch(/The Platform and Workload pipelines deployed no portal stage/);
+    expect(text).toMatch(/Microsoft Entra ID is covered by unit and conformance tests and is not validated live/);
+    await expect(section.getByRole('heading', { level: 3, name: 'Not validated live' })).toBeVisible();
+
+    // The build that was validated is named, a run on an earlier build says so, and no run is
+    // attributed to a release in words.
+    expect(text).toMatch(/The build made from commit [0-9a-f]{7}\b/);
+    expect(text).toMatch(/Four runs were made on the build of commit [0-9a-f]{7} and not repeated on [0-9a-f]{7}/);
+    expect(text).not.toMatch(/validated (?:live )?(?:on|in|for) this release/i);
+    // The three further opt-ins, each with what was validated of it, and the guard, which was validated attached once.
+    expect(text).toMatch(/against a fixture pipeline that deploys nothing, and not on a Workload pipeline/);
+    expect(text).toMatch(/An allocation by tag is not validated/);
+    expect(text).toMatch(/An approval yields a change descriptor and nothing else/);
+    expect(text).toMatch(/validated attached as a service control policy, once, for 37 minutes 6 seconds, to one shared account in eu-west-1/);
+    expect(text).toMatch(/The tenant-tag guard beyond the one attachment that was run/);
+    expect(text).toMatch(/leave five minutes/);
+    expect(text).not.toMatch(/not to be attached|attachment has not been validated|held before anything was attached/);
+
+    // The guide and the evidence records are pages of this site, linked from the section.
+    for (const route of PORTAL_DOC_ROUTES) {
+      await expect(section.locator(`a[href="${href(route)}"]`), route).toHaveCount(1);
+    }
+  });
+
+  test('/projects/blueprint/ lists every service control policy, with a note on the two that are opt-in', async ({ page }) => {
+    await page.goto(href('/projects/blueprint/'));
+    const section = page.locator('section#service-control-policies');
+    await expect(section).toHaveCount(1);
+    const items = section.locator('ol > li');
+    const count = await items.count();
+    const text = ((await section.textContent()) ?? '').replace(/\s+/g, ' ');
+    expect(text).toContain(`The Blueprint ships ${count} service control policies`);
+    for (let index = 0; index < count; index += 1) {
+      const item = ((await items.nth(index).textContent()) ?? '').replace(/\s+/g, ' ');
+      expect(item, `entry ${index + 1} is the policy of that number`).toContain(`SCP-${String(index + 1).padStart(2, '0')}`);
+      expect(await items.nth(index).locator('a[href^="https://github.com/"]').count(), `entry ${index + 1} links its file`).toBeGreaterThan(0);
+    }
+    // The tenant-tag guard is listed with its note: a reader of the list is told that it was validated attached once,
+    // and what is still not proven.
+    const guard = items.filter({ hasText: 'SCP-14' });
+    await expect(guard).toHaveCount(1);
+    await expect(guard).toContainText('validated attached as a service control policy once, for 37 minutes 6 seconds, to one shared account');
+    await expect(guard).toContainText('are not proven');
+    await expect(guard).not.toContainText('not to be attached');
+    await expect(guard).not.toContainText('has not been validated');
+  });
+
+  test('/reference/support-envelope/ says that the portal envelope is separate and links the section', async ({ page }) => {
+    await page.goto(href('/reference/support-envelope/'));
+    const blueprint = page.locator('section#envelope-blueprint');
+    await expect(blueprint).toHaveCount(1);
+    await expect(blueprint.locator(`a[href="${href('/projects/blueprint/')}#agent-factory-portal"]`)).toHaveCount(1);
+    const text = ((await blueprint.textContent()) ?? '').replace(/\s+/g, ' ');
+    expect(text).toMatch(/narrower than the Blueprint envelope/);
+  });
+
+  for (const id of PROJECT_IDS.filter((project) => project !== 'blueprint')) {
+    test(`/projects/${id}/ has no portal section`, async ({ page }) => {
+      await page.goto(href(`/projects/${id}/`));
+      await expect(page.locator('h1')).toHaveCount(1);
+      await expect(page.locator('section#agent-factory-portal')).toHaveCount(0);
+    });
+  }
+
+  for (const route of PORTAL_DOC_ROUTES) {
+    test(`${route} is held to the site wording rules`, () => {
+      expect(routes, 'the page is in the sitemap sweep').toContain(route);
+      expect(isVerbatimMarkdownRoute(route), 'the page is not exempt from the wording rules').toBe(false);
+    });
+  }
+});
+
 test.describe('workshop page', () => {
   test('links to the published workshop in the AWS workshop catalog', async ({ page }) => {
     await page.goto(href('/projects/workshop/'));

@@ -21,7 +21,7 @@ import boto3
 
 from app.services.aws_errors import is_error
 from app.services.aws_pagination import list_all
-from app.services.deletion_confirmation import DeletionFailedAfterAccept, wait_until_absent
+from app.services.deletion_confirmation import ConfirmationBudgetExhausted, DeletionFailedAfterAccept, wait_until_absent
 from app.services.iam_boundary import create_role_kwargs, ensure_role_boundary
 from app.services.naming import regional_iam_role_name
 from app.services.resource_ownership import (
@@ -1549,14 +1549,37 @@ def destroy_runtime(
             }
 
     if runtime_owned:
-        try:
-            agentcore_ctrl.delete_agent_runtime(agentRuntimeId=canonical_id)
-            logger.info("Delete accepted for runtime %s; confirming", canonical_id)
-        except Exception as e:
-            if not _is_runtime_gone(e):
-                return {"success": False, "message": f"Runtime destroy error: {e}"}
-            logger.info("Runtime %s already deleted during teardown", canonical_id)
-        else:
+        # A previous accepted delete can outlive one teardown invocation. Reissuing
+        # DeleteAgentRuntime while it is DELETING returns ConflictException; that
+        # is still pending confirmation, not a failed teardown.
+        confirm_delete = str(rt.get("status") or "").upper() == "DELETING"
+        if not confirm_delete:
+            try:
+                agentcore_ctrl.delete_agent_runtime(agentRuntimeId=canonical_id)
+                confirm_delete = True
+                logger.info("Delete accepted for runtime %s; confirming", canonical_id)
+            except Exception as e:
+                if _is_runtime_gone(e):
+                    logger.info("Runtime %s already deleted during teardown", canonical_id)
+                elif is_error(e, "ConflictException"):
+                    # Another worker may have accepted deletion after our owned read.
+                    # Only a fresh ownership-proven DELETING state permits resuming.
+                    try:
+                        current = assert_agentcore_resource_owned(agentcore_ctrl, "agent_runtime", canonical_id, region)
+                    except Exception as read_exc:
+                        if not _is_runtime_gone(read_exc):
+                            return {
+                                "success": False,
+                                "retained": True,
+                                "message": f"Runtime {runtime_id} retained: live ownership could not be reverified",
+                            }
+                    else:
+                        if str(current.get("status") or "").upper() != "DELETING":
+                            return {"success": False, "message": f"Runtime destroy error: {e}"}
+                        confirm_delete = True
+                else:
+                    return {"success": False, "message": f"Runtime destroy error: {e}"}
+        if confirm_delete:
             # F-08: accepted is not deleted. Nothing below -- the role least of all -- may run
             # until a live read proves the runtime absent. See the docstring.
             try:
@@ -1573,7 +1596,12 @@ def destroy_runtime(
                 return {"success": False, "message": f"Runtime destroy error: {e}"}
             except ResourceDeletionRefused as e:
                 logger.warning("Runtime %s retained: %s", canonical_id, e)
-                return {"success": False, "retained": True, "message": str(e)}
+                return {
+                    "success": False,
+                    "retained": True,
+                    "confirmation_pending": isinstance(e, ConfirmationBudgetExhausted),
+                    "message": str(e),
+                }
     else:
         logger.info("Runtime %s already deleted (or never existed)", canonical_id)
 

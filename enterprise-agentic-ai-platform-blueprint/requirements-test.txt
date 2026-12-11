@@ -1,0 +1,40 @@
+# Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
+# SPDX-License-Identifier: MIT-0
+#
+# What the Blueprint's offline Python tests import, every version exact: the whole
+# content of a fresh Python 3.13 virtual environment, not only the direct
+# dependencies. From this directory:
+#
+#   python -m pip install -r requirements-test.txt
+#   python -m pytest pipelines tests/bootstrap        (or any other folder)
+#
+# .github/workflows/enterprise-blueprint-ci.yml installs this file for every Python
+# folder except four under scripts/, which pin another SDK or bring a framework of
+# their own and are installed from their own requirements files (the workflow says
+# how): live-agentcore-gateway-spike and live-agentcore-runtime-memory-spike
+# (boto3 1.43.97), live-agentcore-generated-agent-spike (the lock of its agent
+# image) and omni (the SDK of the portal API). The portal API has its own files
+# under apps/agent-factory-portal/api.
+
+# The SDK. scripts/live-agentcore-identity-m2m-spike requires exactly this version
+# (identity_m2m_model.py) and its preflight test compares the installed SDK with it;
+# pipelines/requirements-ga-registry-resolver.txt and
+# scripts/live-agent-registry-spike/requirements.txt pin the same version. Move
+# them together.
+boto3==1.43.98
+botocore==1.43.98
+jmespath==1.1.0
+python-dateutil==2.9.0.post0
+s3transfer==0.19.3
+six==1.17.0
+urllib3==2.8.0
+
+# The test runner, at the version the script folders' own requirements files pin.
+pytest==9.0.3
+iniconfig==2.3.1
+packaging==26.4
+pluggy==1.7.0
+Pygments==2.21.0
+
+# scripts/verify-protected-authority.py reads YAML.
+PyYAML==6.0.4

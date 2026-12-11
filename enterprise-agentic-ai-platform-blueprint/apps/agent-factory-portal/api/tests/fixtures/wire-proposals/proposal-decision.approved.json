@@ -1,0 +1,62 @@
+{
+  "status": 200,
+  "body": {
+    "action": "proposal_approve",
+    "outcome": "allowed",
+    "proposal_id": "ws1.travel-agent.20261130T100004Z-000000000001",
+    "status": "approved",
+    "reason": "Reviewed with the owners of the Workstream.",
+    "descriptor": {
+      "schema_version": "agenticai.portal-change-descriptor/1.0",
+      "proposal_id": "ws1.travel-agent.20261130T100004Z-000000000001",
+      "kind": "tool_subscription",
+      "tenant_id": "ws1",
+      "agent_id": "travel-agent",
+      "environments": [
+        "nonprod",
+        "prod"
+      ],
+      "change": {
+        "add": [
+          "tool-hidden"
+        ],
+        "remove": []
+      },
+      "path": "changes/ws1/travel-agent/20261130T100004Z-000000000001.json",
+      "applies_to": {
+        "context_key": "agenticai/gaRegistryExpectedToolIds",
+        "expected_current_value": "the list the Workload pipeline stack was deployed with, which the portal cannot read",
+        "new_value": "that list with the tools to add added and the tools to remove taken out",
+        "add": [
+          "tool-hidden"
+        ],
+        "remove": []
+      },
+      "effect": "This file records a change that one person proposed and a second person approved in the Agent Factory Portal. It changes nothing by itself. It takes effect only when it is merged in the repository and the Workload pipeline of the Workstream has run with the new value.",
+      "where_the_pipeline_takes_the_value": [
+        "Today the Workload pipeline takes the tools of the Workstream from the CDK context value agenticai/gaRegistryExpectedToolIds that its stack was deployed with: a JSON list of tool ids, and one list for both stages.",
+        "bin/agentic-ai-platform.ts reads it, and pipelines/workload-pipeline-stack.ts writes it into the Synth step as a --context argument and into the command of pipelines/resolve_ga_registry_context.py as --expected-tool-id arguments.",
+        "No file of the repository sets it, so merging this file changes no run of the pipeline. The person who operates the pipeline deploys the Workload pipeline stack again with the new list, and the subscriptions change when the pipeline has then run."
+      ],
+      "proposed": {
+        "by_role": "developer",
+        "at": "2026-11-30T10:00:04.000000Z",
+        "reason": "The agents of the team need this change.",
+        "request_id": "00000000-0000-4000-8000-000000000005"
+      },
+      "approved": {
+        "by_role": "approver",
+        "at": "2026-11-30T10:00:09.000000Z",
+        "reason": "Reviewed with the owners of the Workstream.",
+        "request_id": "00000000-0000-4000-8000-000000000008"
+      },
+      "checked": [
+        "Each tool to add was an APPROVED record of the Platform Registry when the proposal was approved."
+      ],
+      "sha256": "08f3870cdad67f46a38721f4e86232ac2e61c2338538b3b685529b4ffa6c1a34"
+    },
+    "note": "The proposal is approved, and nothing that is deployed was changed. The change descriptor takes effect only when it is merged in the repository and the Workload pipeline of the Workstream has run with the new value. Today that pipeline takes the value from the CDK context value agenticai/gaRegistryExpectedToolIds that its stack was deployed with, not from a file of the repository, so the person who operates the pipeline deploys the Workload pipeline stack again with the new value. The descriptor says the same, under where_the_pipeline_takes_the_value.",
+    "request_id": "00000000-0000-4000-8000-000000000008",
+    "audit_complete": true
+  }
+}

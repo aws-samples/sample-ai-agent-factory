@@ -1,0 +1,26 @@
+{
+  "runs": [],
+  "overrides": [],
+  "current_digest": null,
+  "current_build_tag": null,
+  "current_run": null,
+  "warnings": [
+    "This agent does not belong to a configured cell, so it has no pipeline."
+  ],
+  "pending_approval": null,
+  "release_evidence": null,
+  "release_approval": {
+    "state": "no_pipeline",
+    "detail": "This agent does not belong to a configured cell, so it has no pipeline.",
+    "error_code": null,
+    "can_approve": false,
+    "can_reject": false,
+    "approve_refusal": null,
+    "reject_refusal": null,
+    "attestation_required": false,
+    "paused_at": [],
+    "paused_more": 0
+  },
+  "release_decisions": [],
+  "release_decisions_truncated": false
+}

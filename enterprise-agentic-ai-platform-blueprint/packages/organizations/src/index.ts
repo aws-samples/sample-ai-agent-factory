@@ -24,7 +24,31 @@
 export {
   DEFAULT_ORGANIZATIONAL_UNIT_NAMES,
   OrganizationConstruct,
+  TENANT_TAG_GUARD_EFFECT,
   type OrganizationConstructProps,
   type OrganizationalUnitKey,
-} from './organization-construct';
-export { buildScpSet, type ScpDefinition } from './scps';
+  type TenantTagGuardOptions,
+} from "./organization-construct";
+export { buildScpSet, type ScpDefinition } from "./scps";
+// SCP-14, the opt-in tenant-tag guard for accounts that several tenants
+// share. Attached to named accounts by OrganizationConstruct, never to an OU.
+export {
+  TENANT_TAG_GUARD_CLAIMABLE_RESOURCES,
+  TENANT_TAG_GUARD_CREATE_ACTIONS,
+  TENANT_TAG_GUARD_DEFAULT_TAG_KEY,
+  TENANT_TAG_GUARD_POLICY_NAME,
+  TENANT_TAG_GUARD_PRINCIPAL_SIDS,
+  TENANT_TAG_GUARD_RESOURCES,
+  TENANT_TAG_GUARD_RESOURCE_SIDS,
+  scp14TenantTagGuard,
+  tenantTagGuardStatements,
+  tenantTagOtherSpellingPatterns,
+  type Scp14Options,
+  type TenantTagGuardStatement,
+} from "./scps";
+export {
+  validateProtectedAuthorityManifest,
+  renderProtectedAuthorityStatements,
+  type ProtectedAuthorityManifest,
+} from "./protected-authority";
+export { buildProtectedAuthorityPolicies } from "./protected-authority-policies";

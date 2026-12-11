@@ -39,6 +39,10 @@ export const STATIC_ROUTES: readonly string[] = [
   '/projects/self-service/changelog/',
   '/projects/mcp-gateway/policies/',
   '/projects/mcp-gateway/connectors/atlassian/',
+  '/projects/blueprint/docs/agent-factory-portal/',
+  '/projects/blueprint/docs/evidence/portal-read-only-milestone/',
+  '/projects/blueprint/docs/evidence/portal-inventory-and-containment/',
+  '/projects/blueprint/docs/evidence/portal-open-items/',
   '/reference/security/',
   '/reference/support-envelope/',
   '/contributing/',
@@ -69,6 +73,10 @@ export const LEGACY_HASH_REDIRECTS: ReadonlyArray<{ hash: string; route: string 
  * Pages whose body is repository Markdown rendered verbatim through MDX.
  * Site-copy wording rules (no em-dash, no "upstream" or "mirror") do not apply
  * to them because the source files are owned by the sub-projects.
+ *
+ * The Blueprint docs (/projects/blueprint/docs/...: the Agent Factory Portal
+ * guide and its evidence records) are deliberately NOT in this list: they are
+ * written to the site wording rules, and the content gate holds them to it.
  */
 export function isVerbatimMarkdownRoute(route: string): boolean {
   return (

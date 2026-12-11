@@ -279,16 +279,20 @@ class TestRegionThreading:
             if "APP_AWS_REGION" in env:
                 assert env["APP_AWS_REGION"] == OTHER_REGION
 
-    def test_tool_generator_model_uses_the_regional_inference_prefix(self, other_template):
-        """A ``us.`` inference profile does not exist in an EU Region — the tool
-        generator would fail on every invoke."""
+    def test_tool_generator_model_is_a_profile_the_deployment_region_has(self, other_template):
+        """The tool generator's inference profile must exist in the deployment Region.
+
+        A geography profile of another geography does not: a ``us.`` id in an EU
+        Region fails on every invoke. The Region's own geography prefix (``eu.``
+        here) is right, and so is ``global.``, which is not tied to one geography.
+        """
         models = {
             r["Properties"]["Environment"]["Variables"]["TOOL_GENERATOR_MODEL_ID"]
             for r in _resources(other_template, "AWS::Lambda::Function").values()
             if "TOOL_GENERATOR_MODEL_ID" in r["Properties"].get("Environment", {}).get("Variables", {})
         }
         assert models
-        assert all(m.startswith("eu.") for m in models), models
+        assert all(m.startswith(("eu.", "global.")) for m in models), models
 
     def test_csp_names_the_deployment_regions_cognito_endpoint(self, other_template):
         rhp = _only(other_template, "AWS::CloudFront::ResponseHeadersPolicy")

@@ -156,11 +156,11 @@ def test_a_rebound_hostname_is_refused_before_the_socket_opens(blocked_ip):
     http_mock = MagicMock()
     with (
         patch("socket.getaddrinfo", return_value=_addrinfo_for(blocked_ip)),
-        patch("urllib3.PoolManager", return_value=http_mock),
+        patch.object(gd, "no_redirect_urlopen", http_mock),
     ):
         with pytest.raises(_DiscoveryUrlBlocked):
             get_cognito_token(client_info)
-    http_mock.request.assert_not_called()
+    http_mock.assert_not_called()
 
 
 def test_the_secret_is_not_even_resolved_when_the_destination_is_refused():
@@ -193,18 +193,20 @@ def test_a_real_cognito_token_endpoint_still_mints_a_token():
         "token_endpoint": "https://ac-demo.auth.us-east-1.amazoncognito.com/oauth2/token",
         "scope": "agentcore-demo/invoke",
     }
-    resp = MagicMock(status=200, data=json.dumps({"access_token": "real-token"}).encode())
+    resp = _discovery_response({"access_token": "real-token"})
+    resp.status = 200
     http_mock = MagicMock()
-    http_mock.request.return_value = resp
+    http_mock.return_value = resp
     with (
         patch("socket.getaddrinfo", return_value=_addrinfo_for("52.94.236.248")),
-        patch("urllib3.PoolManager", return_value=http_mock),
+        patch.object(gd, "no_redirect_urlopen", http_mock),
     ):
         assert get_cognito_token(client_info) == "real-token"
     # And it went where it was told to go, with the secret in the body.
-    args, kwargs = http_mock.request.call_args
-    assert args[1] == client_info["token_endpoint"]
-    assert FAKE_SECRET in kwargs["body"]
+    args, _kwargs = http_mock.call_args
+    assert args[0].full_url == client_info["token_endpoint"]
+    assert args[0].get_method() == "POST"
+    assert FAKE_SECRET.encode() in args[0].data
 
 
 def test_pinning_an_identity_provider_does_not_break_every_cognito_gateway(monkeypatch):
@@ -268,7 +270,7 @@ def test_a_discovery_document_cannot_redirect_the_secret_to_imds():
     doc = _discovery_response({"token_endpoint": "http://169.254.169.254/latest/meta-data/"})
     with (
         patch("socket.getaddrinfo", return_value=_addrinfo_for("52.94.236.248")),
-        patch("urllib.request.urlopen", return_value=doc),
+        patch.object(gd, "no_redirect_urlopen", return_value=doc),
     ):
         with pytest.raises(_DiscoveryUrlInvalid) as exc:
             gd._create_external_oauth_config(identity_config, region="us-east-1")
@@ -294,9 +296,12 @@ def test_a_well_behaved_discovery_document_is_accepted_unchanged():
     doc = _discovery_response({"token_endpoint": endpoint})
     with (
         patch("socket.getaddrinfo", return_value=_addrinfo_for("52.94.236.248")),
-        patch("urllib.request.urlopen", return_value=doc),
+        patch.object(gd, "no_redirect_urlopen", return_value=doc),
+        patch.object(gd, "stage_external_idp_secret", return_value="authorized-deployment-copy"),
     ):
-        out = gd._create_external_oauth_config(identity_config, region="us-east-1")
+        out = gd._create_external_oauth_config(
+            identity_config, region="us-east-1", owner_sub="owner", deployment_id="deployment"
+        )
     assert out["client_info"]["token_endpoint"] == endpoint
 
 
@@ -419,22 +424,17 @@ def test_the_legacy_direct_deploy_path_guards_the_same_endpoint():
     assert "if _te:" in before, "the empty-stays-empty guard is gone; an unconfigured deploy will now fail"
 
 
-def test_the_generated_agent_cannot_defend_itself():
-    """Why the bake-in guard is load-bearing rather than belt-and-braces.
-
-    The generated agent's own token fetch takes the endpoint straight from its
-    environment and opens the connection. It has no denylist, no allowlist and no
-    resolution check, and it is holding the client secret when it does this. If the
-    platform hands over a bad value there is nothing downstream that will refuse it.
-    """
+def test_the_generated_agent_checks_its_actual_token_connection():
+    """The emitted agent must validate its current peer, after deployment."""
     import inspect
 
     from app.services.deployment import generate_unified_agent_code
 
     emitted = inspect.getsource(generate_unified_agent_code)
     assert "urllib.request.Request(COGNITO_TOKEN_ENDPOINT" in emitted
-    # If this ever stops being true, the guard above can be reconsidered — not before.
-    assert "validate_token_endpoint" not in emitted
+    assert "with no_redirect_urlopen(req, timeout=10)" in emitted
+    assert "codegen_templates.pinned_https_transport_source()" in emitted
+    assert "with urllib.request.urlopen(req, timeout=10)" not in emitted
 
 
 if __name__ == "__main__":

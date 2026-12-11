@@ -426,7 +426,8 @@ class TestResponseInterceptorGuardrails:
 
         result = response_interceptor_handler(event, None)
         body = result["mcp"]["transformedGatewayResponse"]["body"]
-        assert body["result"]["content"][0]["text"] == "Content blocked by enterprise guardrail"
+        assert "result" not in body
+        assert body["error"]["code"] == -32603
 
     @patch("handlers.interceptors.BEDROCK_GUARDRAIL_ID", "grn-test123")
     @patch("handlers.interceptors.boto3")
@@ -460,7 +461,7 @@ class TestResponseInterceptorGuardrails:
 
     @patch("handlers.interceptors.BEDROCK_GUARDRAIL_ID", "grn-test123")
     @patch("handlers.interceptors.boto3")
-    def test_guardrail_failure_does_not_crash(self, mock_boto):
+    def test_guardrail_failure_withholds_original(self, mock_boto):
         from handlers.interceptors import response_interceptor_handler
 
         mock_client = MagicMock()
@@ -473,4 +474,287 @@ class TestResponseInterceptorGuardrails:
 
         result = response_interceptor_handler(event, None)
         body = result["mcp"]["transformedGatewayResponse"]["body"]
-        assert body["result"]["content"][0]["text"] == "Original preserved"
+        assert "result" not in body
+        assert body["error"]["code"] == -32603
+        assert "Original preserved" not in str(body)
+
+    @pytest.mark.parametrize("decision", [
+        None, {}, {"action": "NEW_ACTION"}, {"action": "NONE", "outputs": None},
+        {"action": "NONE", "assessments": [None]},
+        {"action": "NONE", "assessments": [{"contentPolicy": "invalid"}]},
+        {"action": "GUARDRAIL_INTERVENED", "outputs": [{"text": "PRIVATE"}],
+         "assessments": [{"sensitiveInformationPolicy": {"piiEntities": [{"action": "ANONYMIZED"}]}}]},
+    ])
+    @patch("handlers.interceptors.BEDROCK_GUARDRAIL_ID", "grn-test123")
+    @patch("handlers.interceptors.boto3")
+    def test_malformed_decision_withholds_original(self, mock_boto, decision):
+        from handlers.interceptors import response_interceptor_handler
+        mock_boto.client.return_value.apply_guardrail.return_value = decision
+        event = _wrap_gateway_response({"id": 83, "result": {
+            "content": [{"type": "text", "text": "PRIVATE"}]}})
+        body = response_interceptor_handler(event, None)["mcp"]["transformedGatewayResponse"]["body"]
+        assert "result" not in body
+        assert body["id"] == 83
+        assert "PRIVATE" not in str(body)
+
+    @patch("handlers.interceptors.BEDROCK_GUARDRAIL_ID", "grn-test123")
+    @patch("handlers.interceptors.boto3")
+    def test_anonymization_is_mapped_to_each_item(self, mock_boto):
+        from handlers.interceptors import response_interceptor_handler
+        mock_boto.client.return_value.apply_guardrail.side_effect = [
+            {"action": "NONE"},
+            {"action": "GUARDRAIL_INTERVENED", "outputs": [{"text": "MASKED"}],
+             "assessments": [{"sensitiveInformationPolicy": {"piiEntities": [{"action": "ANONYMIZED"}]}}]},
+            {"action": "NONE"},
+        ]
+        event = _wrap_gateway_response({"result": {"content": [
+            {"type": "text", "text": "PRIVATE"}, {"type": "text", "text": "clean"}]}})
+        body = response_interceptor_handler(event, None)["mcp"]["transformedGatewayResponse"]["body"]
+        assert [item["text"] for item in body["result"]["content"]] == ["MASKED", "clean"]
+
+    @patch("handlers.interceptors.BEDROCK_GUARDRAIL_ID", "grn-test123")
+    @patch("handlers.interceptors.boto3")
+    def test_later_failure_is_atomic(self, mock_boto):
+        from handlers.interceptors import response_interceptor_handler
+        mock_boto.client.return_value.apply_guardrail.side_effect = [
+            {"action": "NONE"}, {"action": "NONE"}, RuntimeError("PRIVATE_ERROR_DETAIL")]
+        original = {"id": 84, "result": {"content": [
+            {"type": "text", "text": "FIRST_PRIVATE"}, {"type": "text", "text": "LAST_PRIVATE"}]}}
+        body = response_interceptor_handler(_wrap_gateway_response(original), None)[
+            "mcp"]["transformedGatewayResponse"]["body"]
+        assert "result" not in body and "PRIVATE" not in str(body)
+        assert original["result"]["content"][0]["text"] == "FIRST_PRIVATE"
+
+    @pytest.mark.parametrize("content", [
+        None, [{"type": "text", "text": 7}], [{"type": "image", "data": "PRIVATE"}],
+        [{"type": "text", "text": "é" * 6000}],
+        [{"type": "text", "text": "clean", "extra": "PRIVATE"}],
+    ])
+    @patch("handlers.interceptors.BEDROCK_GUARDRAIL_ID", "grn-test123")
+    @patch("handlers.interceptors.boto3")
+    def test_unscannable_content_is_withheld(self, mock_boto, content):
+        from handlers.interceptors import response_interceptor_handler
+        body = response_interceptor_handler(_wrap_gateway_response({
+            "result": {"content": content}}), None)["mcp"]["transformedGatewayResponse"]["body"]
+        assert "result" not in body
+        mock_boto.client.return_value.apply_guardrail.assert_not_called()
+
+
+def test_deployed_inline_helpers_match_library_and_fail_closed():
+    """Execute the actual embedded CFN code, not just the CDK handler."""
+    import ast
+    from pathlib import Path
+    import yaml
+    from handlers import interceptors
+    module_root = Path(__file__).resolve().parents[2]
+    workshop_root = module_root.parents[1]
+    class Loader(yaml.SafeLoader):
+        pass
+    Loader.add_multi_constructor("!", lambda loader, tag, node:
+                                 loader.construct_scalar(node) if isinstance(node, yaml.ScalarNode)
+                                 else loader.construct_sequence(node) if isinstance(node, yaml.SequenceNode)
+                                 else loader.construct_mapping(node))
+    source = (module_root / "handlers/interceptors.py").read_text()
+    functions = {node.name: ast.get_source_segment(source, node)
+                 for node in ast.parse(source).body if isinstance(node, ast.FunctionDef)}
+    for relative in ("static/cfn/agentcore/workshop-agentcore-stack.yaml",
+                     "static/cfn/tools-gateway/workshop-tools-gateway-stack.yaml"):
+        code = yaml.load((workshop_root / relative).read_text(), Loader=Loader)[
+            "Resources"]["ResponseInterceptorLambda"]["Properties"]["Code"]["ZipFile"]
+        embedded = {node.name: ast.get_source_segment(code, node)
+                    for node in ast.parse(code).body if isinstance(node, ast.FunctionDef)}
+        for name in ("safe_id", "validate_response", "_assessment_actions", "_screen_output", "_screening_error", "_notification_ack"):
+            assert embedded[name] == functions[name], (relative, name)
+        namespace = {}
+        exec(compile(code, relative, "exec"), namespace)
+        namespace["BEDROCK_GUARDRAIL_ID"] = "configured"
+        fake = MagicMock()
+        fake.client.return_value.apply_guardrail.side_effect = RuntimeError("PRIVATE_DETAIL")
+        namespace["boto3"] = fake
+        body = namespace["response_interceptor_handler"](_wrap_gateway_response({
+            "id": 85, "result": {"content": [{"type": "text", "text": "PRIVATE"}]}}),
+            None)["mcp"]["transformedGatewayResponse"]["body"]
+        assert "result" not in body and body["id"] == 85
+        assert "PRIVATE" not in str(body)
+
+        fake.reset_mock()
+        acknowledgement = namespace["response_interceptor_handler"](
+            _initialized_ack_event(), None)["mcp"]["transformedGatewayResponse"]
+        assert acknowledgement == {"statusCode": 202, "headers": {"X-Native": "retained"}}
+        fake.client.return_value.apply_guardrail.assert_not_called()
+        for status in (200, 204):
+            notification = _initialized_ack_event()
+            notification["mcp"]["gatewayResponse"]["statusCode"] = status
+            rejected = namespace["response_interceptor_handler"](
+                notification, None)["mcp"]["transformedGatewayResponse"]
+            assert "error" in rejected["body"]
+
+
+@pytest.mark.parametrize("change", [
+    {"result": {"secret": "PRIVATE"}},
+    {"result": "PRIVATE"},
+    {"result": {"content": [], "isError": "PRIVATE"}},
+    {"result": {"content": []}, "extra": "PRIVATE"},
+    {"error": {"code": -1, "message": "PRIVATE"}},
+])
+@patch("handlers.interceptors.BEDROCK_GUARDRAIL_ID", "configured")
+def test_workshop_rejects_alternative_output_representations(change):
+    from handlers.interceptors import response_interceptor_handler
+    event = _wrap_gateway_response({"jsonrpc": "2.0", "id": 86, **change})
+    event["mcp"]["gatewayRequest"] = {"body": {"method": "tools/call"}}
+    body = response_interceptor_handler(event, None)["mcp"]["transformedGatewayResponse"]["body"]
+    assert "result" not in body and "PRIVATE" not in str(body)
+
+
+@patch("handlers.interceptors.BEDROCK_GUARDRAIL_ID", "configured")
+@patch("handlers.interceptors.boto3")
+def test_workshop_native_metadata_and_policy_metrics(mock_boto, caplog):
+    from handlers.interceptors import response_interceptor_handler
+    mock_boto.client.return_value.apply_guardrail.return_value = {
+        "action": "NONE", "assessments": [{"appliedGuardrailDetails": {"guardrailOrigin": ["ACCOUNT"]}}]}
+    event = _wrap_gateway_response({"result": {"content": [{"type": "text", "text": "safe"}]}})
+    assert "result" in response_interceptor_handler(event, None)["mcp"]["transformedGatewayResponse"]["body"]
+    mock_boto.client.return_value.apply_guardrail.return_value = {
+        "action": "GUARDRAIL_INTERVENED", "outputs": []}
+    with caplog.at_level("ERROR"):
+        assert "error" in response_interceptor_handler(event, None)["mcp"]["transformedGatewayResponse"]["body"]
+    assert "GuardrailFailure" not in caplog.text
+
+
+def _initialized_ack_event():
+    return {"interceptorInputVersion": "1.0",
+            "mcp": {"gatewayRequest": {
+                "httpMethod": "POST", "path": "/mcp",
+                "body": {"jsonrpc": "2.0", "method": "notifications/initialized"}},
+                "gatewayResponse": {"statusCode": 202,
+                                    "headers": {"X-Native": "retained"},
+                                    "nativeTransportMetadata": {"ignored": "PRIVATE"}}}}
+
+
+def test_initialized_ack_has_no_body_and_no_unscreened_metadata(monkeypatch):
+    import copy
+    from handlers import interceptors as ack_module
+    monkeypatch.setattr(ack_module, "BEDROCK_GUARDRAIL_ID", "configured")
+    event = _initialized_ack_event()
+    original = copy.deepcopy(event)
+    response = ack_module.response_interceptor_handler(event, None)["mcp"]["transformedGatewayResponse"]
+    assert response == {"statusCode": 202, "headers": {"X-Native": "retained"}}
+    assert "body" not in response and "PRIVATE" not in str(response)
+    assert event == original
+
+
+@pytest.mark.parametrize("encoded,params", [(False, False), (False, True),
+                                           (True, False), (True, True)])
+def test_initialized_ack_accepts_native_dictionary_or_json_notification(encoded, params, monkeypatch):
+    import json
+    from handlers import interceptors as ack_module
+    monkeypatch.setattr(ack_module, "BEDROCK_GUARDRAIL_ID", "configured")
+    event = _initialized_ack_event()
+    if params:
+        event["mcp"]["gatewayRequest"]["body"]["params"] = {}
+    if encoded:
+        event["mcp"]["gatewayRequest"]["body"] = json.dumps(event["mcp"]["gatewayRequest"]["body"])
+    assert ack_module.response_interceptor_handler(event, None)["mcp"]["transformedGatewayResponse"] == {
+        "statusCode": 202, "headers": {"X-Native": "retained"}}
+
+
+def test_initialized_ack_accepts_explicit_native_non_streaming_metadata(monkeypatch):
+    from handlers import interceptors as ack_module
+    monkeypatch.setattr(ack_module, "BEDROCK_GUARDRAIL_ID", "configured")
+    event = _initialized_ack_event()
+    event["mcp"]["gatewayResponse"]["isStreamingResponse"] = False
+    assert ack_module.response_interceptor_handler(event, None)["mcp"]["transformedGatewayResponse"] == {
+        "statusCode": 202, "headers": {"X-Native": "retained"}}
+
+
+@pytest.mark.parametrize("status", [200, 201, 204, 403, 500, True, 202.0, "202", None])
+def test_initialized_ack_rejects_other_statuses_and_status_types(status):
+    from handlers import interceptors as ack_module
+    event = _initialized_ack_event()
+    event["mcp"]["gatewayResponse"]["statusCode"] = status
+    assert ack_module._notification_ack(event) is None
+
+
+@pytest.mark.parametrize("body", [None, "", {}, [], {"result": {"secret": "PRIVATE"}}])
+def test_initialized_ack_never_accepts_a_present_response_body(body, monkeypatch):
+    from handlers import interceptors as ack_module
+    monkeypatch.setattr(ack_module, "BEDROCK_GUARDRAIL_ID", "configured")
+    event = _initialized_ack_event()
+    event["mcp"]["gatewayResponse"]["body"] = body
+    assert ack_module._notification_ack(event) is None
+    output = ack_module.response_interceptor_handler(event, None)["mcp"]["transformedGatewayResponse"]
+    assert "error" in output["body"] and "PRIVATE" not in str(output["body"])
+
+
+@pytest.mark.parametrize("method", ["tools/call", "tools/list", "initialize",
+                                  "ping", "notifications/cancelled", "PRIVATE"])
+def test_initialized_ack_never_accepts_other_methods(method, monkeypatch):
+    from handlers import interceptors as ack_module
+    monkeypatch.setattr(ack_module, "BEDROCK_GUARDRAIL_ID", "configured")
+    event = _initialized_ack_event()
+    event["mcp"]["gatewayRequest"]["body"]["method"] = method
+    assert ack_module._notification_ack(event) is None
+    output = ack_module.response_interceptor_handler(event, None)["mcp"]["transformedGatewayResponse"]
+    assert "error" in output["body"]
+
+
+@pytest.mark.parametrize("identifier", [None, 0, "PRIVATE"])
+def test_initialized_ack_requires_id_to_be_absent(identifier):
+    from handlers import interceptors as ack_module
+    event = _initialized_ack_event()
+    event["mcp"]["gatewayRequest"]["body"]["id"] = identifier
+    assert ack_module._notification_ack(event) is None
+
+
+@pytest.mark.parametrize("params", [None, False, 0, "", [], ["PRIVATE"]])
+def test_initialized_ack_rejects_malformed_params(params):
+    from handlers import interceptors as ack_module
+    event = _initialized_ack_event()
+    event["mcp"]["gatewayRequest"]["body"]["params"] = params
+    assert ack_module._notification_ack(event) is None
+
+
+@pytest.mark.parametrize("field,value", [
+    ("result", {}), ("error", {}), ("content", []), ("structuredContent", {}),
+    ("chunks", []), ("events", []), ("rawBody", ""), ("payload", {}),
+    ("stream", True), ("streaming", True), ("streaming", 0),
+    ("isStreamingResponse", True), ("isStreamingResponse", 0),
+    ("isStreamingResponse", "False"), ("isStreamingResponse", None)])
+def test_initialized_ack_rejects_alternate_payload_and_streaming(field, value):
+    from handlers import interceptors as ack_module
+    event = _initialized_ack_event()
+    event["mcp"]["gatewayResponse"][field] = value
+    assert ack_module._notification_ack(event) is None
+
+
+def test_initialized_ack_requires_trusted_version_point_method_path_and_envelope():
+    import copy
+    from handlers import interceptors as ack_module
+    base = _initialized_ack_event()
+    for field, value in (("interceptorInputVersion", "2.0"),
+                         ("interceptionPoint", "REQUEST")):
+        event = copy.deepcopy(base)
+        event[field] = value
+        assert ack_module._notification_ack(event) is None
+    for field, value in (("httpMethod", "GET"), ("path", "/other")):
+        event = copy.deepcopy(base)
+        event["mcp"]["gatewayRequest"][field] = value
+        assert ack_module._notification_ack(event) is None
+    for body in (None, [], "PRIVATE", {"jsonrpc": "1.0", "method": "notifications/initialized"},
+                 {"jsonrpc": "2.0", "method": "notifications/initialized", "extra": "PRIVATE"},
+                 {"jsonrpc": "2.0", "method": "notifications/initialized", "params": {"x": "x" * 10001}}):
+        event = copy.deepcopy(base)
+        event["mcp"]["gatewayRequest"]["body"] = body
+        assert ack_module._notification_ack(event) is None
+
+
+def test_initialized_ack_keeps_present_text_on_managed_screening_path(monkeypatch):
+    from handlers import interceptors as ack_module
+    monkeypatch.setattr(ack_module, "BEDROCK_GUARDRAIL_ID", "configured")
+    event = _initialized_ack_event()
+    event["mcp"]["gatewayResponse"]["body"] = {
+        "jsonrpc": "2.0", "result": {"content": [{"type": "text", "text": "PRIVATE"}]}}
+    monkeypatch.setattr(ack_module, "_screen_output",
+                        lambda *args, **kwargs: (_ for _ in ()).throw(RuntimeError("PRIVATE")))
+    output = ack_module.response_interceptor_handler(event, None)["mcp"]["transformedGatewayResponse"]
+    assert "error" in output["body"] and "PRIVATE" not in str(output["body"])

@@ -1,7 +1,8 @@
 /**
  * Sourced content for the Blueprint project page: the five golden-path
  * templates under blueprints/, a grouping of the packages/ folders (names only,
- * no claims), and the two README figures with their .drawio sources.
+ * no claims), one sourced line about the portal package, and the two README
+ * figures with their .drawio sources.
  *
  * Pure data. Every `quote` is a verbatim substring of the cited file, every
  * `heading` is a real heading, and every folder named here exists in the
@@ -130,6 +131,7 @@ export const packageGroups: PackageGroup[] = [
       'online-evaluation',
       'hitl',
       'developer-cli',
+      'agent-factory-portal',
     ],
   },
   {
@@ -138,6 +140,16 @@ export const packageGroups: PackageGroup[] = [
     packages: ['observability', 'omni', 'otel-genai-semconv', 'eu-ai-act-compliance'],
   },
 ];
+
+/** What the one package with a product surface is, in the words of its own package.json. */
+export const agentFactoryPortalPackage = {
+  name: 'agent-factory-portal',
+  text: 'The Agent Factory Portal is the product surface for the developer experience, platform control, and assurance and operations planes.',
+  source: {
+    file: `${BLUEPRINT_PACKAGES_DIR}/agent-factory-portal/package.json`,
+    quote: 'the product surface for the developer experience, platform control, and assurance and operations planes',
+  } satisfies Source,
+};
 
 /** The two README figures, with their editable sources. */
 export const blueprintFigures = {

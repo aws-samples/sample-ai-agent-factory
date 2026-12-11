@@ -40,6 +40,16 @@ export const docLoaders: Record<string, Loader> = {
     import('../../../Agentic-ai-self-service/docs/REGISTRY_AND_RBAC.md'),
   'Agentic-ai-self-service/docs/SECURITY_HARDENING.md': () =>
     import('../../../Agentic-ai-self-service/docs/SECURITY_HARDENING.md'),
+  'enterprise-agentic-ai-platform-blueprint/docs/AGENT_FACTORY_PORTAL.md': () =>
+    import('../../../enterprise-agentic-ai-platform-blueprint/docs/AGENT_FACTORY_PORTAL.md'),
+  'enterprise-agentic-ai-platform-blueprint/docs/evidence/agent-factory-portal-read-only-milestone.md': () =>
+    import('../../../enterprise-agentic-ai-platform-blueprint/docs/evidence/agent-factory-portal-read-only-milestone.md'),
+  'enterprise-agentic-ai-platform-blueprint/docs/evidence/agent-factory-portal-inventory-and-containment.md': () =>
+    import(
+      '../../../enterprise-agentic-ai-platform-blueprint/docs/evidence/agent-factory-portal-inventory-and-containment.md'
+    ),
+  'enterprise-agentic-ai-platform-blueprint/docs/evidence/agent-factory-portal-open-items.md': () =>
+    import('../../../enterprise-agentic-ai-platform-blueprint/docs/evidence/agent-factory-portal-open-items.md'),
   'Agentic-ai-self-service/CHANGELOG.md': () => import('../../../Agentic-ai-self-service/CHANGELOG.md'),
   'enterprise-mcp-governance-gateway/connectors/atlassian/README.md': () =>
     import('../../../enterprise-mcp-governance-gateway/connectors/atlassian/README.md'),

@@ -121,7 +121,7 @@ export const projects: Project[] = [
       'AWS CLI v2',
       'yq (the deploy script reads contentspec.yaml with it)',
       'Git and a modern browser',
-      'A dedicated, disposable AWS account with AdministratorAccess or the seven scoped deploy policies under static/cfn (the self-paced getting-started page lists seven files; the README prerequisites section still says four)',
+      'A dedicated, disposable AWS account with AdministratorAccess or the eight scoped deploy policies under static/cfn',
       'A validated region: us-west-2 (default), us-east-1, or eu-west-1, with Bedrock model access granted there',
       'Familiarity with IAM, Lambda, CloudFormation, ECS Fargate, API Gateway, Cognito, and CloudWatch',
       'Familiarity with Amazon Bedrock and how LLMs use tools (function or tool calling)',
@@ -138,10 +138,11 @@ export const projects: Project[] = [
         quote: 'the deploy script reads `contentspec.yaml` with it.',
       },
       prerequisitesNote: {
-        text: 'The self-paced getting-started page lists seven scoped deploy policy files; the README prerequisites section still says four.',
+        text: 'The README prerequisites section says the scoped deploy policies are split across eight files.',
         source: {
-          file: 'workshop-building-agentic-ai-platform/content/introduction/getting-started/self-service.en.md',
-          quote: '`static/cfn/self-service-deploy-policy-7.json`',
+          file: 'workshop-building-agentic-ai-platform/README.md',
+          heading: 'Prerequisites (self-paced)',
+          quote: 'split across eight files to',
         },
       },
     },
@@ -173,7 +174,7 @@ export const projects: Project[] = [
       '13 model providers',
       'Scope-based RBAC (enforced by default) and Cedar policy enforcement per Policy node',
       'Agent registry with approval workflow, versioning and rollback, cost budgets, audit analytics',
-      'Manifest-driven teardown with no orphans',
+      'Manifest-driven teardown with live ownership proof',
     ],
     prerequisites: [
       'AWS CLI v2 configured for the target account',
@@ -218,7 +219,7 @@ export const projects: Project[] = [
       'Single governed MCP endpoint in front of MCP tool servers',
       'Cognito OIDC JWT authentication (CUSTOM_JWT authorizer)',
       'Cedar policy engine in ENFORCE mode, one policy per statement',
-      'Request and response Lambda interceptors (SQL-injection blocking, business-hours gating, payload truncation)',
+      'Request and response Lambda interceptors (SQL-injection blocking, business-hours gating)',
       'Managed Bedrock Guardrail with regex PII redaction as defense in depth, plus structured audit logging',
       'Optional per-user OAuth 3LO connectors (Atlassian)',
       'Five governance tests that run against the live gateway, never mocked',
@@ -254,7 +255,7 @@ export const projects: Project[] = [
     folder: 'enterprise-agentic-ai-platform-blueprint',
     route: '/projects/blueprint/',
     highlights: [
-      'AWS Organizations and 12 SCPs',
+      'AWS Organizations and 14 SCPs',
       'AgentCore Runtime, Gateway, Memory, Identity',
       'CDK Pipelines with an evaluation gate',
       'Cost attribution and OAM observability',
@@ -268,6 +269,7 @@ export const projects: Project[] = [
       'Evaluation gate in the Runtime/Memory pipeline shape',
       'Fleet observability with CloudWatch OAM',
       'Adversarial evidence model: every negative test needs an authorized positive twin',
+      'Optional Agent Factory Portal: one inventory of every agent, governed registration and approval, and incident containment',
     ],
     prerequisites: [
       'Node.js 20 or later and Python 3.12 or later',

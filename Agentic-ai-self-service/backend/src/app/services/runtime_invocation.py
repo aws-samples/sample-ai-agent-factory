@@ -11,6 +11,7 @@ from __future__ import annotations
 import json
 import logging
 import re
+import time
 from collections.abc import Callable
 from contextlib import AbstractContextManager
 from typing import Any
@@ -28,6 +29,65 @@ from app.services.delegated_identity import (
 from app.services.invocation_identity import InvocationIdentity, InvocationIdentityError
 
 logger = logging.getLogger(__name__)
+
+_FAILURE_CODES = frozenset(
+    {
+        "RuntimeClientError",
+        "ResourceNotFoundException",
+        "AccessDeniedException",
+        "ThrottlingException",
+        "ValidationException",
+        "ServiceUnavailableException",
+        "InternalServerException",
+    }
+)
+
+
+def invocation_failure_metadata(exc: Exception, *, runtime_arn: str, started_at: float) -> dict[str, Any]:
+    """Keep useful failure correlation without exception messages or request data."""
+    response = getattr(exc, "response", {})
+    response = response if isinstance(response, dict) else {}
+    error = response.get("Error")
+    metadata = response.get("ResponseMetadata")
+    error = error if isinstance(error, dict) else {}
+    metadata = metadata if isinstance(metadata, dict) else {}
+    code = error.get("Code")
+    failure_code = code if isinstance(code, str) and code in _FAILURE_CODES else "UnexpectedInvocationError"
+    if type(exc).__name__ in {"ReadTimeoutError", "ConnectTimeoutError"}:
+        failure_code = type(exc).__name__
+    request_id = metadata.get("RequestId")
+    status = metadata.get("HTTPStatusCode")
+    runtime_id = runtime_arn.rsplit("/", 1)[-1]
+    return {
+        "event": "runtime_invocation_failure",
+        "service": "bedrock-agentcore",
+        "runtimeId": runtime_id if re.fullmatch(r"[A-Za-z][A-Za-z0-9_-]{0,255}", runtime_id) else None,
+        "errorCode": failure_code,
+        "requestId": request_id
+        if isinstance(request_id, str) and re.fullmatch(r"[A-Za-z0-9_-]{1,128}", request_id)
+        else None,
+        "httpStatus": status if type(status) is int and 100 <= status <= 599 else None,
+        "attempt": 1,
+        "durationMs": max(0, int((time.monotonic() - started_at) * 1000)),
+        # Dispatch can already have called a mutating tool. No automatic replay.
+        "dispatchRetry": False,
+    }
+
+
+def runtime_deployment_is_owned(deployment_state: dict | None, caller_sub: str | None) -> bool:
+    """Require an attributable deployment and the exact authenticated tenant.
+
+    Ownerless legacy rows need a trusted backfill before tenant invocation.
+    Do not infer ownership from a runtime id, an ARN, or the requesting user.
+    """
+    owner = (deployment_state or {}).get("user_id")
+    return (
+        isinstance(owner, str)
+        and bool(owner.strip())
+        and isinstance(caller_sub, str)
+        and bool(caller_sub.strip())
+        and owner == caller_sub
+    )
 
 
 def _close_response_body(body: Any) -> None:
@@ -415,6 +475,9 @@ def invoke_verified_http_runtime(
     ):
         raise ValueError("read_timeout_seconds must be an integer in 1..540")
 
+    if not runtime_deployment_is_owned(deployment_state, caller_sub):
+        raise HTTPException(status_code=404, detail="Runtime not found")
+
     protocol = str(deployment_state.get("runtime_protocol") or "HTTP").upper()
     if protocol != "HTTP":
         raise HTTPException(
@@ -424,6 +487,9 @@ def invoke_verified_http_runtime(
             ),
         )
 
+    from app.services.runtime_adoption import require_imported_runtime_authorization
+
+    require_imported_runtime_authorization(deployment_state, runtime_arn, target_session, region)
     promote_policy(deployment_state, region)
 
     prompt = request.input
@@ -505,6 +571,7 @@ def invoke_verified_http_runtime(
         except Exception:  # noqa: BLE001
             logger.warning("Could not get Cognito token for gateway auth validation")
 
+    invoke_started_at = time.monotonic()
     try:
         payload = runtime_payload(
             prompt,
@@ -601,16 +668,11 @@ def invoke_verified_http_runtime(
             ),
         )
     except Exception as exc:  # noqa: BLE001
-        error_msg = str(exc)
-        if "ResourceNotFound" in error_msg:
+        failure = invocation_failure_metadata(exc, runtime_arn=runtime_arn, started_at=invoke_started_at)
+        logger.warning("%s", json.dumps(failure, sort_keys=True))
+        if failure["errorCode"] == "ResourceNotFoundException":
             return TestResponse(success=False, error="Runtime not found. It may have been deleted.")
-        error_type = type(exc).__name__
-        if (
-            "ReadTimeout" in error_type
-            or "ConnectTimeout" in error_type
-            or "Read timeout" in error_msg
-            or "timed out" in error_msg.lower()
-        ):
+        if failure["errorCode"] in {"ReadTimeoutError", "ConnectTimeoutError"}:
             return TestResponse(
                 success=False,
                 error=(
@@ -619,5 +681,4 @@ def invoke_verified_http_runtime(
                     "take longer than 30 seconds to respond."
                 ),
             )
-        logger.warning("Runtime invocation error: %s", error_msg)
-        return TestResponse(success=False, error="Runtime invocation failed.")
+        return TestResponse(success=False, error="Runtime invocation failed.", request_id=failure["requestId"])

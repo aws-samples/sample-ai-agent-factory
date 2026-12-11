@@ -8,7 +8,9 @@
 #
 # Run this:
 #   * Before every commit (git pre-commit hook)
-#   * In CI, alongside gitleaks (see .gitleaks.toml)
+#   * In CI: the leak-scan job of .github/workflows/enterprise-blueprint-ci.yml
+#     runs it on every pull request that touches this directory. gitleaks with
+#     .gitleaks.toml is a second scan to run by hand; no workflow runs it.
 #
 # Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 # SPDX-License-Identifier: MIT-0
@@ -33,7 +35,7 @@ list_files() {
   if git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
     git ls-files -z --cached --others --exclude-standard
   else
-    find . -type f \
+    find . -type d \
       \( -path './.git' -o -name node_modules -o -name '.venv' \
          -o -name '__pycache__' -o -name '.pytest_cache' -o -name dist \
          -o -name 'cdk.out*' \) -prune -o -type f -print0
@@ -128,9 +130,18 @@ fi
 #                                 (cdk.context.json, README samples).
 #   Repeated-digit sequences    — Test fixtures only (111...1, 222...2, etc.).
 #                                 Production code must never contain these.
+#
+# Twelve digits inside a run of 32 or more hexadecimal characters are not an
+# account ID. Such a run is a digest (MD5 has 32 characters, SHA-1 40, SHA-256
+# 64; a lock file holds one per package) or a number far too long to be one,
+# and about one SHA-256 digest in fourteen has twelve decimal digits in a row. Every
+# shorter run is still read twelve digits at a time, so an ID that is glued to
+# letters or to other digits is still found.
 account_hits=$(
   printf '%s\0' "${FILES[@]}" \
-    | xargs -0 grep -hIEo --binary-files=without-match "[0-9]{12}" 2>/dev/null \
+    | xargs -0 grep -hIEo --binary-files=without-match "[0-9A-Fa-f]*[0-9]{12}[0-9A-Fa-f]*" 2>/dev/null \
+    | grep -vE '^[0-9A-Fa-f]{32,}$' \
+    | grep -Eo "[0-9]{12}" \
     | sort -u \
     | grep -v '^123456789012$' \
     | grep -vE '^0{10}[0-9]{2}$' \

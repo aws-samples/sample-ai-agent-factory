@@ -1,0 +1,177 @@
+{
+  "runs": [
+    {
+      "run_id": "aaaaaaaa-1111-4111-8111-aaaaaaaaaaa1",
+      "repo_id": "",
+      "agent_id": "recAlpha0001",
+      "project_id": "",
+      "stage": "nonprod",
+      "git_sha": "0123456789abcdef0123456789abcdef01234567",
+      "item_count": null,
+      "digest": null,
+      "build_tag": null,
+      "trigger": "auto",
+      "started_by": "pipeline",
+      "started_at": "2026-11-30T09:00:07Z",
+      "finished_at": null,
+      "status": "passed",
+      "config": {
+        "version": 1,
+        "dataset": "",
+        "checks": {
+          "tools": "off",
+          "args": "off",
+          "no_error": false
+        },
+        "judges": [],
+        "gate": {
+          "checks": "all_pass",
+          "judge_min_mean": 0
+        }
+      },
+      "summary": null,
+      "gate": {
+        "passed": true,
+        "reasons": [
+          "Evaluation gate Succeeded.",
+          "regression pass rate 100 %"
+        ]
+      },
+      "regressions": [],
+      "pipeline": {
+        "pipeline_name": "agenticai-workload-ws1-alpha-agent",
+        "execution_id": "aaaaaaaa-1111-4111-8111-aaaaaaaaaaa1",
+        "status": "InProgress",
+        "source_revision": "0123456789abcdef0123456789abcdef01234567",
+        "source_summary": "Change of alpha-agent",
+        "trigger_type": "Webhook",
+        "evaluation_gate_status": "Succeeded",
+        "evaluation_gate_summary": "regression pass rate 100 %",
+        "evaluation_gate_started_at": "2026-11-30T09:00:11Z",
+        "evaluation_gate_finished_at": "2026-11-30T09:00:11Z"
+      }
+    },
+    {
+      "run_id": "aaaaaaaa-0000-4000-8000-aaaaaaaaaaa0",
+      "repo_id": "",
+      "agent_id": "recAlpha0001",
+      "project_id": "",
+      "stage": "nonprod",
+      "git_sha": "0123456789abcdef0123456789abcdef01234567",
+      "item_count": null,
+      "digest": null,
+      "build_tag": null,
+      "trigger": "auto",
+      "started_by": "pipeline",
+      "started_at": "2026-11-30T09:00:01Z",
+      "finished_at": "2026-11-30T09:09:01Z",
+      "status": "passed",
+      "config": {
+        "version": 1,
+        "dataset": "",
+        "checks": {
+          "tools": "off",
+          "args": "off",
+          "no_error": false
+        },
+        "judges": [],
+        "gate": {
+          "checks": "all_pass",
+          "judge_min_mean": 0
+        }
+      },
+      "summary": null,
+      "gate": {
+        "passed": true,
+        "reasons": [
+          "Evaluation gate Succeeded.",
+          "regression pass rate 100 %"
+        ]
+      },
+      "regressions": [],
+      "pipeline": {
+        "pipeline_name": "agenticai-workload-ws1-alpha-agent",
+        "execution_id": "aaaaaaaa-0000-4000-8000-aaaaaaaaaaa0",
+        "status": "Succeeded",
+        "source_revision": "0123456789abcdef0123456789abcdef01234567",
+        "source_summary": "Earlier change of alpha-agent",
+        "trigger_type": "Webhook",
+        "evaluation_gate_status": "Succeeded",
+        "evaluation_gate_summary": "regression pass rate 100 %",
+        "evaluation_gate_started_at": "2026-11-30T09:00:05Z",
+        "evaluation_gate_finished_at": "2026-11-30T09:00:05Z"
+      }
+    }
+  ],
+  "overrides": [],
+  "current_digest": null,
+  "current_build_tag": "0123456789abcdef0123456789abcdef01234567",
+  "current_run": {
+    "run_id": "aaaaaaaa-1111-4111-8111-aaaaaaaaaaa1",
+    "repo_id": "",
+    "agent_id": "recAlpha0001",
+    "project_id": "",
+    "stage": "nonprod",
+    "git_sha": "0123456789abcdef0123456789abcdef01234567",
+    "item_count": null,
+    "digest": null,
+    "build_tag": null,
+    "trigger": "auto",
+    "started_by": "pipeline",
+    "started_at": "2026-11-30T09:00:07Z",
+    "finished_at": null,
+    "status": "passed",
+    "config": {
+      "version": 1,
+      "dataset": "",
+      "checks": {
+        "tools": "off",
+        "args": "off",
+        "no_error": false
+      },
+      "judges": [],
+      "gate": {
+        "checks": "all_pass",
+        "judge_min_mean": 0
+      }
+    },
+    "summary": null,
+    "gate": {
+      "passed": true,
+      "reasons": [
+        "Evaluation gate Succeeded.",
+        "regression pass rate 100 %"
+      ]
+    },
+    "regressions": [],
+    "pipeline": {
+      "pipeline_name": "agenticai-workload-ws1-alpha-agent",
+      "execution_id": "aaaaaaaa-1111-4111-8111-aaaaaaaaaaa1",
+      "status": "InProgress",
+      "source_revision": "0123456789abcdef0123456789abcdef01234567",
+      "source_summary": "Change of alpha-agent",
+      "trigger_type": "Webhook",
+      "evaluation_gate_status": "Succeeded",
+      "evaluation_gate_summary": "regression pass rate 100 %",
+      "evaluation_gate_started_at": "2026-11-30T09:00:11Z",
+      "evaluation_gate_finished_at": "2026-11-30T09:00:11Z"
+    }
+  },
+  "warnings": [],
+  "pending_approval": null,
+  "release_evidence": null,
+  "release_approval": {
+    "state": "not_readable",
+    "detail": "The state of the pipeline could not be read (AccessDeniedException), so it is not known whether a production approval waits.",
+    "error_code": "AccessDeniedException",
+    "can_approve": false,
+    "can_reject": false,
+    "approve_refusal": null,
+    "reject_refusal": null,
+    "attestation_required": false,
+    "paused_at": [],
+    "paused_more": 0
+  },
+  "release_decisions": [],
+  "release_decisions_truncated": false
+}

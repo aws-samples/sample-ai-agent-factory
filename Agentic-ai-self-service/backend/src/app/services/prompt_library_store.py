@@ -25,13 +25,12 @@ Versioning model:
     each ``{version_id, body, created_at, created_by}``.
   - ``default_version_id`` points at the version used when a consumer resolves
     the prompt without an explicit version.
-  - ``add_version`` is a read-modify-write append (last-writer-wins under a
-    concurrent add to the SAME prompt — acceptable for a low-write authoring
-    workflow; see RISK note below).
+  - Every mutation compares the owner, incarnation and revision of the entry
+    already authorized by the caller. Concurrent edits fail rather than lose
+    versions or transfer authorization to a replacement item.
 
-RISK — concurrency + item size:
-  ``versions`` is a list attribute on one DDB item. Concurrent adds to the same
-  prompt race (last-writer-wins) and the 400KB item limit caps total history.
+RISK — item size:
+  ``versions`` is a list attribute on one DDB item. The 400KB item limit caps total history.
   Bodies are capped at 10000 chars (matching ``RuntimeConfig.system_prompt``).
   A separate versions table would be required for high-concurrency or very
   large histories — out of scope for this gap.
@@ -48,7 +47,10 @@ from decimal import Decimal
 
 import boto3
 from boto3.dynamodb.conditions import Key
+from botocore.exceptions import ClientError
 from pydantic import BaseModel, ConfigDict, Field
+
+from app.services.owned_slug import EntryOwnershipConflict, catalog_mutation_fence
 
 logger = logging.getLogger(__name__)
 
@@ -82,7 +84,7 @@ class PromptEntry(BaseModel):
 
     org_id: str = Field(default=DEFAULT_ORG_ID)
     prompt_name: str = Field(min_length=1, max_length=128)
-    owner_sub: str
+    owner_sub: str = Field(min_length=1)
     display_name: str = Field(min_length=1, max_length=200)
     description: str = Field(default="", max_length=2000)
     tags: list[str] = Field(default_factory=list)
@@ -90,6 +92,8 @@ class PromptEntry(BaseModel):
     default_version_id: str | None = None
     created_at: str = ""
     updated_at: str = ""
+    entry_id: str = ""
+    revision: int = Field(default=0, ge=0)
 
 
 def slugify(name: str) -> str:
@@ -166,12 +170,37 @@ class PromptLibraryStore:
 
     # -- writes ----------------------------------------------------------
 
-    def put(self, entry: PromptEntry) -> PromptEntry:
+    def put(self, entry: PromptEntry, *, expected_entry: PromptEntry | None = None) -> PromptEntry:
+        """Create, or replace exactly the authorized incarnation/revision."""
+        # A previously loaded entry can carry its own compare-and-set token.
+        # Fresh create requests have no id and must never overwrite a row.
+        expected_entry = expected_entry or (entry if entry.entry_id else None)
+        if expected_entry is None:
+            condition = "attribute_not_exists(#pk)"
+            names, values = {"#pk": "org_id"}, {}
+        else:
+            self._check_key(entry.org_id, entry.prompt_name, expected_entry)
+            if entry.owner_sub != expected_entry.owner_sub:
+                raise EntryOwnershipConflict("Prompt ownership cannot be changed.")
+            condition, names, values = catalog_mutation_fence(expected_entry)
+        entry.entry_id = (
+            expected_entry.entry_id if expected_entry and expected_entry.entry_id else secrets.token_hex(16)
+        )
+        entry.revision = expected_entry.revision + 1 if expected_entry else 0
         now = datetime.now(timezone.utc).isoformat()
-        if not entry.created_at:
-            entry.created_at = now
+        entry.created_at = expected_entry.created_at if expected_entry else (entry.created_at or now)
         entry.updated_at = now
-        self._table.put_item(Item=_serialize(entry))
+        try:
+            self._table.put_item(
+                Item=_serialize(entry),
+                ConditionExpression=condition,
+                ExpressionAttributeNames=names,
+                **({"ExpressionAttributeValues": values} if values else {}),
+            )
+        except ClientError as exc:
+            if exc.response.get("Error", {}).get("Code") == "ConditionalCheckFailedException":
+                raise EntryOwnershipConflict("The prompt changed or its name is already in use.") from exc
+            raise
         logger.info(
             "Wrote prompt %s/%s (versions=%d, default=%s)",
             entry.org_id,
@@ -181,35 +210,43 @@ class PromptLibraryStore:
         )
         return entry
 
-    def update(self, org_id: str, prompt_name: str, updates: dict) -> PromptEntry | None:
-        """Patch top-level metadata fields (display_name/description/tags)."""
-        existing = self.get(org_id, prompt_name)
-        if existing is None:
-            return None
-        updates["updated_at"] = datetime.now(timezone.utc).isoformat()
-        set_parts, names, values = [], {}, {}
-        for i, (field, value) in enumerate(updates.items()):
-            set_parts.append(f"#n{i} = :v{i}")
-            names[f"#n{i}"] = field
-            values[f":v{i}"] = _floats_to_decimals(value)
-        self._table.update_item(
-            Key={"org_id": org_id, "prompt_name": prompt_name},
-            UpdateExpression="SET " + ", ".join(set_parts),
-            ExpressionAttributeNames=names,
-            ExpressionAttributeValues=values,
-        )
-        return self.get(org_id, prompt_name)
+    @staticmethod
+    def _check_key(org_id: str, prompt_name: str, expected_entry: PromptEntry) -> None:
+        if expected_entry.org_id != org_id or expected_entry.prompt_name != prompt_name:
+            raise EntryOwnershipConflict("The authorized prompt does not match this name.")
 
-    def add_version(self, org_id: str, prompt_name: str, body: str, created_by: str) -> str | None:
+    def update(
+        self, org_id: str, prompt_name: str, updates: dict, *, expected_entry: PromptEntry | None
+    ) -> PromptEntry | None:
+        """Patch top-level metadata fields (display_name/description/tags)."""
+        if expected_entry is None:
+            return None
+        self._check_key(org_id, prompt_name, expected_entry)
+        if not set(updates) <= {"display_name", "description", "tags"}:
+            raise ValueError("Only prompt metadata can be updated.")
+        updated = PromptEntry.model_validate(expected_entry.model_dump() | updates)
+        return self.put(updated, expected_entry=expected_entry)
+
+    def add_version(
+        self,
+        org_id: str,
+        prompt_name: str,
+        body: str,
+        created_by: str,
+        *,
+        expected_entry: PromptEntry | None,
+    ) -> str | None:
         """Append a new version and return its version_id.
 
-        Read-modify-write on the inline ``versions`` list (last-writer-wins
-        under a concurrent add to the same prompt — see module docstring).
-        Returns ``None`` if the prompt does not exist.
+        Returns ``None`` without an authorized entry. The atomic write rejects
+        deletion, recreation, ownership changes and concurrent edits.
         """
-        existing = self.get(org_id, prompt_name)
-        if existing is None:
+        if expected_entry is None:
             return None
+        self._check_key(org_id, prompt_name, expected_entry)
+        if created_by != expected_entry.owner_sub:
+            raise EntryOwnershipConflict("Only the prompt owner can add a version.")
+        existing = expected_entry.model_copy(deep=True)
         version_id = new_prompt_version_id()
         version = PromptVersion(
             version_id=version_id,
@@ -221,33 +258,46 @@ class PromptLibraryStore:
         # First version added to an empty prompt becomes the default.
         if not existing.default_version_id:
             existing.default_version_id = version_id
-        self.put(existing)
+        self.put(existing, expected_entry=expected_entry)
         return version_id
 
-    def promote(self, org_id: str, prompt_name: str, version_id: str) -> bool:
+    def promote(self, org_id: str, prompt_name: str, version_id: str, *, expected_entry: PromptEntry | None) -> bool:
         """Point ``default_version_id`` at *version_id*.
 
         Returns False if the prompt or the target version doesn't exist.
         """
-        existing = self.get(org_id, prompt_name)
-        if existing is None:
+        if expected_entry is None:
             return False
+        self._check_key(org_id, prompt_name, expected_entry)
+        existing = expected_entry.model_copy(deep=True)
         if not any(v.version_id == version_id for v in existing.versions):
             return False
         existing.default_version_id = version_id
-        self.put(existing)
+        self.put(existing, expected_entry=expected_entry)
         return True
 
-    def delete(self, org_id: str, prompt_name: str) -> bool:
+    def delete(self, org_id: str, prompt_name: str, *, expected_entry: PromptEntry) -> bool:
         """Delete the prompt; RAISES when DynamoDB refuses (F-34, see registry_store.delete)."""
-        self._table.delete_item(Key={"org_id": org_id, "prompt_name": prompt_name})
+        self._check_key(org_id, prompt_name, expected_entry)
+        condition, names, values = catalog_mutation_fence(expected_entry)
+        try:
+            self._table.delete_item(
+                Key={"org_id": org_id, "prompt_name": prompt_name},
+                ConditionExpression=condition,
+                ExpressionAttributeNames=names,
+                ExpressionAttributeValues=values,
+            )
+        except ClientError as exc:
+            if exc.response.get("Error", {}).get("Code") == "ConditionalCheckFailedException":
+                raise EntryOwnershipConflict("The prompt changed. Reload it before deleting.") from exc
+            raise
         logger.info("Deleted prompt %s/%s", org_id, prompt_name)
         return True
 
     # -- reads -----------------------------------------------------------
 
     def get(self, org_id: str, prompt_name: str) -> PromptEntry | None:
-        resp = self._table.get_item(Key={"org_id": org_id, "prompt_name": prompt_name})
+        resp = self._table.get_item(Key={"org_id": org_id, "prompt_name": prompt_name}, ConsistentRead=True)
         item = resp.get("Item")
         return _deserialize(item) if item else None
 

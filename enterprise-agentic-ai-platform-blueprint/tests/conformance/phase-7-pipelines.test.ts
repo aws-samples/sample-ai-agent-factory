@@ -11,7 +11,7 @@ import { execFileSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 
-import { App } from "aws-cdk-lib";
+import { App, PermissionsBoundary, Stack } from "aws-cdk-lib";
 import { Match, Template } from "aws-cdk-lib/assertions";
 
 import { GuardrailStack } from "../../apps/platform-account/lib/guardrail-stack";
@@ -20,6 +20,7 @@ import { RegistryStack } from "../../apps/platform-account/lib/registry-stack";
 import {
   PlatformDeploymentStage,
   PlatformPipelineStack,
+  type PlatformPipelineStackProps,
 } from "../../pipelines/platform-pipeline-stack";
 import { stageAwareSynthCommands } from "../../pipelines/synth-commands";
 import type { GaRegistryConsumerContext } from "@agenticai/agent-registry";
@@ -27,6 +28,7 @@ import {
   WorkloadDeploymentStage,
   WorkloadPipelineStack,
   WorkstreamRegistryRolesStage,
+  type WorkloadPipelineStackProps,
 } from "../../pipelines/workload-pipeline-stack";
 
 const GITHUB_CONNECTION =
@@ -92,6 +94,7 @@ function createPlatformPipeline(
     Partial<Record<"nonprod" | "prod", Readonly<Record<string, number>>>>
   >,
   auditOamSinkArn?: string,
+  overrides: Partial<PlatformPipelineStackProps> = {},
 ): PlatformPipelineStack {
   return new PlatformPipelineStack(app, "PP", {
     env: { account: "111111111111", region: "us-west-2" },
@@ -128,6 +131,7 @@ function createPlatformPipeline(
       },
     ],
     gaRegistryRecordGenerations,
+    ...overrides,
   });
 }
 
@@ -167,12 +171,30 @@ function synthWorkloadGa(
     readonly workloadNonprodAccountId?: string;
     readonly workloadProdAccountId?: string;
     readonly auditOamSinkArn?: string;
+    readonly s3Source?: { readonly bucketName: string; readonly objectKey: string };
   },
+  overrides: Partial<WorkloadPipelineStackProps> = {},
 ): {
   readonly stack: WorkloadPipelineStack;
   readonly template: Template;
 } {
-  const app = new App();
+  const generated = overrides.agentImageVariant === "generated-agent";
+  const source = options?.s3Source ?? (overrides.runtimeCanary ? {
+    bucketName: "reviewed-blueprint-source", objectKey: `sources/${"a".repeat(64)}.zip`,
+  } : undefined);
+  const app = new App({ context: generated ? {
+    "agenticai/bootstrapQualifier": "isolated1",
+    "agenticai/workloadRoleBoundaryName": "Isolated-RoleBoundary",
+    "agenticai/identityProvisionerBrokerByAllocation": Object.fromEntries(
+      [[options?.workloadNonprodAccountId ?? "444444444444", "nonprod"],
+       [options?.workloadProdAccountId ?? "555555555555", "prod"]].map(([account, stage]) => [
+        `${account}:us-west-2:${stage}:demo:primary`, {
+          versionArn: `arn:aws:lambda:us-west-2:${account}:function:AgenticAI-D03-${stage}-demo-primary-idbroker:17`,
+          configSha256: "a".repeat(64),
+        },
+      ]),
+    ),
+  } : {} });
   const stack = new WorkloadPipelineStack(app, "WPGA", {
     env: { account: "111111111111", region: "us-west-2" },
     githubRepo: "aws-samples/sample-ai-agent-factory",
@@ -197,14 +219,54 @@ function synthWorkloadGa(
     workloadProdAvailabilityZones: ["us-west-2a", "us-west-2b", "us-west-2c"],
     auditOamSinkArn: options?.auditOamSinkArn,
     gaRegistry: {
-      nonprod: gaConsumerContext("nonprod"),
-      prod: gaConsumerContext("prod"),
+      nonprod: archiveConsumerContext("nonprod", source),
+      prod: archiveConsumerContext("prod", source),
       gatewayRegion: "us-west-2",
     },
     policyEngine,
+    identityProvisionerPermissionsBoundaryName: generated ? "Isolated-IdentityProvisionerBoundary" : undefined,
+    s3Source: source,
+    ...overrides,
   });
   return { stack, template: Template.fromStack(stack) };
 }
+
+function archiveConsumerContext(
+  environment: "nonprod" | "prod",
+  source?: { readonly bucketName: string; readonly objectKey: string },
+): any {
+  const context = gaConsumerContext(environment);
+  if (!source) return context;
+  const sha256 = source.objectKey.split("/").pop()!.slice(0, -4);
+  return {
+    ...context, schemaVersion: "agenticai.ga-registry-consumer-context/2.0",
+    sourceRevision: `s3-sha256:${sha256}`,
+    sourceArchive: { ...source, sha256, versionId: "reviewed-immutable-version", ownerAccountId: "111111111111" },
+  };
+}
+
+test("isolated workload stages retain their application boundary beneath a pipeline boundary", () => {
+  const { stack, template } = synthWorkloadGa(undefined, undefined, {
+    permissionsBoundary: PermissionsBoundary.fromName("ReviewedPipelineBoundary"),
+    workloadPermissionsBoundaryName: "ReviewedWorkloadBoundary",
+  });
+  const rootRoles = Object.values(template.findResources("AWS::IAM::Role")) as any[];
+  expect(rootRoles.length).toBeGreaterThan(0);
+  for (const role of rootRoles) {
+    expect(JSON.stringify(role.Properties.PermissionsBoundary)).toContain("ReviewedPipelineBoundary");
+  }
+  const children = stack.node.findAll().filter(node => node instanceof Stack && node !== stack) as Stack[];
+  expect(children.length).toBeGreaterThan(0);
+  let applicationRoles = 0;
+  for (const child of children) {
+    for (const role of Object.values(Template.fromStack(child).findResources("AWS::IAM::Role")) as any[]) {
+      applicationRoles++;
+      expect(JSON.stringify(role.Properties.PermissionsBoundary)).toContain("ReviewedWorkloadBoundary");
+      expect(JSON.stringify(role.Properties.PermissionsBoundary)).not.toContain("ReviewedPipelineBoundary");
+    }
+  }
+  expect(applicationRoles).toBeGreaterThan(0);
+});
 
 function expectCleanupSafeArtifactStore(
   template: Template,
@@ -262,6 +324,89 @@ function expectCleanupSafeArtifactStore(
 }
 
 describe("Phase 7 — Platform pipeline", () => {
+  it("uses the frozen S3 archive and preserves its source through self-mutation", () => {
+    const app = new App();
+    const root = createPlatformPipeline(app, "222222222222", undefined, undefined, {
+      githubRepo: undefined,
+      githubConnectionArn: undefined,
+      s3Source: { bucketName: "reviewed-blueprint-source", objectKey: "sources/sha256.zip" },
+    });
+    const t = Template.fromStack(root);
+    const pipeline = Object.values(t.findResources("AWS::CodePipeline::Pipeline"))[0] as any;
+    const source = pipeline.Properties.Stages[0].Actions[0];
+    expect(source.ActionTypeId.Provider).toBe("S3");
+    expect(source.Configuration).toMatchObject({
+      S3Bucket: "reviewed-blueprint-source",
+      S3ObjectKey: "sources/sha256.zip",
+      PollForSourceChanges: false,
+    });
+    const rendered = JSON.stringify(t.toJSON());
+    expect(rendered).toContain("agenticai/sourceBucketName");
+    expect(rendered).toContain("agenticai/sourceObjectKey");
+    expect(rendered).not.toContain("UseConnection");
+  });
+
+  it("preserves mainline GitHub source when no archive is selected", () => {
+    const pipeline = Object.values(
+      synthPlatform().findResources("AWS::CodePipeline::Pipeline"),
+    )[0] as any;
+    const source = pipeline.Properties.Stages[0].Actions[0];
+    expect(source.ActionTypeId.Provider).toBe("CodeStarSourceConnection");
+    expect(source.Configuration.BranchName).toBe("main");
+  });
+
+  it("forwards IAM authorization and trusted prompt hashes into both stage templates", () => {
+    const app = new App();
+    const digest = "a".repeat(64);
+    const root = createPlatformPipeline(app, "222222222222", undefined, undefined, {
+      inferenceGatewayAuthorizerType: "AWS_IAM",
+      trustedSystemPromptHashes: [digest],
+    });
+    const rendered = JSON.stringify(Template.fromStack(root).toJSON());
+    expect(rendered).toContain("agenticai/inferenceGatewayAuthorizerType");
+    expect(rendered).toContain("agenticai/trustedSystemPromptHashes");
+    for (const stageName of ["Nonprod", "Prod"]) {
+      const stage = root.node.findChild(stageName) as PlatformDeploymentStage;
+      const t = Template.fromStack(stage.node.findChild("InferenceGateway") as any);
+      t.hasResourceProperties("AWS::BedrockAgentCore::Gateway", {
+        AuthorizerType: "AWS_IAM",
+        AuthorizerConfiguration: Match.absent(),
+      });
+      t.hasResourceProperties("AWS::Lambda::Function", {
+        Environment: { Variables: Match.objectLike({
+          TRUSTED_SYSTEM_PROMPT_SHA256: JSON.stringify([digest]),
+        }) },
+      });
+    }
+  });
+
+  it("rejects an incomplete source configuration", () => {
+    expect(() => createPlatformPipeline(new App(), "222222222222", undefined, undefined, {
+      githubConnectionArn: undefined,
+    })).toThrow("Pipeline source requires");
+  });
+
+  it("rejects a GA workload archive without a checksum-specific key", () => {
+    expect(() => synthWorkloadGa(undefined, {
+      s3Source: {
+        bucketName: "reviewed-blueprint-source",
+        objectKey: "sources/sha256.zip",
+      },
+    })).toThrow("checksum-specific archive key");
+  });
+
+  it("verifies immutable S3 provenance with an owner-scoped object-version permission", () => {
+    const digest = "a".repeat(64);
+    const template = synthWorkloadGa(undefined, {
+      s3Source: { bucketName: "reviewed-blueprint-source", objectKey: `sources/${digest}.zip` },
+    });
+    const rendered = JSON.stringify(template.template.toJSON());
+    expect(rendered).toContain("--source-sha256");
+    expect(rendered).toContain("--source-checkout");
+    expect(rendered).toContain("s3:GetObjectVersion");
+    expect(rendered).toContain("s3:ResourceAccount");
+  });
+
   it("emits a single CodePipeline", () => {
     const t = synthPlatform();
     t.resourceCountIs("AWS::CodePipeline::Pipeline", 1);
@@ -423,6 +568,51 @@ describe("Phase 7 — pipeline artifact stores", () => {
       "cost-centre": "engineering",
       environment: "pipeline",
     });
+  });
+
+  it("keeps object versions in the Workload artifact store and removes the ones that are no longer current", () => {
+    const template = synthWorkload();
+    const [bucketId, bucket] = Object.entries(template.findResources("AWS::S3::Bucket"))[0] as [string, any];
+    // The runtime canary reads its publication receipt by an exact S3
+    // VersionId and refuses "null", the id every object of an unversioned
+    // bucket has (pipelines/runtime_canary_publication.py).
+    expect(bucket.Properties.VersioningConfiguration).toEqual({ Status: "Enabled" });
+    // In a versioned bucket the 30-day expiration only makes an object
+    // noncurrent behind a delete marker. The second rule removes the version
+    // 30 days after that, and the delete marker once nothing is left behind
+    // it; without it every version would be kept for ever. Exactly these two
+    // rules: a third could shorten the life of a receipt version.
+    expect(bucket.Properties.LifecycleConfiguration.Rules).toEqual([
+      {
+        AbortIncompleteMultipartUpload: { DaysAfterInitiation: 7 },
+        ExpirationInDays: 30,
+        Status: "Enabled",
+      },
+      {
+        ExpiredObjectDeleteMarker: true,
+        Id: "ExpireNoncurrentVersions",
+        NoncurrentVersionExpiration: { NoncurrentDays: 30 },
+        Status: "Enabled",
+      },
+    ]);
+    // Amazon S3 refuses ExpiredObjectDeleteMarker in a rule that also expires
+    // by age, so the two stay separate rules.
+    for (const rule of bucket.Properties.LifecycleConfiguration.Rules) {
+      expect(rule.ExpiredObjectDeleteMarker === true && rule.ExpirationInDays !== undefined).toBe(false);
+    }
+    // The stack still removes the bucket with its contents: the cleanup role
+    // may list and delete object versions (the wildcards cover
+    // s3:ListBucketVersions and s3:DeleteObjectVersion).
+    const cleanupStatements = (Object.values(template.findResources("AWS::S3::BucketPolicy")) as any[])
+      .flatMap(policy => policy.Properties.PolicyDocument.Statement)
+      .filter((statement: any) => JSON.stringify(statement.Principal ?? {}).includes("AutoDeleteObjects"));
+    expect(cleanupStatements).toHaveLength(1);
+    expect(cleanupStatements[0].Effect).toBe("Allow");
+    expect(cleanupStatements[0].Action).toEqual(expect.arrayContaining(["s3:DeleteObject*", "s3:List*"]));
+    expect(JSON.stringify(cleanupStatements[0].Resource)).toContain(bucketId);
+    // Versioning is a control this bucket meets, so the stack no longer
+    // carries a suppression that waives it.
+    expect(JSON.stringify(template.toJSON().Metadata ?? {})).not.toContain("S3BucketVersioningEnabled");
   });
 });
 
@@ -799,6 +989,220 @@ describe("Phase 7 — R2 GA Registry Workload pipeline", () => {
     expect(allActions).not.toContain("CanaryDeploy");
     expect(allActions).not.toContain("CanarySoak");
     expect(actions.some((name: string) => name.includes("Deploy"))).toBe(true);
+  });
+
+  it("generated Registry pipeline orders evaluation, approval and real routing before production", () => {
+    const inference = (envName: "nonprod" | "prod") => ({
+      inferenceGatewayUrl: `https://inference-${envName}.gateway.bedrock-agentcore.us-west-2.amazonaws.com/mcp`,
+      inferenceScope: `agenticai-inference-${envName}-api/invoke`,
+      modelId: `agenticai-inference-${envName}-bedrock/openai.gpt-oss-120b`,
+      guardrailId: "reviewed-guardrail",
+      m2mSecretArn: `arn:aws:secretsmanager:us-west-2:111111111111:secret:agenticai/inference-m2m/${envName}-abcdef`,
+    });
+    const { template } = synthWorkloadGa(undefined, undefined, {
+      enablePipelineRuntimeMemory: true, agentImageVariant: "generated-agent",
+      generatedAgentInference: { nonprod: inference("nonprod"), prod: inference("prod") },
+      canaryPercent: 5, canarySoakMinutes: 1,
+      runtimeCanary: {
+        aliasArn: "arn:aws:lambda:us-west-2:444444444444:function:reviewed-router:live",
+        baselineVersion: "1", baselineRuntimeVersion: "1", minimumRuntimeExclusive: "15",
+        sourceRevision: `s3-sha256:${"a".repeat(64)}`, sourceVersionId: "reviewed-immutable-version",
+        routerStackArn: "arn:aws:cloudformation:us-west-2:444444444444:stack/Router/11111111-1111-1111-1111-111111111111",
+        runtimeStackArn: "arn:aws:cloudformation:us-west-2:444444444444:stack/Runtime/22222222-2222-2222-2222-222222222222",
+        receiptBucketName: "reviewed-pipeline-artifacts", receiptKeyPrefix: "canary-publications/",
+        receiptKmsKeyArn: "arn:aws:kms:us-west-2:111111111111:key/11111111-1111-1111-1111-111111111111",
+        approverArn: "arn:aws:iam::111111111111:user/ReviewedApprover",
+        routingRoleArn: "arn:aws:iam::444444444444:role/ReviewedRouting",
+        alarmName: "agenticai-runtime-canary-nonprod-shared-shared",
+      },
+    });
+    const pipeline = Object.values(template.findResources("AWS::CodePipeline::Pipeline"))[0] as any;
+    const actions = pipeline.Properties.Stages.flatMap((s: any) => s.Actions);
+    const prod = pipeline.Properties.Stages.find((s: any) => s.Name === "Prod").Actions;
+    const order = (name: string) => prod.find((a: any) => a.Name === name).RunOrder;
+    expect(order("EvaluationGate")).toBeLessThan(order("ProdGatewayApproval"));
+    expect(order("ProdGatewayApproval")).toBeLessThan(order("CanaryDeploy"));
+    expect(order("CanaryDeploy")).toBeLessThan(order("CanarySoak"));
+    for (const action of prod.filter((a: any) => /Prepare|Deploy/.test(a.Name) && !/Canary/.test(a.Name))) {
+      expect(action.RunOrder).toBeGreaterThan(order("CanarySoak"));
+    }
+    const sourceArtifacts = actions.find((a: any) => a.ActionTypeId.Category === "Source").OutputArtifacts;
+    for (const name of ["EvaluationGate", "CanaryDeploy", "CanarySoak"]) {
+      expect(actions.find((a: any) => a.Name === name).InputArtifacts).toEqual(sourceArtifacts);
+    }
+    const builds = codeBuildBlob(template);
+    expect(builds).toContain("pipelines/runtime_canary.py --action start");
+    expect(builds).toContain("pipelines/runtime_canary.py --action soak");
+    expect(builds).toContain("--alarm 'agenticai-runtime-canary-nonprod-shared-shared'");
+    expect(builds).toContain('export CANARY_OWNED_REVISION=');
+    expect(builds).toContain("--source-version-id 'reviewed-immutable-version'");
+    expect(builds).not.toContain("--candidate-version");
+    const deployAction = actions.find((a: any) => a.Name === "CanaryDeploy");
+    const soakAction = actions.find((a: any) => a.Name === "CanarySoak");
+    expect(deployAction.Namespace).toBeTruthy();
+    const soakEnvironment = JSON.parse(soakAction.Configuration.EnvironmentVariables);
+    for (const action of [deployAction, soakAction]) {
+      expect(JSON.parse(action.Configuration.EnvironmentVariables)).toContainEqual({
+        name: "CANARY_PIPELINE_EXECUTION_ID", type: "PLAINTEXT",
+        value: "#{codepipeline.PipelineExecutionId}",
+      });
+    }
+    for (const name of ["CANARY_OWNED_REVISION", "CANARY_APPROVED_RECEIPT", "CANARY_PUBLICATION_BINDING_SHA256", "CANARY_STARTED_CANDIDATE"]) {
+      expect(soakEnvironment).toContainEqual({
+        name, type: "PLAINTEXT", value: `#{${deployAction.Namespace}.${name}}`,
+      });
+    }
+    const projects = Object.values(template.findResources("AWS::CodeBuild::Project")) as any[];
+    const deployProject = projects.find((p: any) =>
+      String(p.Properties.Source.BuildSpec).includes("runtime_canary.py --action start"));
+    expect(JSON.parse(deployProject.Properties.Source.BuildSpec).env["exported-variables"])
+      .toEqual(expect.arrayContaining(["CANARY_OWNED_REVISION", "CANARY_APPROVED_RECEIPT", "CANARY_PUBLICATION_BINDING_SHA256", "CANARY_STARTED_CANDIDATE"]));
+    for (const project of projects) {
+      expect((project.Properties.Environment?.EnvironmentVariables ?? [])
+        .filter((item: any) => item.Name === "CANARY_PIPELINE_EXECUTION_ID")).toEqual([]);
+    }
+    const soakProject = projects.find((p: any) =>
+      String(p.Properties.Source.BuildSpec).includes("runtime_canary.py --action soak"));
+    expect(JSON.parse(soakProject.Properties.Source.BuildSpec).phases.build.commands.join("\n"))
+      .toContain('--owned-revision "$CANARY_OWNED_REVISION"');
+    template.hasResourceProperties("AWS::IAM::Role", {
+      RoleName: "AgenticAI-WLP-demo-primary-Canary",
+    });
+    // The controller reads the receipt by its S3 VersionId with the canary
+    // role, and the one bucket that role may read is the pipeline's artifact
+    // store: that bucket has to keep object versions.
+    const [artifactBucketId, artifactBucket] =
+      Object.entries(template.findResources("AWS::S3::Bucket"))[0] as [string, any];
+    expect(artifactBucket.Properties.VersioningConfiguration).toEqual({ Status: "Enabled" });
+    const [canaryRoleId, canaryRole] = (Object.entries(template.findResources("AWS::IAM::Role")) as [string, any][])
+      .find(([, role]) => role.Properties.RoleName === "AgenticAI-WLP-demo-primary-Canary")!;
+    const canaryStatements = [
+      ...(canaryRole.Properties.Policies ?? []).flatMap((policy: any) => policy.PolicyDocument.Statement),
+      ...(Object.values(template.findResources("AWS::IAM::Policy")) as any[])
+        .filter(policy => JSON.stringify(policy.Properties.Roles).includes(canaryRoleId))
+        .flatMap(policy => policy.Properties.PolicyDocument.Statement),
+    ];
+    const canaryBucketReads = canaryStatements.filter((statement: any) =>
+      [statement.Action].flat().some((action: string) => action.startsWith("s3:")));
+    expect(canaryBucketReads).toHaveLength(1);
+    expect(canaryBucketReads[0].Action).toContain("s3:GetObject*");
+    expect(JSON.stringify(canaryBucketReads[0].Resource)).toContain(artifactBucketId);
+  });
+
+  describe("normal CanaryRole bootstrap before Router publication", () => {
+    const routingRoleArn = "arn:aws:iam::444444444444:role/ReviewedRouting";
+    const inference = (envName: "nonprod" | "prod") => ({
+      inferenceGatewayUrl: `https://inference-${envName}.gateway.bedrock-agentcore.us-west-2.amazonaws.com/mcp`,
+      inferenceScope: `agenticai-inference-${envName}-api/invoke`,
+      modelId: `agenticai-inference-${envName}-bedrock/openai.gpt-oss-120b`,
+      guardrailId: "reviewed-guardrail",
+      m2mSecretArn: `arn:aws:secretsmanager:us-west-2:111111111111:secret:agenticai/inference-m2m/${envName}-abcdef`,
+    });
+    const base: Partial<WorkloadPipelineStackProps> = {
+      enablePipelineRuntimeMemory: true, agentImageVariant: "generated-agent",
+      generatedAgentInference: { nonprod: inference("nonprod"), prod: inference("prod") },
+      permissionsBoundary: PermissionsBoundary.fromName("ReviewedPipelineBoundary"),
+      workloadPermissionsBoundaryName: "ReviewedWorkloadBoundary",
+    };
+    // Published numbers below are only synthetic template-test fixtures.
+    const runtimeCanary = {
+      aliasArn: "arn:aws:lambda:us-west-2:444444444444:function:reviewed-router:live",
+      baselineVersion: "1", baselineRuntimeVersion: "1", minimumRuntimeExclusive: "15",
+        sourceRevision: `s3-sha256:${"a".repeat(64)}`, sourceVersionId: "reviewed-immutable-version",
+        routerStackArn: "arn:aws:cloudformation:us-west-2:444444444444:stack/Router/11111111-1111-1111-1111-111111111111",
+        runtimeStackArn: "arn:aws:cloudformation:us-west-2:444444444444:stack/Runtime/22222222-2222-2222-2222-222222222222",
+        receiptBucketName: "reviewed-pipeline-artifacts", receiptKeyPrefix: "canary-publications/",
+        receiptKmsKeyArn: "arn:aws:kms:us-west-2:111111111111:key/11111111-1111-1111-1111-111111111111",
+        approverArn: "arn:aws:iam::111111111111:user/ReviewedApprover", routingRoleArn,
+      alarmName: "agenticai-runtime-canary-nonprod-demo-primary",
+    };
+    const canaryRoles = (template: Template) => Object.entries(
+      template.findResources("AWS::IAM::Role"),
+    ).filter(([, role]: [string, any]) => role.Properties.RoleName === "AgenticAI-WLP-demo-primary-Canary");
+
+    it("is absent by default and leaves the unconfigured traffic gate fail-closed", () => {
+      const { template } = synthWorkloadGa(undefined, undefined, base);
+      expect(canaryRoles(template)).toHaveLength(0);
+      expect(codeBuildBlob(template)).toContain("CanaryDeploy: NOT IMPLEMENTED");
+      expect(codeBuildBlob(template)).not.toContain("pipelines/runtime_canary.py --action");
+    });
+
+    it("creates the normal bounded principal without versions and preserves bootstrap self-synthesis", () => {
+      const { template } = synthWorkloadGa(undefined, undefined, {
+        ...base, runtimeCanaryBootstrapRoutingRoleArn: routingRoleArn,
+      });
+      const roles = canaryRoles(template);
+      expect(roles).toHaveLength(1);
+      const role = roles[0][1] as any;
+      expect(role.Properties.AssumeRolePolicyDocument.Statement).toEqual([
+        { Action: "sts:AssumeRole", Effect: "Allow", Principal: { Service: "codebuild.amazonaws.com" } },
+      ]);
+      expect(role.Properties.Policies).toEqual([{
+        PolicyName: "AssumeRoutingRole", PolicyDocument: {
+          Version: "2012-10-17",
+          Statement: [{ Action: "sts:AssumeRole", Effect: "Allow", Resource: routingRoleArn }],
+        },
+      }]);
+      expect(JSON.stringify(role.Properties.PermissionsBoundary)).toContain("ReviewedPipelineBoundary");
+      expect(JSON.stringify(role.Properties.PermissionsBoundary)).not.toContain("ReviewedWorkloadBoundary");
+      const builds = codeBuildBlob(template);
+      expect(builds).toContain("agenticai/runtimeCanaryBootstrapRoutingRoleArn");
+      expect(builds).toContain(routingRoleArn);
+      expect(builds).toContain("CanaryDeploy: NOT IMPLEMENTED");
+      expect(builds).not.toContain("pipelines/runtime_canary.py --action");
+      expect(builds).not.toContain("--baseline-version");
+      expect(builds).not.toContain("--candidate-version");
+    });
+
+    it("keeps the same role logical ID and replacement properties when real canary mode is enabled", () => {
+      const bootstrap = synthWorkloadGa(undefined, undefined, {
+        ...base, runtimeCanaryBootstrapRoutingRoleArn: routingRoleArn,
+      }).template;
+      const enabled = synthWorkloadGa(undefined, undefined, { ...base, runtimeCanary }).template;
+      const before = canaryRoles(bootstrap), after = canaryRoles(enabled);
+      expect(before).toHaveLength(1);
+      expect(after).toHaveLength(1);
+      expect(after[0][0]).toBe(before[0][0]);
+      expect((after[0][1] as any).Properties).toEqual((before[0][1] as any).Properties);
+      expect(codeBuildBlob(enabled)).toContain("pipelines/runtime_canary.py --action start");
+      expect(codeBuildBlob(enabled)).toContain("pipelines/runtime_canary.py --action soak");
+    });
+
+    it("accepts matching bootstrap, live-canary and self-synth targets without a second role", () => {
+      const { template } = synthWorkloadGa(undefined, undefined, {
+        ...base, runtimeCanary, runtimeCanaryBootstrapRoutingRoleArn: routingRoleArn,
+        synthContext: { "agenticai/runtimeCanaryBootstrapRoutingRoleArn": routingRoleArn },
+      });
+      expect(canaryRoles(template)).toHaveLength(1);
+    });
+
+    it.each([
+      "", " " + routingRoleArn, routingRoleArn + " ",
+      "arn:aws:iam::111111111111:role/ReviewedRouting",
+      "arn:aws:iam::555555555555:role/ReviewedRouting",
+      "arn:aws:iam::444444444444:role/*",
+      "arn:aws:iam::444444444444:role/path/ReviewedRouting",
+      "arn:aws:iam::444444444444:user/ReviewedRouting",
+      "arn:aws:iam::444444444444:role/" + "R".repeat(65),
+      false,
+    ])("rejects malformed or cross-account bootstrap target %p", target => {
+      expect(() => synthWorkloadGa(undefined, undefined, {
+        ...base, runtimeCanaryBootstrapRoutingRoleArn: target as unknown as string,
+      })).toThrow(/runtimeCanary bootstrap/);
+    });
+
+    it("rejects divergent live-canary and bootstrap targets", () => {
+      expect(() => synthWorkloadGa(undefined, undefined, {
+        ...base, runtimeCanary, runtimeCanaryBootstrapRoutingRoleArn: routingRoleArn + "Other",
+      })).toThrow(/runtimeCanary bootstrap/);
+    });
+
+    it.each([undefined, routingRoleArn])("rejects a self-mutation target that disagrees with the actual prop %p", target => {
+      expect(() => synthWorkloadGa(undefined, undefined, {
+        ...base, runtimeCanaryBootstrapRoutingRoleArn: target,
+        synthContext: { "agenticai/runtimeCanaryBootstrapRoutingRoleArn": routingRoleArn + "Other" },
+      })).toThrow(/runtimeCanary bootstrap/);
+    });
   });
 
   it("routes opt-in PolicyEngine mode and exact principals to both Gateway stages", () => {
@@ -1295,6 +1699,7 @@ describe("Round 1 integration — CDK app self-synth contract", () => {
       "costCentre",
       "inferenceModelRateLimits",
       "gaRegistryRecordGenerations",
+      "gatewayAdminBoundary",
     ]) {
       expect(appSource).toContain(`agenticai/${key}`);
     }

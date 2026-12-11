@@ -45,6 +45,29 @@ async function pkce() {
   return { verifier, challenge };
 }
 const decodeJwt = (t) => JSON.parse(atob(t.split(".")[1]));
+const transactionKey = "oauth_transaction";
+const transactionMaxAgeMs = 10 * 60 * 1000;
+
+function consumeTransaction(url, provider) {
+  let pending;
+  try { pending = JSON.parse(sessionStorage.getItem(transactionKey)); } catch { pending = null; }
+  const age = pending && Date.now() - pending.createdAt;
+  if (!pending || !Number.isSafeInteger(pending.createdAt) || age < 0 || age > transactionMaxAgeMs) {
+    sessionStorage.removeItem(transactionKey);
+    throw new Error("Sign-in transaction missing or expired. Start again.");
+  }
+  if (url.searchParams.getAll("code").length !== 1 || !url.searchParams.get("code")
+      || url.searchParams.getAll("state").length !== 1
+      || typeof pending.state !== "string" || !/^[A-Za-z0-9_-]{43}$/.test(pending.state)
+      || url.searchParams.get("state") !== pending.state || pending.provider !== provider
+      || typeof pending.verifier !== "string" || !/^[A-Za-z0-9._~-]{43,128}$/.test(pending.verifier)) {
+    throw new Error("Sign-in transaction does not match. Start again.");
+  }
+  // Consume before the asynchronous exchange; a replay cannot reuse this verifier.
+  sessionStorage.removeItem(transactionKey);
+  sessionStorage.removeItem("pkce_verifier");
+  return pending.verifier;
+}
 
 async function main() {
   const cfg = await (await fetch("./config.json", { cache: "no-store" })).json();
@@ -59,13 +82,13 @@ async function main() {
 
   // --- Step A: Cognito Hosted UI login (auth code + PKCE) ---
   const code = url.searchParams.get("code");
-  if (code) {
+  if (url.searchParams.has("code")) {
     // Returning from Hosted UI — exchange the code for tokens.
+    const verifier = consumeTransaction(url, provider);
     log("Exchanging authorization code for tokens…");
-    const verifier = sessionStorage.getItem("pkce_verifier");
     const body = new URLSearchParams({
       grant_type: "authorization_code", client_id: cfg.userPoolClientId,
-      code, redirect_uri: cfg.redirectUri, code_verifier: verifier || "",
+      code, redirect_uri: cfg.redirectUri, code_verifier: verifier,
     });
     const resp = await fetch(`${cfg.cognitoLoginDomain}/oauth2/token`, {
       method: "POST", headers: { "Content-Type": "application/x-www-form-urlencoded" }, body,
@@ -85,15 +108,17 @@ async function main() {
     // Not signed in (or token stale) — start Hosted UI login.
     log("Redirecting to sign-in…");
     const { verifier, challenge } = await pkce();
-    sessionStorage.setItem("pkce_verifier", verifier);
+    const state = b64url(crypto.getRandomValues(new Uint8Array(32)));
+    sessionStorage.removeItem("pkce_verifier");
+    sessionStorage.setItem(transactionKey, JSON.stringify({ state, verifier, provider, createdAt: Date.now() }));
     const a = new URL(`${cfg.cognitoLoginDomain}/oauth2/authorize`);
     a.searchParams.set("response_type", "code");
     a.searchParams.set("client_id", cfg.userPoolClientId);
     a.searchParams.set("redirect_uri", cfg.redirectUri);
-    a.searchParams.set("scope", "openid email profile mcp-gateway/read");
+    a.searchParams.set("scope", "openid email profile aws.cognito.signin.user.admin mcp-gateway/read");
     a.searchParams.set("code_challenge", challenge);
     a.searchParams.set("code_challenge_method", "S256");
-    a.searchParams.set("state", provider);
+    a.searchParams.set("state", state);
     window.location.href = a.toString();
     return;
   }

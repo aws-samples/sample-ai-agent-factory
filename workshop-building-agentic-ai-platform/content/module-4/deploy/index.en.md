@@ -478,7 +478,7 @@ You should see `Login Succeeded` on the last line. If instead you see `Error sav
 
 ::alert[If using Finch instead of Docker, run `export CDK_DOCKER=finch` in your terminal before deploying.]{type="info"}
 
-FAST's CDK stack **owns** the `/FAST-stack/gateway_url` and `/FAST-stack/gateway_credential_provider` SSM parameters, and the *Connect to Tools Gateway* pages later overwrite them with `put-parameter`. An overwritten parameter survives `cdk destroy`, so if this account has ever deployed and torn down FAST-stack, those parameters can still be sitting there unmanaged — and CloudFormation then refuses to recreate the stack. Clear any orphans first (this is a no-op if FAST-stack already exists, because the parameters are legitimately in use then):
+FAST's CDK stack **owns** the `/FAST-stack/gateway_url` SSM parameter, and the *Connect to Tools Gateway* pages later overwrite it and create `/FAST-stack/gateway_credential_provider` with `put-parameter`. An overwritten parameter survives `cdk destroy`, so if this account has ever deployed and torn down FAST-stack, those parameters can still be sitting there unmanaged — and CloudFormation then refuses to recreate the stack. Clear any orphans first (this is a no-op if FAST-stack already exists, because the parameters are legitimately in use then):
 
 :::code{showCopyAction=true showLineNumbers=false language=bash}
 if ! aws cloudformation describe-stacks --stack-name FAST-stack >/dev/null 2>&1; then

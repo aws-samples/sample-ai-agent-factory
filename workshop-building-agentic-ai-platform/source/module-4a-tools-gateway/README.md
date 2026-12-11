@@ -286,4 +286,4 @@ Open `notebooks/01-two-paths.ipynb` and work through all 6 notebooks in order.
 ### Response sanitization
 
 - Internal fields stripped: `gatewayTargetId`, `embedding`, `securityScanResult`, `createdBy`, `healthCheckMessage`, `lastHealthCheck`
-- Bedrock Guardrails screen tool output for PII and harmful content (fail-open if unavailable)
+- Bedrock Guardrails screen tool output for PII and harmful content. An empty guardrail ID explicitly disables managed screening; when configured, unavailable or invalid decisions withhold the whole response using a static JSON-RPC error. Valid single-item anonymization preserves masked output; an intervention across multiple items is withheld because a combined rewrite cannot be mapped safely. Screening accepts up to eight plain text items and 10,000 UTF-8 bytes per response, with bounded SDK calls and Lambda time checks.

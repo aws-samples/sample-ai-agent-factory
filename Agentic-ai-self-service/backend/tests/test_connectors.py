@@ -617,12 +617,13 @@ def test_catalog_connector_spec_fetched_against_spec_host_not_api_host(monkeypat
         def __exit__(self_inner, *a):
             return False
 
-        def read(self_inner):
-            return b'{"openapi": "3.0.0"}'
+        def read(self_inner, amount=-1):
+            body = b'{"openapi": "3.0.0"}'
+            return body if amount < 0 else body[:amount]
 
     with (
         patch.object(gd, "_validate_outbound_url", side_effect=_fake_validate),
-        patch.object(gd.urllib.request, "urlopen", return_value=_Resp()),
+        patch.object(gd, "no_redirect_urlopen", return_value=_Resp()),
     ):
         gd._deploy_connector_targets(
             ctrl,

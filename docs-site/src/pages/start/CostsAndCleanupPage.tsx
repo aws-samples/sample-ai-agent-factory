@@ -6,6 +6,7 @@ import { PageHeader } from '../../components/PageHeader';
 import { PageMeta } from '../../components/PageMeta';
 import { Section } from '../../components/Section';
 import { SourceLink } from '../../components/SourceLink';
+import { Sources } from '../../components/Sources';
 import { projects } from '../../content/data';
 import { FACT_LABELS, getFacts } from '../../content/facts';
 import { getQuickstarts } from '../../content/quickstarts';
@@ -20,12 +21,12 @@ export function CostsAndCleanupPage() {
     <>
       <PageMeta
         title="Costs and cleanup"
-        description="What each Agentic AI Factory project costs to run, as far as its README says, and how to remove everything afterwards, with source links."
+        description="What each Agentic AI Factory project costs to run as far as its README says, how to tear it down, and what its documents say stays behind, with source links."
       />
       <PageHeader
         eyebrow="Start"
         title="Costs and cleanup"
-        lead="What each of the four samples for agentic AI on Amazon Bedrock and Amazon Bedrock AgentCore costs to run, as far as its documentation says, and how to remove everything afterwards. Where a project publishes no figure, this page says so instead of guessing."
+        lead="What each of the four samples for agentic AI on Amazon Bedrock and Amazon Bedrock AgentCore costs to run, as far as its documentation says, how to tear it down afterwards, and what its documents say stays in the account. Where a project publishes no figure, this page says so instead of guessing."
       />
       <div className="container">
         <StartNav />
@@ -67,6 +68,12 @@ export function CostsAndCleanupPage() {
                     <SmallSource source={quickstart.teardown.source} context={`teardown: ${quickstart.name}`} />
                   </p>
                   {quickstart.teardown.command && <CodeBlock code={quickstart.teardown.command} language="bash" />}
+                  {quickstart.teardown.remains && (
+                    <p>
+                      <strong>What stays behind:</strong> {quickstart.teardown.remains.text}{' '}
+                      <Sources inline sources={quickstart.teardown.remains.sources} />
+                    </p>
+                  )}
                 </div>
               ))}
               <p className={styles.meta}>

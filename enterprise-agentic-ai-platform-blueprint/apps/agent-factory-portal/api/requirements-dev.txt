@@ -1,0 +1,18 @@
+# Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
+# SPDX-License-Identifier: MIT-0
+-r requirements.txt
+pytest==9.2.0
+httpx==0.29.0
+ruff==0.17.6
+# The local server of the README (`uvicorn handler:app`). Pinned like the rest: the checks that install
+# this file must not change between two runs of the same commit.
+uvicorn==0.55.0
+# What the four tools above bring with them, pinned for the same reason.
+certifi==2026.11.20
+click==8.5.1
+h11==0.16.0
+httpcore==1.0.9
+iniconfig==2.3.1
+packaging==26.4
+pluggy==1.7.0
+Pygments==2.21.0

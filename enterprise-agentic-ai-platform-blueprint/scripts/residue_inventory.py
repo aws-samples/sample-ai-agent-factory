@@ -45,6 +45,10 @@ PROJECT_BUCKET = re.compile(r"^(agenticai|(nonprod|prod)-(registry|inferencegate
 PROJECT_LOG_GROUP = re.compile(
     rf"^(/aws/(lambda|codebuild|bedrock-agentcore/runtimes|vendedlogs/[^/]+)/(AgenticAI|agenticai|{STAGE_STACKS}-|WorkloadPipeline|PlatformPipeline)|/agenticai/)"
 )
+#: AWS WAF requires its log groups to start with `aws-waf-logs-`.
+PROJECT_WAF_LOG_GROUP = re.compile(r"^aws-waf-logs-(agenticai|AgenticAI)")
+#: The portal's CloudFront distributions carry this comment (they have no name).
+PROJECT_DISTRIBUTION_COMMENT = re.compile(r"^Agent Factory Portal \(")
 #: AgentCore Identity keeps OAuth2 provider secrets under this service prefix.
 PROJECT_SECRET = re.compile(r"(^(AgenticAI|agenticai)|^bedrock-agentcore-identity!default/oauth2/(AgenticAI|agenticai))")
 #: The exact customer-managed-key descriptions the blueprint's constructs emit
@@ -62,6 +66,7 @@ PROJECT_KEY_DESCRIPTION = re.compile(
     r"|CMK for VPC flow-log encryption\."
     r"|CMK for per-app CloudWatch alarm SNS topic\."
     r"|CMK for short-lived AgenticAI pipeline artifacts"
+    r"|CMK for the owned runtime router log group\."
     r"|Platform-level Bedrock Model Invocation Logging CMK\."
     r"|Platform-shared registry \+ experiment-tracking CMK\."
     r"|AgentCore Memory CMK for .+ \(spec §3\.4\.7\)\."
@@ -102,7 +107,7 @@ def is_project_bucket(name: str) -> bool:
 
 
 def is_project_log_group(name: str) -> bool:
-    return bool(PROJECT_LOG_GROUP.match(name))
+    return bool(PROJECT_LOG_GROUP.match(name) or PROJECT_WAF_LOG_GROUP.match(name))
 
 
 def is_project_secret(name: str) -> bool:
@@ -210,6 +215,15 @@ class Inventory:
     def tables(self) -> list[str]:
         return [t for t in paged(self.client("dynamodb"), "list_tables", "TableNames") if is_project_name(t)]
 
+    def queues(self) -> list[str]:
+        """SQS queues by name (the last path segment of the queue URL)."""
+        names = [url.rsplit("/", 1)[-1] for url in paged(self.client("sqs"), "list_queues", "QueueUrls")]
+        return [name for name in names if is_project_name(name)]
+
+    def rules(self) -> list[str]:
+        """Amazon EventBridge rules of the default event bus, by name."""
+        return [r["Name"] for r in paged(self.client("events"), "list_rules", "Rules") if is_project_name(r["Name"])]
+
     def user_pools(self) -> list[str]:
         items = paged(self.client("cognito-idp"), "list_user_pools", "UserPools", MaxResults=60)
         return [p["Name"] for p in items if is_project_name(p["Name"])]
@@ -230,6 +244,41 @@ class Inventory:
         cw = self.client("cloudwatch")
         names = [a["AlarmName"] for a in paged(cw, "describe_alarms", "MetricAlarms")]
         return [n for n in names if is_project_name(n)]
+
+    def http_apis(self) -> list[str]:
+        return [a["Name"] for a in paged(self.client("apigatewayv2"), "get_apis", "Items") if is_project_name(a["Name"])]
+
+    # CloudFront and CloudFront-scope AWS WAF are global services whose API
+    # lives in us-east-1; they are inventoried with --global.
+
+    def distributions(self) -> list[str]:
+        cloudfront = self.session.client("cloudfront", config=CFG)
+        found: list[str] = []
+        marker = None
+        while True:
+            kwargs = {"Marker": marker} if marker else {}
+            page = cloudfront.list_distributions(**kwargs).get("DistributionList", {})
+            found += [
+                d["Comment"] for d in page.get("Items", []) if PROJECT_DISTRIBUTION_COMMENT.match(d.get("Comment", ""))
+            ]
+            marker = page.get("NextMarker")
+            if not page.get("IsTruncated"):
+                return found
+
+    def cloudfront_scope(self, operation: str, key: str) -> Callable[[], list[str]]:
+        def run() -> list[str]:
+            waf = self.session.client("wafv2", region_name="us-east-1", config=CFG)
+            found: list[str] = []
+            marker = None
+            while True:
+                kwargs = {"Scope": "CLOUDFRONT", **({"NextMarker": marker} if marker else {})}
+                page = getattr(waf, operation)(**kwargs)
+                found += [item["Name"] for item in page.get(key, []) if is_project_name(item["Name"])]
+                marker = page.get("NextMarker")
+                if not marker or not page.get(key):
+                    return found
+
+        return run
 
     def delivery_sources(self) -> list[str]:
         return [d["name"] for d in paged(self.client("logs"), "describe_delivery_sources", "deliverySources") if "agenticai" in d["name"].lower()]
@@ -268,11 +317,17 @@ class Inventory:
         s("kms keys PendingDeletion", self.kms_keys("PendingDeletion"))
         s("ssm parameters /agenticai/", self.ssm_parameters)
         s("dynamodb tables", self.tables)
+        s("sqs queues", self.queues)
+        s("eventbridge rules", self.rules)
         s("cognito user pools", self.user_pools)
         s("bedrock guardrails", self.guardrails)
         s("cloudwatch alarms", self.alarms)
         s("ecr repositories", self.ecr_repositories)
+        s("api gateway http apis", self.http_apis)
         if include_global:
+            s("cloudfront distributions (global)", self.distributions)
+            s("wafv2 web acls (cloudfront scope)", self.cloudfront_scope("list_web_acls", "WebACLs"))
+            s("wafv2 ip sets (cloudfront scope)", self.cloudfront_scope("list_ip_sets", "IPSets"))
             s("iam roles (global)", self.roles)
             s("s3 buckets (global)", self.buckets)
         return self.rows

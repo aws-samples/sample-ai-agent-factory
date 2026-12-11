@@ -26,6 +26,7 @@ from aws_cdk import (
     RemovalPolicy,
     Stack,
     aws_cognito as cognito,
+    aws_cloudwatch as cloudwatch,
     aws_events as events,
     aws_events_targets as events_targets,
     aws_iam as iam,
@@ -267,6 +268,25 @@ class AgentCoreGatewayStack(Stack):
                     }
                 },
             )
+        )
+        cloudwatch.Alarm(
+            self, "GuardrailFailureAlarm",
+            metric=cloudwatch.MathExpression(
+                expression="screening + invocation",
+                using_metrics={
+                    "screening": cloudwatch.Metric(
+                        namespace="AgentCoreGateway", metric_name="GuardrailFailure",
+                        dimensions_map={"FunctionName": response_fn.function_name},
+                        statistic="Sum", period=Duration.minutes(1),
+                    ),
+                    "invocation": response_fn.metric_errors(period=Duration.minutes(1), statistic="Sum"),
+                },
+                period=Duration.minutes(1),
+            ),
+            threshold=1, evaluation_periods=1,
+            comparison_operator=cloudwatch.ComparisonOperator.GREATER_THAN_OR_EQUAL_TO_THRESHOLD,
+            treat_missing_data=cloudwatch.TreatMissingData.NOT_BREACHING,
+            alarm_description="Managed screening or interceptor invocation failure, including startup errors",
         )
         # Grant Bedrock Guardrails
         response_fn.add_to_role_policy(iam.PolicyStatement(

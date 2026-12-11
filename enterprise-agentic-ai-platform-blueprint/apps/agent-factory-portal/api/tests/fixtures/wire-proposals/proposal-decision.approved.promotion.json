@@ -1,0 +1,73 @@
+{
+  "status": 200,
+  "body": {
+    "action": "proposal_approve",
+    "outcome": "allowed",
+    "proposal_id": "ws1.travel-agent.20261130T100033Z-000000000004",
+    "status": "approved",
+    "reason": "Reviewed with the owners of the Workstream.",
+    "descriptor": {
+      "schema_version": "agenticai.portal-change-descriptor/1.0",
+      "proposal_id": "ws1.travel-agent.20261130T100033Z-000000000004",
+      "kind": "policy_mode",
+      "tenant_id": "ws1",
+      "agent_id": "travel-agent",
+      "environments": [
+        "nonprod",
+        "prod"
+      ],
+      "change": {
+        "from": "LOG_ONLY",
+        "to": "ENFORCE"
+      },
+      "path": "changes/ws1/travel-agent/20261130T100033Z-000000000004.json",
+      "applies_to": {
+        "context_key": "agenticai/gatewayPolicyEngineMode",
+        "expected_current_value": "LOG_ONLY",
+        "new_value": "ENFORCE"
+      },
+      "effect": "This file records a change that one person proposed and a second person approved in the Agent Factory Portal. It changes nothing by itself. It takes effect only when it is merged in the repository and the Workload pipeline of the Workstream has run with the new value.",
+      "where_the_pipeline_takes_the_value": [
+        "Today the Workload pipeline takes the policy mode from the CDK context value agenticai/gatewayPolicyEngineMode that its stack was deployed with: OFF when it is not set, and one value for both stages.",
+        "bin/agentic-ai-platform.ts reads it, and pipelines/workload-pipeline-stack.ts writes it into the Synth step as a --context argument.",
+        "No file of the repository sets it, so merging this file changes no run of the pipeline. The person who operates the pipeline deploys the Workload pipeline stack again with the new value, and the mode changes when the pipeline has then run."
+      ],
+      "proposed": {
+        "by_role": "platform",
+        "at": "2026-11-30T10:00:33.000000Z",
+        "reason": "The agents of the team need this change.",
+        "request_id": "00000000-0000-4000-8000-000000000016"
+      },
+      "approved": {
+        "by_role": "security",
+        "at": "2026-11-30T10:00:41.000000Z",
+        "reason": "Reviewed with the owners of the Workstream.",
+        "request_id": "00000000-0000-4000-8000-000000000019"
+      },
+      "promotion_check": {
+        "verdict": "would_deny",
+        "totals": {
+          "allow": 40,
+          "deny": 2,
+          "no_determining_policy": 1,
+          "mismatch_errors": 0
+        },
+        "window": {
+          "from": "2026-01-08T11:00:00Z",
+          "to": "2026-01-15T11:00:00Z",
+          "days": 7
+        },
+        "check_sha256": "04a8612252c175049ba2100ac596342559c1dceda6a6b5ad20ca45acc6cd6f6e",
+        "acknowledged": true
+      },
+      "checked": [
+        "Every Tool Gateway of the Workstream that the portal's reader found was in the mode this change starts from when the proposal was approved.",
+        "The promotion check of every Tool Gateway of the Workstream was read when the proposal was approved. Its counts are in promotion_check."
+      ],
+      "sha256": "06592d52bde10e563cbe7ba7a20d00b2fdf3d534ed0ce2e1bfc4e1bc6f3a7ec6"
+    },
+    "note": "The proposal is approved, and nothing that is deployed was changed. The change descriptor takes effect only when it is merged in the repository and the Workload pipeline of the Workstream has run with the new value. Today that pipeline takes the value from the CDK context value agenticai/gatewayPolicyEngineMode that its stack was deployed with, not from a file of the repository, so the person who operates the pipeline deploys the Workload pipeline stack again with the new value. The descriptor says the same, under where_the_pipeline_takes_the_value.",
+    "request_id": "00000000-0000-4000-8000-000000000019",
+    "audit_complete": true
+  }
+}

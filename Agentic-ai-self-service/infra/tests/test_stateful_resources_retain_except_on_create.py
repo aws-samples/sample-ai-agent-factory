@@ -52,6 +52,7 @@ def _resources(environment_name: str) -> dict:
         environment_name=environment_name,
         project_name="agentcore-workflow",
         env=cdk.Environment(region="us-east-1", account="123456789012"),
+        disposable_tables=environment_name == "dev",
     )
     return Template.from_stack(stack).to_json()["Resources"]
 
@@ -126,11 +127,11 @@ def test_destroy_envs_retain_nothing(destroy_env):
 
 
 def test_the_governed_resource_set_is_identical_across_env_classes(prod_like, destroy_env):
-    """Only the VALUE of the policy may differ between environment classes, never WHICH
-    resources are governed -- otherwise a prod-only resource could slip in unprotected."""
+    """Shared resource IDs stay identical; disposable fixtures omit the backup key."""
     prod_set = {lid for lid, _ in _governed(prod_like)}
     dev_set = {lid for lid, _ in _governed(destroy_env)}
-    assert prod_set == dev_set, f"governed resource sets differ: {prod_set ^ dev_set}"
+    assert dev_set <= prod_set, f"unexpected fixture-only resources: {dev_set - prod_set}"
+    assert prod_set - dev_set == {"DataBackupKeyD8F56E39"}
     assert len(prod_set) >= 19, (
         f"expected tables+pools+domain+buckets+queues+flow-log group (>=19), saw {len(prod_set)}"
     )

@@ -95,8 +95,16 @@ works identically.
 > Aurora PostgreSQL, ECS Fargate, NAT Gateways, Application Load Balancers, CloudFront, Lambda,
 > and Amazon Bedrock model invocations) in **your chosen region**. Tear everything down with
 > `./deploy-cfn.sh destroy` when you finish to stop charges.
+> That teardown also deletes the Registry's DocumentDB cluster, which CloudFormation alone retains,
+> with its records and automated backups, and so does `./deploy-cfn.sh cleanup` for a Registry stack
+> that is in a failed state; see [`docs/data-recovery.md`](docs/data-recovery.md).
 
 ### Quick start (self-paced)
+
+The deployer reuses an existing active Transaction Search configuration in the
+selected account and Region. It preserves that configuration's indexing settings
+and leaves it outside the workshop stack. On a fresh account, the workshop creates
+and manages its own configuration.
 
 ```bash
 git clone https://github.com/aws-samples/sample-ai-agent-factory.git
@@ -106,14 +114,18 @@ cd sample-ai-agent-factory/workshop-building-agentic-ai-platform
 aws configure set region us-west-2   # or us-east-1, eu-west-1
 
 # Deploy all 5 stacks (LLM Gateway, MCP Registry, Tools Gateway, AgentCore, Code Editor IDE)
-./scripts/self-service-deploy.sh        # ~30-45 min; prints the IDE URL + password at the end
+./scripts/self-service-deploy.sh        # ~30-45 min; prints the IDE URL and password secret ARN
 
 # Verify the environment is healthy (use the region you deployed into)
 ./scripts/self-test.sh -r "$(aws configure get region)"   # expect: 5 passed, 0 failed
 
 ```
 
-Open the printed IDE URL, sign in with the generated `IdePassword`, and follow the workshop guide
+If account VPC Block Public Access blocks ingress, the preflight stops before provisioning. Pass `--allow-cloudfront-origin-bpa-exclusions` to explicitly create exceptions for the Registry's three public ALB subnets and the IDE's selected public subnet. The account-wide block remains enabled, and both origin security groups continue to admit only CloudFront on port 80. Accounts that prohibit exclusions must use a networking design approved by their administrator.
+
+When using scoped deployment permissions, the opt-in also needs `ec2:CreateVpcBlockPublicAccessExclusion`, `ec2:ModifyVpcBlockPublicAccessExclusion`, `ec2:DeleteVpcBlockPublicAccessExclusion`, and creation-time `ec2:CreateTags`. Grant these only to the deploying principal or CloudFormation executor, scoped to the selected workshop subnet ARNs and workshop-tagged exclusion resources. The participant policies do not gain these write permissions, and the deployment never calls `ModifyVpcBlockPublicAccessOptions`.
+
+Open the printed IDE URL, retrieve the password field from `IdePasswordSecretArn` through authorized Secrets Manager access, sign in, and follow the workshop guide
 starting at **Module 1**. The full self-paced walkthrough lives in
 `content/introduction/getting-started/self-service.en.md`.
 
@@ -155,6 +167,15 @@ that otherwise blocks VPC deletion).
 # When finished, tear everything down to stop charges
 ./deploy-cfn.sh destroy
 ```
+
+`destroy` removes the five stacks and, with the Registry stack, what CloudFormation alone retains of
+it: the DocumentDB cluster with its records and automated backups, its two credential secrets and,
+after a 30-day waiting period, its encryption key. To keep the records, take a manual snapshot first;
+the "Teardown" section of [`docs/data-recovery.md`](docs/data-recovery.md) says how and why.
+`./deploy-cfn.sh cleanup` deletes the stacks that are in a failed state, a stack whose delete is
+already running, and a stack that holds nothing but a change set that was never executed. It leaves
+a healthy stack alone, and one that CloudFormation is still creating, updating or rolling back. It
+deletes a failed Registry stack as `destroy` does, with its cluster and its records.
 
 ## Repository structure
 
@@ -221,6 +242,10 @@ git push -u origin feature/{scope-of-change}
   `{{% notice %}}` shortcodes.
 - Markdown → `/content/`, images → `/static/img/`, CloudFormation → `/static/cfn/`.
 - Run `cfn-lint` on any changed template and the module unit tests (`pytest`) before pushing.
+- A pull request that touches this folder runs `.github/workflows/workshop-ci.yml` (Python 3.13, no
+  AWS credentials): shell syntax, the participant policy parity check and
+  `python -m pytest scripts/tests tests`, which runs `deploy-cfn.sh`, the helper scripts and the
+  by-hand block of the cleanup page (in bash and in zsh) against stand-ins for `aws` and `yq`.
 
 ## Security
 

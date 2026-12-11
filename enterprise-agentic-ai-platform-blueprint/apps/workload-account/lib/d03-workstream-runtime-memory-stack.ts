@@ -39,11 +39,14 @@ import {
 import { CfnMemory, CfnRuntime } from "aws-cdk-lib/aws-bedrockagentcore";
 import { Platform } from "aws-cdk-lib/aws-ecr-assets";
 import { DockerImageAsset } from "aws-cdk-lib/aws-ecr-assets";
+import type { GatewayModelServiceTier } from "@agenticai/platform-baselines";
 import {
   ArnPrincipal,
+  CfnManagedPolicy,
   Effect,
   ManagedPolicy,
   PolicyDocument,
+  PermissionsBoundary as RolePermissionsBoundary,
   PolicyStatement,
   Role,
   ServicePrincipal,
@@ -55,6 +58,7 @@ import {
   Runtime as LambdaRuntime,
 } from "aws-cdk-lib/aws-lambda";
 import { Provider } from "aws-cdk-lib/custom-resources";
+import { bindReviewedIdentityProviderFramework } from "./identity-provider-framework";
 import { NagSuppressions } from "cdk-nag";
 import { Construct } from "constructs";
 import { createHash } from "node:crypto";
@@ -71,6 +75,8 @@ export interface AllocationTagInputs {
 export interface D03WorkstreamRuntimeMemoryStackProps
   extends StackProps, AllocationTagInputs {
   readonly envName: "nonprod" | "prod";
+  /** Optional owned isolated-bootstrap boundary for the generated-agent identity provisioner only. */
+  readonly identityProvisionerPermissionsBoundaryName?: string;
   /**
    * Days short-term Memory events are retained. AgentCore requires 3–365.
    * Default 30.
@@ -157,6 +163,8 @@ export interface GeneratedAgentRuntimeConfig {
   readonly inferenceGatewayUrl: string;
   /** Allow-listed provider-qualified model id for inference. */
   readonly modelId: string;
+  /** Requested inference service tier. Defaults to Standard. */
+  readonly serviceTier?: GatewayModelServiceTier;
   /** Mandatory Bedrock Guardrail identifier applied on every inference call. */
   readonly guardrailId: string;
   /** Exact subscribed qualified tool names (`<TargetName>___<ToolName>`). */
@@ -181,206 +189,59 @@ const NETWORK_MODE_PUBLIC = "PUBLIC";
  * read in-process only and never logged or returned.
  */
 const CREDENTIAL_PROVIDER_HANDLER = `
+"""Source-role custom-resource handler: exact-version Invoke only."""
+if not __debug__:
+    raise RuntimeError("Optimized Python is forbidden")
 import json
+import re
 import time
 import boto3
-from botocore.exceptions import ClientError
-
-_NOT_FOUND = ("ResourceNotFoundException", "ResourceNotFound")
-_TERMINAL = ("CREATE_FAILED", "UPDATE_FAILED", "DELETE_FAILED")
-_PENDING = ("CREATING", "UPDATING", "DELETING")
+from botocore.config import Config
 
 
-def _error_code(error):
-    return error.response["Error"]["Code"]
-
-
-def _is_not_found(error):
-    return _error_code(error) in _NOT_FOUND
-
-
-def _is_already_exists(error):
-    code = _error_code(error)
-    message = error.response["Error"].get("Message", "")
-    return (
-        "AlreadyExists" in code
-        or "Conflict" in code
-        or (code == "ValidationException" and "already exists" in message)
-    )
-
-
-def _assert_tags(client, resource_arn, expected_tags):
-    live = client.list_tags_for_resource(resourceArn=resource_arn).get("tags", {})
-    if live == expected_tags:
-        return
-    raise RuntimeError("Refusing resource with missing or foreign ownership tags")
-
-
-def _workload_arn(directory_arn, name):
-    return directory_arn + "/workload-identity/" + name
-
-
-def _assert_workload_owned(client, name, expected_arn, tags):
-    response = client.get_workload_identity(name=name)
-    if response.get("name") != name or response.get("workloadIdentityArn") != expected_arn:
-        raise RuntimeError("Workload identity response does not match the exact expected identity")
-    _assert_tags(client, expected_arn, tags)
-
-
-def _unique_workload_name(prefix, request_id):
-    # Live-proven (2026-09-23, five consecutive rollbacks): a FIXED deterministic
-    # WorkloadIdentity name is not a safe dependency. TagResource on an existing
-    # identity returns a service 500; after DeleteWorkloadIdentity the name is
-    # tombstoned -- GetWorkloadIdentity reports not-found while
-    # CreateWorkloadIdentity keeps reporting 'already exists' (CLI-reproduced,
-    # persisting > 20 minutes). Every Create therefore mints a fresh name from
-    # the CloudFormation RequestId (unique per lifecycle request), and the
-    # Runtime learns the name from this resource's attributes, never from a
-    # synth-time constant. Ownership is proven by exact ARN + all five tags.
-    suffix = "".join(ch for ch in request_id.lower() if ch in "0123456789abcdef")[:12]
-    if len(suffix) < 12:
-        raise RuntimeError("CloudFormation RequestId did not yield a 12-hex workload suffix")
-    return prefix + "_" + suffix
-
-
-def _assert_provider_owned(client, name, expected_arn, tags):
-    response = client.get_oauth2_credential_provider(name=name)
-    if response.get("name") != name or response.get("credentialProviderArn") != expected_arn:
-        raise RuntimeError("Credential provider response does not match the exact expected provider")
-    _assert_tags(client, expected_arn, tags)
-
-
-def _wait_provider(client, provider_name):
-    for _ in range(50):
-        try:
-            response = client.get_oauth2_credential_provider(name=provider_name)
-        except ClientError as e:
-            if _is_not_found(e):
-                time.sleep(5)
-                continue
-            raise
-        status = response.get("status")
-        if status == "READY":
-            return
-        if status in _TERMINAL:
-            raise RuntimeError("Credential provider reached terminal status " + str(status))
-        if status not in _PENDING:
-            raise RuntimeError("Credential provider returned unknown status " + repr(status))
-        time.sleep(5)
-    raise TimeoutError("Credential provider did not reach READY within 250 seconds")
+def require(value):
+    if not value:
+        raise RuntimeError("Exact immutable broker handoff differs")
 
 
 def on_event(event, context):
-    rt = event["RequestType"]
     props = event["ResourceProperties"]
-    region = props["Region"]
-    provider_name = props["ProviderName"]
-    provider_arn = props["ProviderArn"]
-    workload_prefix = props["WorkloadNamePrefix"]
-    directory_arn = props["WorkloadDirectoryArn"]
-    tags = props["Tags"]
-    client = boto3.client("bedrock-agentcore-control", region_name=region)
-
-    # The physical id carries the exact workload-identity name this resource
-    # owns ("<provider>|<workload>"); Delete and Update read it back so they
-    # only ever touch the identity this resource created.
-    physical_id = event.get("PhysicalResourceId") or ""
-    owned_workload = physical_id.split("|", 1)[1] if "|" in physical_id else None
-
-    if rt == "Delete":
-        try:
-            _assert_provider_owned(client, provider_name, provider_arn, tags)
-            client.delete_oauth2_credential_provider(name=provider_name)
-        except ClientError as e:
-            if not _is_not_found(e):
-                raise
-        if owned_workload and owned_workload.startswith(workload_prefix + "_"):
-            try:
-                _assert_workload_owned(
-                    client, owned_workload, _workload_arn(directory_arn, owned_workload), tags
-                )
-                client.delete_workload_identity(name=owned_workload)
-            except ClientError as e:
-                if not _is_not_found(e):
-                    raise
-        return {"PhysicalResourceId": physical_id or provider_name}
-
-    # Create/Update: read the secret in-process only and bind it to the synth input.
-    secrets = boto3.client("secretsmanager", region_name=region)
-    raw = secrets.get_secret_value(SecretId=props["SecretArn"])["SecretString"]
-    data = json.loads(raw)
-    if data.get("scope") != props["Scope"]:
-        raise RuntimeError("Platform M2M secret scope does not match the synth input")
-    client_id = data["clientId"]
-    client_secret = data["clientSecret"]
-
-    # Update: keep the identity this resource already owns when it is intact
-    # (exact ARN + all five tags); otherwise mint a replacement below.
-    workload_name = None
-    if rt == "Update" and owned_workload and owned_workload.startswith(workload_prefix + "_"):
-        try:
-            _assert_workload_owned(
-                client, owned_workload, _workload_arn(directory_arn, owned_workload), tags
-            )
-            workload_name = owned_workload
-        except ClientError as e:
-            if not _is_not_found(e):
-                raise
-    minted_this_request = False
-    if workload_name is None:
-        workload_name = _unique_workload_name(workload_prefix, event["RequestId"])
-        # A fresh per-request name must never collide; any 'already exists'
-        # here is a real defect (or a tombstone) and fails closed by design.
-        client.create_workload_identity(name=workload_name, tags=tags)
-        _assert_workload_owned(client, workload_name, _workload_arn(directory_arn, workload_name), tags)
-        minted_this_request = True
-
-    provider_config = {
-        "includedOauth2ProviderConfig": {
-            "clientId": client_id,
-            "clientSecret": client_secret,
-            "issuer": data["issuer"],
-            "authorizationEndpoint": data["authorizationEndpoint"],
-            "tokenEndpoint": data["tokenEndpoint"],
-        }
+    require(set(props) == {"ServiceToken", "Region", "BrokerVersionArn", "BrokerConfigSha256"})
+    arn = props["BrokerVersionArn"]
+    account = event["StackId"].split(":")[4]
+    require(re.fullmatch(
+        "arn:aws:lambda:" + re.escape(props["Region"]) + ":" + re.escape(account)
+        + r":function:AgenticAI-D03-(nonprod|prod)-[A-Za-z0-9_-]+-idbroker:[1-9][0-9]*", arn))
+    require(re.fullmatch(r"[a-f0-9]{64}", props["BrokerConfigSha256"]))
+    require(event["RequestType"] in {"Create", "Update", "Delete"})
+    payload = {
+        "schema": 1, "requestType": event["RequestType"], "stackId": event["StackId"],
+        "logicalResourceId": event["LogicalResourceId"], "requestId": event["RequestId"],
+        "physicalResourceId": event.get("PhysicalResourceId", "") if event["RequestType"] != "Create" else "",
+        "notAfter": int(time.time() + min(570, context.get_remaining_time_in_millis() / 1000 - 15)),
     }
-    try:
-        try:
-            client.create_oauth2_credential_provider(
-                name=provider_name,
-                credentialProviderVendor="CognitoOauth2",
-                oauth2ProviderConfigInput=provider_config,
-                tags=tags,
-            )
-        except ClientError as e:
-            if not _is_already_exists(e):
-                raise
-            _assert_provider_owned(client, provider_name, provider_arn, tags)
-            client.update_oauth2_credential_provider(
-                name=provider_name,
-                credentialProviderVendor="CognitoOauth2",
-                oauth2ProviderConfigInput=provider_config,
-            )
-        _wait_provider(client, provider_name)
-        _assert_provider_owned(client, provider_name, provider_arn, tags)
-    except Exception:
-        # Live-proven (2026-09-23): when Create fails, CloudFormation's rollback
-        # Delete arrives with a service-generated PhysicalResourceId, not ours,
-        # so the identity minted above would be orphaned. Compensate here: the
-        # identity is exactly ours (just created + ownership-verified), so
-        # removing it is safe; the original error is re-raised unchanged.
-        if minted_this_request:
-            try:
-                client.delete_workload_identity(name=workload_name)
-            except ClientError:
-                pass
-        raise
-    finally:
-        del client_secret, provider_config, data, raw
-    return {
-        "PhysicalResourceId": provider_name + "|" + workload_name,
-        "Data": {"WorkloadName": workload_name},
-    }
+    body = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()
+    client = boto3.Session(region_name=props["Region"]).client("lambda", config=Config(
+        retries={"total_max_attempts": 1, "mode": "standard"},
+        connect_timeout=5, read_timeout=590, proxies={}))
+    dispatch = client.invoke
+    require(time.time() < payload["notAfter"])
+    # One Invoke. SDK/CFN transport ambiguity never causes a handler-local retry.
+    response = dispatch(FunctionName=arn, InvocationType="RequestResponse", Payload=body)
+    require(response.get("StatusCode") == 200 and not response.get("FunctionError")
+            and response.get("ExecutedVersion") == arn.rsplit(":", 1)[1])
+    raw = response["Payload"].read(4097)
+    require(len(raw) <= 4096)
+    result = json.loads(raw)
+    require(result.get("ok") is True and result.get("requestId") == payload["requestId"]
+            and result.get("requestType") == payload["requestType"]
+            and result.get("brokerConfigSha256") == props["BrokerConfigSha256"]
+            and result.get("brokerOwnsCreatorReceipts") is True)
+    require(isinstance(result.get("physicalResourceId"), str)
+            and isinstance(result.get("workloadName"), str))
+    return {"PhysicalResourceId": result["physicalResourceId"],
+            "Data": {"WorkloadName": result["workloadName"]}}
+
 `;
 
 /*
@@ -450,6 +311,8 @@ const AGENT_IMAGE_SCAN_GATE_HANDLER = `
 import json
 import os
 import re
+import time
+from datetime import datetime, timezone
 
 import boto3
 from botocore.config import Config
@@ -577,29 +440,145 @@ def start_basic_scan(client, registry_id, repository_name, digest):
     return _scan_status(response) or "IN_PROGRESS"
 
 
-def describe_digest_findings(client, registry_id, repository_name, digest):
-    """Read scan state for ONLY this digest — never by mutable tag."""
-    response = client.describe_image_scan_findings(
-        registryId=registry_id,
-        repositoryName=repository_name,
-        imageId={"imageDigest": digest},
-        maxResults=1,
-    )
+def _scan_page_identity(response, registry_id, repository_name, digest):
+    if not isinstance(response, dict):
+        _deny("missing scan response.")
     if response.get("registryId") != registry_id:
         _deny("registry identity drift in DescribeImageScanFindings.")
     if response.get("repositoryName") != repository_name:
         _deny("repository identity drift in DescribeImageScanFindings.")
     if ((response.get("imageId") or {}).get("imageDigest")) != digest:
         _deny("digest identity drift in DescribeImageScanFindings.")
-    return response
+
+
+def _scan_counts(payload):
+    severities = {"INFORMATIONAL", "LOW", "MEDIUM", "HIGH", "CRITICAL"}
+    counts = payload.get("findingSeverityCounts")
+    if (not isinstance(counts, dict) or not set(counts) <= severities
+            or any(type(value) is not int or value < 0 for value in counts.values())):
+        _deny("missing or invalid scan severity counts.")
+    return counts
+
+
+def _scan_page_header(response):
+    payload = response.get("imageScanFindings")
+    if not isinstance(payload, dict):
+        _deny("missing scan findings payload.")
+    _scan_counts(payload)
+    completed = payload.get("imageScanCompletedAt")
+    if (not isinstance(completed, datetime) or completed.tzinfo is None
+            or completed > datetime.now(timezone.utc)):
+        _deny("missing or invalid scan completion timestamp.")
+    source_updated = payload.get("vulnerabilitySourceUpdatedAt")
+    if source_updated is not None and (
+            not isinstance(source_updated, datetime) or source_updated.tzinfo is None
+            or source_updated > datetime.now(timezone.utc)):
+        _deny("invalid vulnerability source timestamp.")
+    return {
+        "imageScanStatus": response.get("imageScanStatus"),
+        "imageId": response.get("imageId"),
+        "metadata": {key: value for key, value in payload.items()
+                     if key not in {"findings", "enhancedFindings"}},
+    }
+
+
+def describe_digest_findings(client, registry_id, repository_name, digest):
+    """Read every bounded findings page for ONLY this exact digest."""
+    iterator = iter(client.get_paginator("describe_image_scan_findings").paginate(
+        registryId=registry_id,
+        repositoryName=repository_name,
+        imageId={"imageDigest": digest},
+        PaginationConfig={"PageSize": 1000},
+    ))
+    deadline = time.monotonic() + 20
+    first = header = None
+    seen_tokens, seen_rows = set(), set()
+    rows = {"findings": [], "enhancedFindings": []}
+    for page_index in range(8):
+        if time.monotonic() >= deadline:
+            _deny("scan pagination deadline exceeded.")
+        response = next(iterator)
+        _scan_page_identity(response, registry_id, repository_name, digest)
+        if first is None:
+            first = response
+            # Pending/terminal/unknown states are handled by the existing
+            # waiter. Only a usable scan may supply qualification evidence.
+            if _classify(_scan_status(response)) != "USABLE":
+                return response
+            header = _scan_page_header(response)
+        payload = response.get("imageScanFindings")
+        token = response.get("nextToken")
+        if token is not None and not isinstance(token, str):
+            _deny("invalid scan pagination token.")
+        # Observed ECR enhanced-scanning terminal response: the continuation
+        # is empty and omits global counters/source time. It is admissible
+        # only after a fully validated first page; never as a first page.
+        empty_terminal = (
+            page_index > 0 and not token
+            and isinstance(payload, dict)
+            and payload == {
+                "findings": [],
+                "imageScanCompletedAt": header["metadata"]["imageScanCompletedAt"],
+            }
+            and response.get("imageScanStatus") == header["imageScanStatus"]
+            and response.get("imageId") == header["imageId"]
+        )
+        if not empty_terminal:
+            if _scan_page_header(response) != header:
+                _deny("scan status, counts or timestamps changed during pagination.")
+            names = [name for name in rows if name in payload]
+            if not names or any(not isinstance(payload[name], list) for name in names):
+                _deny("missing or invalid scan findings lists.")
+            if sum(len(payload[name]) for name in names) > 1000:
+                _deny("scan page exceeds the bounded finding count.")
+            for name in names:
+                for row in payload[name]:
+                    if not isinstance(row, dict) or row.get("severity") not in {
+                            "INFORMATIONAL", "LOW", "MEDIUM", "HIGH", "CRITICAL"}:
+                        _deny("unknown or invalid finding severity.")
+                    if name == "enhancedFindings":
+                        key = row.get("findingArn")
+                        if not isinstance(key, str) or not key:
+                            _deny("missing enhanced finding identity.")
+                    else:
+                        key = json.dumps(row, sort_keys=True, separators=(",", ":"))
+                    identity = (name, key)
+                    if identity in seen_rows:
+                        _deny("duplicate finding during pagination.")
+                    seen_rows.add(identity)
+                    rows[name].append(row)
+        if not token:
+            counts = header["metadata"]["findingSeverityCounts"]
+            all_rows = rows["findings"] + rows["enhancedFindings"]
+            observed = {severity: sum(row["severity"] == severity for row in all_rows)
+                        for severity in {"INFORMATIONAL", "LOW", "MEDIUM", "HIGH", "CRITICAL"}}
+            # A missing severity key is zero only after explicit typed global
+            # counts, complete pagination and exact full-list reconciliation.
+            if any(observed[severity] != counts.get(severity, 0) for severity in observed):
+                _deny("complete findings disagree with global severity counts.")
+            combined = dict(first)
+            combined.pop("nextToken", None)
+            combined["imageScanFindings"] = dict(header["metadata"])
+            combined["imageScanFindings"].update(rows)
+            combined["_scanPaginationComplete"] = True
+            return combined
+        if token in seen_tokens:
+            _deny("repeated scan pagination token.")
+        seen_tokens.add(token)
+    _deny("scan pagination exceeds eight pages.")
 
 
 def blocking_findings(response):
-    """Nonzero counts in the blocking severities, as an ordered dict."""
-    counts = (response.get("imageScanFindings") or {}).get("findingSeverityCounts") or {}
+    """Require complete validated evidence before the unchanged zero gate."""
+    if response.get("_scanPaginationComplete") is not True:
+        _deny("scan findings pagination is incomplete.")
+    payload = response.get("imageScanFindings")
+    if not isinstance(payload, dict):
+        _deny("missing scan findings payload.")
+    counts = _scan_counts(payload)
     blocking = {}
     for severity in sorted(_status_set("BLOCKING_SCAN_SEVERITIES")):
-        observed = int(counts.get(severity) or 0)
+        observed = counts.get(severity, 0)
         if observed > 0:
             blocking[severity] = observed
     return blocking
@@ -632,10 +611,19 @@ def on_event(event, _context):
     if state == "UNKNOWN":
         _deny("refusing image with unknown scan status '" + status + "'.")
     if state == "ABSENT":
-        status = start_basic_scan(client, registry_id, repository_name, digest)
-        started_state = _classify(status)
-        if started_state in ("ABSENT", "TERMINAL", "UNKNOWN"):
-            _deny("refusing non-converging StartImageScan status '" + status + "'.")
+        # Enhanced and newer basic scans omit status from DescribeImages.
+        # Only an explicit absence of digest findings permits a basic start.
+        try:
+            status = _scan_status(describe_digest_findings(
+                client, registry_id, repository_name, digest
+            ))
+        except ClientError as error:
+            if error.response.get("Error", {}).get("Code", "") != "ScanNotFoundException":
+                raise
+            status = start_basic_scan(client, registry_id, repository_name, digest)
+        resolved_state = _classify(status)
+        if resolved_state in ("ABSENT", "TERMINAL", "UNKNOWN"):
+            _deny("refusing non-converging scan status '" + status + "'.")
     return {
         "PhysicalResourceId": "agent-image-scan-" + asset_hash + "-" + contract_hash[:12],
         "Data": {
@@ -716,6 +704,9 @@ export class D03WorkstreamRuntimeMemoryStack extends Stack {
     props: D03WorkstreamRuntimeMemoryStackProps,
   ) {
     super(scope, id, props);
+    if (props.identityProvisionerPermissionsBoundaryName !== undefined && props.agentImageVariant !== "generated-agent") {
+      throw new Error("D03WorkstreamRuntimeMemoryStack: identity provisioner boundary requires the generated-agent variant.");
+    }
 
     // The scan gate adds Lambda, IAM, and Step Functions support resources.
     // Apply the mandatory five-tag contract at stack scope so every taggable
@@ -901,6 +892,12 @@ export class D03WorkstreamRuntimeMemoryStack extends Stack {
         "D03WorkstreamRuntimeMemoryStack: generatedAgentRuntimeConfig.subscribedTools must list at least one qualified tool name.",
       );
     }
+    const serviceTier = cfg.serviceTier === undefined ? "standard" : cfg.serviceTier;
+    if (serviceTier !== "standard" && serviceTier !== "priority") {
+      throw new Error(
+        "D03WorkstreamRuntimeMemoryStack: generatedAgentRuntimeConfig.serviceTier must be standard or priority.",
+      );
+    }
     if (!identityProvider) {
       throw new Error(
         "D03WorkstreamRuntimeMemoryStack: the generated-agent variant requires the inference credential-provider custom resource to supply the workload identity name.",
@@ -917,6 +914,7 @@ export class D03WorkstreamRuntimeMemoryStack extends Stack {
       AGENTCORE_REGION: this.region,
       AGENTCORE_GUARDRAIL_ID: cfg.guardrailId,
       AGENTCORE_MODEL_ID: cfg.modelId,
+      AGENTCORE_INFERENCE_SERVICE_TIER: serviceTier,
       AGENTCORE_GATEWAY_URL: cfg.mcpGatewayUrl,
       AGENTCORE_INFERENCE_GATEWAY_URL: cfg.inferenceGatewayUrl,
       AGENTCORE_SUBSCRIBED_TOOLS: cfg.subscribedTools.join(","),
@@ -968,188 +966,84 @@ export class D03WorkstreamRuntimeMemoryStack extends Stack {
     props: D03WorkstreamRuntimeMemoryStackProps,
   ): CustomResource {
     if (!props.generatedAgentRuntimeConfig) {
-      throw new Error(
-        "D03WorkstreamRuntimeMemoryStack: generatedAgentRuntimeConfig is required when agentImageVariant is 'generated-agent'.",
-      );
+      throw new Error("generatedAgentRuntimeConfig is required when using the generated-agent.");
     }
-    const cfg = props.generatedAgentRuntimeConfig!;
-    const providerName = this.credentialProviderName(props);
-    const workloadPrefix = this.workloadIdentityNamePrefix(props);
-    const providerArn = `arn:${this.partition}:bedrock-agentcore:${this.region}:${this.account}:token-vault/default/oauth2credentialprovider/${providerName}`;
-    // Family ARNs: the authorizer evaluates create-time tagging against the
-    // LITERAL family ARN ".../workload-identity/*" (live-proven 2026-09-23:
-    // narrowing this to "<prefix>_*" was denied because the request resource
-    // is the literal wildcard string, which "<prefix>_*" does not match). Do
-    // not narrow here; the runtime role's token grant is the place that scopes
-    // to the "<prefix>_*" family of real, named identities.
-    const providerFamilyArn = `arn:${this.partition}:bedrock-agentcore:${this.region}:${this.account}:token-vault/default/oauth2credentialprovider/*`;
-    const workloadFamilyArn = `arn:${this.partition}:bedrock-agentcore:${this.region}:${this.account}:workload-identity-directory/default/workload-identity/*`;
-    // Container ARNs: the modeled parent resource of each create action.
-    const tokenVaultArn = `arn:${this.partition}:bedrock-agentcore:${this.region}:${this.account}:token-vault/default`;
-    const workloadDirectoryArn = `arn:${this.partition}:bedrock-agentcore:${this.region}:${this.account}:workload-identity-directory/default`;
-
+    const boundaryName = props.identityProvisionerPermissionsBoundaryName;
+    const qualifier = this.node.tryGetContext("agenticai/bootstrapQualifier");
+    const defaultName = this.node.tryGetContext("agenticai/workloadRoleBoundaryName");
+    const expectedName = typeof defaultName === "string" && defaultName.endsWith("-RoleBoundary")
+      ? defaultName.replace(/-RoleBoundary$/, "-IdentityProvisionerBoundary") : undefined;
+    if (typeof qualifier !== "string" || qualifier === "hnb659fds" ||
+        !/^[A-Za-z0-9]{1,10}$/.test(qualifier) || boundaryName !== expectedName ||
+        typeof boundaryName !== "string") {
+      throw new Error("Identity broker delegation requires the reviewed owned provisioner boundary.");
+    }
     const roleName = `AgenticAI-D03-${props.envName}-${props.tenantId}-${props.agentId}-idprov`;
     if (roleName.length > 64) {
-      throw new Error(
-        `D03WorkstreamRuntimeMemoryStack: credential-provider role name '${roleName}' exceeds 64 characters.`,
-      );
+      throw new Error("Identity provisioner name exceeds 64 characters.");
     }
+    const rawBindings = this.node.tryGetContext("agenticai/identityProvisionerBrokerByAllocation");
+    // CDK CLI supplies context as strings; retain the original per-allocation checks.
+    let bindings = rawBindings;
+    if (typeof bindings === "string") {
+      try {
+        bindings = JSON.parse(bindings);
+      } catch {
+        throw new Error("Identity broker requires an exact reviewed published version/config binding for this allocation.");
+      }
+    }
+    const key = `${this.account}:${this.region}:${props.envName}:${props.tenantId}:${props.agentId}`;
+    const binding = bindings?.[key];
+    const brokerName = `AgenticAI-D03-${props.envName}-${props.tenantId}-${props.agentId}-idbroker`;
+    const expectedPrefix = `arn:aws:lambda:${this.region}:${this.account}:function:${brokerName}:`;
+    if (typeof binding !== "object" || binding === null ||
+        Object.keys(binding).sort().join(",") !== "configSha256,versionArn" ||
+        typeof binding.versionArn !== "string" || !binding.versionArn.startsWith(expectedPrefix) ||
+        !/^[1-9][0-9]*$/.test(binding.versionArn.slice(expectedPrefix.length)) ||
+        typeof binding.configSha256 !== "string" || !/^[a-f0-9]{64}$/.test(binding.configSha256)) {
+      throw new Error("Identity broker requires an exact reviewed published version/config binding for this allocation.");
+    }
+    const sourceFunctionArn = `arn:${this.partition}:lambda:${this.region}:${this.account}:function:${roleName}`;
     const role = new Role(this, "InferenceCredProviderRole", {
       roleName,
       assumedBy: new ServicePrincipal("lambda.amazonaws.com"),
-      description:
-        "Pipeline-owned Workstream role that seeds the CognitoOauth2 credential provider from the Platform M2M secret.",
+      description: "Delegates this allocation's identity lifecycle to the exact immutable owned broker version.",
       inlinePolicies: {
-        SeedCredentialProvider: new PolicyDocument({
-          statements: [
-            new PolicyStatement({
-              sid: "ReadPlatformM2mSecret",
-              effect: Effect.ALLOW,
-              actions: [
-                "secretsmanager:GetSecretValue",
-                "secretsmanager:DescribeSecret",
-              ],
-              resources: [cfg.m2mSecretArn],
-            }),
-            new PolicyStatement({
-              // Live-proven (2026-09-23): CreateOauth2CredentialProvider with a
-              // MANAGED client secret stores it in a Secrets Manager secret it
-              // creates on the CALLER's behalf and fails closed with
-              // "not authorized to perform: secretsmanager:CreateSecret". The
-              // service names those secrets under its reserved
-              // "bedrock-agentcore-identity!" prefix, so the grant is scoped to
-              // that family in this account/region only -- never the Platform
-              // M2M secret, never a bare "*".
-              sid: "AllowServiceManagedProviderSecret",
-              effect: Effect.ALLOW,
-              actions: [
-                "secretsmanager:CreateSecret",
-                "secretsmanager:TagResource",
-              ],
-              resources: [
-                `arn:${this.partition}:secretsmanager:${this.region}:${this.account}:secret:bedrock-agentcore-identity!*`,
-              ],
-            }),
-            new PolicyStatement({
-              // Live-proven (2026-09-24 teardown): DeleteOauth2CredentialProvider
-              // deletes that managed secret as the CALLER and fails closed with
-              // "not authorized to perform: secretsmanager:DeleteSecret",
-              // leaving the stack DELETE_FAILED. Unlike create, the secret's
-              // name is known at delete time -- the service names it
-              // "<prefix>default/oauth2/<providerName>-<random>" -- so this
-              // grant is pinned to exactly this provider's secret (trailing
-              // "-*" covers only the Secrets Manager random suffix).
-              sid: "AllowServiceManagedProviderSecretDelete",
-              effect: Effect.ALLOW,
-              actions: ["secretsmanager:DeleteSecret"],
-              resources: [
-                `arn:${this.partition}:secretsmanager:${this.region}:${this.account}:secret:bedrock-agentcore-identity!default/oauth2/${providerName}-*`,
-              ],
-            }),
-            new PolicyStatement({
-              sid: "DecryptPlatformM2mSecret",
-              effect: Effect.ALLOW,
-              actions: ["kms:Decrypt"],
-              resources: ["*"],
-              conditions: {
-                StringEquals: {
-                  "kms:ViaService": `secretsmanager.${this.region}.amazonaws.com`,
-                  "kms:EncryptionContext:SecretARN": cfg.m2mSecretArn,
-                },
-              },
-            }),
-            new PolicyStatement({
-              sid: "InitializeDefaultTokenVault",
-              effect: Effect.ALLOW,
-              actions: ["bedrock-agentcore:CreateTokenVault"],
-              resources: [tokenVaultArn],
-            }),
-            new PolicyStatement({
-              // Service reference (bedrock-agentcore): the WorkloadIdentity and
-              // Oauth2CredentialProvider actions authorize on BOTH the named
-              // resource and its parent container (`workload-identity-directory`
-              // / `token-vault`). Live-proven three times (2026-09-23): the
-              // exact-ARN scoping was denied for create-time TagResource on the
-              // family, then on the bare directory ARN, then for the post-create
-              // ListTagsForResource read on the same directory ARN. Every
-              // handler call (create/get/update/delete/tag/list-tags) is
-              // therefore granted on the two default containers plus the two
-              // deterministic families in this account/region -- never "*".
-              sid: "ManageIdentityAndProvider",
-              effect: Effect.ALLOW,
-              actions: [
-                "bedrock-agentcore:CreateWorkloadIdentity",
-                "bedrock-agentcore:GetWorkloadIdentity",
-                "bedrock-agentcore:DeleteWorkloadIdentity",
-                "bedrock-agentcore:CreateOauth2CredentialProvider",
-                "bedrock-agentcore:GetOauth2CredentialProvider",
-                "bedrock-agentcore:UpdateOauth2CredentialProvider",
-                "bedrock-agentcore:DeleteOauth2CredentialProvider",
-                "bedrock-agentcore:TagResource",
-                "bedrock-agentcore:ListTagsForResource",
-              ],
-              resources: [
-                workloadDirectoryArn,
-                workloadFamilyArn,
-                tokenVaultArn,
-                providerFamilyArn,
-              ],
-            }),
-          ],
-        }),
+        InvokeOwnedIdentityBroker: new PolicyDocument({ statements: [new PolicyStatement({
+          sid: "InvokeExactImmutableBroker",
+          effect: Effect.ALLOW,
+          actions: ["lambda:InvokeFunction"],
+          resources: [binding.versionArn],
+          conditions: { ArnEquals: { "lambda:SourceFunctionArn": sourceFunctionArn } },
+        })] }),
       },
-      managedPolicies: [
-        ManagedPolicy.fromAwsManagedPolicyName(
-          "service-role/AWSLambdaBasicExecutionRole",
-        ),
-      ],
+      managedPolicies: [ManagedPolicy.fromAwsManagedPolicyName("service-role/AWSLambdaBasicExecutionRole")],
     });
-
+    RolePermissionsBoundary.of(role).apply(
+      ManagedPolicy.fromManagedPolicyName(this, "InferenceCredProviderBoundary", boundaryName),
+    );
     const handler = new LambdaFunction(this, "InferenceCredProviderFn", {
+      functionName: roleName,
       runtime: LambdaRuntime.PYTHON_3_13,
       handler: "index.on_event",
-      // Bounded worst case: 120s delete-wait + 120s name-reservation retry +
-      // 250s provider READY wait. Must exceed the handler's own loops so a
-      // slow path fails on its explicit bound, never on a truncated invoke.
       timeout: Duration.minutes(10),
       role,
       code: Code.fromInline(CREDENTIAL_PROVIDER_HANDLER),
     });
-    const provider = new Provider(this, "InferenceCredProviderProvider", {
-      onEventHandler: handler,
-    });
+    const provider = new Provider(this, "InferenceCredProviderProvider", { onEventHandler: handler });
+    bindReviewedIdentityProviderFramework(provider);
     const resource = new CustomResource(this, "InferenceCredProvider", {
       serviceToken: provider.serviceToken,
       properties: {
-        // A change to any of these re-runs the custom resource.
         Region: this.region,
-        SecretArn: cfg.m2mSecretArn,
-        ProviderName: providerName,
-        ProviderArn: providerArn,
-        // The identity name is minted per Create by the handler (see
-        // _unique_workload_name) and surfaced as the `WorkloadName` attribute.
-        WorkloadNamePrefix: workloadPrefix,
-        WorkloadDirectoryArn: workloadDirectoryArn,
-        Scope: cfg.inferenceScope,
-        Tags: this.allocationTagRecord(props),
+        BrokerVersionArn: binding.versionArn,
+        BrokerConfigSha256: binding.configSha256,
       },
     });
-    NagSuppressions.addResourceSuppressions(
-      role,
-      [
-        {
-          id: "AwsSolutions-IAM5",
-          reason:
-            "SEC-011: bedrock-agentcore WorkloadIdentity/Oauth2CredentialProvider lifecycle and create-time TagResource are scoped to the modeled parent containers (default token vault and workload-identity directory) plus the two deterministic resource families in this account/region -- never a bare '*'; kms:Decrypt is constrained by ViaService + the exact secret's encryption context.",
-        },
-        {
-          id: "AwsSolutions-IAM4",
-          reason:
-            "SEC-005: the AWS-managed AWSLambdaBasicExecutionRole is the standard least-privilege log-write policy for a custom-resource Lambda.",
-        },
-      ],
-      true,
-    );
+    NagSuppressions.addResourceSuppressions(role, [{
+      id: "AwsSolutions-IAM4",
+      reason: "The existing basic log-write attachment is additionally limited by the reviewed purpose boundary to this source handler's log group.",
+    }], true);
     return resource;
   }
 
@@ -1183,6 +1077,8 @@ export class D03WorkstreamRuntimeMemoryStack extends Stack {
     props: D03WorkstreamRuntimeMemoryStackProps,
   ): Record<string, string> {
     return {
+      ...(this.node.tryGetContext("agenticai/workloadRoleBoundaryName")
+        ? { "deployment-scope": "fresh-security-remediation" } : {}),
       "application-id": props.applicationId,
       "agent-id": props.agentId,
       "tenant-id": props.tenantId,
@@ -1320,8 +1216,8 @@ export class D03WorkstreamRuntimeMemoryStack extends Stack {
   }
 
   /**
-   * Least-privilege role for the scan gate: the three exact ECR actions, scoped
-   * to the exact bootstrap container-assets repository ARN. No image, tag, or
+   * Scan gate role: exact repository-scoped ECR actions, plus enhanced finding
+   * reads for isolated production under a stack-owned purpose boundary. No image, tag, or
    * repository deletion action is granted — the shared bootstrap assets must
    * survive this stack's deletion.
    */
@@ -1334,6 +1230,48 @@ export class D03WorkstreamRuntimeMemoryStack extends Stack {
       throw new Error(
         `D03WorkstreamRuntimeMemoryStack: generated image scan gate role name '${roleName}' exceeds 64 characters.`,
       );
+    }
+    // The isolated production scan role has a purpose boundary owned by this
+    // stack. Other roles and nonproduction keep their existing boundaries.
+    const scanBoundaryQualifier = this.node.tryGetContext("agenticai/bootstrapQualifier");
+    const scanDefaultBoundary = this.node.tryGetContext("agenticai/workloadRoleBoundaryName");
+    let imageScanBoundary: ManagedPolicy | undefined;
+    if (props.envName === "prod" && scanBoundaryQualifier !== undefined) {
+      if (typeof scanBoundaryQualifier !== "string" || scanBoundaryQualifier === "hnb659fds" ||
+          !/^[A-Za-z0-9]{1,10}$/.test(scanBoundaryQualifier) ||
+          typeof scanDefaultBoundary !== "string" || !scanDefaultBoundary.endsWith("-RoleBoundary") ||
+          !/^[A-Za-z0-9+=,.@_-]{1,128}$/.test(scanDefaultBoundary)) {
+        throw new Error("Production image scan boundary requires the matching owned isolated workload boundary.");
+      }
+      const scanRoleArn = `arn:${this.partition}:iam::${this.account}:role/${roleName}`;
+      const scanFunctionPrefix = `agenticai-d03-${props.envName}-${props.tenantId}-${props.agentId}-imgscan`;
+      const scanFunctionName = scanFunctionPrefix.length <= 61 ? scanFunctionPrefix
+        : `${scanFunctionPrefix.slice(0, 52)}-${createHash("sha256").update(scanFunctionPrefix).digest("hex").slice(0, 8)}`;
+      const scanConditions = { StringEquals: {
+        "aws:PrincipalArn": scanRoleArn, "aws:RequestedRegion": this.region,
+      } };
+      imageScanBoundary = new ManagedPolicy(this, "AgentImageScanPermissionsBoundary", {
+        managedPolicyName: `AgenticAI-${props.tenantId}-${props.agentId}-${props.envName}-ImageScanBoundary`,
+        description: "Purpose boundary for the production image scan role: exact ECR scan, enhanced finding reads, and its two function logs.",
+        statements: [
+          new PolicyStatement({ sid: "OwnedScanFunctionLogs", effect: Effect.ALLOW,
+            actions: ["logs:CreateLogGroup", "logs:CreateLogStream", "logs:PutLogEvents"],
+            resources: ["oe", "ic"].map(suffix =>
+              `arn:${this.partition}:logs:${this.region}:${this.account}:log-group:/aws/lambda/${scanFunctionName}-${suffix}:*`),
+            conditions: scanConditions }),
+          new PolicyStatement({ sid: "ExactBootstrapRepositoryScan", effect: Effect.ALLOW,
+            actions: ["ecr:DescribeImageScanFindings", "ecr:DescribeImages", "ecr:StartImageScan"],
+            resources: [asset.repository.repositoryArn], conditions: scanConditions }),
+          new PolicyStatement({ sid: "ReadEnhancedScanMetadata", effect: Effect.ALLOW,
+            actions: ["inspector2:ListCoverage", "inspector2:ListFindings"],
+            resources: ["*"], conditions: scanConditions }),
+        ],
+      });
+      (imageScanBoundary.node.defaultChild as CfnManagedPolicy).overrideLogicalId("AgentImageScanPermissionsBoundary");
+      NagSuppressions.addResourceSuppressions(imageScanBoundary, [{
+        id: "AwsSolutions-IAM5", appliesTo: ["Resource::*"],
+        reason: "Inspector ListCoverage and ListFindings have no resource-level authorization; this boundary limits them to the exact scan role and deployment region.",
+      }], true);
     }
     const role = new Role(this, "AgentImageScanGateRole", {
       roleName,
@@ -1353,6 +1291,12 @@ export class D03WorkstreamRuntimeMemoryStack extends Stack {
               ],
               resources: [asset.repository.repositoryArn],
             }),
+            ...(imageScanBoundary ? [new PolicyStatement({
+              sid: "ReadEnhancedImageScanMetadata", effect: Effect.ALLOW,
+              actions: ["inspector2:ListCoverage", "inspector2:ListFindings"],
+              resources: ["*"],
+              conditions: { StringEquals: { "aws:RequestedRegion": this.region } },
+            })] : []),
           ],
         }),
       },
@@ -1362,6 +1306,13 @@ export class D03WorkstreamRuntimeMemoryStack extends Stack {
         ),
       ],
     });
+    if (imageScanBoundary) {
+      RolePermissionsBoundary.of(role).apply(imageScanBoundary);
+      NagSuppressions.addResourceSuppressions(role, [{
+        id: "AwsSolutions-IAM5", appliesTo: ["Resource::*"],
+        reason: "Read-only enhanced scan metadata has no resource ARN; the purpose boundary enforces the exact principal and region.",
+      }], true);
+    }
     NagSuppressions.addResourceSuppressions(
       role,
       [
@@ -1614,6 +1565,10 @@ export class D03WorkstreamRuntimeMemoryStack extends Stack {
     new CfnOutput(this, "RuntimeId", {
       description: "AgentCore Runtime id (non-secret).",
       value: this.runtime.attrAgentRuntimeId,
+    });
+    new CfnOutput(this, "RuntimeVersion", {
+      description: "Actual deployed AgentCore Runtime version; never a predicted number.",
+      value: this.runtime.attrAgentRuntimeVersion,
     });
     new CfnOutput(this, "RuntimeStatus", {
       description: "AgentCore Runtime status (non-secret).",

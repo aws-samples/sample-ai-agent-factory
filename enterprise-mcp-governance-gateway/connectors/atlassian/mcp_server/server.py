@@ -14,6 +14,10 @@ Security model (why it's built this way):
     so a compromise of this container leaks no durable secret.
   * Because the call uses the *user's* token, **Atlassian enforces that user's own
     permissions** server-side — defence-in-depth beneath our Cedar policy.
+  * A separately forwarded enterprise access JWT is verified here against the
+    configured Cognito pool and the gateway's current app-client allowlist.
+    Every write also requires its signed ``role`` claim to be ``atlassian-writer``.
+    An Atlassian token alone cannot bypass enterprise write authorization.
   * Runs in **stateless-http** mode (required by AgentCore Runtime): every request is
     self-contained, so the runtime can route to any microVM.
 
@@ -27,6 +31,8 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
+import boto3
+import jwt
 from mcp.server.fastmcp import Context, FastMCP
 from starlette.responses import JSONResponse
 
@@ -38,6 +44,11 @@ logger = logging.getLogger(__name__)
 CLOUD_ID = os.environ["ATLASSIAN_CLOUD_ID"]
 JIRA_BASE = f"https://api.atlassian.com/ex/jira/{CLOUD_ID}/rest/api/3"
 CONFLUENCE_BASE = f"https://api.atlassian.com/ex/confluence/{CLOUD_ID}/wiki"
+ENTERPRISE_TOKEN_HEADER = "X-Enterprise-Access-Token"
+ENTERPRISE_ISSUER = os.environ.get("ENTERPRISE_TOKEN_ISSUER", "")
+ENTERPRISE_GATEWAY_ID = os.environ.get("ENTERPRISE_GATEWAY_ID", "")
+ENTERPRISE_REGION = os.environ.get("ENTERPRISE_REGION", "")
+_jwks_client = None
 
 # nosec B104 - binding 0.0.0.0 is REQUIRED inside the AgentCore Runtime container: the
 # service reaches the server through the container's mapped port, so listening on
@@ -47,43 +58,91 @@ mcp = FastMCP("atlassian-mcp-server", host="0.0.0.0", port=8000, stateless_http=
 
 
 # --- HTTP + auth helpers ----------------------------------------------------
-def _bearer(ctx: Context) -> str:
-    """Per-user Atlassian token from the inbound Authorization header.
+def _enterprise_claims(headers) -> dict:
+    """Verify enterprise identity independently of the provider OAuth token.
 
-    The gateway's OAUTH mcpServer target injects it; we never store it.
+    Only deployment configuration selects the issuer, JWKS destination and
+    gateway. Token-supplied URLs, roles in other headers and proxy markers are
+    never trusted. GetGateway keeps the separately deployed consent SPA's
+    allowed client compatible without broadening trust to the entire pool.
     """
-    req = getattr(ctx.request_context, "request", None)
-    auth = req.headers.get("authorization", "") if req is not None else ""
-    if not auth:
-        # Fail closed: without the injected user token there is nothing to act as.
-        raise RuntimeError("Missing Authorization bearer (gateway did not inject a user token).")
-    return auth[7:] if auth.lower().startswith("bearer ") else auth
+    global _jwks_client
+    try:
+        if not all((ENTERPRISE_ISSUER, ENTERPRISE_GATEWAY_ID, ENTERPRISE_REGION)):
+            raise ValueError
+        auth = headers.get(ENTERPRISE_TOKEN_HEADER, "")
+        if not isinstance(auth, str) or not auth.lower().startswith("bearer "):
+            raise ValueError
+        token = auth[7:]
+        if not token or len(auth) > 4096:
+            raise ValueError
+        if _jwks_client is None:
+            _jwks_client = jwt.PyJWKClient(
+                f"{ENTERPRISE_ISSUER}/.well-known/jwks.json", timeout=5,
+                lifespan=300,
+            )
+        key = _jwks_client.get_signing_key_from_jwt(token)
+        claims = jwt.decode(
+            token, key.key, algorithms=["RS256"], issuer=ENTERPRISE_ISSUER,
+            # Cognito access tokens bind the app client in client_id, not aud.
+            options={"verify_aud": False,
+                     "require": ["iss", "sub", "exp", "iat", "token_use", "client_id"]},
+        )
+        if (claims["token_use"] != "access"
+                or not isinstance(claims["sub"], str) or not claims["sub"]
+                or not isinstance(claims["client_id"], str) or not claims["client_id"]):
+            raise ValueError
+        gateway = boto3.client(
+            "bedrock-agentcore-control", region_name=ENTERPRISE_REGION,
+        ).get_gateway(gatewayIdentifier=ENTERPRISE_GATEWAY_ID)
+        authorizer = gateway.get("authorizerConfiguration", {}).get("customJWTAuthorizer", {})
+        clients = authorizer.get("allowedClients")
+        if (gateway.get("authorizerType") != "CUSTOM_JWT"
+                or authorizer.get("discoveryUrl") != f"{ENTERPRISE_ISSUER}/.well-known/openid-configuration"
+                or not isinstance(clients, list) or not clients
+                or not all(isinstance(client, str) and client for client in clients)
+                or claims["client_id"] not in clients):
+            raise ValueError
+        return claims
+    except Exception:
+        # Neither JWTs nor raw provider/SDK errors belong in tool responses/logs.
+        raise RuntimeError("Enterprise authorization failed.") from None
+
+
+def _bearer(ctx: Context, *, write: bool = False) -> str:
+    """Authorize the enterprise caller, then obtain their provider bearer."""
+    req = getattr(getattr(ctx, "request_context", None), "request", None)
+    headers = req.headers if req is not None else {}
+    claims = _enterprise_claims(headers)
+    if write and claims.get("role") != "atlassian-writer":
+        raise RuntimeError("Enterprise write authorization failed.") from None
+    auth = headers.get("authorization", "")
+    if not isinstance(auth, str) or not auth.lower().startswith("bearer ") or not auth[7:]:
+        raise RuntimeError("Missing provider Authorization bearer.") from None
+    return auth[7:]
 
 
 def _request(method: str, url: str, bearer: str, body=None) -> dict:
-    headers = {"Authorization": f"Bearer {bearer}", "Accept": "application/json"}
-    data = None
-    if body is not None:
-        headers["Content-Type"] = "application/json"
-        data = json.dumps(body).encode()
-    req = urllib.request.Request(url, data=data, headers=headers, method=method)
-    # Only allow https:// — refuse file:/, custom, or plaintext schemes (B310).
-    if not isinstance(url, str) or not url.lower().startswith("https://"):
-        raise ValueError(f"Refusing non-HTTPS Atlassian URL: {url!r}")
     try:
+        if not isinstance(url, str) or not url.lower().startswith("https://"):
+            raise ValueError
+        headers = {"Authorization": f"Bearer {bearer}", "Accept": "application/json"}
+        data = None
+        if body is not None:
+            headers["Content-Type"] = "application/json"
+            data = json.dumps(body).encode()
+        req = urllib.request.Request(url, data=data, headers=headers, method=method)
         with urllib.request.urlopen(req) as resp:  # nosec B310 - scheme checked above
             raw = resp.read()
             return json.loads(raw) if raw else {}
     except urllib.error.HTTPError as e:
-        detail = e.read().decode(errors="replace")
-        # Log the status ONLY — no response body. Atlassian error responses can echo back
-        # user content (issue descriptions, page bodies, comments), so nothing from the
-        # body is written to CloudWatch. The length is logged for triage.
-        logger.error("Atlassian %s %s -> HTTP %s (body suppressed, %d chars)",
-                     method, url, e.code, len(detail))
-        # The caller gets the status only. The body is never propagated either — it can
-        # echo user content, and an MCP tool error surfaces to the model/user verbatim.
-        raise RuntimeError(f"Atlassian API {method} {url}: HTTP {e.code}") from e
+        logger.error("Atlassian API request failed (HTTP %s)", e.code)
+        raise RuntimeError(f"Atlassian API request failed (HTTP {e.code})") from None
+    except Exception:
+        # URL paths/query, bodies, tokens, and raw exception messages all contain
+        # private arguments. Suppress their traceback chain for every error path.
+        logger.error("Atlassian API request failed")
+        raise RuntimeError("Atlassian API request failed") from None
 
 
 def _adf(text: str) -> dict:
@@ -135,7 +194,7 @@ def createJiraIssue(projectKey: str, summary: str, issueType: str = "Task",
                        "issuetype": {"name": issueType}}}
     if description:
         body["fields"]["description"] = _adf(description)
-    d = _request("POST", f"{JIRA_BASE}/issue", _bearer(ctx), body=body)
+    d = _request("POST", f"{JIRA_BASE}/issue", _bearer(ctx, write=True), body=body)
     return {"key": d.get("key"), "id": d.get("id")}
 
 
@@ -148,7 +207,7 @@ def editJiraIssue(issueKey: str, summary: str = "", description: str = "",
         fields["summary"] = summary
     if description:
         fields["description"] = _adf(description)
-    _request("PUT", f"{JIRA_BASE}/issue/{urllib.parse.quote(issueKey)}", _bearer(ctx),
+    _request("PUT", f"{JIRA_BASE}/issue/{urllib.parse.quote(issueKey)}", _bearer(ctx, write=True),
              body={"fields": fields})
     return {"key": issueKey, "status": "updated"}
 
@@ -157,7 +216,7 @@ def editJiraIssue(issueKey: str, summary: str = "", description: str = "",
 def addCommentToJiraIssue(issueKey: str, comment: str, ctx: Context = None) -> dict:
     """Add a comment to a Jira issue."""
     d = _request("POST", f"{JIRA_BASE}/issue/{urllib.parse.quote(issueKey)}/comment",
-                 _bearer(ctx), body={"body": _adf(comment)})
+                 _bearer(ctx, write=True), body={"body": _adf(comment)})
     return {"id": d.get("id"), "created": d.get("created")}
 
 
@@ -165,7 +224,7 @@ def addCommentToJiraIssue(issueKey: str, comment: str, ctx: Context = None) -> d
 def transitionJiraIssue(issueKey: str, transitionId: str, ctx: Context = None) -> dict:
     """Move a Jira issue to a new workflow state by transition id."""
     _request("POST", f"{JIRA_BASE}/issue/{urllib.parse.quote(issueKey)}/transitions",
-             _bearer(ctx), body={"transition": {"id": str(transitionId)}})
+             _bearer(ctx, write=True), body={"transition": {"id": str(transitionId)}})
     return {"key": issueKey, "status": "transitioned"}
 
 
@@ -204,7 +263,7 @@ def createConfluencePage(spaceId: str, title: str, body: str, ctx: Context = Non
     """Create a Confluence page (storage-format body) in a space."""
     payload = {"spaceId": spaceId, "status": "current", "title": title,
                "body": {"representation": "storage", "value": body}}
-    d = _request("POST", f"{CONFLUENCE_BASE}/api/v2/pages", _bearer(ctx), body=payload)
+    d = _request("POST", f"{CONFLUENCE_BASE}/api/v2/pages", _bearer(ctx, write=True), body=payload)
     return {"id": d.get("id"), "title": d.get("title")}
 
 
@@ -216,7 +275,7 @@ def updateConfluencePage(pageId: str, title: str, body: str, version: int,
                "body": {"representation": "storage", "value": body},
                "version": {"number": int(version)}}
     d = _request("PUT", f"{CONFLUENCE_BASE}/api/v2/pages/{urllib.parse.quote(pageId)}",
-                 _bearer(ctx), body=payload)
+                 _bearer(ctx, write=True), body=payload)
     return {"id": d.get("id"), "version": (d.get("version") or {}).get("number")}
 
 

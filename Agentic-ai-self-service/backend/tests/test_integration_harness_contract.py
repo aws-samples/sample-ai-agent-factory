@@ -15,6 +15,7 @@ import re
 import threading
 from collections.abc import Iterable
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 from xml.etree import ElementTree
 
@@ -28,6 +29,20 @@ from tests.integration import test_template_deployments as matrix
 from tests.integration import test_trigger_delivery_matrix as trigger_matrix
 
 _REPO = Path(__file__).resolve().parents[2]
+
+
+def test_wikipedia_gallery_uses_exact_article_title_and_keeps_semantic_oracle() -> None:
+    invocation = next(item for item in matrix._DYNAMIC_WEB_INVOCATIONS if item.tool_name == "wikipedia_search")
+    assert "query Python (programming language)" in invocation.prompt
+    assert matrix._EXPECTED_TOOL_ARGUMENTS["wikipedia_search"] == ({"query": "Python (programming language)"},)
+    assert invocation.response_oracle(
+        {
+            "title": "Python (programming language)",
+            "summary": "Python is a programming language.",
+            "url": "https://en.wikipedia.org/wiki/Python_(programming_language)",
+        }
+    )
+    assert not invocation.response_oracle({"error": "tool_unavailable"})
 
 
 class FakeResponse:
@@ -280,6 +295,8 @@ def test_live_requests_match_the_frontend_composition_boundary() -> None:
         else:
             assert gateway["name"] == expected_name
             assert gateway["targets"] == []
+            assert "targetType" not in gateway
+            assert "targetConfig" not in gateway
 
     assert payloads["web-search-agent"]["gatewayTools"] == []
     assert payloads["strands-gateway-agent"]["gatewayTools"] == []
@@ -311,7 +328,12 @@ def test_live_requests_match_the_frontend_composition_boundary() -> None:
                 "type": "semantic",
                 "name": "support_semantic",
                 "description": "Long-term facts about the customer and their orders, recalled across sessions",
-            }
+            },
+            {
+                "type": "user_preferences",
+                "name": "support_preferences",
+                "description": "Preferred delivery update channels and weekdays, recalled across sessions",
+            },
         ],
     }
     assert payloads["customer-support-assistant"]["observabilityConfig"] == {
@@ -326,7 +348,12 @@ def test_live_requests_match_the_frontend_composition_boundary() -> None:
                 "type": "semantic",
                 "name": "support_semantic",
                 "description": "Long-term facts about the customer and their orders, recalled across sessions",
-            }
+            },
+            {
+                "type": "user_preferences",
+                "name": "support_preferences",
+                "description": "Preferred delivery update channels and weekdays, recalled across sessions",
+            },
         ],
     }
     assert payloads["mcp-server-gateway-target"]["mcpServerConfig"]["tools"] == []
@@ -397,6 +424,60 @@ def test_a_structured_tool_error_cannot_be_hidden_beside_a_valid_candidate() -> 
             oracle=matrix._is_weather_payload,
             label="weather",
         )
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        {"results": [{"text": "A useful public knowledge-graph fact."}]},
+        [{"text": "A useful public search snippet.", "url": "https://example.com"}],
+    ],
+)
+def test_managed_web_search_contract_accepts_documented_optional_source_metadata(payload):
+    # AWS's response schema requires text; title/url/publishedDate are optional.
+    assert matrix._is_web_search_payload(payload)
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        {"results": []},
+        {"results": [{"title": "Public title", "url": "https://example.com"}]},
+        {"results": [{"text": ""}]},
+        {"results": [{"text": 123}]},
+        {"results": [{"text": "Public snippet", "title": []}]},
+        {"results": [{"text": "Public snippet", "url": None}]},
+        {"results": [{"text": "Public snippet", "publishedDate": False}]},
+        {"results": [{"text": "Public snippet"}, {"snippet": "Wrong required field"}]},
+    ],
+)
+def test_managed_web_search_contract_rejects_missing_text_and_malformed_field_types(payload):
+    assert not matrix._is_web_search_payload(payload)
+
+
+def test_web_oracle_failure_retains_only_allowlisted_shape_counters(monkeypatch):
+    text = json.dumps({"results": [{"snippet": "private provider answer", "secret-field": "secret-token"}]})
+    monkeypatch.setattr(matrix, "_invoke_http", lambda *_args, **_kwargs: text)
+    captured = []
+    session = SimpleNamespace(capture_failure_metadata=captured.append)
+    case = matrix.TemplateCase(
+        template_id="web-search-agent",
+        name_token="synthetic",
+        protocol="HTTP",
+        invocations=(matrix._DYNAMIC_WEB_INVOCATIONS[0],),
+    )
+
+    with pytest.raises(AssertionError, match="required structured tool result"):
+        matrix._invoke_http_template(session, case=case, status={"runtime_id": "synthetic-runtime"})
+
+    assert len(captured) == 1
+    assert captured[0]["oracleReason"] == "json_payload_schema_mismatch"
+    assert captured[0]["webTextFields"] == 0
+    assert captured[0]["webSnippetFields"] > 0
+    assert all(type(value) is int for key, value in captured[0].items() if key.startswith("web"))
+    encoded = json.dumps(captured)
+    assert "private provider answer" not in encoded
+    assert "secret-token" not in encoded and "secret-field" not in encoded
 
 
 @pytest.mark.parametrize(

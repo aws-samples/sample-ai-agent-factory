@@ -83,6 +83,9 @@ aws_region = get_context_value(app, "aws_region", default="us-east-1")
 # Raised before PlatformStack exists, so nothing is synthesized for a refused Region.
 aws_region = require_release_region(aws_region)
 project_name = get_context_value(app, "project_name", default="agentcore-workflow")
+disposable_tables_value = get_context_value(app, "disposable_tables", default="false")
+if disposable_tables_value not in ("true", "false"):
+    raise ValueError("disposable_tables must be exactly true or false")
 
 # Optional platform OTEL defaults. When otel_endpoint is provided, every agent
 # the platform deploys (and the platform Lambdas themselves via ADOT) emit
@@ -105,6 +108,7 @@ stack = PlatformStack(
     otel_sample_rate=otel_sample_rate,
     otel_service_name_prefix=otel_service_name_prefix,
     source_identity=derive_source_identity(Path(__file__).resolve().parent.parent),
+    disposable_tables=disposable_tables_value == "true",
 )
 
 # ---------------------------------------------------------------------------

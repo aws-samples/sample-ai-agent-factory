@@ -16,6 +16,7 @@ import {
 import {
   Effect,
   ManagedPolicy,
+  PermissionsBoundary as RolePermissionsBoundary,
   PolicyDocument,
   PolicyStatement,
   Role,
@@ -176,6 +177,196 @@ export class D03WorkstreamRegistryRolesStack extends Stack {
       ],
     });
 
+    // The isolated bootstrap boundary is close to the managed-policy size limit.
+    // Own a compact boundary for this existing provisioning role only; never
+    // edit or copy the shared policy used by the other RegistryRoles principals.
+    const dedicatedGatewayBoundary = this.node.tryGetContext(
+      "agenticai/gatewayAdminBoundary",
+    );
+    if (dedicatedGatewayBoundary !== undefined && dedicatedGatewayBoundary !== false) {
+      const qualifier = this.node.tryGetContext("agenticai/bootstrapQualifier");
+      const defaultBoundary = this.node.tryGetContext(
+        "agenticai/workloadRoleBoundaryName",
+      );
+      const globalBoundary = this.node.tryGetContext(
+        "@aws-cdk/core:permissionsBoundary",
+      );
+      if (
+        (dedicatedGatewayBoundary !== true && dedicatedGatewayBoundary !== "true") ||
+        typeof qualifier !== "string" ||
+        !/^[A-Za-z0-9]{1,10}$/.test(qualifier) ||
+        qualifier === "hnb659fds" ||
+        typeof defaultBoundary !== "string" ||
+        !/^[A-Za-z0-9+=,.@_-]{1,128}$/.test(defaultBoundary) ||
+        !defaultBoundary.endsWith("-RoleBoundary") ||
+        !globalBoundary ||
+        typeof globalBoundary !== "object" ||
+        globalBoundary.name !== defaultBoundary
+      ) {
+        throw new Error(
+          "D03WorkstreamRegistryRolesStack: dedicated GatewayAdmin boundary requires an isolated bootstrap and matching global workload boundary.",
+        );
+      }
+      const boundaryName =
+        `AgenticAI-${props.tenantId}-${props.agentId}-${props.envName}-GatewayAdminBoundary`;
+      if (!/^[A-Za-z0-9+=,.@_-]{1,128}$/.test(boundaryName)) {
+        throw new Error(
+          "D03WorkstreamRegistryRolesStack: invalid dedicated GatewayAdmin boundary name.",
+        );
+      }
+      const gatewayFamily =
+        `arn:${this.partition}:bedrock-agentcore:${this.region}:${this.account}:gateway/*`;
+      // Construct the exact ARN without a GetAtt of GatewayAdminRole: the role
+      // references this boundary, so a policy-to-role reference would cycle.
+      const adminArn =
+        `arn:${this.partition}:iam::${this.account}:role/${names.admin}`;
+      const requestTags = {
+        "deployment-scope": "fresh-security-remediation",
+        deviation: "D-03",
+        "application-id": props.applicationId,
+        "tenant-id": props.tenantId,
+        "agent-id": props.agentId,
+        "cost-centre": props.costCentre,
+        "workload-account-id": this.account,
+        environment: props.envName,
+      };
+      const boundary = new ManagedPolicy(this, "GatewayAdminBoundary", {
+        managedPolicyName: boundaryName,
+        description: "Dedicated isolated D-03 Gateway provisioning boundary.",
+        statements: [
+          new PolicyStatement({
+            sid: "OwnedGatewayLifecycle",
+            actions: [
+              "bedrock-agentcore:GetGateway",
+              "bedrock-agentcore:UpdateGateway",
+              "bedrock-agentcore:DeleteGateway",
+              "bedrock-agentcore:CreateGatewayTarget",
+              "bedrock-agentcore:GetGatewayTarget",
+              "bedrock-agentcore:UpdateGatewayTarget",
+              "bedrock-agentcore:DeleteGatewayTarget",
+              "bedrock-agentcore:ListGatewayTargets",
+            ],
+            resources: [gatewayFamily],
+            conditions: {
+              StringEquals: Object.fromEntries(
+                Object.entries(requestTags).map(([key, value]) => [
+                  `aws:ResourceTag/${key}`,
+                  value,
+                ]),
+              ),
+            },
+          }),
+          // Creation checks this dependent action before gateway tags exist.
+          // IfExists permits missing allocation tags; any present values must
+          // match. Untagged or partially matching gateways can still match,
+          // so this exception does not prove resource ownership.
+          new PolicyStatement({
+            sid: "SynchronizeGatewayTargetsByOwnedAdmin",
+            actions: ["bedrock-agentcore:SynchronizeGatewayTargets"],
+            resources: [gatewayFamily],
+            conditions: {
+              ArnEquals: { "aws:PrincipalArn": adminArn },
+              StringEqualsIfExists: Object.fromEntries(
+                Object.entries(requestTags).map(([key, value]) => [
+                  `aws:ResourceTag/${key}`,
+                  value,
+                ]),
+              ),
+            },
+          }),
+          // Gateway-dependent identity creation is untagged. Restrict the
+          // service-created identity name family and exact provisioning role;
+          // matching names, including hyphenated tuple collisions, do not prove ownership.
+          new PolicyStatement({
+            sid: "GatewayNamedWorkloadIdentityByOwnedAdmin",
+            actions: ["bedrock-agentcore:CreateWorkloadIdentity"],
+            resources: [
+              `arn:${this.partition}:bedrock-agentcore:${this.region}:${this.account}:workload-identity-directory/default`,
+              `arn:${this.partition}:bedrock-agentcore:${this.region}:${this.account}:workload-identity-directory/default/workload-identity/agenticai-d03-${props.envName}-${props.tenantId}-${props.agentId}-gw-*`,
+            ],
+            conditions: {
+              ArnEquals: { "aws:PrincipalArn": adminArn },
+            },
+          }),
+          new PolicyStatement({
+            sid: "DeploymentTaggedGatewayCreation",
+            actions: [
+              "bedrock-agentcore:CreateGateway",
+              "bedrock-agentcore:CreatePolicyEngine",
+            ],
+            resources: ["*"],
+            conditions: {
+              StringEquals: {
+                "aws:RequestTag/deployment-scope": "fresh-security-remediation",
+              },
+            },
+          }),
+          new PolicyStatement({
+            sid: "AllowD03FreshGatewayTaggingByOwnedAdmin",
+            actions: ["bedrock-agentcore:TagResource"],
+            resources: [
+              `arn:${this.partition}:bedrock-agentcore:${this.region}:${this.account}:gateway/*`,
+            ],
+            conditions: {
+              ArnEquals: { "aws:PrincipalArn": adminArn },
+              StringEquals: Object.fromEntries(
+                Object.entries(requestTags).map(([key, value]) => [
+                  `aws:RequestTag/${key}`,
+                  value,
+                ]),
+              ),
+              "ForAllValues:StringEquals": {
+                "aws:TagKeys": Object.keys(requestTags).sort(),
+              },
+              Null: { "aws:TagKeys": "false" },
+            },
+          }),
+          new PolicyStatement({
+            sid: "GatewayProviderLogs",
+            actions: [
+              "logs:CreateLogGroup",
+              "logs:CreateLogStream",
+              "logs:PutLogEvents",
+            ],
+            resources: [
+              `arn:${this.partition}:logs:${this.region}:${this.account}:log-group:/aws/lambda/AgenticAI-${props.tenantId}-${props.agentId}*:*`,
+            ],
+          }),
+          new PolicyStatement({
+            sid: "PassOnlyGatewayServiceRole",
+            actions: ["iam:PassRole"],
+            resources: [this.gatewayServiceRole.roleArn],
+            conditions: {
+              StringEquals: {
+                "iam:PassedToService": "bedrock-agentcore.amazonaws.com",
+              },
+            },
+          }),
+          // Gateway deletion also deletes its untagged linked identity.
+          // The exact admin and name family bound this permission; matching
+          // names alone do not prove ownership.
+          new PolicyStatement({
+            sid: "GatewayNamedWorkloadIdentityDeletionByOwnedAdmin",
+            actions: ["bedrock-agentcore:DeleteWorkloadIdentity"],
+            resources: [
+              `arn:${this.partition}:bedrock-agentcore:${this.region}:${this.account}:workload-identity-directory/default`,
+              `arn:${this.partition}:bedrock-agentcore:${this.region}:${this.account}:workload-identity-directory/default/workload-identity/agenticai-d03-${props.envName}-${props.tenantId}-${props.agentId}-gw-*`,
+            ],
+            conditions: {
+              ArnEquals: { "aws:PrincipalArn": adminArn },
+            },
+          }),
+        ],
+      });
+      NagSuppressions.addResourceSuppressions(boundary, [{
+        id: "AwsSolutions-IAM5",
+        reason: "SEC-028: Gateway lifecycle is bounded by this account/region and all eight allocation resource tags; creation requires the deployment tag; TagResource requires the exact owner principal and eight request tags. Synchronization requires the exact admin principal and account/region gateway family; any present allocation tags must match, while missing tags permit pre-create dependent authorization. Untagged or partially matching gateways can still match, so this is not resource-ownership proof. Gateway-dependent workload-identity creation requires the exact admin principal, exact default directory, and Gateway-name identity family; the untagged name family is not ownership proof. Logs use the owned provider name prefix.",
+      }], true);
+      // Same explicit per-role override as the Identity Provisioner boundary:
+      // it wins over the inherited stage/app boundary without affecting peers.
+      RolePermissionsBoundary.of(this.gatewayAdminRole).apply(boundary);
+    }
+
     new CfnOutput(this, "GatewayServiceRoleArn", {
       description:
         "Exact existing principal ARN for agenticai/gaGatewayServiceRoleArns.",
@@ -287,7 +478,7 @@ export class D03WorkstreamRegistryRolesStack extends Stack {
    * Stable AgentCore Runtime execution role. Trusted only by the AgentCore
    * service principal, bound to this account and the exact Runtime name family
    * so a Runtime in another account/name cannot assume it. It can pull the
-   * inert agent image from the account's default CDK bootstrap container-assets
+   * inert agent image from the account's selected CDK bootstrap container-assets
    * repository, obtain an ECR auth token, write its own Runtime logs/traces and
    * emit bedrock-agentcore metrics — and is explicitly DENIED direct Bedrock
    * model invocation, since the golden-path inference boundary is the Gateway,
@@ -316,9 +507,11 @@ export class D03WorkstreamRegistryRolesStack extends Stack {
         "Stable AgentCore Runtime execution role: ECR pull of the inert agent image, Runtime logs/tracing, bedrock-agentcore metrics; direct Bedrock invoke denied.",
     });
 
-    // ECR pull is scoped to the default CDK bootstrap container-assets repo in
-    // this Workstream account/region, where the pipeline publishes the image.
-    const qualifier = DefaultStackSynthesizer.DEFAULT_QUALIFIER;
+    // Use the bound synthesizer's qualifier so this grant follows the same
+    // isolated bootstrap repository to which the Runtime image is published.
+    const qualifier =
+      this.synthesizer.bootstrapQualifier ??
+      DefaultStackSynthesizer.DEFAULT_QUALIFIER;
     const containerAssetsRepoArn = `arn:aws:ecr:${this.region}:${this.account}:repository/cdk-${qualifier}-container-assets-${this.account}-${this.region}`;
     role.addToPolicy(
       new PolicyStatement({

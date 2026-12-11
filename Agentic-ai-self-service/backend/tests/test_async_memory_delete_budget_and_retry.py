@@ -95,7 +95,7 @@ def _memory_delete_kwargs(monkeypatch, context) -> dict:
     """Drive the real async entry point down to the real Memory dispatcher; capture its call."""
     captured: dict = {}
     monkeypatch.setattr(dh, "delete_memory_confirmed", lambda *a, **k: captured.update(k))
-    monkeypatch.setattr(dh, "_lookup_deployment_record", lambda rid: {"deployment_id": "dep-1"})
+    monkeypatch.setattr(dh, "_lookup_deployment_record", lambda rid: {"deployment_id": "dep-1", "user_id": "owner-1"})
     monkeypatch.setattr(dh, "_set_delete_status", MagicMock())
 
     def _cleanup(*_a, **_k):

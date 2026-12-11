@@ -6,6 +6,8 @@ import time
 import uuid
 from collections.abc import Callable
 
+from botocore.exceptions import ClientError
+
 from app.services.aws_pagination import list_all
 from app.services.error_sanitizer import redact_secrets
 from app.services.resource_ownership import (
@@ -177,6 +179,24 @@ def delete_memory_confirmed(
             resourceArn=arn,
         ).get("tags")
     except Exception as exc:  # noqa: BLE001
+        # An accepted asynchronous deletion can finish between the ownership
+        # read and this caller-tag read. Confirm that exact memory's absence;
+        # a missing tag response alone never authorizes dependent cleanup.
+        try:
+            client.get_memory(memoryId=memory_id)
+        except Exception as absence_error:  # noqa: BLE001
+            if isinstance(absence_error, ClientError):
+                error = absence_error.response.get("Error")
+                metadata = absence_error.response.get("ResponseMetadata")
+                if (
+                    isinstance(error, dict)
+                    and error.get("Code") == "ResourceNotFoundException"
+                    and isinstance(metadata, dict)
+                    and metadata.get("HTTPStatusCode") == 404
+                    and isinstance(metadata.get("RequestId"), str)
+                    and metadata["RequestId"].strip()
+                ):
+                    return
         raise ResourceDeletionRefused(
             f"Deletion refused for memory {memory_id}: caller ownership tags could not be read ({type(exc).__name__})."
         ) from exc

@@ -14,6 +14,7 @@ import { StageBadge } from '../../components/StageBadge';
 import { projects } from '../../content/data';
 import { FACT_LABELS, getFacts, type ProjectFacts, type Source } from '../../content/facts';
 import { getLimitations, validated } from '../../content/limitations';
+import { portalEnvelopeNote } from '../../content/projects/blueprint-portal';
 import { PATHS, projectPath } from '../../paths';
 import { ReferenceNav } from './ReferenceNav';
 import styles from './SupportEnvelopePage.module.css';
@@ -111,6 +112,14 @@ export function SupportEnvelopePage() {
                       </li>
                     ))}
                   </ul>
+                  {project.id === 'blueprint' && (
+                    <p className={styles.validatedIntro}>
+                      {portalEnvelopeNote.text} It is not part of the list above: the README states it separately (
+                      <SourceLink source={portalEnvelopeNote.source}>source</SourceLink>), and{' '}
+                      <Link to={`${projectPath('blueprint')}#agent-factory-portal`}>the Blueprint page summarises it</Link>
+                      .
+                    </p>
+                  )}
                 </>
               )}
 

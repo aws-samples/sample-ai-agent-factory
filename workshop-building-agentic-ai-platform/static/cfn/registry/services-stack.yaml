@@ -274,13 +274,11 @@ Parameters:
       Unused image tag for MetricsService: the task definition pins its
       mcpgateway image tag v1.0.16 directly; kept only for template compatibility.
 
-  MetricsApiKey:
+  MetricsApiKeySecretArn:
     Type: String
-    NoEcho: true
     Description: >
-      Shared API key for metrics collection. Generate your own unique key (e.g. via
-      `openssl rand -hex 32`). Used by registry/auth-server to send metrics and by
-      metrics-service for authentication.
+      ARN of the shared metrics API key in Secrets Manager. ECS injects its value
+      into registry, auth-server and metrics-service at container startup.
 
   # Cognito identifiers. Deprecated unused parameters: like the *ImageRepo /
   # *ImageTag parameters above, no resource references them. The auth-server and
@@ -479,8 +477,6 @@ Resources:
             # Metrics Service Configuration
             - Name: METRICS_SERVICE_URL
               Value: 'http://metrics-service:8890'
-            - Name: METRICS_API_KEY
-              Value: !Ref MetricsApiKey
             # v1.0.16 Feature Configuration
             - Name: DEPLOYMENT_MODE
               Value: with-gateway
@@ -504,6 +500,8 @@ Resources:
             - Name: FEDERATION_STATIC_TOKEN
               Value: ''
           Secrets:
+            - Name: METRICS_API_KEY
+              ValueFrom: !Ref MetricsApiKeySecretArn
             - Name: SECRET_KEY
               ValueFrom: !Sub
                 - '${SecretArn}:secret_key::'
@@ -859,8 +857,6 @@ Resources:
             # Metrics Service Configuration
             - Name: METRICS_SERVICE_URL
               Value: 'http://metrics-service:8890'
-            - Name: METRICS_API_KEY
-              Value: !Ref MetricsApiKey
             # v1.0.16 Feature Configuration
             - Name: DEPLOYMENT_MODE
               Value: with-gateway
@@ -886,6 +882,8 @@ Resources:
             - Name: FEDERATION_STATIC_TOKEN
               Value: ''
           Secrets:
+            - Name: METRICS_API_KEY
+              ValueFrom: !Ref MetricsApiKeySecretArn
             - Name: SECRET_KEY
               ValueFrom: !Sub
                 - '${SecretArn}:secret_key::'
@@ -1829,8 +1827,9 @@ Resources:
               Value: '/tmp/metrics.db'
             # API keys for authentication - must match METRICS_API_KEY_* pattern for auto-registration
             # The setup_preshared_api_keys() function registers keys from METRICS_API_KEY_<SERVICE> env vars
+          Secrets:
             - Name: METRICS_API_KEY_REGISTRY
-              Value: !Ref MetricsApiKey
+              ValueFrom: !Ref MetricsApiKeySecretArn
           LogConfiguration:
             LogDriver: awslogs
             Options:

@@ -14,9 +14,22 @@
 
 set -euo pipefail
 
+# The AWS CLI's error texts are read below (cfn_says_absent, s3_says_absent,
+# docdb_says_absent) to tell "it does not exist" from "the call failed". AWS CLI
+# v2 writes "An error occurred (Code) when calling the Operation operation: ..."
+# in its default and in its legacy error format, and not when cli_error_format
+# or AWS_CLI_ERROR_FORMAT asks for json, yaml, text or table: an absence would
+# then never be recognized. A CLI that does not know the variable ignores it.
+export AWS_CLI_ERROR_FORMAT=legacy
+
 CONTENTSPEC="contentspec.yaml"
 
 OPERATION="${1:-}"
+ALLOW_ORIGIN_BPA_EXCLUSIONS="${WORKSHOP_ALLOW_CLOUDFRONT_ORIGIN_BPA_EXCLUSIONS:-false}"
+case "$ALLOW_ORIGIN_BPA_EXCLUSIONS" in
+  true|false) ;;
+  *) echo "ERROR: WORKSHOP_ALLOW_CLOUDFRONT_ORIGIN_BPA_EXCLUSIONS must be true or false."; exit 1 ;;
+esac
 
 if [[ "$OPERATION" != "deploy" && "$OPERATION" != "destroy" && "$OPERATION" != "cleanup" ]]; then
   echo "Usage: $0 <deploy|destroy|cleanup>"
@@ -66,14 +79,43 @@ retry_in_place_hint() {
   echo "resources the new template leaves unchanged, retries the failed ones and applies every"
   echo "other template or parameter change. Or run './deploy-cfn.sh cleanup' to delete every"
   echo "failed stack and start over."
+  cleanup_deletes_retained_note
 }
 
-# stack_is_healthy <status>: the three stable states with outputs. Shared by the
-# FINAL STATUS CHECK after a deploy and by `cleanup`, so cleanup can never delete
-# a stack that deploy accepts as healthy.
+# Goes with every advice to run `cleanup`. `cleanup` deletes every failed stack
+# (cleanup_takes), and each one completely: after CloudFormation has deleted
+# what it deletes, the script removes what the stack's templates retain (see
+# "What a template retains" in the destroy/cleanup branch). For the Registry
+# stack that is its data.
+cleanup_deletes_retained_note() {
+  echo "Note: 'cleanup' deletes every failed stack, each together with what its templates retain."
+  echo "For the Registry stack that is the DocumentDB cluster with its records and automated"
+  echo "backups, without a snapshot; docs/data-recovery.md says how to keep them first."
+}
+
+# stack_is_healthy <status>: the stable states of a working stack, with outputs.
+# Shared by the FINAL STATUS CHECK after a deploy and by `cleanup`, so cleanup
+# can never delete a stack that deploy accepts as healthy. The two IMPORT states
+# are what a resource import leaves, and an import is how a retained cluster is
+# taken back into a stack.
 stack_is_healthy() {
   case "$1" in
-    CREATE_COMPLETE|UPDATE_COMPLETE|UPDATE_ROLLBACK_COMPLETE) return 0 ;;
+    CREATE_COMPLETE|UPDATE_COMPLETE|UPDATE_ROLLBACK_COMPLETE|IMPORT_COMPLETE|IMPORT_ROLLBACK_COMPLETE) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+# cleanup_takes <status>: the states in which `cleanup` deletes a stack. They are
+# named one by one, so that a state this script does not know is never deleted
+# on a guess: the states an operation that failed leaves a stack in, a delete
+# that is under way (it is waited for), and REVIEW_IN_PROGRESS, which is a stack
+# that holds a change set nobody executed and no resource. A stack that
+# CloudFormation is still creating, updating, rolling back or importing is not a
+# failed stack: `cleanup` leaves it and says so.
+cleanup_takes() {
+  case "$1" in
+    CREATE_FAILED|ROLLBACK_COMPLETE|ROLLBACK_FAILED|UPDATE_FAILED|UPDATE_ROLLBACK_FAILED) return 0 ;;
+    IMPORT_ROLLBACK_FAILED|DELETE_FAILED|DELETE_IN_PROGRESS|REVIEW_IN_PROGRESS) return 0 ;;
     *) return 1 ;;
   esac
 }
@@ -100,7 +142,16 @@ current_stack_status() {
   local out
   if out=$(aws cloudformation describe-stacks --stack-name "$1" \
       --query "Stacks[0].StackStatus" --output text 2>&1); then
-    echo "$out"
+    # The capture includes stderr, and a CLI can write a warning there on a call
+    # that succeeds. Only a line that is a bare status word is the status, so that
+    # "warning text + CREATE_COMPLETE" never reads as a state that is neither
+    # healthy nor unknown (cleanup would delete that stack).
+    out=$(grep -E '^[A-Z_]+$' <<<"$out" || true)
+    if [[ -n "$out" && "$out" != *$'\n'* ]]; then
+      echo "$out"
+    else
+      echo "UNKNOWN"
+    fi
   elif cfn_says_absent "$out"; then
     echo "DOES_NOT_EXIST"
   else
@@ -119,30 +170,33 @@ advise_after_failure() {
     UNKNOWN)
       echo "The current state of '$1' could not be read, so the outcome of the call is unknown."
       echo "Check the stack in the CloudFormation console or with"
-      echo "  aws cloudformation describe-stacks --stack-name $1"
+      echo "  aws cloudformation describe-stacks --stack-name $1 --region $REGION"
       echo "before running deploy again." ;;
     *_IN_PROGRESS)
       echo "CloudFormation is still working on '$1' (state $2): the call returned before it"
       echo "finished. Wait for a terminal state (the console, or"
-      echo "  aws cloudformation describe-stacks --stack-name $1"
+      echo "  aws cloudformation describe-stacks --stack-name $1 --region $REGION"
       echo "), check the result, then run deploy again." ;;
     CREATE_FAILED|UPDATE_FAILED)
       retry_in_place_hint "$1" ;;
     ROLLBACK_COMPLETE|ROLLBACK_FAILED|DELETE_FAILED)
       echo "Stack '$1' is in state $2, which CloudFormation does not update; remove it, then run"
       echo "deploy again:"
-      echo "  ./deploy-cfn.sh cleanup" ;;
+      echo "  ./deploy-cfn.sh cleanup"
+      cleanup_deletes_retained_note ;;
     UPDATE_ROLLBACK_FAILED)
       echo "Stack '$1' is in state $2. Run"
-      echo "  aws cloudformation continue-update-rollback --stack-name $1"
-      echo "and deploy again, or remove the stack with ./deploy-cfn.sh cleanup." ;;
-    CREATE_COMPLETE|UPDATE_COMPLETE|UPDATE_ROLLBACK_COMPLETE)
+      echo "  aws cloudformation continue-update-rollback --stack-name $1 --region $REGION"
+      echo "and deploy again, or remove the stack with ./deploy-cfn.sh cleanup."
+      cleanup_deletes_retained_note ;;
+    CREATE_COMPLETE|UPDATE_COMPLETE|UPDATE_ROLLBACK_COMPLETE|IMPORT_COMPLETE|IMPORT_ROLLBACK_COMPLETE)
       echo "Stack '$1' reads as $2 despite the error above (for example the call timed out after"
       echo "CloudFormation had finished). Check that the template and parameters you requested"
       echo "are what is deployed, then run deploy again." ;;
     *)
       echo "Stack '$1' is in state $2. Fix the cause reported above and run deploy again, or"
-      echo "remove the stack with ./deploy-cfn.sh cleanup." ;;
+      echo "remove the stack with ./deploy-cfn.sh cleanup."
+      cleanup_deletes_retained_note ;;
   esac
 }
 
@@ -163,6 +217,18 @@ export AWS_REGION="$REGION"
 
 # Derive S3 bucket name from the current directory name and region
 ACCOUNT_ID=$(aws sts get-caller-identity --query Account --output text)
+
+# Transaction Search is one configuration per account and Region. Reuse an
+# existing active configuration without taking ownership of it. A configuration
+# already created by this stack stays managed on every subsequent update.
+MANAGE_TRANSACTION_SEARCH=true
+if [[ "$OPERATION" == "deploy" ]]; then
+  source scripts/transaction-search-preflight.sh
+  MANAGE_TRANSACTION_SEARCH=$(workshop_transaction_search_mode "$REGION" "$ACCOUNT_ID")
+  if [[ "$MANAGE_TRANSACTION_SEARCH" == "false" ]]; then
+    echo "Transaction Search: reusing the existing active configuration; its indexing settings and ownership are preserved."
+  fi
+fi
 
 # The identity that will open CloudWatch Omni from the AWS console (Module 5).
 # Workshop Studio resolves {{.ParticipantRoleArn}} to WSParticipantRole, a
@@ -510,6 +576,27 @@ if [[ -d "source" ]]; then
   echo ""
 fi
 
+# The IDE syncs assets/ into /workshop without changing relative paths. Its
+# module scripts resolve static/cfn/ from that root, and the live walkthrough
+# runner reads scripts/ and content/. Keep that repository layout alongside
+# the cfn/ prefix that CloudFormation uses for nested templates.
+for IDE_DIRECTORY in static scripts content; do
+  if [[ -d "$IDE_DIRECTORY" ]]; then
+    echo "Syncing $IDE_DIRECTORY/ for the workshop IDE ..."
+    aws s3 sync "$IDE_DIRECTORY/" "s3://$S3_BUCKET/assets/$IDE_DIRECTORY/" \
+      --exclude "*.pyc" \
+      --exclude "__pycache__/*" --exclude "*/__pycache__/*" \
+      --exclude ".pytest_cache/*" --exclude "*/.pytest_cache/*" \
+      --exclude ".DS_Store" \
+      --only-show-errors
+  fi
+done
+for IDE_FILE in README.md contentspec.yaml deploy-cfn.sh; do
+  if [[ -f "$IDE_FILE" ]]; then
+    aws s3 cp "$IDE_FILE" "s3://$S3_BUCKET/assets/$IDE_FILE" --only-show-errors
+  fi
+done
+
 fi  # OPERATION != destroy
 
 TEMPLATES=$(yq -r '.infrastructure.cloudformationTemplates // [] | length' "$CONTENTSPEC")
@@ -548,6 +635,12 @@ if [[ "$OPERATION" == "deploy" ]]; then
       PARAM_VALUE="${PARAM_VALUE//\{\{.TeamId\}\}/${TEAM_ID:-00000000-0000-4000-8000-000000000000}}"
       PARAM_VALUE="${PARAM_VALUE//\{\{.TeamIndex\}\}/0}"
       PARAM_VALUE="${PARAM_VALUE//\{\{.ParticipantRoleArn\}\}/$OMNI_CONSOLE_PRINCIPAL_ARN}"
+      if [[ "$PARAM_NAME" == "AllowCloudFrontOriginBpaExclusions" ]]; then
+        PARAM_VALUE="$ALLOW_ORIGIN_BPA_EXCLUSIONS"
+      fi
+      if [[ "$PARAM_NAME" == "ManageTransactionSearch" ]]; then
+        PARAM_VALUE="$MANAGE_TRANSACTION_SEARCH"
+      fi
 
       # Skip if unresolvable magic variables remain
       if [[ "$PARAM_VALUE" == *'{{.'*'}}'* ]]; then
@@ -575,8 +668,8 @@ if [[ "$OPERATION" == "deploy" ]]; then
         DEFAULT_VPC=$(aws ec2 describe-vpcs --region "$REGION" \
           --filters Name=isDefault,Values=true \
           --query 'Vpcs[0].VpcId' --output text 2>/dev/null || true)
-        if [[ -z "$DEFAULT_VPC" || "$DEFAULT_VPC" == "None" ]]; then
-          echo "code-editor: no default VPC in $REGION — reusing the workshop LLM-gateway VPC."
+        if [[ -z "$DEFAULT_VPC" || "$DEFAULT_VPC" == "None" || "$ALLOW_ORIGIN_BPA_EXCLUSIONS" == "true" ]]; then
+          echo "code-editor: using a public subnet in the workshop LLM-gateway VPC."
           CE_VPC=$(aws cloudformation describe-stacks --region "$REGION" \
             --stack-name workshop-llm-gateway-stack \
             --query "Stacks[0].Outputs[?OutputKey=='VpcId'].OutputValue" --output text 2>/dev/null || true)
@@ -652,6 +745,7 @@ if [[ "$OPERATION" == "deploy" ]]; then
         echo "Stack '$STACK_NAME' is in state $PRIOR_STATUS from an earlier run. CloudFormation"
         echo "does not accept an update in this state; remove it first, then run deploy again:"
         echo "  ./deploy-cfn.sh cleanup"
+        cleanup_deletes_retained_note
         record_stack_failure "$STACK_NAME" "$PRIOR_STATUS from an earlier run"
         continue ;;
       CREATE_FAILED|UPDATE_FAILED)
@@ -663,8 +757,9 @@ if [[ "$OPERATION" == "deploy" ]]; then
       UPDATE_ROLLBACK_FAILED)
         echo "Stack '$STACK_NAME' is in state $PRIOR_STATUS from an earlier run. An update is"
         echo "attempted; if CloudFormation rejects it, run"
-        echo "  aws cloudformation continue-update-rollback --stack-name $STACK_NAME"
-        echo "and deploy again, or remove the stack with ./deploy-cfn.sh cleanup." ;;
+        echo "  aws cloudformation continue-update-rollback --stack-name $STACK_NAME --region $REGION"
+        echo "and deploy again, or remove the stack with ./deploy-cfn.sh cleanup."
+        cleanup_deletes_retained_note ;;
     esac
 
     # Templates with nested stacks (TemplateURL) must use create/update-stack with
@@ -857,6 +952,7 @@ if [[ "$OPERATION" == "deploy" ]]; then
     echo "Each failure above says how to retry it: a CREATE_FAILED or UPDATE_FAILED stack keeps"
     echo "what it provisioned and is updated in place by the next deploy; a stack CloudFormation"
     echo "refuses to update must be removed first with './deploy-cfn.sh cleanup'."
+    cleanup_deletes_retained_note
     exit 1
   fi
 
@@ -870,6 +966,14 @@ elif [[ "$OPERATION" == "destroy" || "$OPERATION" == "cleanup" ]]; then
   # unconfirmed, not as rejected (a transport error can follow an accepted
   # request, and endpoint removal is asynchronous). Only an authorization error
   # gets the missing-permission explanation.
+  # ids_in <pattern> <captured output>: the words of the output that are ids of
+  # this form, on one line. The captures below include stderr, and a CLI can
+  # write a warning there on a call that succeeds; the words of a warning, and
+  # the "None" of an empty answer, are not ids.
+  ids_in() {
+    printf '%s\n' "$2" | tr -s '[:space:]' '\n' | grep -E "$1" | tr '\n' ' ' || true
+  }
+
   unblock_guardduty_in_vpcs() {
     local vpc_filter gd_endpoints gd_sgs ep sg ep_out sg_out
     vpc_filter=$(printf '%s ' "$@" | tr -s '[:space:]' ',')
@@ -883,7 +987,7 @@ elif [[ "$OPERATION" == "destroy" || "$OPERATION" == "cleanup" ]]; then
       --output text 2>&1); then
       echo "  WARNING: could not list GuardDuty VPC endpoints; none is removed here."
       echo "           $gd_endpoints"
-    elif [[ -z "${gd_endpoints//[[:space:]]/}" ]]; then
+    elif gd_endpoints=$(ids_in '^vpce-[0-9a-f]+$' "$gd_endpoints") && [[ -z "${gd_endpoints//[[:space:]]/}" ]]; then
       echo "  No GuardDuty VPC endpoints found"
     else
       for ep in $gd_endpoints; do
@@ -908,7 +1012,7 @@ elif [[ "$OPERATION" == "destroy" || "$OPERATION" == "cleanup" ]]; then
       --query "SecurityGroups[*].GroupId" --output text 2>&1); then
       echo "  WARNING: could not list GuardDuty managed security groups; none is removed here."
       echo "           $gd_sgs"
-    elif [[ -z "${gd_sgs//[[:space:]]/}" ]]; then
+    elif gd_sgs=$(ids_in '^sg-[0-9a-f]+$' "$gd_sgs") && [[ -z "${gd_sgs//[[:space:]]/}" ]]; then
       echo "  No GuardDuty managed security groups found"
     else
       for sg in $gd_sgs; do
@@ -928,6 +1032,698 @@ elif [[ "$OPERATION" == "destroy" || "$OPERATION" == "cleanup" ]]; then
     fi
   }
 
+  # What a template retains. The Registry's data stack keeps its DocumentDB
+  # cluster (with deletion protection), the cluster's encryption key and its two
+  # credential secrets when CloudFormation deletes the stack
+  # (docs/data-recovery.md). That protects the records against a stack that is
+  # deleted or replaced by mistake. It also means that CloudFormation alone
+  # cannot finish deleting the stack: the cluster it keeps still uses the stack's
+  # subnet group, parameter group and security group, so their delete fails, the
+  # stack stops at DELETE_FAILED and the network behind it (VPC, NAT Gateways)
+  # stays. And the cluster and the secrets have fixed names, so what is kept
+  # would fail the next deploy in the same account and Region.
+  #
+  # `destroy` and `cleanup` are the deliberate removal, so they finish the job:
+  # after CloudFormation has deleted what it deletes, a kept cluster is removed
+  # (deletion protection off, no final snapshot), the stack is deleted again, and
+  # then the kept secrets are deleted and the kept key is scheduled for deletion.
+  # Nothing is found by its own name: only what CloudFormation itself reports as
+  # DELETE_SKIPPED for the stack this run deleted, or for its nested stacks, is
+  # touched, and a retained resource of any other type is named and left.
+  #
+  # A stack that is absent when a run starts gets one more look. An earlier run
+  # may have started its delete without seeing it end (credentials that expired,
+  # a waiter that gave up, Ctrl-C). CloudFormation then finished alone, and what
+  # the templates retain is still there: secrets whose names fail the next
+  # deploy, and the key. So the run looks up the three stacks that were deleted
+  # last under that name (CloudFormation lists a deleted stack for 90 days) and
+  # reads what they kept. The secrets are deleted once the cluster those stacks
+  # kept is confirmed gone. Two things are not done on that path. A cluster that
+  # still exists is not deleted: the stack that kept it is gone, and the cluster
+  # would be found by a name that a newer cluster can carry. And a key that is
+  # not scheduled for deletion is named and left: cancelling a scheduled deletion
+  # is how a manual snapshot is kept restorable (docs/data-recovery.md), and such
+  # a key looks the same as one that was never scheduled.
+  #
+  # A stack that had failed gets the same look once this run has deleted it. A
+  # deploy that runs into the secrets an earlier teardown left behind fails on
+  # their names; the failed stack never had secrets of its own, so deleting it
+  # removes none, and the next deploy would fail in the same way. The stacks
+  # deleted before it are what kept them.
+
+  # stack_id <stack name>: the id of the stack that exists under this name. Ids,
+  # because CloudFormation answers for a deleted stack only by its id, and what a
+  # delete kept is read from there afterwards. Fails when the id cannot be read;
+  # the caller then leaves the stack alone, because a stack that is deleted
+  # without its id leaves retained resources that nothing can list.
+  stack_id() {
+    local out id attempt
+    for attempt in 1 2 3; do
+      if out=$(aws cloudformation describe-stacks --stack-name "$1" \
+          --query "Stacks[0].StackId" --output text 2>&1); then
+        # The capture includes stderr: only a line that is a stack id counts.
+        id=$(grep -E '^arn:[^:[:space:]]+:cloudformation:[^[:space:]]+:stack/[^[:space:]]+$' <<<"$out" || true)
+        if [[ -n "$id" && "$id" != *$'\n'* ]]; then
+          echo "$id"
+          return 0
+        fi
+      fi
+      if [[ "$attempt" != "3" ]]; then
+        sleep 3
+      fi
+    done
+    echo "  WARNING: could not read the id of '$1':" >&2
+    echo "           $out" >&2
+    return 1
+  }
+
+  # The deleted stacks CloudFormation still lists (it lists a deleted stack for
+  # 90 days), as rows of "deletion time<TAB>stack id<TAB>stack name". Read once,
+  # when the first absent stack asks, and in the main shell: a variable set
+  # inside a command substitution would be lost. DELETED_STACKS_STATE is unread,
+  # read or failed.
+  DELETED_STACKS=""
+  DELETED_STACKS_STATE="unread"
+  load_deleted_stacks() {
+    local out attempt
+    if [[ "$DELETED_STACKS_STATE" != "unread" ]]; then
+      return 0
+    fi
+    for attempt in 1 2 3; do
+      if out=$(aws cloudformation list-stacks --stack-status-filter DELETE_COMPLETE \
+          --query "StackSummaries[].[DeletionTime,StackId,StackName]" --output text 2>&1); then
+        # Rows only: the CLI prints text output page by page, and a page without
+        # a row can come as an empty line or as "None".
+        DELETED_STACKS=$(printf '%s\n' "$out" | awk -F'\t' 'NF == 3 && $2 ~ /^arn:/' || true)
+        DELETED_STACKS_STATE="read"
+        return 0
+      fi
+      if [[ "$attempt" != "3" ]]; then
+        sleep 3
+      fi
+    done
+    echo "  WARNING: could not list the deleted stacks:"
+    echo "           $out"
+    DELETED_STACKS_STATE="failed"
+    FAILED_STACKS="${FAILED_STACKS}the list of deleted stacks could not be read, so the stacks that are already gone were not checked for what an earlier teardown left behind\n"
+    return 0
+  }
+
+  # earlier_stack_ids <stack name> [<stack id to leave out>]: the ids of the three
+  # stacks that were deleted last under this name, the newest first, or nothing.
+  # Three, because a deploy that fails on what an earlier teardown left behind
+  # puts a deleted stack that retained nothing in front of the one that did. The
+  # name has to be the whole name: CloudFormation lists nested stacks too, and
+  # their names begin with the name of their root. Reads DELETED_STACKS
+  # (load_deleted_stacks).
+  earlier_stack_ids() {
+    printf '%s\n' "$DELETED_STACKS" |
+      awk -F'\t' -v name="$1" -v skip="${2:-}" '$3 == name && $2 != skip { print $1 "\t" $2 }' |
+      sort -r | awk -F'\t' 'NR <= 3 { print $2 }' | tr '\n' ' '
+  }
+
+  # kept_by <root stack ids>: what CloudFormation skipped (DELETE_SKIPPED) when it
+  # deleted these stacks and the stacks nested in them, as lines of
+  # "type<TAB>physical id<TAB>logical id". Everything is read by id, one list
+  # per stack, so it reads the same for a stack that exists and for a deleted
+  # one. A stack whose resources could not be read gives the line
+  # "READ_FAILED<TAB>stack id<TAB>-": this runs inside a command substitution,
+  # where a variable would be lost. A row without a physical id (a resource whose
+  # create never got that far) is dropped: nothing exists to remove, and a
+  # logical id must never stand in for an identifier.
+  kept_by() {
+    local pending="$1" next id out ok attempt depth=0
+    while [[ -n "${pending//[[:space:]]/}" && "$depth" -lt 6 ]]; do
+      next=""
+      for id in $pending; do
+        ok=0
+        for attempt in 1 2 3; do
+          if out=$(aws cloudformation list-stack-resources --stack-name "$id" \
+              --query "StackResourceSummaries[?ResourceType=='AWS::CloudFormation::Stack' || ResourceStatus=='DELETE_SKIPPED'].[ResourceType,PhysicalResourceId,LogicalResourceId,ResourceStatus]" \
+              --output text 2>&1); then
+            ok=1
+            break
+          fi
+          if [[ "$attempt" != "3" ]]; then
+            sleep 3
+          fi
+        done
+        if [[ "$ok" != "1" ]]; then
+          echo "  WARNING: could not list the resources of stack $id:" >&2
+          echo "           $out" >&2
+          printf 'READ_FAILED\t%s\t-\n' "$id"
+          continue
+        fi
+        # Rows only (four fields): the CLI prints text output page by page, and a
+        # page without a match can come as an empty line or as "None".
+        next="$next $(printf '%s\n' "$out" |
+          awk -F'\t' 'NF == 4 && $1 == "AWS::CloudFormation::Stack" && $2 ~ /^arn:/ { print $2 }' | tr '\n' ' ')"
+        printf '%s\n' "$out" |
+          awk -F'\t' 'NF == 4 && $4 == "DELETE_SKIPPED" && $2 != "" && $2 != "None" && $3 != "" { print $1 "\t" $2 "\t" $3 }'
+      done
+      pending="$next"
+      depth=$((depth + 1))
+    done
+    return 0
+  }
+
+  # tried_thrice <aws arguments>: a read that is tried up to three times, as
+  # stack_id and kept_by try theirs, so that one throttled call does not leave a
+  # secret or a key behind. The answer of a service that the resource does not
+  # exist is an answer, and is not asked for again. Prints what the last try
+  # printed (the capture includes stderr) and returns its status.
+  tried_thrice() {
+    local out attempt
+    for attempt in 1 2 3; do
+      if out=$("$@" 2>&1); then
+        printf '%s\n' "$out"
+        return 0
+      fi
+      if grep -qE '\((DBClusterNotFoundFault|ResourceNotFoundException|NotFoundException)\) when calling the Describe[A-Za-z]+ operation' <<<"$out"; then
+        break
+      fi
+      if [[ "$attempt" != "3" ]]; then
+        sleep 3
+      fi
+    done
+    printf '%s\n' "$out"
+    return 1
+  }
+
+  # docdb_says_absent <error text>: true only for DocumentDB's own "not found".
+  docdb_says_absent() {
+    grep -qE '\(DBClusterNotFoundFault\) when calling the (Describe|Delete|Modify)DBClusters? operation' <<<"$1"
+  }
+
+  # docdb_cluster_presence <cluster id>: prints present, absent or unreadable.
+  # The error of a read that failed for another reason goes to stderr.
+  docdb_cluster_presence() {
+    local out
+    if out=$(tried_thrice aws docdb describe-db-clusters --db-cluster-identifier "$1" \
+        --query "DBClusters[0].DBClusterIdentifier" --output text); then
+      echo "present"
+    elif docdb_says_absent "$out"; then
+      echo "absent"
+    else
+      echo "  WARNING: could not read DocumentDB cluster '$1':" >&2
+      echo "           $out" >&2
+      echo "unreadable"
+    fi
+    return 0
+  }
+
+  # docdb_removal_commands <cluster id>: the two calls that remove a cluster, for
+  # a cluster this run leaves to its owner.
+  docdb_removal_commands() {
+    echo "    aws docdb modify-db-cluster --db-cluster-identifier $1 --no-deletion-protection --apply-immediately --region $REGION"
+    echo "    aws docdb delete-db-cluster --db-cluster-identifier $1 --skip-final-snapshot --region $REGION"
+  }
+
+  # remove_docdb_cluster <cluster id>: delete a cluster that its stack kept.
+  # Succeeds only when the cluster is confirmed gone. A cluster that still has an
+  # instance is left alone: the instance belongs to the stack, and CloudFormation
+  # deletes it.
+  remove_docdb_cluster() {
+    local cluster="$1" info status protected members out waited errors unprotected=0
+    if ! info=$(tried_thrice aws docdb describe-db-clusters --db-cluster-identifier "$cluster" \
+        --query "DBClusters[0].[Status,DeletionProtection,length(DBClusterMembers)]" \
+        --output text); then
+      if docdb_says_absent "$info"; then
+        echo "  DocumentDB cluster '$cluster' is already gone."
+        return 0
+      fi
+      echo "  WARNING: could not read DocumentDB cluster '$cluster'; it is left in place."
+      echo "           $info"
+      return 1
+    fi
+    # One row of "status<TAB>True|False<TAB>number of instances". The capture
+    # includes stderr; anything that is not that row is not an answer, and a
+    # cluster whose state cannot be read is left alone.
+    info=$(grep -E $'^[a-z-]+\t(True|False)\t[0-9]+$' <<<"$info" | tail -n 1 || true)
+    if [[ -z "$info" ]]; then
+      echo "  WARNING: the state of DocumentDB cluster '$cluster' could not be read; it is left in place."
+      return 1
+    fi
+    IFS=$'\t' read -r status protected members <<<"$info"
+    if [[ "$status" == "deleting" ]]; then
+      # An earlier run asked for the delete and did not see it end.
+      echo "  DocumentDB cluster '$cluster' is already being deleted."
+    else
+      if [[ "$members" != "0" ]]; then
+        echo "  DocumentDB cluster '$cluster' still has $members instance(s). They belong to the stack,"
+        echo "  which did not delete them, so the cluster is left in place."
+        return 1
+      fi
+      echo "  Removing DocumentDB cluster '$cluster' (state $status): its records and its automated"
+      echo "  backups are deleted, without a final snapshot."
+      if [[ "$protected" == "True" ]]; then
+        if ! out=$(aws docdb modify-db-cluster --db-cluster-identifier "$cluster" \
+            --no-deletion-protection --apply-immediately 2>&1); then
+          echo "  WARNING: deletion protection of '$cluster' could not be switched off; it is left in place."
+          echo "           $out"
+          return 1
+        fi
+        echo "  Deletion protection of '$cluster' is switched off."
+        unprotected=1
+      fi
+      # The cluster can be busy with the change for a moment, and until the change
+      # has arrived the delete can still be refused as protected. Only those two
+      # answers are retried, for five minutes.
+      waited=0
+      until out=$(aws docdb delete-db-cluster --db-cluster-identifier "$cluster" \
+          --skip-final-snapshot 2>&1); do
+        if docdb_says_absent "$out"; then
+          break
+        fi
+        if ! grep -qE 'InvalidDBClusterStateFault|Cannot delete protected' <<<"$out" || [[ "$waited" -ge 300 ]]; then
+          echo "  WARNING: DocumentDB cluster '$cluster' could not be deleted:"
+          echo "           $out"
+          if [[ "$unprotected" == "1" ]]; then
+            echo "           Its deletion protection is off now. To switch it on again:"
+            echo "             aws docdb modify-db-cluster --db-cluster-identifier $cluster --deletion-protection --apply-immediately --region $REGION"
+          fi
+          return 1
+        fi
+        sleep 15
+        waited=$((waited + 15))
+      done
+    fi
+    echo "  Waiting for DocumentDB cluster '$cluster' to be gone ..."
+    waited=0
+    errors=0
+    while :; do
+      if out=$(aws docdb describe-db-clusters --db-cluster-identifier "$cluster" \
+          --query "DBClusters[0].Status" --output text 2>&1); then
+        errors=0
+      elif docdb_says_absent "$out"; then
+        break
+      else
+        # Not an answer about the cluster (credentials, access, network). A few
+        # are let pass; a read that keeps failing is not waited on for half an hour.
+        errors=$((errors + 1))
+        if [[ "$errors" -ge 5 ]]; then
+          echo "  WARNING: DocumentDB cluster '$cluster' can no longer be read, so it is not confirmed gone:"
+          echo "           $out"
+          return 1
+        fi
+      fi
+      if [[ "$waited" -ge 1800 ]]; then
+        echo "  WARNING: DocumentDB cluster '$cluster' is not confirmed gone after 30 minutes (last answer:"
+        echo "           $out)."
+        return 1
+      fi
+      sleep 20
+      waited=$((waited + 20))
+    done
+    echo "  DocumentDB cluster '$cluster' is deleted."
+    return 0
+  }
+
+  # remove_kept_docdb_clusters <rows of kept_by>: for a stack whose delete ended
+  # DELETE_FAILED. Sets CLUSTERS_REMOVED to 1 when this run removed a cluster the
+  # stack kept and every kept cluster is now confirmed gone, which is when
+  # deleting the stack again can finish. A cluster that was gone before this run
+  # looked is not what stopped this delete, so it does not count: the stack is
+  # then not deleted a second time for nothing.
+  CLUSTERS_REMOVED=0
+  remove_kept_docdb_clusters() {
+    local clusters cluster presence header=0 failed=0 removed=0
+    CLUSTERS_REMOVED=0
+    if grep -q $'^READ_FAILED\t' <<<"$1"; then
+      echo "What a stack of this family retains could not be read (see the warning above). If it keeps"
+      echo "a DocumentDB cluster, that cluster is what stopped the delete: run '$0 $OPERATION' again."
+    fi
+    clusters=$(awk -F'\t' '$1 == "AWS::DocDB::DBCluster" { print $2 }' <<<"$1")
+    for cluster in $clusters; do
+      presence=$(docdb_cluster_presence "$cluster")
+      if [[ "$presence" == "absent" ]]; then
+        continue
+      fi
+      if [[ "$presence" != "present" ]]; then
+        failed=1
+        continue
+      fi
+      if [[ "$header" == "0" ]]; then
+        echo "The delete stopped at DELETE_FAILED: CloudFormation keeps a DocumentDB cluster of this stack, and"
+        echo "the cluster still uses resources the stack has to delete. This teardown removes what the stack"
+        echo "keeps, on purpose (docs/data-recovery.md):"
+        header=1
+      fi
+      if remove_docdb_cluster "$cluster"; then
+        removed=1
+      else
+        failed=1
+      fi
+    done
+    if [[ "$removed" == "1" && "$failed" == "0" ]]; then
+      CLUSTERS_REMOVED=1
+    fi
+    return 0
+  }
+
+  # leftover_header <stack name> <now|earlier|before|underway>: the line above the
+  # first thing remove_retained_leftovers says, printed once and only when it
+  # says something.
+  LEFTOVER_HEADER=0
+  leftover_header() {
+    if [[ "$LEFTOVER_HEADER" == "1" ]]; then
+      return 0
+    fi
+    LEFTOVER_HEADER=1
+    case "$2" in
+      earlier)
+        echo "Stack '$1' is already gone. Of what the stacks that were deleted last under this name"
+        echo "retain (docs/data-recovery.md):" ;;
+      before)
+        echo "Stack '$1' had failed, and a deploy can fail on what an earlier teardown left behind."
+        echo "Of what the stacks that were deleted before it under this name retain"
+        echo "(docs/data-recovery.md):" ;;
+      underway)
+        echo "Stack '$1' was already being deleted when this run found it, so whether it had failed"
+        echo "is not known, and a deploy can fail on what an earlier teardown left behind. Of what"
+        echo "the stacks that were deleted before it under this name retain (docs/data-recovery.md):" ;;
+      *)
+        echo "Stack '$1' is gone. Its templates retain the following, which this teardown removes on"
+        echo "purpose (docs/data-recovery.md):" ;;
+    esac
+    return 0
+  }
+
+  # remove_retained_leftovers <stack name> <root stack ids> <now|earlier> [<lead>]:
+  # once the stack is gone, remove what its templates kept. "now" is for the
+  # stack this run deleted, "earlier" for stacks that were deleted before this
+  # run looked (see "What a template retains" above); the lead chooses the line
+  # above the output and is the mode unless it is given ("before" and "underway"
+  # are the look behind a stack that this run deleted). Clusters come first, and
+  # secrets and key go only once every kept cluster is confirmed gone: they are
+  # that cluster's credentials and its encryption key. Secrets are deleted
+  # without a recovery window: a secret that is only scheduled for deletion keeps
+  # its name, and the next deploy creates a secret of that name. A key gets the
+  # 30 days CloudFormation itself gives a key it deletes. Sets LEFTOVERS_SETTLED
+  # to 1 when the list was read and no cluster is left, and adds the secrets it
+  # deleted for stacks of an earlier run to EARLIER_REMOVED.
+  LEFTOVERS_SETTLED=0
+  EARLIER_REMOVED=0
+  remove_retained_leftovers() {
+    local stack="$1" root="$2" mode="$3" lead="${4:-$3}"
+    local rows type id logical out state presence name
+    local cluster_left=0 retry=0 manual=0
+    LEFTOVER_HEADER=0
+    LEFTOVERS_SETTLED=0
+    # One row for each thing: stacks that were deleted one after the other under
+    # one name each report a cluster of the same name.
+    rows=$(kept_by "$root" | awk -F'\t' '!seen[$1 "\t" $2]++')
+    if [[ -z "${rows//[[:space:]]/}" ]]; then
+      LEFTOVERS_SETTLED=1
+      return 0
+    fi
+
+    # A list that could not be read may hold the cluster, so nothing is removed.
+    # (The rows are read on descriptor 3, here and below, so that nothing called
+    # inside a loop can take them from standard input.)
+    if grep -q $'^READ_FAILED\t' <<<"$rows"; then
+      leftover_header "$stack" "$lead"
+      while IFS=$'\t' read -r type id logical <&3; do
+        if [[ "$type" == "READ_FAILED" ]]; then
+          echo "  What stack $id retains could not be read (see the warning above). To read it yourself:"
+          echo "    aws cloudformation list-stack-resources --stack-name $id --query \"StackResourceSummaries[?ResourceStatus=='DELETE_SKIPPED']\" --region $REGION"
+        fi
+      done 3<<<"$rows"
+      echo "  Nothing of it is removed in this run."
+      if [[ "$lead" == "before" || "$lead" == "underway" ]]; then
+        # The list of the stack that this run deleted was read, and what it names
+        # is dealt with above. This is the list of a stack that was deleted before it.
+        FAILED_STACKS="${FAILED_STACKS}${stack} is deleted, but what the stacks that were deleted before it under this name retain could not be read, so none of that was removed; run '$0 $OPERATION' again: it reads the lists again, deletes the secrets, and names a cluster or a key that is left, with the command for each\n"
+      else
+        FAILED_STACKS="${FAILED_STACKS}${stack} is deleted, but what its templates retain could not be read, so none of it was removed; run '$0 $OPERATION' again: it reads the list again, deletes the secrets, and names a cluster or a key that is left, with the command for each\n"
+      fi
+      return 0
+    fi
+
+    # Clusters first.
+    while IFS=$'\t' read -r type id logical <&3; do
+      if [[ "$type" != "AWS::DocDB::DBCluster" || -z "$logical" ]]; then
+        continue
+      fi
+      presence=$(docdb_cluster_presence "$id")
+      if [[ "$presence" == "absent" ]]; then
+        continue
+      fi
+      leftover_header "$stack" "$lead"
+      if [[ "$presence" != "present" ]]; then
+        echo "  Whether DocumentDB cluster '$id' ($logical) still exists could not be read (see the"
+        echo "  warning above), so the secrets and the key it uses are left in place."
+        cluster_left=1
+        retry=1
+      elif [[ "$mode" == "now" ]]; then
+        if ! remove_docdb_cluster "$id"; then
+          echo "  The cluster is left in place, and with it the secrets and the key it uses. To remove"
+          echo "  it yourself:"
+          docdb_removal_commands "$id"
+          cluster_left=1
+          manual=1
+        fi
+      else
+        echo "  DocumentDB cluster '$id' ($logical) exists and is left in place. The stack that kept a"
+        echo "  cluster of this name is gone, so this run cannot tell whether this is that cluster or a"
+        echo "  newer one; it deletes a cluster only for a stack it has just deleted. If the cluster is"
+        echo "  yours to remove (its records and automated backups go with it; docs/data-recovery.md says"
+        echo "  how to keep them first):"
+        docdb_removal_commands "$id"
+        cluster_left=1
+        manual=1
+      fi
+    done 3<<<"$rows"
+
+    # Then the secrets and the key, and whatever else the templates retain.
+    while IFS=$'\t' read -r type id logical <&3; do
+      if [[ -z "$logical" ]]; then
+        continue
+      fi
+      case "$type" in
+        AWS::DocDB::DBCluster) ;;
+        AWS::SecretsManager::Secret)
+          name="${id##*:secret:}"
+          if [[ "$id" != arn:*:secretsmanager:*:secret:* ]]; then
+            leftover_header "$stack" "$lead"
+            echo "  Left in place, and yours to delete: secret '$id' ($logical), which CloudFormation does"
+            echo "  not report by its ARN."
+            manual=1
+          elif ! out=$(tried_thrice aws secretsmanager describe-secret --secret-id "$id" \
+              --query "ARN" --output text); then
+            if grep -q '(ResourceNotFoundException) when calling the DescribeSecret operation' <<<"$out"; then
+              if [[ "$mode" == "now" ]]; then
+                leftover_header "$stack" "$lead"
+                echo "  Secret $name ($logical) is already gone."
+              fi
+            else
+              leftover_header "$stack" "$lead"
+              echo "  WARNING: could not read secret $name ($logical); it is left in place. While it exists,"
+              echo "           the next deploy fails on its name:"
+              echo "           $out"
+              retry=1
+            fi
+          elif [[ "$cluster_left" == "1" ]]; then
+            leftover_header "$stack" "$lead"
+            echo "  Left in place while the cluster is not confirmed gone: secret $name ($logical). To"
+            echo "  delete it then:"
+            echo "    aws secretsmanager delete-secret --secret-id $id --force-delete-without-recovery --region $REGION"
+          elif out=$(aws secretsmanager delete-secret --secret-id "$id" \
+              --force-delete-without-recovery 2>&1); then
+            leftover_header "$stack" "$lead"
+            echo "  Secret delete call succeeded for $name ($logical)"
+            if [[ "$mode" == "earlier" ]]; then
+              EARLIER_REMOVED=$((EARLIER_REMOVED + 1))
+            fi
+          else
+            leftover_header "$stack" "$lead"
+            echo "  WARNING: secret $name ($logical) could not be deleted. While it exists, the"
+            echo "           next deploy fails on its name:"
+            echo "           $out"
+            echo "           Delete it yourself:"
+            echo "             aws secretsmanager delete-secret --secret-id $id --force-delete-without-recovery --region $REGION"
+            retry=1
+          fi ;;
+        AWS::KMS::Key)
+          state=""
+          if [[ ! "$id" =~ ^[A-Za-z0-9-]+$ && "$id" != arn:*:kms:*:key/* ]]; then
+            leftover_header "$stack" "$lead"
+            echo "  Left in place, and yours to delete: encryption key '$id' ($logical), which CloudFormation"
+            echo "  does not report by a key id."
+            manual=1
+          elif ! out=$(tried_thrice aws kms describe-key --key-id "$id" \
+              --query "KeyMetadata.KeyState" --output text); then
+            if grep -q '(NotFoundException) when calling the DescribeKey operation' <<<"$out"; then
+              if [[ "$mode" == "now" ]]; then
+                leftover_header "$stack" "$lead"
+                echo "  Encryption key $id ($logical) is already gone."
+              fi
+            else
+              leftover_header "$stack" "$lead"
+              echo "  WARNING: could not read encryption key $id ($logical); it is left in place:"
+              echo "           $out"
+              echo "           It costs about one US dollar a month. To schedule its deletion yourself:"
+              echo "             aws kms schedule-key-deletion --key-id $id --pending-window-in-days 30 --region $REGION"
+              # For a stack of an earlier run no key is scheduled in any case: it is
+              # named, as a key that is not scheduled is, and the run does not fail.
+              if [[ "$mode" == "now" ]]; then
+                manual=1
+              fi
+            fi
+          else
+            # The capture includes stderr: only a line that is a bare state counts.
+            state=$(grep -E '^[A-Za-z]+$' <<<"$out" | tail -n 1 || true)
+            if [[ -z "$state" ]]; then
+              leftover_header "$stack" "$lead"
+              echo "  WARNING: the state of encryption key $id ($logical) could not be read; it is left in place."
+              echo "           It costs about one US dollar a month. To schedule its deletion yourself:"
+              echo "             aws kms schedule-key-deletion --key-id $id --pending-window-in-days 30 --region $REGION"
+              if [[ "$mode" == "now" ]]; then
+                manual=1
+              fi
+            elif [[ "$state" == "PendingDeletion" || "$state" == "PendingReplicaDeletion" ]]; then
+              if [[ "$mode" == "now" ]]; then
+                leftover_header "$stack" "$lead"
+                echo "  Encryption key $id ($logical) is already scheduled for deletion."
+              fi
+            elif [[ "$mode" == "earlier" ]]; then
+              leftover_header "$stack" "$lead"
+              echo "  Encryption key $id ($logical) is not scheduled for deletion, and this run leaves it"
+              echo "  as it is: a key whose scheduled deletion was cancelled to keep a manual snapshot"
+              echo "  restorable looks the same. It costs about one US dollar a month. If no snapshot needs it:"
+              echo "    aws kms schedule-key-deletion --key-id $id --pending-window-in-days 30 --region $REGION"
+            elif [[ "$cluster_left" == "1" ]]; then
+              leftover_header "$stack" "$lead"
+              echo "  Left in place while the cluster is not confirmed gone: encryption key $id ($logical)."
+              echo "  No later run schedules it. To schedule its deletion then:"
+              echo "    aws kms schedule-key-deletion --key-id $id --pending-window-in-days 30 --region $REGION"
+              manual=1
+            elif out=$(aws kms schedule-key-deletion --key-id "$id" --pending-window-in-days 30 \
+                --query "DeletionDate" --output text 2>&1); then
+              leftover_header "$stack" "$lead"
+              echo "  Encryption key $id ($logical) is scheduled for deletion in 30 days,"
+              echo "  on $out. A manual snapshot of the cluster cannot be restored without this key: if you"
+              echo "  took one and want to keep it, cancel the deletion before that date and enable the key"
+              echo "  again (a cancelled deletion leaves the key disabled):"
+              echo "    aws kms cancel-key-deletion --key-id $id --region $REGION"
+              echo "    aws kms enable-key --key-id $id --region $REGION"
+            else
+              leftover_header "$stack" "$lead"
+              echo "  WARNING: encryption key $id ($logical) could not be scheduled for deletion. It costs"
+              echo "           about one US dollar a month until it is:"
+              echo "           $out"
+              echo "           Schedule it yourself:"
+              echo "             aws kms schedule-key-deletion --key-id $id --pending-window-in-days 30 --region $REGION"
+              manual=1
+            fi
+          fi ;;
+        *)
+          # Not a type this script knows how to remove safely. Say so; never guess.
+          leftover_header "$stack" "$lead"
+          if [[ "$mode" == "now" ]]; then
+            echo "  Left in place, and yours to delete: $type $id ($logical)"
+            manual=1
+          else
+            echo "  Not checked, and yours to delete if it still exists: $type $id ($logical)"
+          fi ;;
+      esac
+    done 3<<<"$rows"
+
+    if [[ "$cluster_left" == "1" ]]; then
+      echo "  With the cluster gone, run '$0 $OPERATION' again: it deletes the secrets."
+    else
+      LEFTOVERS_SETTLED=1
+    fi
+    # What a later run does: it reads again and deletes the secrets once the
+    # cluster is gone. It deletes no cluster and schedules no key, so those are
+    # named, with a command where this script knows one, and left to their owner.
+    if [[ "$manual" == "1" && "$retry" == "1" ]]; then
+      FAILED_STACKS="${FAILED_STACKS}${stack} is deleted, but not everything its templates retain is removed: what is named above as yours is yours to finish (a command is printed where there is one), and '$0 $OPERATION' retries the rest when you run it again\n"
+    elif [[ "$manual" == "1" ]]; then
+      FAILED_STACKS="${FAILED_STACKS}${stack} is deleted, but not everything its templates retain is removed: what is named above is yours to finish (a command is printed where there is one)\n"
+    elif [[ "$retry" == "1" ]]; then
+      FAILED_STACKS="${FAILED_STACKS}${stack} is deleted, but not everything its templates retain could be removed; what is left is named above, and '$0 $OPERATION' retries it when you run it again\n"
+    fi
+    return 0
+  }
+
+  # finish_earlier_teardown <stack name> [<id of the stack this run deleted>
+  # <the state it was found in>]: for a stack that is absent when the run
+  # starts, and, with the id, for a stack that was not healthy and that this run
+  # has just deleted (see "What a template retains" above). The id is left out
+  # of the look-up, and the state chooses the line above the output.
+  finish_earlier_teardown() {
+    local earlier lead="earlier"
+    load_deleted_stacks
+    if [[ "$DELETED_STACKS_STATE" != "read" ]]; then
+      echo "Whether an earlier teardown of '$1' left behind what its templates retain was not checked."
+      return 0
+    fi
+    if [[ -n "${2:-}" ]]; then
+      lead="before"
+      if [[ "${3:-}" == "DELETE_IN_PROGRESS" ]]; then
+        lead="underway"
+      fi
+    fi
+    earlier=$(earlier_stack_ids "$1" "${2:-}")
+    if [[ -n "${earlier//[[:space:]]/}" ]]; then
+      remove_retained_leftovers "$1" "$earlier" earlier "$lead"
+    fi
+    return 0
+  }
+
+  # delete_stack_and_wait <stack name>: one delete attempt, with the state read
+  # back whenever the call or the waiter returns an error, because neither says
+  # what CloudFormation did. Sets STACK_GONE (1 when the stack is confirmed gone),
+  # STATE_NOW (the state read back when it is not), DELETE_CALL_REJECTED (1 when
+  # the call returned an error and the stack is neither gone nor being deleted),
+  # REASON (the first DELETE_FAILED event) and WAITER_SAID (what the waiter
+  # printed; it is shown with a failure, not before the script's own explanation).
+  STACK_GONE=0
+  STATE_NOW=""
+  DELETE_CALL_REJECTED=0
+  REASON=""
+  WAITER_SAID=""
+  delete_stack_and_wait() {
+    STACK_GONE=0
+    STATE_NOW=""
+    DELETE_CALL_REJECTED=0
+    REASON=""
+    WAITER_SAID=""
+    if ! aws cloudformation delete-stack --stack-name "$1"; then
+      STATE_NOW=$(current_stack_status "$1")
+      case "$STATE_NOW" in
+        DOES_NOT_EXIST)
+          echo "delete-stack returned an error, but '$1' is gone."
+          STACK_GONE=1
+          return 0 ;;
+        DELETE_IN_PROGRESS)
+          echo "delete-stack returned an error, but '$1' is DELETE_IN_PROGRESS; waiting for it." ;;
+        *)
+          DELETE_CALL_REJECTED=1
+          return 0 ;;
+      esac
+    fi
+    echo "Waiting for stack '$1' to be deleted ..."
+    if WAITER_SAID=$(aws cloudformation wait stack-delete-complete --stack-name "$1" 2>&1); then
+      echo "Stack '$1' deleted successfully."
+      STACK_GONE=1
+      return 0
+    fi
+    # Name the resource and the reason. The waiter only says it "matched expected
+    # path DELETE_FAILED", which tells a participant nothing.
+    REASON=$(aws cloudformation describe-stack-events --stack-name "$1" \
+      --query "StackEvents[?ResourceStatus=='DELETE_FAILED']|[0].[LogicalResourceId,ResourceStatusReason]" \
+      --output text 2>/dev/null || true)
+    STATE_NOW=$(current_stack_status "$1")
+    if [[ "$STATE_NOW" == "DOES_NOT_EXIST" ]]; then
+      # The waiter returned an error, but the stack is confirmed gone.
+      echo "Stack '$1' is confirmed gone despite the waiter error."
+      STACK_GONE=1
+    fi
+    return 0
+  }
+
   if [[ "$OPERATION" == "destroy" ]]; then
     # Scope this to the workshop's own VPCs. GuardDuty's endpoints and managed SGs
     # carry no Workshop tag, so there is nothing on the endpoint itself to filter
@@ -944,7 +1740,7 @@ elif [[ "$OPERATION" == "destroy" || "$OPERATION" == "cleanup" ]]; then
       echo "  WARNING: could not list the workshop VPCs, so the GuardDuty unblock is skipped;"
       echo "           Remaining GuardDuty resources may block a VPC delete; inspect the VPC if deletion fails."
       echo "           $WORKSHOP_VPCS"
-    elif [[ -z "${WORKSHOP_VPCS//[[:space:]]/}" ]]; then
+    elif WORKSHOP_VPCS=$(ids_in '^vpc-[0-9a-f]+$' "$WORKSHOP_VPCS") && [[ -z "${WORKSHOP_VPCS//[[:space:]]/}" ]]; then
       echo "  No workshop-tagged VPCs found -- nothing to unblock"
     else
       # shellcheck disable=SC2086
@@ -977,7 +1773,7 @@ elif [[ "$OPERATION" == "destroy" || "$OPERATION" == "cleanup" ]]; then
     LABEL=$(yq -r ".infrastructure.cloudformationTemplates[$i].label" "$CONTENTSPEC")
     STACK_NAME="${LABEL}"
 
-    # For cleanup, only target stacks not in a healthy state
+    # For cleanup, only target stacks in a failed state (cleanup_takes)
     if [[ "$OPERATION" == "cleanup" ]]; then
       STATUS=$(current_stack_status "$STACK_NAME")
 
@@ -985,14 +1781,56 @@ elif [[ "$OPERATION" == "destroy" || "$OPERATION" == "cleanup" ]]; then
       # (stack_is_healthy), so cleanup can never delete a stack that deploy
       # reported as fine. UNKNOWN means the read failed; deleting on a guess is
       # the wrong default, so that stack is skipped and named.
-      if stack_is_healthy "$STATUS" || [[ "$STATUS" == "DOES_NOT_EXIST" ]]; then
+      if stack_is_healthy "$STATUS"; then
         echo "Skipping '$STACK_NAME' (status: $STATUS)"
+        echo ""
+        continue
+      fi
+      if [[ "$STATUS" == "DOES_NOT_EXIST" ]]; then
+        echo "Skipping '$STACK_NAME' (status: $STATUS)"
+        # Nothing to delete. What an earlier teardown may have left of this stack
+        # would fail the deploy this repair is for, so it is finished here.
+        finish_earlier_teardown "$STACK_NAME"
+        echo ""
         continue
       fi
       if [[ "$STATUS" == "UNKNOWN" ]]; then
         echo "Skipping '$STACK_NAME': its state could not be read, so it is not deleted. Check it"
         echo "in the CloudFormation console and run cleanup again."
         FAILED_STACKS="${FAILED_STACKS}${STACK_NAME} (state could not be read)\n"
+        echo ""
+        continue
+      fi
+      # Only a failed stack is deleted (cleanup_takes). A stack CloudFormation is
+      # still working on is not one: a deploy in another terminal, or a deploy
+      # that was stopped with Ctrl-C, which does not stop CloudFormation. Deleting
+      # it now would take what it retains with it.
+      if ! cleanup_takes "$STATUS"; then
+        case "$STATUS" in
+          *_IN_PROGRESS)
+            echo "Skipping '$STACK_NAME': CloudFormation is still working on it (state $STATUS), so it is"
+            echo "not a failed stack and is not deleted. Wait for a terminal state (the console, or"
+            echo "  aws cloudformation describe-stacks --stack-name $STACK_NAME --region $REGION"
+            echo "), then run cleanup again: it deletes the stack only if that state is a failed one."
+            FAILED_STACKS="${FAILED_STACKS}${STACK_NAME} (not deleted: CloudFormation is still working on it, state $STATUS)\n" ;;
+          *)
+            echo "Skipping '$STACK_NAME': its state $STATUS is not one this script knows as failed, so"
+            echo "it is not deleted. Check it in the CloudFormation console."
+            FAILED_STACKS="${FAILED_STACKS}${STACK_NAME} (not deleted: state $STATUS)\n" ;;
+        esac
+        echo ""
+        continue
+      fi
+
+      # Read before anything is changed: CloudFormation answers for a deleted
+      # stack only by its id, and what the templates retain is read from there
+      # afterwards. Without the id the stack is left alone in this run.
+      if ! ROOT_ID=$(stack_id "$STACK_NAME"); then
+        echo "Skipping '$STACK_NAME' (state $STATUS): its id could not be read, and without it what its"
+        echo "templates retain could not be listed after the delete. The stack is not changed. Run"
+        echo "cleanup again."
+        FAILED_STACKS="${FAILED_STACKS}${STACK_NAME} (not deleted: its id could not be read)\n"
+        echo ""
         continue
       fi
 
@@ -1009,7 +1847,7 @@ elif [[ "$OPERATION" == "destroy" || "$OPERATION" == "cleanup" ]]; then
         echo "           $NESTED"
         NESTED=""
       fi
-      [[ "$NESTED" != "None" ]] || NESTED=""
+      NESTED=$(ids_in '^arn:[^:]+:cloudformation:[^[:space:]]+:stack/[^[:space:]]+$' "$NESTED")
       for s in "$STACK_NAME" $NESTED; do
         if ! V=$(aws cloudformation describe-stack-resources --stack-name "$s" \
             --query "StackResources[?ResourceType=='AWS::EC2::VPC' && ResourceStatus!='DELETE_COMPLETE'].PhysicalResourceId" \
@@ -1019,7 +1857,7 @@ elif [[ "$OPERATION" == "destroy" || "$OPERATION" == "cleanup" ]]; then
           echo "           $V"
           continue
         fi
-        [[ "$V" == "None" || -z "${V//[[:space:]]/}" ]] || STACK_VPCS="$STACK_VPCS $V"
+        STACK_VPCS="$STACK_VPCS $(ids_in '^vpc-[0-9a-f]+$' "$V")"
       done
       if [[ -n "${STACK_VPCS//[[:space:]]/}" ]]; then
         # shellcheck disable=SC2086
@@ -1035,6 +1873,9 @@ elif [[ "$OPERATION" == "destroy" || "$OPERATION" == "cleanup" ]]; then
       STATUS=$(current_stack_status "$STACK_NAME")
       if [[ "$STATUS" == "DOES_NOT_EXIST" ]]; then
         echo "[$((TEMPLATES - i))/$TEMPLATES] Stack '$STACK_NAME' does not exist -- already gone."
+        # An earlier run may have deleted it without finishing with what its
+        # templates retain (see "What a template retains" above).
+        finish_earlier_teardown "$STACK_NAME"
         echo ""
         continue
       fi
@@ -1046,45 +1887,49 @@ elif [[ "$OPERATION" == "destroy" || "$OPERATION" == "cleanup" ]]; then
         echo ""
         continue
       fi
+      # Read before the delete: CloudFormation answers for a deleted stack only
+      # by its id, and what the templates retain is read from there afterwards.
+      # Without the id the stack is left alone in this run.
+      if ! ROOT_ID=$(stack_id "$STACK_NAME"); then
+        echo "[$((TEMPLATES - i))/$TEMPLATES] The id of '$STACK_NAME' could not be read, and without it"
+        echo "what its templates retain could not be listed after the delete. The stack is not deleted"
+        echo "in this run. Run destroy again."
+        FAILED_STACKS="${FAILED_STACKS}${STACK_NAME} (not deleted: its id could not be read)\n"
+        echo ""
+        continue
+      fi
       echo "[$((TEMPLATES - i))/$TEMPLATES] Deleting stack '$STACK_NAME' (state $STATUS) ..."
     fi
 
-    if ! aws cloudformation delete-stack --stack-name "$STACK_NAME"; then
-      # The call returned an error; that alone does not say whether CloudFormation
-      # accepted it, so the state is read back.
-      STATE_NOW=$(current_stack_status "$STACK_NAME")
-      case "$STATE_NOW" in
-        DOES_NOT_EXIST)
-          echo "delete-stack returned an error, but '$STACK_NAME' is gone."
-          DELETED=$((DELETED + 1))
-          echo ""
-          continue ;;
-        DELETE_IN_PROGRESS)
-          echo "delete-stack returned an error, but '$STACK_NAME' is DELETE_IN_PROGRESS; waiting for it." ;;
-        *)
-          echo "WARNING: delete-stack returned an error for '$STACK_NAME' (current state $STATE_NOW)"
-          echo "         -- continuing with the other stacks."
-          FAILED_STACKS="${FAILED_STACKS}${STACK_NAME} (delete-stack call failed, state $STATE_NOW)\n"
-          echo ""
-          continue ;;
-      esac
+    delete_stack_and_wait "$STACK_NAME"
+    if [[ "$STACK_GONE" == "0" && "$DELETE_CALL_REJECTED" == "0" && "$STATE_NOW" == "DELETE_FAILED" ]]; then
+      # A stack that retains a DocumentDB cluster stops here (see "What a template
+      # retains" above): the kept cluster is removed and the stack deleted once more.
+      remove_kept_docdb_clusters "$(kept_by "$ROOT_ID")"
+      if [[ "$CLUSTERS_REMOVED" == "1" ]]; then
+        echo "Deleting stack '$STACK_NAME' again ..."
+        delete_stack_and_wait "$STACK_NAME"
+      fi
     fi
-    echo "Waiting for stack '$STACK_NAME' to be deleted ..."
-    if aws cloudformation wait stack-delete-complete --stack-name "$STACK_NAME"; then
-      echo "Stack '$STACK_NAME' deleted successfully."
+    if [[ "$STACK_GONE" == "1" ]]; then
       DELETED=$((DELETED + 1))
+      remove_retained_leftovers "$STACK_NAME" "$ROOT_ID" now
+      # A stack that had failed may have failed on what an earlier teardown left
+      # behind: secrets whose names its own create ran into. So the stacks that
+      # were deleted before it under this name get the look an absent stack
+      # gets. A stack that was healthy shows that those names were free, and one
+      # whose own cluster is not confirmed gone is looked at again by the next run.
+      if [[ "$LEFTOVERS_SETTLED" == "1" ]] && ! stack_is_healthy "$STATUS"; then
+        finish_earlier_teardown "$STACK_NAME" "$ROOT_ID" "$STATUS"
+      fi
+    elif [[ "$DELETE_CALL_REJECTED" == "1" ]]; then
+      # The call returned an error and the state read back shows no delete under
+      # way, so nothing is waited for and no reason of an earlier attempt is quoted.
+      echo "WARNING: delete-stack returned an error for '$STACK_NAME' (current state $STATE_NOW)"
+      echo "         -- continuing with the other stacks."
+      FAILED_STACKS="${FAILED_STACKS}${STACK_NAME} (delete-stack call failed, state $STATE_NOW)\n"
     else
-      # Name the resource and the reason here. The waiter only says it "matched
-      # expected path DELETE_FAILED", which tells a participant nothing.
-      REASON=$(aws cloudformation describe-stack-events --stack-name "$STACK_NAME" \
-        --query "StackEvents[?ResourceStatus=='DELETE_FAILED']|[0].[LogicalResourceId,ResourceStatusReason]" \
-        --output text 2>/dev/null || true)
-      STATE_NOW=$(current_stack_status "$STACK_NAME")
       case "$STATE_NOW" in
-        DOES_NOT_EXIST)
-          # The waiter returned an error, but the stack is confirmed gone.
-          echo "Stack '$STACK_NAME' is confirmed gone despite the waiter error."
-          DELETED=$((DELETED + 1)) ;;
         *_IN_PROGRESS)
           echo "ERROR: waiting for '$STACK_NAME' ended while CloudFormation reports an operation in progress"
           echo "       (state $STATE_NOW). Check the stack in the console, then run '$0 $OPERATION' again."
@@ -1095,9 +1940,14 @@ elif [[ "$OPERATION" == "destroy" || "$OPERATION" == "cleanup" ]]; then
           FAILED_STACKS="${FAILED_STACKS}${STACK_NAME} (state could not be read)\n" ;;
         *)
           echo "ERROR: stack '$STACK_NAME' failed to delete (state $STATE_NOW)."
-          [[ -n "${REASON//[[:space:]]/}" ]] && echo "       $REASON"
+          if [[ -n "${REASON//[[:space:]]/}" ]]; then
+            echo "       $REASON"
+          fi
           FAILED_STACKS="${FAILED_STACKS}${STACK_NAME}\n" ;;
       esac
+      if [[ -n "${WAITER_SAID//[[:space:]]/}" ]]; then
+        echo "       The waiter said: ${WAITER_SAID//$'\n'/ }"
+      fi
     fi
     echo ""
   done
@@ -1250,7 +2100,7 @@ elif [[ "$OPERATION" == "destroy" || "$OPERATION" == "cleanup" ]]; then
         echo "  NOTE: removal of leftover log group $lg (Lambda created it, not CloudFormation)"
         echo "        could not be confirmed:"
         echo "        $DEL_OUT"
-        echo "        It is yours to delete: aws logs delete-log-group --log-group-name $lg"
+        echo "        It is yours to delete: aws logs delete-log-group --log-group-name $lg --region $REGION"
         SWEEP_UNCONFIRMED=1
       fi
     done
@@ -1270,12 +2120,22 @@ elif [[ "$OPERATION" == "destroy" || "$OPERATION" == "cleanup" ]]; then
     done
     echo ""
     echo "Resolve the reason above and re-run '$0 $OPERATION' -- it is safe to"
-    echo "re-run, already-deleted stacks are skipped. Resources in surviving stacks may"
+    echo "re-run: a stack that is already deleted is not deleted again, and what its"
+    echo "templates retain is looked at again. Resources in surviving stacks may"
     echo "continue to incur charges; inspect those stacks."
     exit 1
   fi
+  # The lines below count stacks. A run that found its stacks gone can still have
+  # removed what an earlier teardown left behind, and says so.
+  earlier_removed_note() {
+    if [[ "$EARLIER_REMOVED" -gt 0 ]]; then
+      echo "Of what an earlier teardown left behind, $EARLIER_REMOVED secret(s) were deleted in this run; they are"
+      echo "named above."
+    fi
+  }
   if [[ "$OPERATION" == "cleanup" ]]; then
     echo "$DELETED stack(s) cleaned up."
+    earlier_removed_note
   else
     # Report what was actually deleted, not the template count. On a re-run, or
     # against the wrong region, DELETED is 0 and "All 5 stack(s) destroyed" would
@@ -1287,6 +2147,7 @@ elif [[ "$OPERATION" == "destroy" || "$OPERATION" == "cleanup" ]]; then
     else
       echo "$DELETED of $TEMPLATES stack(s) destroyed; the rest were already gone."
     fi
+    earlier_removed_note
 
     # Remove the assets bucket this script created. Nothing else can: CloudFormation
     # never owned it, so `destroy` used to finish by printing "All 5 stack(s)
@@ -1331,7 +2192,7 @@ elif [[ "$OPERATION" == "destroy" || "$OPERATION" == "cleanup" ]]; then
     else
       echo "WARNING: could not confirm whether assets bucket '$S3_BUCKET' still exists:"
       echo "         $HB_OUT"
-      echo "         Check it with: aws s3api head-bucket --bucket $S3_BUCKET"
+      echo "         Check it with: aws s3api head-bucket --bucket $S3_BUCKET --region $REGION"
       echo "         and remove it if present: aws s3 rb s3://$S3_BUCKET --force"
       BUCKET_UNCONFIRMED=1
     fi

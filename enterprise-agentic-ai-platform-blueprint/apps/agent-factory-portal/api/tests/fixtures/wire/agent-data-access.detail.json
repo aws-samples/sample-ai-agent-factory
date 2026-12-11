@@ -1,0 +1,114 @@
+{
+  "agent_id": "recAlpha0001",
+  "assessed_at": "2026-01-01T00:00:00Z",
+  "readable": true,
+  "detail": null,
+  "details_shown": true,
+  "declared": {
+    "data_classification": "confidential",
+    "memory_id": "AgenticAI_D03_nonprod_ws1_alpha_memory-AbCdEfGhIj",
+    "registered": true
+  },
+  "observed": {
+    "basis": "the identity policies of the role the Runtime runs as",
+    "role_arn": "arn:aws:iam::222222222222:role/alpha-runtime-role",
+    "policies_read": 1,
+    "policies_truncated": false,
+    "unbounded": [
+      "dynamodb_table"
+    ],
+    "stores": [
+      {
+        "kind": "s3_bucket",
+        "resource": "arn:aws:s3:::alpha-data-bucket",
+        "access": "read",
+        "conditional": false,
+        "label": null,
+        "classification": "restricted",
+        "declared": null
+      },
+      {
+        "kind": "s3_bucket",
+        "resource": "arn:aws:s3:::alpha-uploads",
+        "access": "read_write",
+        "conditional": false,
+        "label": null,
+        "classification": null,
+        "declared": null
+      },
+      {
+        "kind": "knowledge_base",
+        "resource": "arn:aws:bedrock:eu-west-1:222222222222:knowledge-base/KB12345678",
+        "access": "read",
+        "conditional": false,
+        "label": null,
+        "classification": "internal",
+        "declared": null
+      },
+      {
+        "kind": "memory",
+        "resource": "arn:aws:bedrock-agentcore:eu-west-1:222222222222:memory/AgenticAI_D03_nonprod_ws1_alpha_memory-AbCdEfGhIj",
+        "access": "read_write",
+        "conditional": false,
+        "label": null,
+        "classification": "confidential",
+        "declared": true
+      }
+    ],
+    "counts": {
+      "s3_bucket": 2,
+      "knowledge_base": 1,
+      "memory": 1
+    },
+    "memory": [
+      {
+        "memory_id": "AgenticAI_D03_nonprod_ws1_alpha_memory-AbCdEfGhIj",
+        "resource": "arn:aws:bedrock-agentcore:eu-west-1:222222222222:memory/AgenticAI_D03_nonprod_ws1_alpha_memory-AbCdEfGhIj",
+        "declared": true,
+        "granted": true,
+        "customer_managed_key": false,
+        "event_expiry_days": 90,
+        "strategies": 1,
+        "classification": "confidential"
+      }
+    ],
+    "guardrail": {
+      "state": "named",
+      "count": 1,
+      "detail": null,
+      "sensitive_information": {
+        "pii_entity_types": 1,
+        "blocked": 0,
+        "anonymized": 1,
+        "regexes": 0
+      }
+    }
+  },
+  "findings": [
+    {
+      "code": "DATA_CLASSIFICATION_EXCEEDED",
+      "severity": "high",
+      "detail": "1 store the role can reach carries a classification above the declared one (confidential). The highest is restricted."
+    },
+    {
+      "code": "MEMORY_WITHOUT_CUSTOMER_KEY",
+      "severity": "medium",
+      "detail": "The registration declares confidential data, and 1 AgentCore Memory resource the role can use is not encrypted with a customer managed key."
+    },
+    {
+      "code": "DATA_STORE_UNCLASSIFIED",
+      "severity": "low",
+      "detail": "1 store the role can reach carries no classification tag, so it could not be compared with the declared classification."
+    }
+  ],
+  "comparison": "partial",
+  "limits": [
+    "Deny statements, conditions, permissions boundaries and organization policies were not evaluated.",
+    "The resource policies of the stores and session policies were not evaluated, so a store that grants the role through its own policy is not listed.",
+    "Data reached by a tool behind the Tool Gateway is reached with the tool's identity and is not listed.",
+    "Five kinds of store are recognised: S3 buckets, knowledge bases, AgentCore Memory resources, DynamoDB tables and Secrets Manager secrets. Data the role reaches in any other kind of store is not listed.",
+    "1 resource is named by a pattern. Of what a pattern covers, only the Memory the registration names was listed and compared.",
+    "DynamoDB tables and Secrets Manager secrets are listed, and are not classified or compared with the registration.",
+    "Of each guardrail the working draft was read, which can differ from the version the Runtime applies."
+  ]
+}

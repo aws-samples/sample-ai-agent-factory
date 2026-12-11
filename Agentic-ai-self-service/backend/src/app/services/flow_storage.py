@@ -15,7 +15,7 @@ from botocore.exceptions import ClientError
 
 from app.models import Flow
 from app.models.enums import DeploymentStatus
-from app.services.credential_scrub import scrub_write_only_credentials
+from app.services.credential_scrub import scrub_write_only_credentials, strip_invalid_identity_secret_references
 from app.services.region_models import current_region
 
 from .dynamodb_storage import (
@@ -72,7 +72,7 @@ def _persistable_workflow(workflow: dict) -> dict:
     otherwise be returned -- and, in memory, kept -- with a raw credential in it even though the
     DynamoDB bytes are scrubbed by ``_serialize_flow``. Scrub once here, before the copy.
     """
-    return scrub_write_only_credentials(workflow)
+    return strip_invalid_identity_secret_references(scrub_write_only_credentials(workflow))
 
 
 def _serialize_flow(flow: Flow) -> dict:
@@ -88,7 +88,7 @@ def _serialize_flow(flow: Flow) -> dict:
         Dict suitable for DynamoDB put_item
     """
     # Belt and braces: the model validators already scrubbed; a future model path must not undo it.
-    item = scrub_write_only_credentials(flow.model_dump(mode="json"))
+    item = strip_invalid_identity_secret_references(scrub_write_only_credentials(flow.model_dump(mode="json")))
     item["flow_id"] = item.pop("id")
     item = _convert_floats_to_decimals(item)
     return item

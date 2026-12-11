@@ -63,17 +63,20 @@ def on_event(event, context):
         "defaultReturnUrl": p["DefaultReturnUrl"],
         "scopes": p["Scopes"],
     }}}]
+    metadata = {"allowedRequestHeaders": [p["EnterpriseTokenHeader"]]}
 
     t = _find(gateway_id, name)
     if t:
         _cp.update_gateway_target(
             gatewayIdentifier=gateway_id, targetId=t["targetId"], name=name,
-            targetConfiguration=target_config, credentialProviderConfigurations=creds)
+            targetConfiguration=target_config, credentialProviderConfigurations=creds,
+            metadataConfiguration=metadata)
         target_id = t["targetId"]
     else:
         r = _cp.create_gateway_target(
             gatewayIdentifier=gateway_id, name=name,
             description="Atlassian (Jira+Confluence) via per-user 3LO",
-            targetConfiguration=target_config, credentialProviderConfigurations=creds)
+            targetConfiguration=target_config, credentialProviderConfigurations=creds,
+            metadataConfiguration=metadata)
         target_id = r["targetId"]
     return {"PhysicalResourceId": target_id}

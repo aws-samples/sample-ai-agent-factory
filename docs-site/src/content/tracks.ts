@@ -107,7 +107,7 @@ export const sitePaths: SitePath[] = [
       source: {
         file: WORKSHOP_README,
         heading: 'Quick start (self-paced)',
-        quote: '~30-45 min; prints the IDE URL + password at the end',
+        quote: '~30-45 min; prints the IDE URL and password secret ARN',
       },
       note: 'Hands-on time is the estimatedDuration in contentspec.yaml (1.5-4 hours). At an AWS event there is no deploy step.',
     },
@@ -134,7 +134,7 @@ export const sitePaths: SitePath[] = [
     name: 'Evaluate the enterprise blueprint',
     who: 'Platform teams and architects planning a multi-account rollout for many delivery teams.',
     whatYouGet:
-      'A multi-account CDK reference with AWS Organizations, 12 SCPs, CDK Pipelines with an evaluation gate, OAM observability, and a documented support envelope.',
+      'A multi-account CDK reference with AWS Organizations, 14 SCPs, CDK Pipelines with an evaluation gate, OAM observability, and a documented support envelope.',
     source: {
       file: BLUEPRINT_README,
       heading: '15. Known limitations and support envelope',

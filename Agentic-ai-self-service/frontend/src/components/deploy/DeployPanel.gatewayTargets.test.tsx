@@ -64,12 +64,19 @@ describe('DeployPanel — mixed gateway targets mapping', () => {
     });
   });
 
-  it('POSTs externalMcpServers + non-MCP gatewayConfig.targets to /api/deploy', async () => {
+  it.each([
+    gatewayConfig,
+    {
+      ...gatewayConfig,
+      targetType: 'mcp_server' as const,
+      targetConfig: gatewayConfig.targets![0],
+    },
+  ])('POSTs externalMcpServers + authoritative non-MCP targets without a legacy mirror', async (savedConfig) => {
     render(
       <DeployPanel
         config={config}
         nodeId="node-1"
-        gatewayConfig={gatewayConfig}
+        gatewayConfig={savedConfig}
         isVisible
         onClose={() => {}}
       />,
@@ -96,5 +103,7 @@ describe('DeployPanel — mixed gateway targets mapping', () => {
       'openapi',
       'smithy',
     ]);
+    expect(body.gatewayConfig).not.toHaveProperty('targetType');
+    expect(body.gatewayConfig).not.toHaveProperty('targetConfig');
   });
 });

@@ -18,11 +18,36 @@ Examples:
   python3 pipelines/bootstrap/render-cfn-execution-policy.py management \
     --account-id 333333333333 --region eu-west-1 --organization-id o-exampleorg0a
 
+  python3 pipelines/bootstrap/render-cfn-execution-policy.py management \
+    --account-id 333333333333 --region eu-west-1 --organization-id o-exampleorg0a \
+    --scp-account-id 222222222222
+
   python3 pipelines/bootstrap/render-cfn-execution-policy.py audit \
     --account-id 444444444444 --region eu-west-1
 
   python3 pipelines/bootstrap/render-cfn-execution-policy.py hub-role-boundary \
     --account-id 444444444444 --region eu-west-1
+
+  python3 pipelines/bootstrap/render-cfn-execution-policy.py portal \
+    --account-id 111111111111 --region eu-west-1
+
+  python3 pipelines/bootstrap/render-cfn-execution-policy.py portal-extension \
+    --account-id 111111111111 --region eu-west-1
+
+  python3 pipelines/bootstrap/render-cfn-execution-policy.py portal-billing \
+    --account-id 333333333333 --region eu-west-1
+
+The Agent Factory Portal's execution role in the Platform account takes two
+documents, `portal` and `portal-extension`: the first is within a few
+characters of the managed-policy limit, so what the portal stack has needed
+since is rendered as a second managed policy for the same role. Attach both.
+
+`portal-cell` is the document of an account that deploys a role for the
+portal: the fleet reader, the containment roles, the external reader and the
+cost reader. `portal-billing` is the document of the management (payer)
+account for the one optional stage there, `agent-factory-portal-billing-reader`:
+it manages the billing tag reader role and nothing else, so the management
+account is not handed the cell document's wider list of role names.
 
 Each rendered document must fit one IAM managed policy (6,144 characters
 without whitespace); the script exits non-zero instead of emitting a document
@@ -38,6 +63,14 @@ yet): create it once, then render with the id and deploy the stage against
 the existing organization. Without `--organization-id` the document carries
 only the Omni organization domain and the LogArchive statements; the Omni hub
 statements it used to carry now render as `audit`.
+
+With `--scp-account-id` (repeatable, needs `--organization-id`) the management
+document also lets the role attach an SCP of the OrgStack directly to the
+named member accounts, and detach it again. The tenant-tag guard (SCP-14,
+context `agenticai/tenantTagGuardAccountIds`) is attached that way: name the
+same accounts here as in that context value. The document has room for about
+three; `--scp-account-id '*'` names every account of the organization
+instead. Without the option the document names no account and is what it was.
 
 Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 SPDX-License-Identifier: MIT-0
@@ -63,7 +96,17 @@ MANAGEMENT_STACK_NAME = "AgenticAI-Management-OrgStack"
 # inside the Create request, and no principal can set an `aws:`-prefixed tag
 # through the Organizations API, so the tag identifies one stack's resources.
 CFN_STACK_NAME_TAG = "aws:cloudformation:stack-name"
-ROLES = ("platform", "workstream", "management", "audit", "hub-role-boundary")
+ROLES = (
+    "platform",
+    "workstream",
+    "management",
+    "audit",
+    "hub-role-boundary",
+    "portal",
+    "portal-extension",
+    "portal-cell",
+    "portal-billing",
+)
 # IAM counts a managed policy's characters without whitespace. Each rendered
 # role becomes one CDK CloudFormation execution policy, so it must fit.
 IAM_MANAGED_POLICY_MAX_CHARS = 6144
@@ -613,7 +656,7 @@ LOG_ARCHIVE_ROLE_ACTIONS = [
     "iam:UpdateRole",
 ]
 
-# `management` stage (OrgStack): the OU hierarchy and SCPs 01-13 through the
+# `management` stage (OrgStack): the OU hierarchy and SCPs 01-14 through the
 # AWS::Organizations::* CloudFormation handlers. Every action below is one
 # those handlers call (their registry schemas list the same set).
 # CloudFormation sends its reserved aws:cloudformation:* tags inside each
@@ -657,8 +700,53 @@ ORGANIZATION_READ_ACTIONS = [
 ]
 
 
+# `--scp-account-id '*'`: every account of the organization, for an
+# organization with more shared accounts than the document has room to name.
+EVERY_ACCOUNT = "*"
+
+
+def scp_account_statement(
+    account: str, organization_id: str, scp_account_ids: Sequence[str]
+) -> dict[str, Any]:
+    """Attaching the OrgStack's SCPs directly to named member accounts.
+
+    The stage attaches some SCPs to accounts, not to an OU: the tenant-tag
+    guard (SCP-14, `agenticai/tenantTagGuardAccountIds`) is attached to the
+    accounts that several tenants share and to nothing else. The Service
+    Authorization Reference lists the policy (required) and the target as
+    resources of AttachPolicy and DetachPolicy, so the role needs both:
+
+    - the policy side stays under ChangeStackOwnedOuAndScp, which requires the
+      stack-name tag, so only an SCP this stack created can be attached or
+      detached, here as there;
+    - the target side is this statement. A member account carries no stack tag
+      to condition on, so the accounts are named one by one, and the list is
+      what keeps the role away from every other account of the organization.
+
+    The document has room for about three named accounts (it is refused when
+    it no longer fits one managed policy). `EVERY_ACCOUNT` trades the list for
+    one pattern: the role can then attach the stack's SCPs to any account.
+
+    Not measured yet: that AWS Organizations authorizes an account target
+    against exactly this ARN. A wrong statement fails the deployment of the
+    stage (AccessDenied on AttachPolicy), not security.
+    """
+    return {
+        "Sid": "AttachStackScpsToAccounts",
+        "Effect": "Allow",
+        "Action": ["organizations:AttachPolicy", "organizations:DetachPolicy"],
+        "Resource": [
+            f"arn:aws:organizations::{account}:account/{organization_id}/{member}"
+            for member in sorted(set(scp_account_ids))
+        ],
+    }
+
+
 def organizations_statements(
-    account: str, organization_id: str, stack_name: str
+    account: str,
+    organization_id: str,
+    stack_name: str,
+    scp_account_ids: Sequence[str] = (),
 ) -> list[dict[str, Any]]:
     """OU and SCP lifecycle for the `management` stage.
 
@@ -666,10 +754,19 @@ def organizations_statements(
     SCP requires CloudFormation's stack-name request tag for `stack_name`, and
     changing or deleting one requires the matching resource tag, so only the
     OUs and SCPs that stack created are ever mutable through this role.
+
+    With `scp_account_ids` the role may also attach those SCPs directly to the
+    named member accounts (`scp_account_statement`). Without, the document
+    names no account.
     """
     root = f"arn:aws:organizations::{account}:root/{organization_id}/*"
     ou = f"arn:aws:organizations::{account}:ou/{organization_id}/*"
     scp = f"arn:aws:organizations::{account}:policy/{organization_id}/service_control_policy/*"
+    account_targets = (
+        [scp_account_statement(account, organization_id, scp_account_ids)]
+        if scp_account_ids
+        else []
+    )
     return [
         {
             # OUs are created directly under the root (the parent is the resource
@@ -692,6 +789,7 @@ def organizations_statements(
                 "StringEquals": {f"aws:ResourceTag/{CFN_STACK_NAME_TAG}": stack_name}
             },
         },
+        *account_targets,
         {
             "Sid": "ReadOuAndScp",
             "Effect": "Allow",
@@ -1153,11 +1251,20 @@ def audit_policy(account: str, region: str) -> dict[str, Any]:
 
 
 def management_policy(
-    account: str, region: str, organization_id: str | None, stack_name: str | None
+    account: str,
+    region: str,
+    organization_id: str | None,
+    stack_name: str | None,
+    scp_account_ids: Sequence[str] = (),
 ) -> dict[str, Any]:
     """Management account document; the OU/SCP lifecycle needs the organization id."""
     organizations = (
-        organizations_statements(account, organization_id, stack_name or MANAGEMENT_STACK_NAME)
+        organizations_statements(
+            account,
+            organization_id,
+            stack_name or MANAGEMENT_STACK_NAME,
+            scp_account_ids,
+        )
         if organization_id
         else []
     )
@@ -1276,6 +1383,477 @@ def management_policy(
     }
 
 
+# Agent Factory Portal (docs/AGENT_FACTORY_PORTAL.md). The portal stages are
+# opt-in and separate from the Platform pipeline, so they get their own
+# documents instead of widening the `platform` one: `portal` for the Platform
+# account (the us-east-1 edge stack and the portal stack share it; IAM is
+# global and every regional ARN names its Region), `portal-extension` for what
+# that stack has needed since (`portal` is full), `portal-cell` for the roles
+# an account deploys for the portal (the read-only fleet reader, and by
+# opt-in the containment roles, the external reader and the cost reader), and
+# `portal-billing` for the one optional role in the management account.
+# CloudFormation truncates the stack name when it generates physical names for
+# roles, functions and log groups, so the prefix stops where the shortest
+# generated name does.
+PORTAL_STACK_PREFIX = "AgenticAI-AgentFactoryPor"
+PORTAL_EDGE_REGION = "us-east-1"
+
+
+def portal_role_arns(account: str) -> list[str]:
+    return [
+        iam_arn(account, f"role/{PORTAL_STACK_PREFIX}*"),
+        iam_arn(account, "role/AgenticAI-PortalApi-*"),
+        # Governed actions (opt-in): the registrar and approver functions.
+        iam_arn(account, "role/AgenticAI-RegistryRegistrar-*"),
+        iam_arn(account, "role/AgenticAI-RegistryApprover-*"),
+        iam_arn(account, "role/AgenticAI-PortalContainment-*"),
+    ]
+
+
+def portal_iam_statements(account: str, role_arns: list[str]) -> list[dict[str, Any]]:
+    return [
+        {
+            "Sid": "ManagePortalRoles",
+            "Effect": "Allow",
+            "Action": named_role_statement(account)["Action"],
+            "Resource": role_arns,
+        },
+        {
+            "Sid": "ManagePortalPolicies",
+            "Effect": "Allow",
+            "Action": managed_policy_actions(),
+            "Resource": iam_arn(account, f"policy/{PORTAL_STACK_PREFIX}*"),
+        },
+    ]
+
+
+def bootstrap_version_statement(account: str, regions: Sequence[str]) -> dict[str, Any]:
+    """Every CDK stack resolves its bootstrap version parameter at deployment."""
+    return {
+        "Sid": "ReadBootstrapVersion",
+        "Effect": "Allow",
+        "Action": ["ssm:GetParameter", "ssm:GetParameters"],
+        "Resource": [
+            arn("ssm", r, account, "parameter/cdk-bootstrap/*/version") for r in regions
+        ],
+    }
+
+
+def portal_policy(account: str, region: str) -> dict[str, Any]:
+    """Execution policy for the `agent-factory-portal-edge` and `agent-factory-portal` stages."""
+    regions = sorted({region, PORTAL_EDGE_REGION})
+    role_arns = portal_role_arns(account)
+    log_groups = [
+        arn("logs", r, account, f"log-group:{name}")
+        for r in regions
+        for name in (
+            f"{PORTAL_STACK_PREFIX}*",
+            f"/aws/lambda/{PORTAL_STACK_PREFIX}*",
+            "aws-waf-logs-agenticai-portal-*",
+        )
+    ]
+    return {
+        "Version": "2012-10-17",
+        "Statement": [
+            *portal_iam_statements(account, role_arns),
+            bootstrap_version_statement(account, regions),
+            {
+                "Sid": "PassPortalRolesToLambda",
+                "Effect": "Allow",
+                "Action": "iam:PassRole",
+                "Resource": role_arns,
+                "Condition": {"StringEquals": {"iam:PassedToService": "lambda.amazonaws.com"}},
+            },
+            read_iam_metadata_statement(),
+            {
+                "Sid": "PortalFunctionsAndLayers",
+                "Effect": "Allow",
+                "Action": "lambda:*",
+                "Resource": [
+                    arn("lambda", region, account, f"function:{PORTAL_STACK_PREFIX}*"),
+                    arn("lambda", region, account, "layer:*"),
+                ],
+            },
+            {
+                "Sid": "PortalBuckets",
+                "Effect": "Allow",
+                "Action": "s3:*",
+                "Resource": [
+                    "arn:aws:s3:::agenticai-agentfactory*",
+                    "arn:aws:s3:::agenticai-agentfactory*/*",
+                ],
+            },
+            {
+                "Sid": "ReadCdkAssets",
+                "Effect": "Allow",
+                "Action": ["s3:GetObject", "s3:GetBucketLocation", "s3:ListBucket"],
+                "Resource": [
+                    f"arn:aws:s3:::cdk-*-assets-{account}-{region}",
+                    f"arn:aws:s3:::cdk-*-assets-{account}-{region}/*",
+                ],
+            },
+            {
+                "Sid": "PortalLogGroups",
+                "Effect": "Allow",
+                "Action": "logs:*",
+                "Resource": [*log_groups, *(f"{group}:*" for group in log_groups)],
+            },
+            {
+                "Sid": "PortalRegionalServices",
+                "Effect": "Allow",
+                "Action": [
+                    "apigateway:*",
+                    "cognito-idp:*",
+                    # API Gateway and AWS WAF access logging are log deliveries;
+                    # these actions have no resource type.
+                    "logs:CreateLogDelivery",
+                    "logs:DeleteLogDelivery",
+                    "logs:GetLogDelivery",
+                    "logs:ListLogDeliveries",
+                    "logs:UpdateLogDelivery",
+                    "logs:DescribeLogGroups",
+                    "logs:DescribeResourcePolicies",
+                    "logs:PutResourcePolicy",
+                    "logs:DeleteResourcePolicy",
+                    "wafv2:*",
+                ],
+                "Resource": "*",
+                "Condition": {"StringEquals": {"aws:RequestedRegion": regions}},
+            },
+            {
+                # The portal stacks never create, tag or change a key: an
+                # optional log-encryption key is provisioned by operators and
+                # passed as context, so the role only reads key metadata and
+                # lets CloudWatch Logs associate the key with a log group.
+                "Sid": "DescribeOperatorProvidedKeys",
+                "Effect": "Allow",
+                "Action": "kms:DescribeKey",
+                "Resource": [arn("kms", r, account, "key/*") for r in regions],
+            },
+            {
+                # Registration audit trail (opt-in governed actions).
+                "Sid": "PortalAuditTable",
+                "Effect": "Allow",
+                "Action": [
+                    "dynamodb:CreateTable",
+                    "dynamodb:DeleteTable",
+                    "dynamodb:DescribeTable",
+                    "dynamodb:UpdateTable",
+                    "dynamodb:DescribeContinuousBackups",
+                    "dynamodb:UpdateContinuousBackups",
+                    "dynamodb:DescribeTimeToLive",
+                    "dynamodb:ListTagsOfResource",
+                    "dynamodb:TagResource",
+                    "dynamodb:UntagResource",
+                ],
+                "Resource": arn("dynamodb", region, account, f"table/{PORTAL_STACK_PREFIX}*"),
+            },
+            {
+                # Background containment sweeps: one queue, its dead-letter
+                # queue and the alarm on it. Names are generated from the
+                # stack name.
+                "Sid": "PortalSweepQueuesAndAlarm",
+                "Effect": "Allow",
+                "Action": [
+                    "sqs:CreateQueue",
+                    "sqs:DeleteQueue",
+                    "sqs:GetQueueAttributes",
+                    "sqs:GetQueueUrl",
+                    "sqs:SetQueueAttributes",
+                    "sqs:ListQueueTags",
+                    "sqs:TagQueue",
+                    "sqs:UntagQueue",
+                    "cloudwatch:PutMetricAlarm",
+                    "cloudwatch:DescribeAlarms",
+                    "cloudwatch:DeleteAlarms",
+                    "cloudwatch:TagResource",
+                    "cloudwatch:UntagResource",
+                ],
+                "Resource": [
+                    arn("sqs", region, account, f"{PORTAL_STACK_PREFIX}*"),
+                    arn("cloudwatch", region, account, f"alarm:{PORTAL_STACK_PREFIX}*"),
+                ],
+            },
+            {
+                # The queue is the only event source of the sweeper function.
+                "Sid": "PortalSweeperEventSource",
+                "Effect": "Allow",
+                "Action": [
+                    "lambda:CreateEventSourceMapping",
+                    "lambda:UpdateEventSourceMapping",
+                    "lambda:DeleteEventSourceMapping",
+                ],
+                "Resource": "*",
+                "Condition": {
+                    "ArnLike": {
+                        "lambda:FunctionArn": arn("lambda", region, account, f"function:{PORTAL_STACK_PREFIX}*")
+                    }
+                },
+            },
+            {
+                # CloudFormation tags the mapping it creates. A mapping has a
+                # generated id, so its tags cannot be scoped by name, and the
+                # function condition above does not apply to tagging.
+                "Sid": "PortalSweeperEventSourceTags",
+                "Effect": "Allow",
+                "Action": ["lambda:TagResource", "lambda:UntagResource", "lambda:ListTags"],
+                "Resource": arn("lambda", region, account, "event-source-mapping:*"),
+            },
+            {
+                # CloudFormation reads a mapping back after deleting it, and
+                # the delete finishes only when that read answers "not found".
+                # For a mapping that no longer exists Lambda authorizes the
+                # read against "*" (measured: a statement on the mapping ARN
+                # pattern, and one conditioned on the function, were both
+                # refused), so this read-only action is not scoped.
+                "Sid": "ReadEventSourceMappings",
+                "Effect": "Allow",
+                "Action": "lambda:GetEventSourceMapping",
+                "Resource": "*",
+            },
+            {
+                "Sid": "PortalDistribution",
+                "Effect": "Allow",
+                "Action": "cloudfront:*",
+                "Resource": "*",
+            },
+            {
+                "Sid": "ReadRegistryParameters",
+                "Effect": "Allow",
+                "Action": ["ssm:GetParameter", "ssm:GetParameters"],
+                "Resource": arn("ssm", region, account, "parameter/agenticai/registry/v1/*"),
+            },
+        ],
+    }
+
+
+# Secrets the portal stack creates carry this name prefix
+# (`agenticai-portal-<env>/origin-verify/g<generation>`). It is a name, never
+# a value, and the identifier says so: static analysis takes a variable with
+# "secret" in its name for a secret, and the rendered document is printed.
+PORTAL_ORIGIN_VERIFY_NAME_PREFIX = "agenticai-portal-"
+
+# What the AWS::Events::Rule handlers call for a rule with a Lambda target and
+# tags (create, read, update and delete in the type's registry schema), apart
+# from events:PutTargets, which has a statement of its own, and iam:PassRole,
+# which a rule without a role never needs. events:ListRules is the type's list
+# handler and is not called for a stack operation.
+PORTAL_SCHEDULE_ACTIONS = [
+    "events:DeleteRule",
+    "events:DescribeRule",
+    "events:ListTagsForResource",
+    "events:ListTargetsByRule",
+    "events:PutRule",
+    "events:RemoveTargets",
+    "events:TagResource",
+    "events:UntagResource",
+]
+
+
+# The roles of the governed decisions the portal stack gained after `portal`
+# was full: release approval and change proposals (both opt-in). Each is the
+# role of one AWS Lambda function of the portal stack, named as
+# packages/agent-factory-portal/src/naming.ts names it, with the environment
+# in place of the `*`. The `portal` document names every other role of the
+# stack; these three are named here and nowhere else.
+PORTAL_GOVERNANCE_ROLE_NAMES = (
+    "AgenticAI-PortalReleaseApprover-*",
+    "AgenticAI-PortalProposer-*",
+    "AgenticAI-PortalChangeApprover-*",
+)
+
+
+def portal_extension_policy(account: str, region: str) -> dict[str, Any]:
+    """Second execution policy for the `agent-factory-portal` stage.
+
+    The `portal` document has no room left, so what the portal stack needs
+    beyond it is rendered here and attached to the same CloudFormation
+    execution role as a second managed policy. Statements for later portal
+    features belong in this document too.
+
+    It holds three things.
+
+    The origin secret: the value Amazon CloudFront adds to every request it
+    sends to the portal API, kept as generations of AWS Secrets Manager
+    secrets. Everything else that feature creates (the authorizer function
+    and its role, the API Gateway authorizers, the distribution's API
+    behaviour, the web ACL rules) is covered by `portal`.
+
+    The schedule of the cost collector (opt-in, `agenticai/portalCost=true`):
+    one Amazon EventBridge rule of the default event bus, which the stack
+    names `AgenticAI-AgentFactoryPortalCost-<environment>`. The actions are
+    the ones the AWS::Events::Rule handlers call (its registry schema, read
+    2026-11-30), without `iam:PassRole`: the rule invokes the collector
+    through the function's resource policy and has no role. The rule may
+    target the portal's own functions and nothing else. Everything else the
+    cost feature creates is covered by `portal`: the collector's role
+    (`AgenticAI-AgentFactoryPortalCost-<environment>`, under the stack
+    prefix), its function, log group and alarm, and the snapshot table.
+
+    The roles of the governed decisions (opt-in,
+    `agenticai/portalReleaseApproval=true` and
+    `agenticai/portalChangeProposals=true`): the role of the release approval
+    function and the roles of the two proposal functions, by name
+    (`PORTAL_GOVERNANCE_ROLE_NAMES`). The role may create, change and delete
+    those roles and pass them to AWS Lambda, and to no other service: the
+    same two statements `portal` holds for the roles it names. It gains no
+    action on a pipeline, on the audit table's data or on a Registry: what
+    those functions may do is in the managed policies of the stack, which
+    `portal` holds by the stack's prefix, like their functions, log groups
+    and routes.
+    """
+    rule = arn("events", region, account, f"rule/{PORTAL_STACK_PREFIX}*")
+    governance_roles = [iam_arn(account, f"role/{name}") for name in PORTAL_GOVERNANCE_ROLE_NAMES]
+    return {
+        "Version": "2012-10-17",
+        "Statement": [
+            {
+                # Create and delete a generation, and read it back.
+                # CloudFormation resolves the dynamic reference that hands the
+                # value to the distribution with GetSecretValue. No action
+                # here changes the value or the resource policy of a secret.
+                "Sid": "PortalOriginSecrets",
+                "Effect": "Allow",
+                "Action": [
+                    "secretsmanager:CreateSecret",
+                    "secretsmanager:DeleteSecret",
+                    "secretsmanager:DescribeSecret",
+                    "secretsmanager:GetSecretValue",
+                    "secretsmanager:TagResource",
+                    "secretsmanager:UntagResource",
+                ],
+                "Resource": arn(
+                    "secretsmanager", region, account, f"secret:{PORTAL_ORIGIN_VERIFY_NAME_PREFIX}*"
+                ),
+            },
+            {
+                # The service generates the value; this action has no
+                # resource type.
+                "Sid": "GenerateOriginSecret",
+                "Effect": "Allow",
+                "Action": "secretsmanager:GetRandomPassword",
+                "Resource": "*",
+                "Condition": {"StringEquals": {"aws:RequestedRegion": region}},
+            },
+            {
+                # Create, change, tag and delete the portal's schedule, and
+                # read it back. Nothing here starts, stops or reads a rule of
+                # another name, or puts an event on a bus.
+                "Sid": "PortalSchedule",
+                "Effect": "Allow",
+                "Action": PORTAL_SCHEDULE_ACTIONS,
+                "Resource": rule,
+            },
+            {
+                # What the schedule invokes. Without the condition a role that
+                # may put targets on a rule may name any target of the account
+                # (documented). Every target must be a function of the portal
+                # stack, and the request must name one: ForAllValues alone
+                # would also be true for a request that names none.
+                "Sid": "PortalScheduleTargets",
+                "Effect": "Allow",
+                "Action": "events:PutTargets",
+                "Resource": rule,
+                "Condition": {
+                    "ForAllValues:ArnLike": {
+                        "events:TargetArn": arn(
+                            "lambda", region, account, f"function:{PORTAL_STACK_PREFIX}*"
+                        )
+                    },
+                    "Null": {"events:TargetArn": "false"},
+                },
+            },
+            {
+                # The roles of the release approval function and of the two
+                # proposal functions: the lifecycle `portal` holds for the
+                # roles it names, for three more names.
+                "Sid": "ManagePortalGovernanceRoles",
+                "Effect": "Allow",
+                "Action": named_role_statement(account)["Action"],
+                "Resource": governance_roles,
+            },
+            {
+                # Handed to the functions of the stack and to nothing else:
+                # the schedule above has no role, and no other service is
+                # passed one.
+                "Sid": "PassPortalGovernanceRolesToLambda",
+                "Effect": "Allow",
+                "Action": "iam:PassRole",
+                "Resource": governance_roles,
+                "Condition": {"StringEquals": {"iam:PassedToService": "lambda.amazonaws.com"}},
+            },
+        ],
+    }
+
+
+def portal_cell_policy(account: str, region: str) -> dict[str, Any]:
+    """Execution policy for the `agent-factory-portal-fleet-reader` stage.
+
+    The document also covers the two sets of reads a cell can add to its
+    reader (`agenticai/portalPostureReads`, `agenticai/portalDataAccessReads`)
+    and needs no statement for them: each is one more managed policy on the
+    reader role that is already here. CloudFormation names such a policy
+    after the stack, so `ManagePortalPolicies` holds creating, changing and
+    deleting it, and `ManagePortalRoles` holds attaching it to the role and
+    detaching it. Give one of those policies a name of its own and this
+    document no longer covers it.
+
+    It also covers the `agent-factory-portal-cost-reader` stage, with which an
+    account lets the portal's scheduled cost collector read its cost: one more
+    role, `AgenticAI-PortalCostReader-<environment>`, and its one managed
+    policy, named after the stack like the others. An account that had this
+    document attached before the cost reader existed attaches it again before
+    it deploys that stage.
+    """
+    return {
+        "Version": "2012-10-17",
+        "Statement": [
+            *portal_iam_statements(
+                account,
+                [
+                    iam_arn(account, "role/AgenticAI-PortalFleetReader-*"),
+                    # Opt-in per cell: containment authority and the external
+                    # inventory reader.
+                    iam_arn(account, "role/AgenticAI-PortalContainmentTarget-*"),
+                    iam_arn(account, "role/AgenticAI-ExternalInventoryReader-*"),
+                    # Opt-in per account: billed cost for the portal's collector.
+                    iam_arn(account, "role/AgenticAI-PortalCostReader-*"),
+                ],
+            ),
+            bootstrap_version_statement(account, [region]),
+            read_iam_metadata_statement(),
+        ],
+    }
+
+
+def portal_payer_policy(account: str, region: str) -> dict[str, Any]:
+    """Execution policy for the `agent-factory-portal-billing-reader` stage.
+
+    The document is `portal-billing`; the function is named for the account
+    it is for, because static analysis takes the result of a function with
+    "billing" in its name for private data, and this is a policy document.
+
+    That stage is deployed in the management (payer) account and creates one
+    role, `AgenticAI-PortalBillingTagReader-<environment>`, with one managed
+    policy named after the stack. The document manages that role and those
+    policies and nothing else: it is the cell document with one role name, so
+    the management account's execution role cannot create a fleet reader, a
+    containment target or a cost reader there. It holds no billing action and
+    no Organizations action.
+    """
+    return {
+        "Version": "2012-10-17",
+        "Statement": [
+            *portal_iam_statements(
+                account,
+                [iam_arn(account, "role/AgenticAI-PortalBillingTagReader-*")],
+            ),
+            bootstrap_version_statement(account, [region]),
+            read_iam_metadata_statement(),
+        ],
+    }
+
+
 def connection_arn(value: str, account: str) -> str:
     pattern = re.compile(
         rf"^arn:aws:(?:codeconnections|codestar-connections):[a-z0-9-]+:{account}:connection/[A-Za-z0-9-]+$"
@@ -1306,6 +1884,17 @@ def parse_args() -> argparse.Namespace:
         f"{MANAGEMENT_STACK_NAME}; needs --organization-id). The management "
         "policy lets the role create OUs and SCPs only for this stack and "
         "change only the ones it created.",
+    )
+    parser.add_argument(
+        "--scp-account-id",
+        action="append",
+        default=[],
+        help="A member account the management stage attaches an SCP to directly "
+        "(repeat for each account; needs --organization-id). Name the accounts "
+        "of agenticai/tenantTagGuardAccountIds. The management policy then "
+        "lets the role attach and detach the stack's own SCPs on exactly "
+        "these accounts. '*' alone names every account of the organization, "
+        "for more accounts than the document has room to name.",
     )
     parser.add_argument("--application-id", default="demo")
     parser.add_argument("--tenant-id", default="demo")
@@ -1340,6 +1929,30 @@ def parse_args() -> argparse.Namespace:
             args.stack_name = MANAGEMENT_STACK_NAME
         if args.stack_name is not None and not STACK_NAME.fullmatch(args.stack_name):
             parser.error("--stack-name must be a CloudFormation stack name")
+        if args.scp_account_id and not args.organization_id:
+            parser.error("--scp-account-id needs --organization-id")
+        if EVERY_ACCOUNT in args.scp_account_id:
+            if set(args.scp_account_id) != {EVERY_ACCOUNT}:
+                parser.error(
+                    f"--scp-account-id {EVERY_ACCOUNT} already names every account; "
+                    "do not combine it with account ids"
+                )
+            print(
+                f"note: --scp-account-id {EVERY_ACCOUNT} lets the role attach the "
+                "OrgStack's SCPs directly to every account of the organization. "
+                "Name the accounts instead when the document has room for them.",
+                file=sys.stderr,
+            )
+        elif any(not ACCOUNT_ID.fullmatch(item) for item in args.scp_account_id):
+            parser.error(
+                "every --scp-account-id must be a 12-digit AWS account id "
+                f"(or {EVERY_ACCOUNT} alone, for every account)"
+            )
+        if args.account_id in args.scp_account_id:
+            parser.error(
+                "--scp-account-id must name member accounts: a service control policy "
+                "does not bind the management account"
+            )
         if not args.organization_id:
             print(
                 "note: no --organization-id, so the management document carries no "
@@ -1351,6 +1964,8 @@ def parse_args() -> argparse.Namespace:
         parser.error(
             "--organization-id and --stack-name apply only to the management policy"
         )
+    elif args.scp_account_id:
+        parser.error("--scp-account-id applies only to the management policy")
     return args
 
 
@@ -1364,12 +1979,24 @@ def render(args: argparse.Namespace) -> dict[str, Any]:
         return workstream_policy(args.account_id)
     if args.account_role == "management":
         return management_policy(
-            args.account_id, args.region, args.organization_id, args.stack_name
+            args.account_id,
+            args.region,
+            args.organization_id,
+            args.stack_name,
+            args.scp_account_id,
         )
     if args.account_role == "audit":
         return audit_policy(args.account_id, args.region)
     if args.account_role == "hub-role-boundary":
         return hub_role_boundary_policy(args.account_id, args.region)
+    if args.account_role == "portal":
+        return portal_policy(args.account_id, args.region)
+    if args.account_role == "portal-extension":
+        return portal_extension_policy(args.account_id, args.region)
+    if args.account_role == "portal-cell":
+        return portal_cell_policy(args.account_id, args.region)
+    if args.account_role == "portal-billing":
+        return portal_payer_policy(args.account_id, args.region)
     return platform_policy(
         args.account_id,
         args.region,
@@ -1383,13 +2010,22 @@ def render(args: argparse.Namespace) -> dict[str, Any]:
 
 
 def main() -> None:
-    policy = render(parse_args())
+    args = parse_args()
+    policy = render(args)
     size = policy_size(policy)
     if size > IAM_MANAGED_POLICY_MAX_CHARS:
+        named_accounts = [item for item in args.scp_account_id if item != EVERY_ACCOUNT]
+        hint = (
+            f" The accounts named with --scp-account-id ({len(set(named_accounts))}) "
+            f"do not fit: name fewer, or pass --scp-account-id '{EVERY_ACCOUNT}' for "
+            "every account of the organization."
+            if named_accounts
+            else ""
+        )
         raise SystemExit(
             f"rendered policy is {size} characters without whitespace; IAM managed "
             f"policies allow {IAM_MANAGED_POLICY_MAX_CHARS}. Trim or split the role "
-            "before creating the policy."
+            f"before creating the policy.{hint}"
         )
     print(json.dumps(policy, indent=2, sort_keys=True))
 

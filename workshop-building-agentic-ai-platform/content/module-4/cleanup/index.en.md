@@ -7,16 +7,38 @@ weight: 79
 
 ## Destroy the FAST CDK stack
 
-This removes the AgentCore Runtime, Memory, Gateway, Cognito User Pool, Amplify app, and all associated resources:
+If you deployed FAST with the terminal commands of the [deploy step](../deploy/), this removes the AgentCore Runtime, Memory, Gateway, Cognito User Pool, Amplify app, and all associated resources except four that CDK keeps by default on either path (two CloudWatch log groups of custom resource functions, an IAM role for API Gateway logging and the API Gateway account setting that points to it). If you deployed it with the notebook `02-deploy-fast.ipynb`, the stack also keeps the five resources that the notebook marks to be retained: see [What a notebook deployment keeps](#what-a-notebook-deployment-keeps).
 
 :::code{showCopyAction=true showLineNumbers=false language=bash}
 cd /workshop/fast-agent/infra-cdk
 npx cdk destroy --force
 :::
 
-::alert[This deletes all data including the Amplify frontend and the AgentCore Memory contents. This action cannot be undone.]{type="error"}
+::alert[After a terminal deployment, this deletes all data including the Amplify frontend and the AgentCore Memory contents. This action cannot be undone.]{type="error"}
 
 ::alert[It does **not** delete the container image `cdk deploy` pushed. That image lives in the shared CDK **bootstrap** ECR repository, which is not part of this stack — see [Optional: remove the CDK bootstrap resources](#optional-remove-the-cdk-bootstrap-resources) below.]{type="info"}
+
+### What a notebook deployment keeps
+
+The notebook `02-deploy-fast.ipynb` marks five resources to be retained when the stack is deleted, so `cdk destroy` leaves them in your account:
+
+| Resource | Find it by | Deletion protection |
+|---|---|---|
+| DynamoDB table with the feedback records | Table name `FAST-stack-feedback` | On |
+| AWS Backup vault for the table's daily recovery points (each kept 35 days) | Vault name `FAST-stack-feedback` | None |
+| KMS key that encrypts the vault | The encryption key shown on the vault (the key has no alias) | None |
+| AgentCore Memory with the conversation history | Memory name `FASTstackFASTstackbackend82B4A665`; tag `Name` with the value `FAST-stack_Memory`; description `Short-term memory for FAST-stack agent` | None |
+| Cognito user pool with the workshop's users | User pool name `FAST-stack-user-pool` | On |
+
+They keep adding to your bill until you delete them. `docs/data-recovery.md` in the repository describes this retention and has a restore drill for the feedback table. Delete them before you deploy `FAST-stack` again in the same account and Region: the new stack asks for the same table and Memory names (and, when you deploy with the notebook, the same vault name), and those names are taken while the resources exist.
+
+When you no longer need the data they hold, delete them in the console of each service:
+
+1. **DynamoDB console**: open the table `FAST-stack-feedback`, turn off its deletion protection, then delete the table.
+2. **AWS Backup console**: open the vault `FAST-stack-feedback` and note its encryption key. Delete the recovery points in the vault, if there are any, then delete the vault (a vault can be deleted only when it is empty).
+3. **AWS KMS console**: schedule the deletion of the key you noted. AWS KMS deletes it after a waiting period.
+4. **Amazon Bedrock AgentCore console**: delete the memory `FASTstackFASTstackbackend82B4A665`. This removes the conversation history permanently.
+5. **Amazon Cognito console**: open the user pool `FAST-stack-user-pool`, turn off its deletion protection, then delete the user pool.
 
 ## Clean up SSM parameters
 
@@ -163,7 +185,7 @@ For cleanup of platform resources (LLM Gateway, Registry, Tools Gateway stacks),
 
 ## Notebook walkthrough (optional alternative)
 
-::alert[**Do not run `08-cleanup.ipynb` until you have finished Module 4.** It removes the FAST stack (Amplify, Runtime, Memory, Gateway, Cognito), the `/FAST-stack/*` SSM parameters, and the `workshop-tools-gateway-auth` OAuth2 credential provider. Platform foundations (Modules 2 and 3) remain untouched — use the global [Workshop Cleanup](../../cleanup/) page when you finish the whole workshop.]{type="warning"}
+::alert[**Do not run `08-cleanup.ipynb` until you have finished Module 4.** It removes the FAST stack (Amplify, Runtime, Memory, Gateway, Cognito; a stack deployed with notebook 02 keeps the five resources that notebook marks to be retained, see [What a notebook deployment keeps](#what-a-notebook-deployment-keeps)), the `/FAST-stack/*` SSM parameters, and the `workshop-tools-gateway-auth` OAuth2 credential provider. Platform foundations (Modules 2 and 3) remain untouched — use the global [Workshop Cleanup](../../cleanup/) page when you finish the whole workshop.]{type="warning"}
 
 > This notebook covers the same cleanup as the CLI sections above — follow *either* path, you do not need to do both. The one thing it does not do is remove the CDK bootstrap resources; that section is optional, and if you want it, run its block from a terminal after the notebook finishes.
 >

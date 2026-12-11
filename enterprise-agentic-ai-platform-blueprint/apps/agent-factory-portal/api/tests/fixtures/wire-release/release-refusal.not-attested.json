@@ -1,0 +1,8 @@
+{
+  "status": 403,
+  "body": {
+    "detail": "this pipeline has no evaluation gate, so an approval needs evidence_attested: the person states that the evidence was reviewed (REL-04-N)",
+    "action": "release_approve",
+    "request_id": "00000000-0000-4000-8000-000000000001"
+  }
+}

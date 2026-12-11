@@ -1,0 +1,15 @@
+{
+  "status": 422,
+  "body": {
+    "detail": [
+      {
+        "loc": [
+          "body",
+          "reason"
+        ],
+        "msg": "String should have at least 10 characters",
+        "type": "string_too_short"
+      }
+    ]
+  }
+}

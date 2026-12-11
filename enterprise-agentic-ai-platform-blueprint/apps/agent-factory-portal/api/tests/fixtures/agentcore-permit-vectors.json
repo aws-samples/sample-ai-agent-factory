@@ -1,0 +1,154 @@
+{
+  "source": "packages/platform-tool-catalogue/src/tool-catalogue.ts",
+  "gatewayArn": "arn:aws:bedrock-agentcore:eu-west-1:444444444444:gateway/ws1-tools-abcdefghij",
+  "vectors": [
+    {
+      "name": "AWS IAM, one role: tool-echo",
+      "authorizerType": "AWS_IAM",
+      "toolId": "tool-echo",
+      "policyName": "AgenticAI_nonprod_ws1_travel_pe_tool_echo",
+      "statement": "permit(\n  principal == AgentCore::IamEntity::\"arn:aws:sts::444444444444:assumed-role/AgenticAI-Runtime-ws1-travel\",\n  action == AgentCore::Action::\"target-tool-echo___tool-echo\",\n  resource == AgentCore::Gateway::\"arn:aws:bedrock-agentcore:eu-west-1:444444444444:gateway/ws1-tools-abcdefghij\"\n);",
+      "permits": [
+        {
+          "kind": "iam_role",
+          "principal": "arn:aws:sts::444444444444:assumed-role/AgenticAI-Runtime-ws1-travel",
+          "action": "target-tool-echo___tool-echo",
+          "gatewayArn": "arn:aws:bedrock-agentcore:eu-west-1:444444444444:gateway/ws1-tools-abcdefghij",
+          "groups": []
+        }
+      ]
+    },
+    {
+      "name": "AWS IAM, two roles and two tools: tool-echo",
+      "authorizerType": "AWS_IAM",
+      "toolId": "tool-echo",
+      "policyName": "AgenticAI_nonprod_ws1_travel_pe_tool_echo",
+      "statement": "permit(\n  principal == AgentCore::IamEntity::\"arn:aws:sts::444444444444:assumed-role/AgenticAI-Runtime-ws1-travel\",\n  action == AgentCore::Action::\"target-tool-echo___tool-echo\",\n  resource == AgentCore::Gateway::\"arn:aws:bedrock-agentcore:eu-west-1:444444444444:gateway/ws1-tools-abcdefghij\"\n);\n\npermit(\n  principal == AgentCore::IamEntity::\"arn:aws:sts::444444444444:assumed-role/role.b+c=d,e@f_g-h\",\n  action == AgentCore::Action::\"target-tool-echo___tool-echo\",\n  resource == AgentCore::Gateway::\"arn:aws:bedrock-agentcore:eu-west-1:444444444444:gateway/ws1-tools-abcdefghij\"\n);",
+      "permits": [
+        {
+          "kind": "iam_role",
+          "principal": "arn:aws:sts::444444444444:assumed-role/AgenticAI-Runtime-ws1-travel",
+          "action": "target-tool-echo___tool-echo",
+          "gatewayArn": "arn:aws:bedrock-agentcore:eu-west-1:444444444444:gateway/ws1-tools-abcdefghij",
+          "groups": []
+        },
+        {
+          "kind": "iam_role",
+          "principal": "arn:aws:sts::444444444444:assumed-role/role.b+c=d,e@f_g-h",
+          "action": "target-tool-echo___tool-echo",
+          "gatewayArn": "arn:aws:bedrock-agentcore:eu-west-1:444444444444:gateway/ws1-tools-abcdefghij",
+          "groups": []
+        }
+      ]
+    },
+    {
+      "name": "AWS IAM, two roles and two tools: tool-ping",
+      "authorizerType": "AWS_IAM",
+      "toolId": "tool-ping",
+      "policyName": "AgenticAI_nonprod_ws1_travel_pe_tool_ping",
+      "statement": "permit(\n  principal == AgentCore::IamEntity::\"arn:aws:sts::444444444444:assumed-role/AgenticAI-Runtime-ws1-travel\",\n  action == AgentCore::Action::\"target-tool-ping___tool-ping\",\n  resource == AgentCore::Gateway::\"arn:aws:bedrock-agentcore:eu-west-1:444444444444:gateway/ws1-tools-abcdefghij\"\n);\n\npermit(\n  principal == AgentCore::IamEntity::\"arn:aws:sts::444444444444:assumed-role/role.b+c=d,e@f_g-h\",\n  action == AgentCore::Action::\"target-tool-ping___tool-ping\",\n  resource == AgentCore::Gateway::\"arn:aws:bedrock-agentcore:eu-west-1:444444444444:gateway/ws1-tools-abcdefghij\"\n);",
+      "permits": [
+        {
+          "kind": "iam_role",
+          "principal": "arn:aws:sts::444444444444:assumed-role/AgenticAI-Runtime-ws1-travel",
+          "action": "target-tool-ping___tool-ping",
+          "gatewayArn": "arn:aws:bedrock-agentcore:eu-west-1:444444444444:gateway/ws1-tools-abcdefghij",
+          "groups": []
+        },
+        {
+          "kind": "iam_role",
+          "principal": "arn:aws:sts::444444444444:assumed-role/role.b+c=d,e@f_g-h",
+          "action": "target-tool-ping___tool-ping",
+          "gatewayArn": "arn:aws:bedrock-agentcore:eu-west-1:444444444444:gateway/ws1-tools-abcdefghij",
+          "groups": []
+        }
+      ]
+    },
+    {
+      "name": "AWS IAM, a role of another partition and account: tool-echo",
+      "authorizerType": "AWS_IAM",
+      "toolId": "tool-echo",
+      "policyName": "AgenticAI_nonprod_ws1_travel_pe_tool_echo",
+      "statement": "permit(\n  principal == AgentCore::IamEntity::\"arn:aws-us-gov:sts::555555555555:assumed-role/GovRuntime\",\n  action == AgentCore::Action::\"target-tool-echo___tool-echo\",\n  resource == AgentCore::Gateway::\"arn:aws:bedrock-agentcore:eu-west-1:444444444444:gateway/ws1-tools-abcdefghij\"\n);",
+      "permits": [
+        {
+          "kind": "iam_role",
+          "principal": "arn:aws-us-gov:sts::555555555555:assumed-role/GovRuntime",
+          "action": "target-tool-echo___tool-echo",
+          "gatewayArn": "arn:aws:bedrock-agentcore:eu-west-1:444444444444:gateway/ws1-tools-abcdefghij",
+          "groups": []
+        }
+      ]
+    },
+    {
+      "name": "JWT, every authenticated user: tool-echo",
+      "authorizerType": "CUSTOM_JWT",
+      "toolId": "tool-echo",
+      "policyName": "AgenticAI_nonprod_ws1_travel_pe_tool_echo",
+      "statement": "permit(\n  principal is AgentCore::OAuthUser,\n  action == AgentCore::Action::\"target-tool-echo___tool-echo\",\n  resource == AgentCore::Gateway::\"arn:aws:bedrock-agentcore:eu-west-1:444444444444:gateway/ws1-tools-abcdefghij\"\n);",
+      "permits": [
+        {
+          "kind": "oauth_user",
+          "principal": null,
+          "action": "target-tool-echo___tool-echo",
+          "gatewayArn": "arn:aws:bedrock-agentcore:eu-west-1:444444444444:gateway/ws1-tools-abcdefghij",
+          "groups": []
+        }
+      ]
+    },
+    {
+      "name": "JWT, every authenticated user: tool-ping",
+      "authorizerType": "CUSTOM_JWT",
+      "toolId": "tool-ping",
+      "policyName": "AgenticAI_nonprod_ws1_travel_pe_tool_ping",
+      "statement": "permit(\n  principal is AgentCore::OAuthUser,\n  action == AgentCore::Action::\"target-tool-ping___tool-ping\",\n  resource == AgentCore::Gateway::\"arn:aws:bedrock-agentcore:eu-west-1:444444444444:gateway/ws1-tools-abcdefghij\"\n);",
+      "permits": [
+        {
+          "kind": "oauth_user",
+          "principal": null,
+          "action": "target-tool-ping___tool-ping",
+          "gatewayArn": "arn:aws:bedrock-agentcore:eu-west-1:444444444444:gateway/ws1-tools-abcdefghij",
+          "groups": []
+        }
+      ]
+    },
+    {
+      "name": "JWT, one group: tool-echo",
+      "authorizerType": "CUSTOM_JWT",
+      "toolId": "tool-echo",
+      "policyName": "AgenticAI_nonprod_ws1_travel_pe_tool_echo",
+      "statement": "permit(\n  principal is AgentCore::OAuthUser,\n  action == AgentCore::Action::\"target-tool-echo___tool-echo\",\n  resource == AgentCore::Gateway::\"arn:aws:bedrock-agentcore:eu-west-1:444444444444:gateway/ws1-tools-abcdefghij\"\n)\nwhen { (principal.hasTag(\"cognito:groups\") && principal.getTag(\"cognito:groups\") like \"*\\\"retail-developers\\\"*\") };",
+      "permits": [
+        {
+          "kind": "oauth_user",
+          "principal": null,
+          "action": "target-tool-echo___tool-echo",
+          "gatewayArn": "arn:aws:bedrock-agentcore:eu-west-1:444444444444:gateway/ws1-tools-abcdefghij",
+          "groups": [
+            "retail-developers"
+          ]
+        }
+      ]
+    },
+    {
+      "name": "JWT, three groups: tool-echo",
+      "authorizerType": "CUSTOM_JWT",
+      "toolId": "tool-echo",
+      "policyName": "AgenticAI_nonprod_ws1_travel_pe_tool_echo",
+      "statement": "permit(\n  principal is AgentCore::OAuthUser,\n  action == AgentCore::Action::\"target-tool-echo___tool-echo\",\n  resource == AgentCore::Gateway::\"arn:aws:bedrock-agentcore:eu-west-1:444444444444:gateway/ws1-tools-abcdefghij\"\n)\nwhen { (principal.hasTag(\"cognito:groups\") && principal.getTag(\"cognito:groups\") like \"*\\\"retail-developers\\\"*\") || (principal.hasTag(\"cognito:groups\") && principal.getTag(\"cognito:groups\") like \"*\\\"finance.eu\\\"*\") || (principal.hasTag(\"cognito:groups\") && principal.getTag(\"cognito:groups\") like \"*\\\"a+b=c,d@e_f\\\"*\") };",
+      "permits": [
+        {
+          "kind": "oauth_user",
+          "principal": null,
+          "action": "target-tool-echo___tool-echo",
+          "gatewayArn": "arn:aws:bedrock-agentcore:eu-west-1:444444444444:gateway/ws1-tools-abcdefghij",
+          "groups": [
+            "retail-developers",
+            "finance.eu",
+            "a+b=c,d@e_f"
+          ]
+        }
+      ]
+    }
+  ]
+}

@@ -141,8 +141,8 @@ cdk/                          # AWS CDK app (Python)
     gateway_stack.py          # the whole stack (IAM, Lambdas, Cognito, gateway, policies, SSM)
   connectors/                 # governed connector stacks + custom resources (CDK)
     atlassian_stack.py        # Atlassian: Runtime + OAuth2 provider (EXTERNAL secret) + target + 12 Cedar policies
-    connector_auth_stack.py   # shared per-user 3LO consent SPA (Cognito Hosted UI + Identity Pool + S3/CloudFront)
-scripts/seed-demo-users.sh    # post-deploy: create the 3 demo users + set password from Secrets Manager
+    connector_auth_stack.py   # per-user consent SPA + Cognito-authorized completion backend
+scripts/seed-demo-users.sh    # post-deploy: create 3 users with individual credentials
 scripts/register-user.sh      # self-service: register YOUR OWN email as a user (real testing)
 scripts/get-token.sh          # mint a Cognito JWT -> $AGENTCORE_JWT / $AUTH_TOKEN (SSM + Secrets Manager)
 scripts/test-gateway.sh       # curl smoke test of the live gateway (URL from SSM)
@@ -208,7 +208,8 @@ The stack:
 1. Creates the gateway exec role (least-privilege; per-Lambda exec roles are
    CDK-managed) and the 4 Lambdas (request/response interceptors + 2 targets).
 2. Creates the Cognito user pool, resource server, and an **admin-auth** app
-   client, plus a **Secrets Manager** secret holding a generated demo password.
+   client. A legacy Secrets Manager resource remains for stack-update compatibility;
+   the registration helpers create independent per-user credential records.
 3. Creates the Cedar **policy engine**, then the **gateway** (CUSTOM_JWT +
    interceptors + policy engine in `ENFORCE`), with a SourceArn-pinned Lambda
    invoke grant (confused-deputy protection).
@@ -238,7 +239,7 @@ Expect `READY` / `CUSTOM_JWT` / `interceptors: true` / `policyMode: ENFORCE`.
 CloudFormation cannot set a Cognito permanent password, so a post-deploy script does it:
 
 ```bash
-bash scripts/seed-demo-users.sh                   # creates demo users, sets password from Secrets Manager
+bash scripts/seed-demo-users.sh                   # gives each demo user an individual bound credential
 ```
 
 ---
@@ -284,9 +285,10 @@ export COGNITO_USERNAME=you@example.com
 source scripts/get-token.sh
 ```
 
-`register-user.sh` creates the user in the pool with a permanent password (the same
-generated credential from Secrets Manager) and sets a `custom:role` attribute. It is
-idempotent — re-run to change your role or reset the password. If
+`register-user.sh` creates the user with an independent generated password in an
+owner-bound Secrets Manager record and sets a `custom:role` attribute. Re-running
+preserves an existing individual password and may update the operator-assigned role.
+Legacy shared-password identities migrate to individual credentials. If
 `COGNITO_USERNAME=you@example.com` fails with `UserNotFoundException`, this script is the
 step that was missed: the user has to exist in the pool first.
 
@@ -512,7 +514,7 @@ principal tags, so a token for a different user can flip an ALLOW to a DENY.
 Beyond the sample Lambda targets, the gateway can front **per-user SaaS connectors** —
 each caller authorizes AWS to act on _their own_ SaaS account (OAuth), while the same
 Cedar + interceptor governance applies. A shared, provider-generic consent SPA
-(`ConnectorAuthStack`, Cognito Hosted UI + Identity Pool + S3/CloudFront) completes the
+(`ConnectorAuthStack`, Cognito Hosted UI + authorized completion API + S3/CloudFront) completes the
 browser-based consent for MCP clients (e.g. Kiro) that can't drive it themselves.
 
 **Available connectors** — see each connector's README for prerequisites, deploy,
@@ -535,9 +537,10 @@ aws ssm get-parameters-by-path --region "$AWS_REGION" \
 
 Published parameters include `gateway/{url,id,arn}`, `policy-engine/{id,arn}`,
 `cognito/{pool-id,client-id,discovery-url,demo-secret-arn}`, `targets/*-id`,
-`lambda/*-arn`, and `roles/gateway-exec-arn`. The demo **password** is never in
-SSM or any file — it lives in the Secrets Manager secret
-`enterprise-mcp-gateway/demo-user`.
+`lambda/*-arn`, and `roles/gateway-exec-arn`. Individual passwords live only in
+owner-bound Secrets Manager records under `enterprise-mcp-gateway/users/`.
+The compatibility `demo-secret-arn` parameter refers to the unused legacy secret;
+the seed, registration, and token helpers never consume it.
 
 ---
 
@@ -586,9 +589,24 @@ for what to change first. Notes:
   Forward Access Session. Those actions are also on the gateway role's identity policy —
   the key policy alone is not sufficient, and omitting them fails the deploy with
   *"no identity-based policy allows the kms:GenerateDataKey action"*.
-- The demo password is **generated into AWS Secrets Manager** (CMK-encrypted,
-  rotatable, audited) — never written to a file. `seed-demo-users.sh` reads it to
-  set the users' permanent password.
+- Each local user's password is independently generated into an owner-bound Secrets
+  Manager record by `seed-demo-users.sh` / `register-user.sh`. The legacy shared demo
+  secret is not consumed by registration or authentication helpers.
+- Before the public consent client is created, the migration checks each local
+  account's canonical server-owned Secrets Manager record. A matching pool,
+  username, and credential version restores that user's individual password;
+  missing or foreign records receive unknown independent temporary passwords.
+  User-editable attributes never authorize keeping a password. All migrated local
+  accounts receive a global sign-out. Run the registration/reset helper for each
+  account without a valid record to restore access. Federated identities are
+  preserved. Migration revision `owner-record-v2` also upgrades an earlier
+  marker-based migration.
+- Consent completion verifies the Cognito access token with `GetUser` and binds its
+  subject to the API authorizer. Only the server role can read OAuth application
+  secrets; the browser receives no AWS credentials.
+- Token-bearing MCP configs and backups are atomically written with `0600` access.
+  Headless test configs are removed/restored on exit and signals. Existing exposed
+  token files should be removed and affected sessions invalidated when migrating.
 - Non-secret resource ids/URLs are published to **SSM Parameter Store** and
   CloudFormation outputs — there is no committed or generated state file with
   secrets.
@@ -605,9 +623,9 @@ local regex rules, via `bedrock:ApplyGuardrail`:
 - **Response path (OUTPUT):** PII entities (email, phone, SSN, card, name, address)
   set to **ANONYMIZE**, so PII is masked before it reaches the caller. The
   `[REDACTED_*]` regex remains as a defense-in-depth backstop.
-- **Opt-in / fail-aware:** the Lambdas read `GUARDRAIL_ID`/`GUARDRAIL_VERSION`; unset,
-  they fall back to the local rules. A guardrail API error on the request path is
-  logged and the local controls still apply (tune to fail-closed for stricter envs).
+- **Opt-in / fail-closed:** the Lambdas read `GUARDRAIL_ID`/`GUARDRAIL_VERSION`; unset,
+  they fall back to the local rules. When configured, guardrail API errors or
+  unvalidated decisions refuse requests and withhold responses.
 - **IAM:** `bedrock:ApplyGuardrail` is scoped to the single guardrail ARN; the
   interceptor roles otherwise hold only CloudWatch Logs.
 
@@ -664,8 +682,8 @@ claude mcp list                             # confirm it's gone
 
 If you added it at user scope instead, use `claude mcp remove -s user
 enterprise-gateway`. The `connect-coding-agent.sh claude` (headless) mode uses a
-throwaway `/tmp/agc_mcp.json` and registers nothing persistent — just delete that
-temp file: `rm -f /tmp/agc_mcp.json`.
+private temporary directory and registers nothing persistent. The headless mode
+removes its credential-bearing config automatically when the process exits.
 
 **Kiro IDE** (you ran `connect-coding-agent.sh kiro`, which wrote
 `.kiro/settings/mcp.json`):
@@ -709,10 +727,12 @@ cdk destroy EnterpriseMcpGatewayStack
 cd ..
 ```
 
-Removes the entire stack (gateway, targets, policies, policy engine, Cognito pool
-
-- secret, the 4 Lambdas, IAM roles, and the SSM parameters). The demo users seeded
-  by `seed-demo-users.sh` live in the pool and are deleted when the pool is removed.
+Removes the entire stack (gateway, targets, policies, policy engine, Cognito pool -
+legacy secret, the 4 Lambdas, IAM roles, and the SSM parameters). The demo users seeded
+by `seed-demo-users.sh` live in the pool and are deleted when the pool is removed.
+Individual credential records created by the registration helpers are outside
+CloudFormation; remove the records tagged with the deleted pool's `UserPoolId`
+after teardown.
 
 > **CloudWatch log groups are NOT removed by `cdk destroy`.** Lambda auto-creates
 > `/aws/lambda/<function>` log groups that CloudFormation doesn't own, so they

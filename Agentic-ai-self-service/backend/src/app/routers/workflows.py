@@ -435,9 +435,9 @@ async def update_workflow(
         ) from e
 
     try:
-        result = get_workflow_storage().update(
-            workflow_id, updated_workflow, expected_revision=request.expected_revision
-        )
+        if request.expected_revision is not None and request.expected_revision != existing.revision:
+            raise WorkflowRevisionConflict(workflow_id, request.expected_revision, existing)
+        result = get_workflow_storage().update(workflow_id, updated_workflow, expected_revision=existing.revision)
     except WorkflowRevisionConflict as exc:
         raise _revision_conflict(workflow_id, exc) from exc
     if result is None:

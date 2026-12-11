@@ -12,17 +12,32 @@ on:
       - 'docs-site/**'
       - 'Agentic-ai-self-service/docs/**'
       - 'Agentic-ai-self-service/CHANGELOG.md'
+      - 'Agentic-ai-self-service/infra/stacks/platform_stack.py'
+      - 'enterprise-mcp-governance-gateway/cdk/enterprise_gateway/gateway_stack.py'
       - 'enterprise-mcp-governance-gateway/connectors/**'
+      - 'enterprise-mcp-governance-gateway/lambdas/**'
       - 'enterprise-mcp-governance-gateway/policies/**'
+      - 'workshop-building-agentic-ai-platform/contentspec.yaml'
+      - 'workshop-building-agentic-ai-platform/deploy-cfn.sh'
+      - 'workshop-building-agentic-ai-platform/docs/**'
       - 'workshop-building-agentic-ai-platform/source/**/*.ipynb'
+      - 'workshop-building-agentic-ai-platform/source/**/README.md'
       - 'workshop-building-agentic-ai-platform/source/module-3a-mcp-registry/deploy-registry.sh'
+      - 'workshop-building-agentic-ai-platform/scripts/self-test.sh'
+      - 'workshop-building-agentic-ai-platform/scripts/verify-assets-parity.py'
+      - 'workshop-building-agentic-ai-platform/scripts/verify-ide-policy-parity.py'
       - 'workshop-building-agentic-ai-platform/scripts/verify-s3-owner-guards.py'
+      - 'workshop-building-agentic-ai-platform/scripts/verify-walkthrough-parity.py'
       - 'workshop-building-agentic-ai-platform/scripts/live-test-s3-owner-guards.sh'
       - 'workshop-building-agentic-ai-platform/content/**'
+      - 'workshop-building-agentic-ai-platform/static/cfn/registry/data-stack.yaml'
       - 'workshop-building-agentic-ai-platform/static/img/**'
+      - 'enterprise-agentic-ai-platform-blueprint/apps/workload-account/lib/d03-workstream-runtime-memory-stack.ts'
       - 'enterprise-agentic-ai-platform-blueprint/assets/**'
       - 'enterprise-agentic-ai-platform-blueprint/blueprints/**'
+      - 'enterprise-agentic-ai-platform-blueprint/docs/**'
       - 'enterprise-agentic-ai-platform-blueprint/packages/**'
+      - 'enterprise-agentic-ai-platform-blueprint/scripts/evaluation_gate.py'
       - '.github/workflows/sample-agent-factory-pages.yml'
   pull_request:
     paths:
@@ -33,17 +48,32 @@ on:
       - 'docs-site/**'
       - 'Agentic-ai-self-service/docs/**'
       - 'Agentic-ai-self-service/CHANGELOG.md'
+      - 'Agentic-ai-self-service/infra/stacks/platform_stack.py'
+      - 'enterprise-mcp-governance-gateway/cdk/enterprise_gateway/gateway_stack.py'
       - 'enterprise-mcp-governance-gateway/connectors/**'
+      - 'enterprise-mcp-governance-gateway/lambdas/**'
       - 'enterprise-mcp-governance-gateway/policies/**'
+      - 'workshop-building-agentic-ai-platform/contentspec.yaml'
+      - 'workshop-building-agentic-ai-platform/deploy-cfn.sh'
+      - 'workshop-building-agentic-ai-platform/docs/**'
       - 'workshop-building-agentic-ai-platform/source/**/*.ipynb'
+      - 'workshop-building-agentic-ai-platform/source/**/README.md'
       - 'workshop-building-agentic-ai-platform/source/module-3a-mcp-registry/deploy-registry.sh'
+      - 'workshop-building-agentic-ai-platform/scripts/self-test.sh'
+      - 'workshop-building-agentic-ai-platform/scripts/verify-assets-parity.py'
+      - 'workshop-building-agentic-ai-platform/scripts/verify-ide-policy-parity.py'
       - 'workshop-building-agentic-ai-platform/scripts/verify-s3-owner-guards.py'
+      - 'workshop-building-agentic-ai-platform/scripts/verify-walkthrough-parity.py'
       - 'workshop-building-agentic-ai-platform/scripts/live-test-s3-owner-guards.sh'
       - 'workshop-building-agentic-ai-platform/content/**'
+      - 'workshop-building-agentic-ai-platform/static/cfn/registry/data-stack.yaml'
       - 'workshop-building-agentic-ai-platform/static/img/**'
+      - 'enterprise-agentic-ai-platform-blueprint/apps/workload-account/lib/d03-workstream-runtime-memory-stack.ts'
       - 'enterprise-agentic-ai-platform-blueprint/assets/**'
       - 'enterprise-agentic-ai-platform-blueprint/blueprints/**'
+      - 'enterprise-agentic-ai-platform-blueprint/docs/**'
       - 'enterprise-agentic-ai-platform-blueprint/packages/**'
+      - 'enterprise-agentic-ai-platform-blueprint/scripts/evaluation_gate.py'
       - '.github/workflows/sample-agent-factory-pages.yml'
   workflow_dispatch:
 
@@ -76,6 +106,12 @@ jobs:
           bash -n source/module-3a-mcp-registry/deploy-registry.sh
           bash -n scripts/live-test-s3-owner-guards.sh
           python3 scripts/verify-s3-owner-guards.py
+
+      # A module's terminal walkthrough (content/) and its notebook (source/) write the same files.
+      # This fails when one of the two was changed and the other was not.
+      - name: Verify walkthrough parity
+        working-directory: workshop-building-agentic-ai-platform
+        run: python3 scripts/verify-walkthrough-parity.py
 
       - name: Setup Node.js
         # actions/setup-node v7.1.0

@@ -1,0 +1,8 @@
+{
+  "status": 403,
+  "body": {
+    "detail": "the evaluation gate of this execution is Failed; an approval needs it to have succeeded (REL-04-N)",
+    "action": "release_approve",
+    "request_id": "00000000-0000-4000-8000-000000000001"
+  }
+}

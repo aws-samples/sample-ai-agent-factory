@@ -1,0 +1,55 @@
+{
+  "generated_at": "2026-01-01T00:00:00Z",
+  "accounts": [
+    {
+      "account_alias": "place-one",
+      "account_id": "222222222222",
+      "region": "eu-west-1",
+      "granted": true,
+      "sources": {
+        "guardduty": "enabled",
+        "security_hub": "enabled",
+        "inspector": "enabled",
+        "access_analyzer": "enabled",
+        "config": "enabled"
+      },
+      "source_details": {
+        "guardduty": null,
+        "security_hub": null,
+        "inspector": null,
+        "access_analyzer": null,
+        "config": null
+      },
+      "ai_protection": "not_enabled",
+      "findings_attributed": 3,
+      "findings_not_attributed": 2
+    },
+    {
+      "account_alias": "place-two",
+      "account_id": "333333333333",
+      "region": "eu-west-1",
+      "granted": true,
+      "sources": {
+        "guardduty": "not_readable",
+        "security_hub": "not_readable",
+        "inspector": "not_applicable",
+        "access_analyzer": "not_readable",
+        "config": "not_readable"
+      },
+      "source_details": {
+        "guardduty": "AccessDeniedException",
+        "security_hub": "AccessDeniedException",
+        "inspector": null,
+        "access_analyzer": "AccessDeniedException",
+        "config": "AccessDeniedException"
+      },
+      "ai_protection": null,
+      "findings_attributed": null,
+      "findings_not_attributed": null
+    }
+  ],
+  "read_scope": {
+    "mode": "fleet",
+    "tenants": []
+  }
+}

@@ -44,7 +44,7 @@ const FOUNDATION_MODELS = [
   // Bedrock flags them Legacy. See tasks/lessons.md Bug 113.
   // New-generation Claude IDs have no date suffix and no ":N" version suffix
   // (verified live via bedrock-runtime converse, 2026-07-01).
-  { value: 'us.anthropic.claude-sonnet-5', label: 'Claude Sonnet 5' },
+  { value: 'global.anthropic.claude-sonnet-4-6', label: 'Claude Sonnet 4.6 (Global)' },
   { value: 'us.anthropic.claude-sonnet-4-6', label: 'Claude Sonnet 4.6' },
   { value: 'us.anthropic.claude-opus-4-8', label: 'Claude Opus 4.8' },
   { value: 'us.anthropic.claude-haiku-4-5-20251001-v1:0', label: 'Claude Haiku 4.5' },
@@ -96,7 +96,7 @@ function createDefaultKBConfig(): KnowledgeBaseToolConfig {
     maxTokens: 300,
     overlapPercentage: 20,
     embeddingModelId: 'amazon.titan-embed-text-v2:0',
-    foundationModelId: 'us.anthropic.claude-sonnet-5',
+    foundationModelId: 'global.anthropic.claude-sonnet-4-6',
     vectorStoreType: 's3_vectors',
     s3VectorsIndexName: 'bedrock-knowledge-base-default-index',
     opensearchVectorIndexName: 'bedrock-knowledge-base-default-index',
@@ -481,7 +481,7 @@ export function KnowledgeBaseConfigModal({
         <SelectField
           label="RAG Foundation Model"
           id="kb-foundation-model"
-          value={config.foundationModelId || 'us.anthropic.claude-sonnet-5'}
+          value={config.foundationModelId || 'global.anthropic.claude-sonnet-4-6'}
           onChange={(v) => updateField('foundationModelId', v)}
           options={FOUNDATION_MODELS}
           required

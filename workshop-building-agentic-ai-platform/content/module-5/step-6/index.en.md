@@ -91,7 +91,7 @@ In your space, open **Agent sessions**. The list shows each session's first inpu
 
 ### Step 4: Fix it at the source (optional, 15 minutes)
 
-The fix is a scope rule in the system prompt. Add it to `travel_agent.py` and redeploy only the backend. FAST's CDK owns the `/FAST-stack/gateway_url` and `/FAST-stack/gateway_credential_provider` SSM parameters and resets them to FAST's built-in gateway on every deploy (see the Module 4 *Connect the Gateway* pages), so the block saves the Module 4 overrides before the deploy and puts them back afterwards:
+The fix is a scope rule in the system prompt. Add it to `travel_agent.py` and redeploy only the backend. FAST's CDK owns the `/FAST-stack/gateway_url` SSM parameter and resets it to FAST's built-in gateway on every deploy (see the Module 4 *Connect the Gateway* pages), so the block saves the Module 4 overrides before the deploy and puts them back afterwards:
 
 :::code{showCopyAction=true showLineNumbers=false language=bash}
 cd /workshop/fast-agent

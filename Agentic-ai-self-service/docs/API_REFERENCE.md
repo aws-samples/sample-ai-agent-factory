@@ -27,7 +27,7 @@ Every API endpoint the platform exposes, plus deploy-time configuration variable
 | `GET` | `/api/deploy/{deployment_id}` | Get the caller-owned deployment status; includes derived public `runtime_name` and excludes internal authority/credential leaves |
 | `GET` | `/api/deployments` | List caller-owned deployments with the same public shape and derived `runtime_name` used by production-slot chat |
 | `POST` | `/api/test-runtime` | Test a deployed agent with a prompt (supports session_id for conversation context). Also the invoke path for an **adopted** runtime (`runtimeId` from `POST /api/runtime/import`); the slot routes answer 404 for one |
-| `POST` | `/api/runtime/import` | Adopt an AgentCore Runtime this platform did not build (`{"runtimeArn", "awsRegion"?}`, scope `agent:write`). Describes it, records a caller-owned SUCCEEDED deployment with `imported: true`, creates no AWS resource; 201 `{deploymentId, runtimeId, runtimeArn, status, imported}`, 400 for a non-runtime ARN, 404 when it cannot be described, 409 when another user already adopted it. `scripts/import/openai_agents_sdk.py` uses it for OpenAI Agent Builder exports (see [Migrate from OpenAI Agent Builder](MIGRATE_FROM_OPENAI_AGENT_BUILDER.md)) |
+| `POST` | `/api/runtime/import` | Adopt an AgentCore Runtime this platform did not build (`{"runtimeArn", "awsRegion"?}`, scope `agent:write`). Requires the live ARN to match and the resource-owner-controlled `OwnerSubHash` tag to equal SHA-256 of the caller's Cognito sub (first 32 hex characters). Records that verified basis in a caller-owned SUCCEEDED deployment with `imported: true`; imported runtimes are verified again before invocation. Creates no AWS resource; 201 `{deploymentId, runtimeId, runtimeArn, status, imported}`, 400 for an invalid ARN or mismatched Region, 404 when the runtime cannot be described or authorized, 409 when another user already adopted it. `scripts/import/openai_agents_sdk.py --platform-owner-sub` supports this for OpenAI Agent Builder exports (see [Migrate from OpenAI Agent Builder](MIGRATE_FROM_OPENAI_AGENT_BUILDER.md)) |
 | `DELETE` | `/api/runtime/{id}` | Delete runtime + gateway + Cognito + Lambda (full cleanup). For an **adopted** runtime the default only releases the platform's record and leaves the runtime running; `?destroy=true` opts into destroying it, which still requires the platform's live ownership proof |
 | `POST` | `/api/generate-tool` | AI Tool Generator -- generate Lambda code from natural language via Claude Sonnet |
 | `POST` | `/api/generate-cfn-template` | Generate downloadable CloudFormation stack (template YAML + deploy scripts + code artifacts) |
@@ -237,8 +237,14 @@ require EventBridge notifications to be enabled on each source bucket.
 | `POST` | `/api/registry/{slug}/clone` | Clone an approved/own entry's canvas to the caller |
 | `PUT` | `/api/registry/{slug}` | Update metadata (owner only; non-admin edit resets to `pending`) |
 | `DELETE` | `/api/registry/{slug}` | Delete (owner **or** `registry-admin`) |
-| `POST` | `/api/registry/{slug}/approve` | **Admin only** — approve a pending entry (403 otherwise) |
+| `POST` | `/api/registry/{slug}/approve` | **Admin only** — approve the reviewed canvas with `{"expected_content_digest": "<content_digest from the reviewed entry>"}`. Missing token is 428; changed canvas is 409. |
 | `POST` | `/api/registry/{slug}/reject` | **Admin only** — reject with optional reason (403 otherwise) |
+
+Registry list and detail responses include `content_digest`. Keep the token from the
+entry being reviewed and send it with approval; fetching a fresh token without
+reviewing the changed entry would approve different content. An unchanged
+republish retains review only while the same approved canvas and reviewer
+provenance remain current.
 
 #### AWS Agent Registry federation (opt-in)
 
@@ -298,6 +304,19 @@ cannot be read, deploys referencing an integration return `503`.
 | `GET` | `/api/prompts/{name}/resolve?version=` | Resolve `{version_id, body}` (used at codegen) |
 
 ### HITL, Connectors, Workspaces & GitOps
+
+Organization `require` policies install a mandatory before-tool hook on generated
+Strands agents, even when the canvas has no optional HITL node. Redeploy existing
+runtime artifacts to install this hook and refresh their deployment-time policy
+snapshot. Required policies refuse unsupported artifacts and managed Harness
+turns before execution; an unreadable policy store also refuses execution or
+deployment. `notify` policies permit execution.
+
+The current required-policy hook refuses the matched action and attempts to
+record a pending request. Queue delivery depends on the runtime role and its
+access to the platform's regional approval table; failure to record never
+allows the action. Approving a recorded request stores the decision; it does not
+resume or replay the original tool call. There is no approved replay protocol yet.
 
 | Method | Endpoint | Description |
 |--------|----------|-------------|
@@ -360,7 +379,7 @@ Deploy-time variables consumed by `./scripts/deploy.sh` and passed as CDK contex
 | `WORKFLOWS_TABLE_NAME` | DynamoDB table name for workflow definitions |
 | `STATE_MACHINE_ARN` | Step Functions state machine ARN for deployment orchestration |
 | `APP_AWS_REGION` | AWS region for service calls |
-| `TOOL_GENERATOR_MODEL_ID` | Claude model ID for AI Tool Generator (default: `us.anthropic.claude-sonnet-5`) |
+| `TOOL_GENERATOR_MODEL_ID` | Claude model ID for AI Tool Generator (default: `global.anthropic.claude-sonnet-4-6`) |
 
 ## SSM Parameters
 

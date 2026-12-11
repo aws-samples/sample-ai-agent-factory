@@ -16,6 +16,7 @@ const WORKSHOP_SELF_TEST = `${WORKSHOP}/scripts/self-test.sh`;
 const WORKSHOP_WALKTHROUGH_PARITY = `${WORKSHOP}/scripts/verify-walkthrough-parity.py`;
 const WORKSHOP_ASSETS_PARITY = `${WORKSHOP}/scripts/verify-assets-parity.py`;
 const WORKSHOP_IDE_POLICY_PARITY = `${WORKSHOP}/scripts/verify-ide-policy-parity.py`;
+const PAGES_WORKFLOW = '.github/workflows/sample-agent-factory-pages.yml';
 const SELF_SERVICE_README = 'Agentic-ai-self-service/README.md';
 const SELF_SERVICE_DEVELOPMENT = 'Agentic-ai-self-service/docs/DEVELOPMENT.md';
 const GATEWAY_README = 'enterprise-mcp-governance-gateway/README.md';
@@ -47,7 +48,7 @@ export interface ProjectEvidence {
 export const evidence: Record<ProjectId, ProjectEvidence> = {
   workshop: {
     intro:
-      'A self-paced deployment is checked by a post-deploy health check; the workshop content and its infrastructure copies are guarded by parity scripts that run against the repository.',
+      'A self-paced deployment is checked by a post-deploy health check; seven CLI and notebook pairs, the assets copy and the participant IAM policies are guarded by parity scripts that run against the repository.',
     live: {
       text: 'self-test.sh runs against the deployed account: it verifies the four platform stacks plus the IDE and that key endpoints respond, and exits non-zero if any check fails. The parity scripts and the module unit tests need no AWS account.',
       sources: [
@@ -68,14 +69,31 @@ export const evidence: Record<ProjectId, ProjectEvidence> = {
       },
       {
         id: 'walkthrough-parity',
-        what: 'CLI and notebook parity (scripts/verify-walkthrough-parity.py)',
+        what: 'CLI and notebook parity of seven pairs (scripts/verify-walkthrough-parity.py)',
         proves:
-          'A CLI walkthrough page and its notebook write the same source files, so participants on either path run identical code.',
+          'For four files (travel_agent.py and config.yaml of the Module 4 deploy step, and gateway.py of each of the two Module 4 gateway steps), the body the CLI walkthrough page writes equals the body its notebook writes once typographic dashes and trailing whitespace are normalised, and the Python bodies parse. For three guardrails, the page and its notebook name the same set of Bedrock policy types; a differing strength or action is not caught. The script compares these seven pairs and nothing else of the two paths. The workflow that builds this site runs it in its step "Verify walkthrough parity".',
         sources: [
           {
             file: WORKSHOP_WALKTHROUGH_PARITY,
             quote: 'Fail when a CLI walkthrough and its notebook write different source files.',
           },
+          {
+            file: WORKSHOP_WALKTHROUGH_PARITY,
+            quote: 'For each pair in ``PAIRS``, the file body extracted from the content page must',
+          },
+          {
+            file: WORKSHOP_WALKTHROUGH_PARITY,
+            quote: 'equal the body extracted from the notebook, after normalising typographic dashes',
+          },
+          {
+            file: WORKSHOP_WALKTHROUGH_PARITY,
+            quote: 'Rather than parse two languages, this compares the set of Bedrock policy **type',
+          },
+          {
+            file: WORKSHOP_WALKTHROUGH_PARITY,
+            quote: 'finds them either way. It will not catch a differing *strength* or *action*, which',
+          },
+          { file: PAGES_WORKFLOW, quote: 'run: python3 scripts/verify-walkthrough-parity.py' },
         ],
       },
       {

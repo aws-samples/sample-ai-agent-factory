@@ -26,6 +26,7 @@ logger = logging.getLogger(__name__)
 _CURATED: dict[str, dict] = {
     "claude-opus-4": {"label": "Claude Opus", "maxTokens": 200000},
     "claude-sonnet-5": {"label": "Claude Sonnet 5", "maxTokens": 200000},
+    "claude-sonnet-4-6": {"label": "Claude Sonnet 4.6", "maxTokens": 200000},
     "claude-sonnet-4": {"label": "Claude Sonnet 4", "maxTokens": 200000},
     "claude-haiku-4": {"label": "Claude Haiku 4.5", "maxTokens": 200000},
     "nova-premier": {"label": "Amazon Nova Premier", "maxTokens": 300000},
@@ -39,7 +40,12 @@ _CURATED: dict[str, dict] = {
 # exist in eu-central-1, so serving this list verbatim there would offer the
 # picker three models that fail on every invoke.
 _FALLBACK: list[dict] = [
-    {"provider": "bedrock", "modelId": "us.anthropic.claude-sonnet-5", "label": "Claude Sonnet 5", "maxTokens": 200000},
+    {
+        "provider": "bedrock",
+        "modelId": "global.anthropic.claude-sonnet-4-6",
+        "label": "Claude Sonnet 4.6",
+        "maxTokens": 200000,
+    },
     {"provider": "bedrock", "modelId": "us.anthropic.claude-opus-4-8", "label": "Claude Opus 4.8", "maxTokens": 200000},
     {
         "provider": "bedrock",

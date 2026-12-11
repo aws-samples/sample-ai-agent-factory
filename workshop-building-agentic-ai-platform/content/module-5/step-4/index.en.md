@@ -24,7 +24,8 @@ Then open your space and choose **Agent sessions** (under *Agent observability*)
 The frontend generates its own session IDs and never shows them. To find your traces quickly, and to give step 5 a session it can name, send a three-turn conversation from the terminal with a session ID you choose. This is the same invocation path as Test 5 on the [Run the agent](/module-4/run-the-agent) page (throwaway Cognito user, access token, HTTPS POST):
 
 :::code{showCopyAction=true showLineNumbers=false language=bash}
-REGION=$(aws configure get region)
+REGION="${AWS_REGION:-${AWS_DEFAULT_REGION:-$(aws configure get region 2>/dev/null || true)}}"
+[ -n "$REGION" ] || { echo "Set AWS_REGION or configure a default AWS Region" >&2; exit 1; }
 RUNTIME_ARN=$(aws ssm get-parameter --name /FAST-stack/runtime-arn \
   --query Parameter.Value --output text --region $REGION)
 USER_POOL_ID=$(aws ssm get-parameter --name /FAST-stack/cognito-user-pool-id \
@@ -76,38 +77,87 @@ Three `HTTP 200` lines, then the session ID. The third turn usually makes the ag
 Spans reach the shared `aws/spans` log group within about a minute. This Logs Insights query lists the spans of your session in order, and extracts the OpenTelemetry service name that identifies the agent everywhere in Omni and in the evaluation configuration you create next:
 
 :::code{showCopyAction=true showLineNumbers=false language=bash}
-QUERY_ID=$(aws logs start-query --region $REGION \
-  --log-group-names aws/spans \
-  --start-time $(date -d '-30 minutes' +%s) --end-time $(date -d '+5 minutes' +%s) \
-  --query-string "fields @timestamp, name, traceId, resource.attributes.service.name as service
-    | filter attributes.session.id = \"$SESSION_ID\"
-    | filter ispresent(scope.name) and ispresent(spanId)
-    | sort @timestamp asc | limit 200" \
-  --query queryId --output text)
+SERVICE_NAME=$(python3 - "$REGION" "$RUNTIME_ARN" "$SESSION_ID" <<'PY'
+import json, os, re, subprocess, sys, time
 
-for _ in $(seq 1 20); do
-  STATUS=$(aws logs get-query-results --query-id $QUERY_ID --region $REGION --query status --output text)
-  [ "$STATUS" = "Complete" ] && break
-  sleep 3
-done
+region, runtime_arn, session_id = sys.argv[1:]
+assert re.fullmatch(r"[a-z]{2}(?:-[a-z]+)+-\d", region)
+assert re.fullmatch(r"[A-Za-z0-9_-]{33,256}", session_id)
+assert re.fullmatch(rf"arn:aws:bedrock-agentcore:{re.escape(region)}:\d{{12}}:runtime/[A-Za-z0-9_-]+", runtime_arn)
+deadline = time.monotonic() + 300
 
-aws logs get-query-results --query-id $QUERY_ID --region $REGION --output json | python3 -c '
-import json, sys, collections
-rows = json.load(sys.stdin)["results"]
-spans = [{f["field"]: f["value"] for f in r} for r in rows]
-print(f"{len(spans)} spans in the session")
-print("span names:", dict(collections.Counter(s.get("name", "?") for s in spans)))
-traces = sorted({s["traceId"] for s in spans if s.get("traceId")})
-print(f"{len(traces)} traces (one per turn):", [t[-8:] for t in traces])
-services = {s.get("service") for s in spans if s.get("service")}
-print("service name:", services)
-open("/tmp/omni-service-name", "w").write(next(iter(services), ""))'
+def aws(*arguments, text=False):
+    remaining = deadline - time.monotonic()
+    assert remaining > 0, "Span verification deadline"
+    command = ["aws", *arguments, "--region", region, "--cli-connect-timeout", "5",
+               "--cli-read-timeout", "10", "--no-cli-pager"]
+    environment = os.environ.copy()
+    environment["AWS_MAX_ATTEMPTS"] = "1"
+    try:
+        result = subprocess.run(command, capture_output=True, text=True, check=False,
+                                timeout=min(20, remaining), env=environment)
+    except (OSError, subprocess.TimeoutExpired):
+        raise RuntimeError("Read-only AWS CLI request did not finish; saved state is unchanged") from None
+    assert deadline > time.monotonic(), "Span verification deadline"
+    assert len(result.stdout.encode()) <= 200_000 and len(result.stderr.encode()) <= 200_000
+    if result.returncode:
+        raise RuntimeError("Read-only AWS CLI request failed; saved state is unchanged")
+    if text:
+        return result.stdout.strip()
+    try:
+        return json.loads(result.stdout)
+    except ValueError:
+        raise RuntimeError("Read-only AWS CLI returned invalid JSON; saved state is unchanged") from None
 
-SERVICE_NAME=$(cat /tmp/omni-service-name)
+runtime = aws("bedrock-agentcore-control", "get-agent-runtime",
+    "--agent-runtime-id", runtime_arn.rsplit("/", 1)[-1], "--output", "json",
+    "--query", "{agentRuntimeArn:agentRuntimeArn,agentRuntimeName:agentRuntimeName,status:status}")
+assert runtime["agentRuntimeArn"] == runtime_arn and runtime["status"] == "READY"
+assert re.fullmatch(r"[A-Za-z][A-Za-z0-9_]*", runtime["agentRuntimeName"])
+expected_service = runtime["agentRuntimeName"] + ".DEFAULT"
+query = (
+    "fields @timestamp, name, traceId, resource.attributes.service.name as service"
+    f' | filter attributes.session.id = "{session_id}"'
+    " | filter ispresent(scope.name) and ispresent(spanId)"
+    " | sort @timestamp asc | limit 200"
+)
+verified = False
+for _ in range(15):
+    if time.monotonic() >= deadline:
+        break
+    identifier = aws("logs", "start-query", "--log-group-names", "aws/spans",
+        "--start-time", str(int(time.time())-1800), "--end-time", str(int(time.time())+300),
+        "--query-string", query, "--query", "queryId", "--output", "text", text=True)
+    assert re.fullmatch(r"[A-Za-z0-9-]{1,128}", identifier)
+    for _ in range(30):
+        if time.monotonic() >= deadline:
+            break
+        result = aws("logs", "get-query-results", "--query-id", identifier, "--output", "json")
+        assert result["status"] not in {"Failed", "Cancelled", "Timeout", "Unknown"}
+        if result["status"] == "Complete":
+            assert len(result["results"]) <= 200
+            spans = [{field["field"]: field["value"] for field in row} for row in result["results"]]
+            services = {span["service"] for span in spans if span.get("service")}
+            roots = {span["traceId"] for span in spans if span.get("traceId")
+                     and str(span.get("name", "")).startswith("invoke_agent")
+                     and span.get("service") == expected_service}
+            if services == {expected_service} and len(roots) >= 3:
+                print(f"{len(spans)} spans and {len(roots)} Runtime traces verified", file=sys.stderr)
+                verified = True
+            break
+        time.sleep(2)
+    if verified:
+        break
+    time.sleep(min(10, max(0, deadline-time.monotonic())))
+assert verified, "Current Runtime spans did not arrive within five minutes; saved state is unchanged"
+print(expected_service)
+PY
+) || { echo "Current Runtime spans not verified; saved service state is unchanged" >&2; exit 1; }
+[ -n "$SERVICE_NAME" ] || { echo "No verified current service name" >&2; exit 1; }
 echo "export OMNI_SERVICE_NAME=$SERVICE_NAME" >> ~/.workshop-omni.env
 :::
 
-Expect a few dozen spans across three traces. Span names include `invoke_agent`, the model calls (`chat`), the Gateway tool calls (`execute_tool ...`) and, on the third turn, the Code Interpreter. The service name looks like `FAST_stack_FASTAgent.DEFAULT`: the runtime name and its endpoint. If the count is `0`, wait a minute and re-run; if it is still `0` after five minutes, the runtime was deployed without the Module 4 span patch, so spans went to the agent's own log group instead: re-apply the patch and `cdk deploy`.
+Expect a few dozen spans across three traces. Span names include `invoke_agent`, the model calls (`chat`), the Gateway tool calls (`execute_tool ...`) and, on the third turn, the Code Interpreter. The service name looks like `FAST_stack_FASTAgent.DEFAULT`: the runtime name and its endpoint. The query retries for up to five minutes until at least three Runtime traces match the deployed runtime's service name. It writes `OMNI_SERVICE_NAME` only after that proof. If verification times out, saved state stays unchanged; inspect the Module 4 span patch and runtime logging configuration before retrying this query block.
 
 ### Step 3: Read the trace in Omni
 

@@ -83,9 +83,59 @@ const selfServiceDocEntries: DocEntry[] = SELF_SERVICE_DOC_FILES.map((file) => {
   };
 });
 
+/**
+ * Blueprint docs rendered on the site: the operator guide of the Agent Factory
+ * Portal and the evidence records its support envelope is bounded by. Unlike
+ * the READMEs, these pages are not exempt from the site wording rules
+ * (tests/browser/routes.ts, isVerbatimMarkdownRoute), so the browser gate holds
+ * them to the same rules as site copy.
+ */
+const BLUEPRINT_DOCS = `${PROJECT_FOLDERS.blueprint}/docs`;
+const BLUEPRINT_DOCS_ROUTE = '/projects/blueprint/docs';
+
+const blueprintDocEntries: DocEntry[] = [
+  {
+    id: 'blueprint/docs/agent-factory-portal',
+    project: 'blueprint',
+    kind: 'doc',
+    slug: 'agent-factory-portal',
+    sourcePath: `${BLUEPRINT_DOCS}/AGENT_FACTORY_PORTAL.md`,
+    route: `${BLUEPRINT_DOCS_ROUTE}/agent-factory-portal/`,
+    navLabel: 'Agent Factory Portal guide',
+  },
+  {
+    id: 'blueprint/docs/evidence/portal-read-only-milestone',
+    project: 'blueprint',
+    kind: 'doc',
+    slug: 'portal-read-only-milestone',
+    sourcePath: `${BLUEPRINT_DOCS}/evidence/agent-factory-portal-read-only-milestone.md`,
+    route: `${BLUEPRINT_DOCS_ROUTE}/evidence/portal-read-only-milestone/`,
+    navLabel: 'Portal evidence: read-only milestone',
+  },
+  {
+    id: 'blueprint/docs/evidence/portal-inventory-and-containment',
+    project: 'blueprint',
+    kind: 'doc',
+    slug: 'portal-inventory-and-containment',
+    sourcePath: `${BLUEPRINT_DOCS}/evidence/agent-factory-portal-inventory-and-containment.md`,
+    route: `${BLUEPRINT_DOCS_ROUTE}/evidence/portal-inventory-and-containment/`,
+    navLabel: 'Portal evidence: inventory and containment',
+  },
+  {
+    id: 'blueprint/docs/evidence/portal-open-items',
+    project: 'blueprint',
+    kind: 'doc',
+    slug: 'portal-open-items',
+    sourcePath: `${BLUEPRINT_DOCS}/evidence/agent-factory-portal-open-items.md`,
+    route: `${BLUEPRINT_DOCS_ROUTE}/evidence/portal-open-items/`,
+    navLabel: 'Portal evidence: closing the open items',
+  },
+];
+
 export const docs: readonly DocEntry[] = [
   ...readmeEntries,
   ...selfServiceDocEntries,
+  ...blueprintDocEntries,
   {
     id: 'self-service/changelog',
     project: 'self-service',

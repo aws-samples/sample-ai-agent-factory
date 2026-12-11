@@ -1,0 +1,8 @@
+{
+  "status": 403,
+  "body": {
+    "detail": "not an approved record of the Platform Registry, so it cannot be subscribed to: tool-new (PRO-04-N)",
+    "action": "proposal_create",
+    "request_id": "00000000-0000-4000-8000-000000000004"
+  }
+}

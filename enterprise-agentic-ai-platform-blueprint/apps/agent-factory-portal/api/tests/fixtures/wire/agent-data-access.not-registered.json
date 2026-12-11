@@ -1,0 +1,49 @@
+{
+  "agent_id": "gamma_agent-GGGGGGGGGG",
+  "assessed_at": "2026-01-01T00:00:00Z",
+  "readable": true,
+  "detail": null,
+  "details_shown": true,
+  "declared": {
+    "data_classification": null,
+    "memory_id": null,
+    "registered": false
+  },
+  "observed": {
+    "basis": "the identity policies of the role the Runtime runs as",
+    "role_arn": "arn:aws:iam::333333333333:role/gamma-runtime-role",
+    "policies_read": 1,
+    "policies_truncated": false,
+    "unbounded": [],
+    "stores": [
+      {
+        "kind": "s3_bucket",
+        "resource": "arn:aws:s3:::gamma-data-bucket",
+        "access": "read",
+        "conditional": false,
+        "label": null,
+        "classification": "restricted",
+        "declared": null
+      }
+    ],
+    "counts": {
+      "s3_bucket": 1
+    },
+    "memory": [],
+    "guardrail": {
+      "state": "none",
+      "count": 0,
+      "detail": null,
+      "sensitive_information": null
+    }
+  },
+  "findings": [],
+  "comparison": "not_registered",
+  "limits": [
+    "Deny statements, conditions, permissions boundaries and organization policies were not evaluated.",
+    "The resource policies of the stores and session policies were not evaluated, so a store that grants the role through its own policy is not listed.",
+    "Data reached by a tool behind the Tool Gateway is reached with the tool's identity and is not listed.",
+    "Five kinds of store are recognised: S3 buckets, knowledge bases, AgentCore Memory resources, DynamoDB tables and Secrets Manager secrets. Data the role reaches in any other kind of store is not listed.",
+    "The agent has no registration, so nothing is declared to compare with."
+  ]
+}

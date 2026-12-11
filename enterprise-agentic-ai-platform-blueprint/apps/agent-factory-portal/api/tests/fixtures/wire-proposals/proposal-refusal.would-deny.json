@@ -1,0 +1,8 @@
+{
+  "status": 403,
+  "body": {
+    "detail": "the promotion check counted 3 decision(s) that would have been denied (ws1-tools); the proposal goes on all the same only when its proposer acknowledges them, with acknowledge_denies in the request (PRO-05-N)",
+    "action": "proposal_create",
+    "request_id": "00000000-0000-4000-8000-000000000015"
+  }
+}

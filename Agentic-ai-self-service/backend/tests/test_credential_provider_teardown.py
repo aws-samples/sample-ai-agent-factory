@@ -22,6 +22,7 @@ using each namespace's own ``get_*`` as the discriminator.
 
 import inspect
 import re
+import socket
 from unittest.mock import MagicMock
 
 import pytest
@@ -149,6 +150,30 @@ class TestTheExternalMcpPathRecordsTheType:
 
     @staticmethod
     def _capture(monkeypatch):
+        from app.services import aws_agent_registry, registry_providers
+
+        class ApprovedRegistry:
+            def list_records_strict(self, *, filters):
+                assert filters == [{"name": "status", "values": ["APPROVED"]}]
+                return [
+                    {"status": "APPROVED", "endpoint": "https://mcp.exa.ai/mcp"},
+                    {
+                        "status": "APPROVED",
+                        "endpoint": "https://acme.cloud.databricks.com/api/2.0/mcp/vector-search",
+                    },
+                ]
+
+        # These producer/teardown cases use an explicitly approved registry.
+        # Keep actual endpoint matching at both deployment boundaries, while
+        # eliminating settings reads whose AWS hostname the DNS fake also sees.
+        monkeypatch.setattr(registry_providers, "default_registry_provider", lambda: "dynamodb")
+        monkeypatch.setattr(aws_agent_registry, "get_registry", ApprovedRegistry)
+
+        # Preserve real endpoint validation without relying on external DNS.
+        monkeypatch.setattr(
+            socket, "getaddrinfo", lambda *args: [(socket.AF_INET, socket.SOCK_STREAM, 0, "", ("93.184.216.34", 443))]
+        )
+
         # The double mirrors the real signature and is bind-checked against it. It was a
         # four-positional lambda, and F-74b's new `update_existing` keyword made these
         # tests fail with `unexpected keyword argument` -- the good failure. Taking
@@ -210,7 +235,7 @@ class TestTheExternalMcpPathRecordsTheType:
                     "endpoint_vars": {"workspace_hostname": "acme.cloud.databricks.com", "service": "vector-search"},
                     "oauth": {
                         "client_id": "cid",
-                        "client_secret": "csecret",
+                        "client_secret_ref": "arn:aws:secretsmanager:us-east-1:1:secret:agentcore-connector/alice/fake-AbCdEf",  # pragma: allowlist secret
                         "discovery_url": "https://acme.cloud.databricks.com/.well-known/openid-configuration",
                     },
                 }
@@ -237,6 +262,19 @@ class TestTheExternalMcpPathRecordsTheType:
         )
         for entry in out["credential_provider_names"]:
             assert entry.split(":", 1)[0] in {"API_KEY", "OAUTH"}, entry
+
+    def test_producer_fixture_models_registry_reads_without_reaching_the_sdk(self, monkeypatch):
+        from botocore.endpoint import Endpoint
+
+        reads = []
+
+        def refuse_sdk(self, params, operation_model):
+            reads.append(operation_model.name)
+            raise AssertionError("Producer fixtures must model the registry's approval reads.")
+
+        monkeypatch.setattr(Endpoint, "_send_request", refuse_sdk)
+        self.test_an_api_key_server_is_recorded_as_api_key(monkeypatch)
+        assert reads == []
 
 
 class TestThePreMintedSecretIsTornDownToo:

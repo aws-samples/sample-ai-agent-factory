@@ -1,0 +1,8 @@
+{
+  "status": 403,
+  "body": {
+    "detail": "this Workstream already has 10 proposals that wait for a decision, which is the most it can have; decide or withdraw one first (PRO-06-N)",
+    "action": "proposal_create",
+    "request_id": "00000000-0000-4000-8000-000000000033"
+  }
+}

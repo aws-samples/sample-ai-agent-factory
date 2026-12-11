@@ -1,0 +1,8 @@
+{
+  "status": 409,
+  "body": {
+    "detail": "whether this pipeline takes its production approval only with a release receipt is not known, so no approval can be taken; a rejection can (REL-05-N)",
+    "action": "release_approve",
+    "request_id": "00000000-0000-4000-8000-000000000001"
+  }
+}

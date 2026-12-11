@@ -1,10 +1,11 @@
 import { BookOpen, CircleSlash, Eye, Minus, ShieldCheck } from 'lucide-react';
+import { Fragment } from 'react';
 import { Link } from 'react-router-dom';
 import { Card } from '../../components/Card';
 import { ResponsiveTable } from '../../components/ResponsiveTable';
 import { SourceLink } from '../../components/SourceLink';
 import { projects, type ProjectId } from '../../content/data';
-import type { Source } from '../../content/facts';
+import { githubUrl, type Source } from '../../content/facts';
 import { POSTURE_LABELS, type MatrixCell, type Posture } from '../../content/matrix';
 import { projectPath } from '../../paths';
 import { STAGE_ICONS } from '../../stage';
@@ -12,15 +13,23 @@ import styles from './PostureMatrix.module.css';
 
 /**
  * Link text for a cell source. Workshop pages are all named index.en.md, so
- * the parent folder is included for those; other files keep the file name.
+ * the parent folder is included for those, and for a README below a project's
+ * top folder, which is not the project README; other files keep the file name.
  */
 function sourceLabel(source: Source): string {
   if (!source.file) return source.label ?? source.url ?? 'Source';
   const parts = source.file.split('/');
   const file = parts[parts.length - 1] ?? source.file;
   const folder = parts.length > 1 ? parts[parts.length - 2] : undefined;
-  const name = file === 'index.en.md' && folder ? `${folder}/${file}` : file;
+  const nested = file === 'index.en.md' || (file === 'README.md' && parts.length > 2);
+  const name = nested && folder ? `${folder}/${file}` : file;
   return source.heading ? `${name}: ${source.heading}` : name;
+}
+
+/** A cell's source followed by its evidence, one entry per distinct repository location. */
+function cellSources(cell: MatrixCell): Source[] {
+  const all = [...(cell.source ? [cell.source] : []), ...(cell.evidence ?? [])];
+  return [...new Map(all.map((source) => [source.url ?? githubUrl(source), source])).values()];
 }
 
 /** One row of a posture matrix: a label plus one cell per project. */
@@ -79,7 +88,7 @@ export function PostureLegend() {
 /**
  * Capability-by-project or control-by-project heat-map. Every cell is tinted by
  * posture and also shows the posture as text with a distinct icon, a short
- * statement, and a link to the repository file the statement comes from, so
+ * statement, and a link to every repository file the statement comes from, so
  * colour is never the only cue. Row-header cells carry `id="matrix-<rowId>"`
  * so other pages can link to a row.
  */
@@ -116,13 +125,19 @@ export function PostureMatrix({ caption, rowHeader, rows }: PostureMatrixProps) 
               </th>
               {projects.map((project) => {
                 const cell = row.cells[project.id];
+                const sources = cellSources(cell);
                 return (
                   <td key={project.id} className={styles.cell} data-posture={cell.posture}>
                     <PostureBadge posture={cell.posture} />
                     <p className={styles.cellText}>{cell.text}</p>
-                    {cell.source && (
+                    {sources.length > 0 && (
                       <p className={styles.cellSource}>
-                        <SourceLink source={cell.source}>{sourceLabel(cell.source)}</SourceLink>
+                        {sources.map((source, index) => (
+                          <Fragment key={source.url ?? githubUrl(source)}>
+                            {index > 0 && ', '}
+                            <SourceLink source={source}>{sourceLabel(source)}</SourceLink>
+                          </Fragment>
+                        ))}
                       </p>
                     )}
                   </td>

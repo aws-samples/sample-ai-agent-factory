@@ -389,7 +389,9 @@ The repository's deploy engine tears down all five stacks for you, in reverse de
 
 This removes the AgentCore, Tools Gateway, Registry, LLM Gateway, and Code Editor stacks. It also runs a **GuardDuty pre-cleanup step** (deleting GuardDuty-managed VPC endpoints and security groups) — without this, those managed resources block the Registry stack's VPC from deleting and the teardown hangs. Always prefer this script over deleting stacks by hand.
 
-If a stack fails to delete, the script names it and the reason, then keeps going and deletes the rest — a single stuck stack will not leave DocumentDB, Fargate and the NAT Gateways running. Fix the reason it reports and re-run `./deploy-cfn.sh destroy`; it is safe to re-run, because stacks that are already gone are skipped.
+The Registry stack retains its DocumentDB cluster, the cluster's encryption key and two credential secrets when CloudFormation deletes it, and the retained cluster keeps CloudFormation from finishing: on its own, the stack delete stops at `DELETE_FAILED` and leaves the VPC and its NAT Gateways running. The script finishes the teardown on purpose. It deletes the cluster with its records and its automated backups (no final snapshot is taken), deletes the stack again, deletes the two secrets and schedules the key for deletion in 30 days, and it names each of these as it removes it. To keep the Registry records, take a manual snapshot **before** you run the script; `docs/data-recovery.md` in the repository says how. `./deploy-cfn.sh cleanup`, the repair for stacks that failed to deploy, deletes a Registry stack that is in a failed state in the same way. It also takes a stack whose delete is already running, and one that holds nothing but a change set that was never executed (`REVIEW_IN_PROGRESS`). It leaves a healthy stack alone, and one that CloudFormation is still creating, updating or rolling back.
+
+If a stack fails to delete, the script names it and the reason, then keeps going and deletes the rest — a single stuck stack will not leave DocumentDB, Fargate and the NAT Gateways running. Fix the reason it reports and re-run `./deploy-cfn.sh destroy`; it is safe to re-run. A stack that is already gone is not deleted again, and the script looks once more at what the stacks that were deleted last under its name retained (up to three of them; CloudFormation lists a deleted stack for 90 days): it deletes the secrets once the DocumentDB cluster is gone, and it names a cluster or an encryption key that is still there, with the command for each, instead of removing it. That is how a teardown that was interrupted (expired credentials, a closed terminal) is finished.
 
 Once every stack is gone, the script also removes the `cfn-deploy-…` S3 bucket it created for the nested templates. That bucket is **not** a CloudFormation resource, so nothing else would ever delete it, and the verification step below lists stacks rather than buckets — it would report a clean account while the bucket was still there. If the removal fails, the script prints the exact `aws s3 rb` command to finish the job. A re-run after a failed stack keeps the bucket, because the retry needs the templates in it.
 
@@ -445,50 +447,335 @@ fi
 :::
 
 ::::expand{header="Manual fallback: delete stacks individually"}
-If you cannot run the script, delete the stacks in this order from the AWS CLI. Note this does **not** perform the GuardDuty pre-cleanup, so the Registry stack delete may stall on lingering network interfaces — if it does, remove the GuardDuty-managed VPC endpoints/security groups in that VPC and retry. Steps 6 and 7 replace the two things the script does after the stacks are gone: the orphaned-log-group sweep (needed only if you intend to redeploy into the same account and region) and removing the `cfn-deploy-…` bucket, which no CloudFormation stack owns.
+If you cannot run the script, delete the stacks in this order from the AWS CLI. Note this does **not** perform the GuardDuty pre-cleanup, so the Registry stack delete may stall on lingering network interfaces — if it does, remove the GuardDuty-managed VPC endpoints/security groups in that VPC and retry. Step 3 also does by hand what the script does for the Registry stack's retained DocumentDB cluster, secrets and key: it **deletes the Registry records and their automated backups**, so take a manual snapshot first if you want to keep them (`docs/data-recovery.md` in the repository). Step 3 goes by the workshop's fixed names (the stack `workshop-registry-stack`, the cluster `workshop-registry` and the two secrets under `workshop/documentdb/`) and removes what carries them in this account and region. Steps 6 and 7 replace the two things the script does after the stacks are gone: the orphaned-log-group sweep (needed only if you intend to redeploy into the same account and region, where a leftover log group fails the deploy with `The following hook(s)/validation failed: [AWS::EarlyValidation::ResourceExistenceCheck]`) and removing the `cfn-deploy-…` bucket, which no CloudFormation stack owns.
+
+Paste the block into bash. In zsh, the default shell of macOS, run this first, as a command of its own, or start `bash`: an interactive zsh does not take a line that starts with `#` as a comment.
+
+:::code{showCopyAction=true language=bash}
+setopt interactive_comments
+:::
 
 :::code{showCopyAction=true language=bash}
 REGION=$(aws configure get region)
 
-# 1. Delete the AgentCore stack first (depends on both Registry and Tools Gateway exports)
+# 1. Delete the AgentCore stack first. It depends on exports of both the Registry
+# stack and the Tools Gateway stack.
 aws cloudformation delete-stack --stack-name workshop-agentcore-stack --region $REGION
 aws cloudformation wait stack-delete-complete --stack-name workshop-agentcore-stack --region $REGION && echo "AgentCore stack deleted"
 
-# 2. Delete the Tools Gateway stack (depends on Registry exports)
+# 2. Delete the Tools Gateway stack. It depends on exports of the Registry stack.
 aws cloudformation delete-stack --stack-name workshop-tools-gateway-stack --region $REGION
 aws cloudformation wait stack-delete-complete --stack-name workshop-tools-gateway-stack --region $REGION && echo "Tools Gateway stack deleted"
 
-# 3. Delete the Registry stack
-aws cloudformation delete-stack --stack-name workshop-registry-stack --region $REGION
-aws cloudformation wait stack-delete-complete --stack-name workshop-registry-stack --region $REGION && echo "Registry stack deleted"
+# 3. Delete the Registry stack.
+#
+# Its data stack retains the DocumentDB cluster, with deletion protection, the
+# encryption key of the cluster and two credential secrets. The retained cluster
+# still uses the subnet group and the parameter group of the stack, so the first
+# delete always stops at DELETE_FAILED, after it has deleted everything else it
+# can, with the VPC and the NAT Gateways still there. This step removes the
+# cluster, deletes the stack again, deletes the two secrets and schedules the
+# key for deletion.
+#
+# This deletes the Registry records and their automated backups.
+#
+# The step goes by names: the stack workshop-registry-stack, the cluster
+# workshop-registry and the secrets workshop/documentdb/auto-password and
+# workshop/documentdb/credentials. It removes what carries these names in this
+# account and Region, also when no Registry stack is left that owns it.
+#
+# Runs one aws command of this step. What the command prints is kept in STEP3_OUT
+# and what it writes as an error in STEP3_ERR, so that the step decides by the
+# answer of this one call. The error text passes through a file that is made for
+# this paste. When that file cannot be written the command is not run, and the
+# call counts as failed. The error text is asked for in the form that names the
+# operation that failed, whatever error format this shell has set for the AWS
+# CLI, because the step reads that text.
+step3_aws() {
+  STEP3_OUT=
+  STEP3_ERR="the temporary file of this step could not be written: $STEP3_TMP"
+  true >| "$STEP3_TMP" || return 1
+  if STEP3_OUT=$(AWS_CLI_ERROR_FORMAT=legacy aws "$@" 2>| "$STEP3_TMP"); then
+    STEP3_ERR=
+    return 0
+  fi
+  STEP3_ERR=$(cat "$STEP3_TMP") || STEP3_ERR="the answer of the command could not be read from $STEP3_TMP"
+  return 1
+}
+# True only when DocumentDB itself says that the cluster is not found. A read that
+# fails for another reason, such as credentials, access or the network, does not
+# count as gone.
+docdb_cluster_is_gone() {
+  local out
+  out=$(aws docdb describe-db-clusters --db-cluster-identifier workshop-registry \
+    --region $REGION 2>&1) && return 1
+  case "$out" in *DBClusterNotFoundFault*) return 0 ;; esac
+  return 1
+}
+# Sets STACK_STATE to the state of the Registry stack: GONE when CloudFormation
+# itself says that the stack does not exist, UNREADABLE when the read fails for
+# another reason. An error of another kind can hold the words does not exist too.
+registry_stack_state() {
+  if step3_aws cloudformation describe-stacks --stack-name workshop-registry-stack \
+      --query 'Stacks[0].StackStatus' --output text --region $REGION; then
+    STACK_STATE=$STEP3_OUT
+  else
+    case "$STEP3_ERR" in
+      *"DescribeStacks operation: Stack with id workshop-registry-stack does not exist"*)
+        STACK_STATE=GONE ;;
+      *)
+        STACK_STATE=UNREADABLE ;;
+    esac
+  fi
+}
+delete_registry_stack() {
+  local stack_state info cluster_state protected members tries secret
+  local cluster_found=no unprotected=no failed=no
 
-# 4. Delete the LLM Gateway stack (no dependencies)
+  # The key of the cluster, read while the cluster exists. When the cluster is gone,
+  # a value that this shell already holds is kept, so that pasting this step a
+  # second time does not lose it.
+  if step3_aws docdb describe-db-clusters --db-cluster-identifier workshop-registry \
+      --query 'DBClusters[0].KmsKeyId' --output text --region $REGION; then
+    case "$STEP3_OUT" in
+      arn:*)
+        DOCDB_KEY=$STEP3_OUT
+        cluster_found=yes ;;
+      *)
+        echo "ERROR: DocumentDB cluster workshop-registry exists, but its encryption key could not be" >&2
+        echo "read (answer: $STEP3_OUT). Nothing is deleted: this step could not schedule the key afterwards." >&2
+        return 1 ;;
+    esac
+  elif [[ "$STEP3_ERR" != *DBClusterNotFoundFault* ]]; then
+    echo "ERROR: DocumentDB cluster workshop-registry could not be read, so nothing is deleted:" >&2
+    printf '%s\n' "$STEP3_ERR" >&2
+    return 1
+  fi
+
+  registry_stack_state
+  stack_state=$STACK_STATE
+  case "$stack_state" in
+    UNREADABLE)
+      echo "ERROR: the state of workshop-registry-stack could not be read, so nothing is deleted:" >&2
+      printf '%s\n' "$STEP3_ERR" >&2
+      return 1 ;;
+    GONE)
+      echo "No stack named workshop-registry-stack in $REGION" ;;
+    *)
+      if ! aws cloudformation delete-stack --stack-name workshop-registry-stack --region $REGION; then
+        echo "ERROR: CloudFormation did not accept the delete of workshop-registry-stack (state" >&2
+        echo "$stack_state). Nothing else is changed." >&2
+        return 1
+      fi
+      echo "Deleting workshop-registry-stack. This can take 40 minutes, and nothing is printed until"
+      echo "the delete has ended ..."
+      aws cloudformation wait stack-delete-complete --stack-name workshop-registry-stack --region $REGION 2> /dev/null
+      registry_stack_state
+      stack_state=$STACK_STATE
+      case "$stack_state" in
+        GONE)
+          echo "Registry stack deleted" ;;
+        DELETE_FAILED)
+          if [ $cluster_found = no ]; then
+            echo "ERROR: the delete of workshop-registry-stack stopped at DELETE_FAILED, and no DocumentDB" >&2
+            echo "cluster workshop-registry is there that could be the reason. Nothing else is changed. Read" >&2
+            echo "the events of the stack, fix what they report, then paste step 3 again." >&2
+            return 1
+          fi
+          echo "The first delete stopped, as expected while the cluster is retained" ;;
+        *)
+          echo "ERROR: after its delete was asked for, workshop-registry-stack is neither gone nor in" >&2
+          echo "DELETE_FAILED (state now: $stack_state). Nothing else is changed. Look at the stack in the" >&2
+          echo "CloudFormation console, and paste step 3 again once it is in DELETE_FAILED or gone." >&2
+          if [ "$stack_state" = UNREADABLE ]; then
+            echo "The state could not be read:" >&2
+            printf '%s\n' "$STEP3_ERR" >&2
+          fi
+          return 1 ;;
+      esac ;;
+  esac
+
+  if step3_aws docdb describe-db-clusters --db-cluster-identifier workshop-registry \
+      --query 'DBClusters[0].[Status,DeletionProtection,length(DBClusterMembers)]' \
+      --output text --region $REGION; then
+    info=$STEP3_OUT
+    IFS=$' \t\n' read -r cluster_state protected members <<<"$info"
+    if [ "$cluster_state" = deleting ]; then
+      echo "DocumentDB cluster workshop-registry is already being deleted"
+    else
+      if [ "$members" != 0 ]; then
+        echo "ERROR: DocumentDB cluster workshop-registry still has an instance (state, deletion" >&2
+        if [ "$stack_state" = GONE ]; then
+          echo "protection and number of instances: $info), and no stack named workshop-registry-stack" >&2
+          echo "is left that would delete it. This step deletes no instance. If the cluster is the one" >&2
+          echo "of the workshop, delete its instance yourself (aws docdb delete-db-instance), then paste" >&2
+          echo "step 3 again. The cluster is not changed." >&2
+        else
+          echo "protection and number of instances: $info). The instance belongs to the Registry stack," >&2
+          echo "whose delete did not get as far as the instance. Read the events of the stack, fix what" >&2
+          echo "they report, then paste step 3 again. The cluster is not changed." >&2
+        fi
+        return 1
+      fi
+      if [ "$protected" != False ]; then
+        if ! step3_aws docdb modify-db-cluster --db-cluster-identifier workshop-registry \
+            --no-deletion-protection --apply-immediately --region $REGION; then
+          echo "ERROR: deletion protection of DocumentDB cluster workshop-registry could not be switched" >&2
+          echo "off, so the cluster is left in place:" >&2
+          printf '%s\n' "$STEP3_ERR" >&2
+          return 1
+        fi
+        unprotected=yes
+      fi
+      # The cluster can be busy with that change for a moment, so the delete is tried
+      # again for up to five minutes. Any other error ends this step and is shown.
+      tries=0
+      until step3_aws docdb delete-db-cluster --db-cluster-identifier workshop-registry \
+          --skip-final-snapshot --region $REGION; do
+        if [ $tries -ge 20 ] || [[ "$STEP3_ERR" == *"DB instances"* ]] \
+            || [[ "$STEP3_ERR" != *InvalidDBClusterStateFault* && "$STEP3_ERR" != *"Cannot delete protected"* ]]; then
+          echo "ERROR: DocumentDB cluster workshop-registry was NOT deleted:" >&2
+          printf '%s\n' "$STEP3_ERR" >&2
+          if [ $unprotected = yes ]; then
+            echo "Its deletion protection is off now. To switch it on again:" >&2
+            echo "  aws docdb modify-db-cluster --db-cluster-identifier workshop-registry --deletion-protection --apply-immediately --region $REGION" >&2
+          fi
+          return 1
+        fi
+        tries=$((tries + 1))
+        sleep 15
+      done
+    fi
+    echo "Deleting DocumentDB cluster workshop-registry (a few minutes) ..."
+    tries=0
+    while [ $tries -lt 90 ] && ! docdb_cluster_is_gone; do
+      tries=$((tries + 1))
+      sleep 20
+    done
+  elif [[ "$STEP3_ERR" != *DBClusterNotFoundFault* ]]; then
+    echo "ERROR: DocumentDB cluster workshop-registry could not be read, so it is left in place:" >&2
+    printf '%s\n' "$STEP3_ERR" >&2
+    return 1
+  fi
+
+  # The rest only once the cluster is confirmed gone: the second delete cannot finish
+  # before that, and the secrets and the key belong to the cluster.
+  if ! docdb_cluster_is_gone; then
+    echo "ERROR: DocumentDB cluster workshop-registry is not confirmed gone, so the stack, the two" >&2
+    echo "secrets and the encryption key are left in place. Paste step 3 again." >&2
+    return 1
+  fi
+  echo "DocumentDB cluster workshop-registry is gone"
+  if [ "$stack_state" = DELETE_FAILED ]; then
+    echo "Deleting workshop-registry-stack again ..."
+    if ! aws cloudformation delete-stack --stack-name workshop-registry-stack --region $REGION; then
+      echo "ERROR: CloudFormation did not accept the second delete of workshop-registry-stack, so the" >&2
+      echo "two secrets and the encryption key are left in place. Paste step 3 again." >&2
+      return 1
+    fi
+    aws cloudformation wait stack-delete-complete --stack-name workshop-registry-stack --region $REGION 2> /dev/null
+    registry_stack_state
+    if [ "$STACK_STATE" != GONE ]; then
+      echo "ERROR: workshop-registry-stack was not deleted, so the two secrets and the encryption key" >&2
+      echo "are left in place (state now: $STACK_STATE). If the state is DELETE_FAILED, read the events" >&2
+      echo "of the stack and fix what they report. Then paste step 3 again." >&2
+      if [ "$STACK_STATE" = UNREADABLE ]; then
+        echo "The state could not be read:" >&2
+        printf '%s\n' "$STEP3_ERR" >&2
+      fi
+      return 1
+    fi
+    echo "Registry stack deleted"
+  fi
+
+  # What the stack retained and nothing uses any more. The secrets go without a
+  # recovery window: a secret that is only scheduled for deletion keeps its name,
+  # and the next deploy creates secrets of exactly these names.
+  for secret in workshop/documentdb/auto-password workshop/documentdb/credentials; do
+    if step3_aws secretsmanager describe-secret --secret-id "$secret" --region $REGION; then
+      if step3_aws secretsmanager delete-secret --secret-id "$secret" --force-delete-without-recovery \
+          --region $REGION; then
+        echo "Deleted secret: $secret"
+      else
+        echo "ERROR: secret $secret was NOT deleted:" >&2
+        printf '%s\n' "$STEP3_ERR" >&2
+        failed=yes
+      fi
+    elif [[ "$STEP3_ERR" == *ResourceNotFoundException* ]]; then
+      echo "Secret $secret: already gone"
+    else
+      echo "ERROR: secret $secret could not be read, so it is left in place:" >&2
+      printf '%s\n' "$STEP3_ERR" >&2
+      failed=yes
+    fi
+  done
+
+  # The key waits 30 days. If you kept a manual snapshot, cancel this before then
+  # with aws kms cancel-key-deletion and then aws kms enable-key: the snapshot
+  # cannot be restored without its key.
+  if [ -n "${DOCDB_KEY:-}" ]; then
+    if step3_aws kms schedule-key-deletion --key-id "$DOCDB_KEY" --pending-window-in-days 30 \
+        --region $REGION --query DeletionDate --output text; then
+      echo "Scheduled encryption key $DOCDB_KEY for deletion on $STEP3_OUT"
+      unset DOCDB_KEY
+    elif [[ "$STEP3_ERR" == *"is pending deletion"* ]]; then
+      echo "Encryption key $DOCDB_KEY is already scheduled for deletion"
+      unset DOCDB_KEY
+    elif [[ "$STEP3_ERR" == *"(NotFoundException) when calling the ScheduleKeyDeletion operation: Key "*" does not exist"* ]]; then
+      echo "KMS says that encryption key $DOCDB_KEY does not exist, so there is nothing to schedule"
+      unset DOCDB_KEY
+    else
+      echo "ERROR: encryption key $DOCDB_KEY was NOT scheduled for deletion:" >&2
+      printf '%s\n' "$STEP3_ERR" >&2
+      echo "This shell keeps the key id for the next paste of step 3. If the key is not to be scheduled" >&2
+      echo "any more, run this before you paste again: unset DOCDB_KEY" >&2
+      failed=yes
+    fi
+  else
+    echo "NOTE: the encryption key of the cluster is not known here, because the cluster was already" >&2
+    echo "gone when this step started. If the key still exists and is not scheduled for deletion, it" >&2
+    echo "costs about one US dollar a month. It carries the tag Name=workshop-documentdb-kms: find it" >&2
+    echo "in the KMS console (customer managed keys) and schedule its deletion:" >&2
+    echo "  aws kms schedule-key-deletion --key-id <key id> --pending-window-in-days 30 --region $REGION" >&2
+  fi
+  [ $failed = no ]
+}
+# The file that step3_aws reads the error texts from: made for this paste, and
+# removed when the step has ended.
+if STEP3_TMP=$(mktemp); then
+  delete_registry_stack || echo "Step 3 did not finish. Fix what is reported above, then paste step 3 again." >&2
+  rm -f "$STEP3_TMP"
+else
+  echo "Step 3 did not finish: mktemp could not make a temporary file, so nothing is deleted." >&2
+fi
+
+# 4. Delete the LLM Gateway stack. It has no dependencies.
 aws cloudformation delete-stack --stack-name workshop-llm-gateway-stack --region $REGION
 aws cloudformation wait stack-delete-complete --stack-name workshop-llm-gateway-stack --region $REGION && echo "LLM Gateway stack deleted"
 
-# 5. Delete the Code Editor stack (no dependencies)
+# 5. Delete the Code Editor stack. It has no dependencies.
 aws cloudformation delete-stack --stack-name code-editor --region $REGION
 aws cloudformation wait stack-delete-complete --stack-name code-editor --region $REGION && echo "Code Editor stack deleted"
 
 # 6. Remove the log groups that survive the delete and would block a redeploy.
 #
 # The AgentCore and Tools Gateway templates DECLARE these log groups. CloudFormation
-# deletes them, but each stack's custom resources are still running their Delete
-# handler at that moment, and the log lines they emit make Lambda re-create the
-# group seconds later -- outside CloudFormation. You can see it afterwards: the
-# orphan comes back with no retention policy even though the template sets one,
+# deletes them, but the custom resources of each stack are still running their
+# Delete handler at that moment, and the log lines they emit make Lambda create
+# the group again seconds later, outside CloudFormation. You can see it afterwards:
+# the orphan comes back with no retention policy even though the template sets one,
 # and its newest log event predates its own creation time.
 #
 # Nothing charges for an empty log group, so this is not a cost issue. It matters
-# because the next `deploy` fails with
-#   The following hook(s)/validation failed: [AWS::EarlyValidation::ResourceExistenceCheck]
-# which names no resource at all -- the template declares a log group that now
-# already exists. `./deploy-cfn.sh destroy` sweeps these for you; deleting the
-# stacks by hand does not.
+# because the next deploy fails on the validation hook
+# AWS::EarlyValidation::ResourceExistenceCheck, with a message that names no
+# resource at all: the template declares a log group that now already exists.
+# Running ./deploy-cfn.sh destroy sweeps these for you. Deleting the stacks by
+# hand does not.
 #
 # Whether an orphan comes back depends on whether anything actually logged during
 # the delete window, so if you ran the module cleanup steps above first this loop
-# often prints nothing at all. That is a pass, not a no-op -- the sweep is
+# often prints nothing at all. That is a pass, not a no-op: the sweep is
 # idempotent and safe to run either way.
 for LG in \
   /aws/lambda/ac-cognito-init \
@@ -509,9 +796,9 @@ for LG in \
 done
 echo "Orphaned log group sweep complete."
 
-# 7. Remove the deploy bucket. `./deploy-cfn.sh destroy` does this at the end;
-# deleting the stacks by hand does not, and because the bucket is not a
-# CloudFormation resource nothing else ever will -- the verification step below
+# 7. Remove the deploy bucket. Running ./deploy-cfn.sh destroy does this at the
+# end. Deleting the stacks by hand does not, and because the bucket is not a
+# CloudFormation resource nothing else ever will: the verification step below
 # lists stacks, not buckets, so it would report a clean account with the bucket
 # still sitting there. Its name is derived from the directory you cloned into, so
 # match on the prefix and on this account and region rather than guessing it.
@@ -538,11 +825,17 @@ Confirm participant-deployed stacks have been removed:
 
 :::code{showCopyAction=true language=bash}
 aws cloudformation list-stacks \
-  --stack-status-filter CREATE_COMPLETE UPDATE_COMPLETE \
-  --query "StackSummaries[?contains(StackName, 'workshop-') || StackName == 'code-editor' || contains(StackName, 'FAST-stack')].StackName"
+  --query "StackSummaries[?StackStatus!='DELETE_COMPLETE' && (contains(StackName, 'workshop-') || StackName == 'code-editor' || contains(StackName, 'FAST-stack'))].[StackName,StackStatus]"
 :::
 
-For self-service deployments the output should be an empty list `[]`. At an AWS event the five pre-provisioned stacks will still appear — that is expected, because Workshop Studio removes them automatically when the event ends.
+For self-service deployments the output should be an empty list `[]`. A stack that is listed after a teardown still exists, in the state shown beside its name. If its delete stopped at `DELETE_FAILED`, the resources it could not delete are still there, for the Registry stack the VPC and its NAT Gateways among them: run `./deploy-cfn.sh destroy` again. The list shows stacks only. The DocumentDB cluster, the two secrets and the encryption key that the Registry stack retains are not stacks: `./deploy-cfn.sh destroy` names each of them as it removes it, and it fails the run when a cluster or a secret is left. Running it again on an account whose stacks are gone checks them once more. To look at the costliest of them yourself (no output means the cluster is gone):
+
+:::code{showCopyAction=true language=bash}
+aws docdb describe-db-clusters \
+  --query "DBClusters[?DBClusterIdentifier=='workshop-registry'].[DBClusterIdentifier,Status]" --output text
+:::
+
+At an AWS event the five pre-provisioned stacks will still appear — that is expected, because Workshop Studio removes them automatically when the event ends.
 
 ::alert[`[]` here does not mean the account is empty. This query deliberately lists only the stacks the workshop asks you to deploy, so it does not show the `CDKToolkit` stack that Module 4's `cdk bootstrap` created, nor its two asset stores. Those are shared with any other CDK app in the account, so removing them is optional and covered separately in [Module 4 Cleanup](../module-4/cleanup/#optional-remove-the-cdk-bootstrap-resources).]{type="info"}
 

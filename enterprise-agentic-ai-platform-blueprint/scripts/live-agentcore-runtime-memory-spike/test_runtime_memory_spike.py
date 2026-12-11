@@ -374,7 +374,7 @@ def test_agent_dockerfile_uses_valid_install_and_minimal_direct_dependencies() -
     normalized = " ".join(dockerfile.replace("\\", " ").split())
     expected_base = (
         "FROM public.ecr.aws/lambda/python:3.13@sha256:"
-        "c78a03b745f2c27b349377ae979d88b96bc68b457668705cd24a32b5f433c9cf"
+        "50ce57123df27aa4eee37bea58b85707833ae16fdcd0a75d9641375d6b96ad52"
     )
     assert dockerfile.count("\nFROM ") == 1
     assert expected_base in dockerfile

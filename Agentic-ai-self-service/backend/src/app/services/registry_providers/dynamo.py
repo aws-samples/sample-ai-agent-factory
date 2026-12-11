@@ -48,19 +48,33 @@ class DynamoRegistryProvider:
 
     # -- writes ----------------------------------------------------------
 
-    def put(self, entry: RegistryEntry) -> RegistryEntry:
+    def put(self, entry: RegistryEntry, *, expected_entry: RegistryEntry | None = None) -> RegistryEntry:
         # A platform publish is always platform-sourced, whatever the caller sent.
         entry.source = SOURCE_PLATFORM
-        return get_registry_store().put(entry)
+        return get_registry_store().put(entry, expected_entry=expected_entry)
 
-    def update(self, org_id: str, agent_slug: str, updates: dict) -> RegistryEntry | None:
-        return get_registry_store().update(org_id, agent_slug, updates)
+    def update(
+        self,
+        org_id: str,
+        agent_slug: str,
+        updates: dict,
+        *,
+        expected_entry: RegistryEntry | None,
+        expected_content_digest: str | None = None,
+    ) -> RegistryEntry | None:
+        return get_registry_store().update(
+            org_id,
+            agent_slug,
+            updates,
+            expected_entry=expected_entry,
+            expected_content_digest=expected_content_digest,
+        )
 
-    def delete(self, org_id: str, agent_slug: str) -> bool:
-        return get_registry_store().delete(org_id, agent_slug)
+    def delete(self, org_id: str, agent_slug: str, *, expected_entry: RegistryEntry) -> bool:
+        return get_registry_store().delete(org_id, agent_slug, expected_entry=expected_entry)
 
-    def increment_usage(self, org_id: str, agent_slug: str) -> None:
-        get_registry_store().increment_usage(org_id, agent_slug)
+    def increment_usage(self, org_id: str, agent_slug: str, *, expected_entry: RegistryEntry | None) -> None:
+        get_registry_store().increment_usage(org_id, agent_slug, expected_entry=expected_entry)
 
     # -- reads -----------------------------------------------------------
 

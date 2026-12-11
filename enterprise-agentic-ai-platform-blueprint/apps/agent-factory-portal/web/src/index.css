@@ -1,0 +1,87 @@
+/*
+ * SPDX-License-Identifier: Apache-2.0
+ * Derived from Agentic Governance Platform (Apache-2.0); modified for the Agent Factory Portal.
+ */
+@import "tailwindcss";
+
+@theme {
+  /* System fonts only: the portal makes no request to a third-party font host. */
+  --font-sans: system-ui, -apple-system, 'Segoe UI', Roboto, 'Helvetica Neue', Arial, 'Noto Sans', sans-serif;
+  --font-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono', 'Courier New', monospace;
+}
+
+html {
+  font-size: 14.4px;
+}
+
+body {
+  font-family: var(--font-sans);
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+  background: #ffffff;
+  color: #191c1d;
+}
+
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+::-webkit-scrollbar-thumb {
+  background: #cfd4d6;
+  border-radius: 3px;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: #9ea3a6;
+}
+
+/* Soft page backdrop behind every screen. */
+.portal-backdrop {
+  background:
+    radial-gradient(ellipse 80% 70% at 20% 40%, rgba(219, 234, 254, 0.55) 0%, transparent 60%),
+    radial-gradient(ellipse 60% 80% at 85% 30%, rgba(221, 214, 254, 0.35) 0%, transparent 55%);
+}
+
+.card {
+  @apply bg-white rounded-xl border border-slate-200 p-6;
+}
+
+/* A link inside running text is underlined, so it does not rely on colour alone. */
+main p a,
+main li > a:not(:only-child) {
+  text-decoration: underline;
+}
+
+/* Keyboard focus is always visible, on every control. */
+:focus-visible {
+  outline: 2px solid #1d4ed8;
+  outline-offset: 2px;
+}
+
+.skip-link {
+  position: absolute;
+  left: 0.5rem;
+  top: -3rem;
+  z-index: 100;
+  padding: 0.5rem 0.75rem;
+  background: #ffffff;
+  color: #1d4ed8;
+  border: 2px solid #1d4ed8;
+  border-radius: 0.5rem;
+  font-size: 0.875rem;
+  font-weight: 600;
+}
+.skip-link:focus {
+  top: 0.5rem;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    transition-duration: 0.01ms !important;
+  }
+}

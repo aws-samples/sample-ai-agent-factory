@@ -46,6 +46,7 @@ const SELF_SERVICE_RBAC_ROLLOUT = 'Agentic-ai-self-service/docs/RBAC_ROLLOUT.md'
 const GATEWAY_README = 'enterprise-mcp-governance-gateway/README.md';
 const BLUEPRINT_README = 'enterprise-agentic-ai-platform-blueprint/README.md';
 const BLUEPRINT_VPC_INDEX = 'enterprise-agentic-ai-platform-blueprint/packages/agentic-vpc/src/index.ts';
+const BLUEPRINT_PORTAL_GUIDE = 'enterprise-agentic-ai-platform-blueprint/docs/AGENT_FACTORY_PORTAL.md';
 
 export const glossary: GlossaryTerm[] = [
   {
@@ -409,7 +410,7 @@ export const glossary: GlossaryTerm[] = [
       {
         projectId: 'mcp-gateway',
         meaning:
-          'SQL-injection blocking, business-hours gating, PII redaction, payload truncation and structured audit logging, backed by a managed Bedrock Guardrail.',
+          'SQL-injection blocking, business-hours gating, PII redaction and structured audit logging, backed by a managed Bedrock Guardrail.',
         source: {
           file: GATEWAY_README,
           quote: '**Inspects and transforms** requests and responses with **Lambda interceptors**',
@@ -594,6 +595,17 @@ export const glossary: GlossaryTerm[] = [
     },
   },
   {
+    id: 'agent-factory-portal',
+    term: 'Agent Factory Portal',
+    definition:
+      'The opt-in product surface of the Blueprint: the system of record and decision for agents (inventory, ownership, registration and approval, incident containment). It is read-only by default and changes a Workstream cell only through incident containment that the cell grants. Telemetry stays in Amazon CloudWatch Omni, which the portal links to.',
+    source: {
+      file: BLUEPRINT_PORTAL_GUIDE,
+      quote: 'The portal is the system of record and decision for agents',
+    },
+    seeAlso: ['registry', 'workstream-cell', 'support-envelope'],
+  },
+  {
     id: 'capability-contract',
     term: 'Capability contract',
     definition:
@@ -621,7 +633,7 @@ export const glossary: GlossaryTerm[] = [
     id: 'scp',
     term: 'SCP (service control policy)',
     definition:
-      'An AWS Organizations policy that sets the maximum permissions for accounts in an organizational unit. The Blueprint ships 12; the workshop offers one optional region-fence SCP for self-hosted hardening.',
+      'An AWS Organizations policy that sets the maximum permissions for accounts in an organizational unit. The Blueprint ships 14, which its project page lists with a note on the two that are opt-in; the workshop offers one optional region-fence SCP for self-hosted hardening.',
     perProjectMeaning: [
       {
         projectId: 'blueprint',

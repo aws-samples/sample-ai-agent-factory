@@ -85,6 +85,8 @@ Resources:
   # KMS key for DocumentDB encryption
   DocumentDBKmsKey:
     Type: AWS::KMS::Key
+    DeletionPolicy: RetainExceptOnCreate
+    UpdateReplacePolicy: Retain
     Metadata:
       cfn_nag:
         rules_to_suppress:
@@ -295,8 +297,9 @@ Resources:
   # DocumentDB Cluster
   DocumentDBCluster:
     Type: AWS::DocDB::DBCluster
-    # Workshop: DeletionPolicy=Delete for easy teardown. Production: use Snapshot.
-    DeletionPolicy: Delete
+    # Durable registry data and its encryption dependencies survive stack deletion.
+    DeletionPolicy: RetainExceptOnCreate
+    UpdateReplacePolicy: Retain
     DependsOn: DocumentDBCredentialsSecret
     Properties:
       DBClusterIdentifier: !Sub ${EnvironmentName}-registry
@@ -311,13 +314,12 @@ Resources:
       VpcSecurityGroupIds:
         - !Ref DocumentDBSecurityGroup
       Port: 27017
-      BackupRetentionPeriod: 7
+      BackupRetentionPeriod: 35
       PreferredBackupWindow: 02:00-04:00
       PreferredMaintenanceWindow: sun:04:00-sun:05:00
       StorageEncrypted: true
       KmsKeyId: !GetAtt DocumentDBKmsKey.Arn
-      # Workshop: false for easy teardown. Production: set to true.
-      DeletionProtection: false
+      DeletionProtection: true
       EnableCloudwatchLogsExports:
         - audit
         - profiler
@@ -355,6 +357,8 @@ Resources:
   # Auto-generated password secret (used when DocumentDBPassword parameter is empty)
   DocumentDBAutoPassword:
     Type: AWS::SecretsManager::Secret
+    DeletionPolicy: RetainExceptOnCreate
+    UpdateReplacePolicy: Retain
     Metadata:
       checkov:
         skip:
@@ -374,6 +378,8 @@ Resources:
 
   DocumentDBCredentialsSecret:
     Type: AWS::SecretsManager::Secret
+    DeletionPolicy: RetainExceptOnCreate
+    UpdateReplacePolicy: Retain
     Metadata:
       checkov:
         skip:
@@ -897,12 +903,9 @@ Resources:
                   docdb_namespace = os.environ.get('DOCUMENTDB_NAMESPACE', 'default')
                   secret_arn = os.environ.get('DOCUMENTDB_SECRET_ARN')
 
-                  # Get credentials from Secrets Manager
-                  secrets = boto3.client('secretsmanager')
-                  secret_response = secrets.get_secret_value(SecretId=secret_arn)
-                  credentials = json.loads(secret_response['SecretString'])
-                  docdb_username = credentials.get('username')
-                  docdb_password = credentials.get('password')
+                  # The selected registry task definition already injects its
+                  # username/password through ECS Secrets. Do not resolve them
+                  # into the RunTask override (readable through ECS metadata).
 
                   print(f"Starting DocumentDB init ECS task...")
                   print(f"  Cluster: {cluster_name}")
@@ -938,8 +941,6 @@ Resources:
                                   {'name': 'RUN_INIT_SCRIPTS', 'value': 'true'},
                                   {'name': 'DOCUMENTDB_HOST', 'value': docdb_host},
                                   {'name': 'DOCUMENTDB_PORT', 'value': docdb_port},
-                                  {'name': 'DOCUMENTDB_USERNAME', 'value': docdb_username},
-                                  {'name': 'DOCUMENTDB_PASSWORD', 'value': docdb_password},
                                   {'name': 'DOCUMENTDB_DATABASE', 'value': docdb_database},
                                   {'name': 'DOCUMENTDB_NAMESPACE', 'value': docdb_namespace},
                                   {'name': 'DOCUMENTDB_USE_TLS', 'value': 'true'},

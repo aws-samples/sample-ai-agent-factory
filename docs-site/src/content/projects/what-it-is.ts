@@ -4,7 +4,8 @@
  *
  * Three projects cite the single README section recorded in
  * `project.sources.features`. The Blueprint's bullets are spread over several
- * README sections and two CDK packages, so each bullet carries its own source.
+ * README sections, two CDK packages and the Agent Factory Portal guide, so each
+ * bullet carries its own source.
  * projects.test.ts checks that every bullet text is one of `project.features`
  * and that kept plus dropped bullets cover the list exactly.
  */
@@ -15,6 +16,7 @@ const BLUEPRINT = 'enterprise-agentic-ai-platform-blueprint';
 const BLUEPRINT_README = `${BLUEPRINT}/README.md`;
 const BLUEPRINT_VPC_CONSTRUCT = `${BLUEPRINT}/packages/agentic-vpc/src/agentic-vpc-construct.ts`;
 const BLUEPRINT_AGENTIC_APP = `${BLUEPRINT}/packages/agentic-app/src/agentic-app.ts`;
+const BLUEPRINT_PORTAL_GUIDE = `${BLUEPRINT}/docs/AGENT_FACTORY_PORTAL.md`;
 
 /** One bullet with the text that supports it. */
 export interface WhatItIsItem {
@@ -92,6 +94,20 @@ const blueprintItems: WhatItIsItem[] = [
         file: BLUEPRINT_README,
         heading: '10.2 Threat and evidence model',
         quote: 'every negative test requires an authorized positive twin in the same run;',
+      },
+    ],
+  },
+  {
+    text: 'Optional Agent Factory Portal: one inventory of every agent, governed registration and approval, and incident containment',
+    sources: [
+      {
+        file: BLUEPRINT_README,
+        heading: '9.5 Agent Factory Portal (optional)',
+        quote: 'It is the system of record and decision for agents: which agents exist, who owns them',
+      },
+      {
+        file: BLUEPRINT_PORTAL_GUIDE,
+        quote: 'It is opt-in. Nothing else in the blueprint depends on it',
       },
     ],
   },

@@ -1,0 +1,6 @@
+{
+  "status": 503,
+  "body": {
+    "detail": "The audit trail could not be read, so nothing was recorded"
+  }
+}

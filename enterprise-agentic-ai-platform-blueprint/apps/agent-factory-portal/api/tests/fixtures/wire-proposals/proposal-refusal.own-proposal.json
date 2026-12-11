@@ -1,0 +1,8 @@
+{
+  "status": 403,
+  "body": {
+    "detail": "the person who made a proposal cannot approve or reject it; a second person decides (PRO-03-N)",
+    "action": "proposal_approve",
+    "request_id": "00000000-0000-4000-8000-000000000017"
+  }
+}

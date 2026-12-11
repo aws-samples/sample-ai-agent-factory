@@ -1,0 +1,8 @@
+{
+  "status": 409,
+  "body": {
+    "detail": "the account of this Workstream's prod cell does not let the portal check a proposed change there (agenticai/portalProposalChecks on its fleet reader stage), so the policy mode of the Workstream's Tool Gateways could not be checked and nothing was read there (PRO-08-N)",
+    "action": "proposal_create",
+    "request_id": "00000000-0000-4000-8000-000000000021"
+  }
+}

@@ -1,0 +1,160 @@
+{
+  "agent_id": "recAlpha0001",
+  "assessed_at": "2026-01-01T00:00:00Z",
+  "readable": true,
+  "detail": null,
+  "details_shown": true,
+  "runtime": {
+    "role_arn": "arn:aws:iam::222222222222:role/alpha-runtime-role",
+    "role_shared_with": 0,
+    "artifact": "container",
+    "container_image": "222222222222.dkr.ecr.eu-west-1.amazonaws.com/alpha:v7",
+    "network_mode": "PUBLIC",
+    "resource_policy_public": true,
+    "inbound_authorizer": "CUSTOM_JWT"
+  },
+  "sources": [
+    {
+      "source": "guardduty",
+      "state": "enabled",
+      "detail": "The detector of the Runtime's Region was read. A finding that Amazon GuardDuty raised in another Region is not listed here.",
+      "features": {
+        "ai_protection": "not_enabled"
+      },
+      "counts": {
+        "critical": 1,
+        "high": 1,
+        "medium": 0,
+        "low": 0
+      },
+      "truncated": false,
+      "evaluated": null,
+      "account_findings_not_attributed": 3,
+      "items": [
+        {
+          "id": "sequence-about-alpha",
+          "type": "AttackSequence:IAM/CompromisedCredentials",
+          "title": "Potential credential compromise of AssumedRole/alpha-runtime-role.",
+          "severity": "critical",
+          "status": null,
+          "updated_at": "2026-01-01T00:00:00Z",
+          "matched_on": "execution_role"
+        },
+        {
+          "id": "finding-about-alpha",
+          "type": "Impact:IAMUser/AnomalousBehavior",
+          "title": "Unusual activity by alpha-runtime-role.",
+          "severity": "high",
+          "status": null,
+          "updated_at": "2026-01-01T00:00:00Z",
+          "matched_on": "execution_role"
+        }
+      ]
+    },
+    {
+      "source": "security_hub",
+      "state": "enabled",
+      "detail": null,
+      "features": null,
+      "counts": {
+        "critical": 0,
+        "high": 1,
+        "medium": 0,
+        "low": 0
+      },
+      "truncated": false,
+      "evaluated": 1,
+      "account_findings_not_attributed": null,
+      "items": [
+        {
+          "id": "arn:aws:securityhub:eu-west-1:222222222222:security-control/BedrockAgentCore.1/finding/bedrockagentcore.1-79",
+          "type": "BedrockAgentCore.1",
+          "title": "BedrockAgentCore.1 should hold",
+          "severity": "high",
+          "status": "FAILED",
+          "updated_at": "2026-01-01T00:00:00Z",
+          "matched_on": "runtime"
+        }
+      ]
+    },
+    {
+      "source": "inspector",
+      "state": "enabled",
+      "detail": null,
+      "features": null,
+      "counts": {
+        "critical": 0,
+        "high": 1
+      },
+      "truncated": false,
+      "evaluated": null,
+      "account_findings_not_attributed": null,
+      "items": [
+        {
+          "id": "CVE-2026-0001",
+          "type": "PACKAGE_VULNERABILITY",
+          "title": "CVE-2026-0001 - openssl",
+          "severity": "high",
+          "status": "ACTIVE",
+          "updated_at": null,
+          "matched_on": "container_image"
+        }
+      ]
+    },
+    {
+      "source": "access_analyzer",
+      "state": "enabled",
+      "detail": "The analyzer that was read trusts this account alone.",
+      "features": null,
+      "counts": {
+        "external_access": 1
+      },
+      "truncated": false,
+      "evaluated": null,
+      "account_findings_not_attributed": null,
+      "items": [
+        {
+          "id": "access-alpha",
+          "type": "ExternalAccess",
+          "title": null,
+          "severity": null,
+          "status": "ACTIVE",
+          "updated_at": null,
+          "matched_on": "execution_role"
+        }
+      ]
+    },
+    {
+      "source": "config",
+      "state": "enabled",
+      "detail": null,
+      "features": null,
+      "counts": {
+        "non_compliant": 1
+      },
+      "truncated": false,
+      "evaluated": 2,
+      "account_findings_not_attributed": null,
+      "items": [
+        {
+          "id": "runtime-private-network-required",
+          "type": "AWS Config rule",
+          "title": "runtime-private-network-required",
+          "severity": null,
+          "status": "NON_COMPLIANT",
+          "updated_at": null,
+          "matched_on": "runtime"
+        },
+        {
+          "id": "a-custom-rule",
+          "type": "AWS Config rule",
+          "title": "a-custom-rule",
+          "severity": null,
+          "status": "COMPLIANT",
+          "updated_at": null,
+          "matched_on": "runtime"
+        }
+      ]
+    }
+  ]
+}

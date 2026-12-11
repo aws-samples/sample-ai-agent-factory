@@ -1,12 +1,4 @@
-"""F-25: every DynamoDB table is deletion-protected wherever it is also retained.
-
-``RemovalPolicy.RETAIN_ON_UPDATE_OR_DELETE`` protects a table from CloudFormation; it does
-nothing against an out-of-band ``DeleteTable`` -- the ``AGENTCORE_ALLOW_DESTROY=true`` flip the
-review names, a console click, or a scripted sweep. ``DeletionProtectionEnabled`` is the lever
-for that, and it follows the same knob (``PlatformConfig.allow_destroy``) so dev/test/sandbox
-stacks stay destroyable and the two settings can never disagree. ARCC cnt_h02wszR9St529D
-(storage resources protected from accidental deletion).
-"""
+"""Persistent tables are protected even in dev; only explicit fixtures opt out."""
 
 from __future__ import annotations
 
@@ -20,7 +12,7 @@ from stacks.platform_stack import PlatformStack
 TABLE = "AWS::DynamoDB::Table"
 
 
-def _tables(environment_name: str) -> dict[str, dict]:
+def _tables(environment_name: str, *, disposable_tables: bool = False) -> dict[str, dict]:
     os.environ.pop("AGENTCORE_ALLOW_DESTROY", None)
     app = cdk.App()
     stack = PlatformStack(
@@ -29,6 +21,7 @@ def _tables(environment_name: str) -> dict[str, dict]:
         environment_name=environment_name,
         project_name="acf",
         env=cdk.Environment(region="us-east-1", account="123456789012"),
+        disposable_tables=disposable_tables,
     )
     res = Template.from_stack(stack).to_json()["Resources"]
     return {lid: r for lid, r in res.items() if r["Type"] == TABLE}
@@ -41,6 +34,11 @@ def prod_like() -> dict[str, dict]:
 
 @pytest.fixture(scope="module")
 def destroy_env() -> dict[str, dict]:
+    return _tables("dev", disposable_tables=True)
+
+
+@pytest.fixture(scope="module")
+def persistent_dev() -> dict[str, dict]:
     return _tables("dev")
 
 
@@ -59,3 +57,15 @@ def test_destroy_envs_stay_destroyable(destroy_env):
     for lid, res in destroy_env.items():
         assert res["Properties"].get("DeletionProtectionEnabled") is not True, lid
         assert res.get("DeletionPolicy") == "Delete", (lid, res.get("DeletionPolicy"))
+
+
+def test_dev_name_does_not_disable_persistent_protection(persistent_dev):
+    for lid, resource in persistent_dev.items():
+        assert resource["Properties"]["DeletionProtectionEnabled"] is True, lid
+        assert resource["DeletionPolicy"] == "RetainExceptOnCreate", lid
+        assert resource["UpdateReplacePolicy"] == "Retain", lid
+
+
+def test_disposable_opt_in_is_refused_for_prod():
+    with pytest.raises(ValueError, match="restricted"):
+        _tables("production", disposable_tables=True)

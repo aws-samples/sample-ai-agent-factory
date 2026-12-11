@@ -20,8 +20,11 @@ Under **Launch Omni**, choose **Sign in**. The console mints and redeems a one-t
 A deep link does the same from the command line, for the identity that runs the command — here the instance role:
 
 :::code{showCopyAction=true showLineNumbers=false language=bash}
-REGION=$(aws configure get region)
-DOMAIN_ID=$(aws cloudwatchomni list-domains --region $REGION --query 'items[0].domainId' --output text)
+REGION="${AWS_REGION:-${AWS_DEFAULT_REGION:-$(aws configure get region 2>/dev/null || true)}}"
+[ -n "$REGION" ] || { echo "Set AWS_REGION or configure a default AWS Region" >&2; exit 1; }
+DOMAIN_ID=$(aws cloudformation describe-stacks --stack-name workshop-agentcore-stack --region $REGION \
+  --query "Stacks[0].Outputs[?OutputKey=='OmniDomainId'].OutputValue" --output text)
+[ -n "$DOMAIN_ID" ] && [ "$DOMAIN_ID" != "None" ] || { echo "Current Workshop Omni domain output missing" >&2; exit 1; }
 
 DOMAIN_NAME=$(aws cloudwatchomni get-domain --domain-id $DOMAIN_ID --region $REGION \
   --query 'domain.name' --output text)

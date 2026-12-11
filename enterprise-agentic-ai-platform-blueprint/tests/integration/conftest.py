@@ -25,12 +25,21 @@ Environment variables consumed:
   AGENTICAI_D03_TENANT_ID    (default: ``demo``)
   AGENTICAI_D03_AGENT_ID     (default: ``primary``)
 
+What pytest shows of the Agent Factory Portal live modules (a failure's text,
+the output it captured, a collection error) is passed through
+``portal_live_support.redact`` first, so that a terminal or a log of a live
+run holds no account id, token, generated password or caller key. The modules
+redact what they print themselves; this covers what pytest prints about them.
+
 Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 SPDX-License-Identifier: MIT-0
 """
 from __future__ import annotations
 
+import importlib.util
 import os
+import sys
+from pathlib import Path
 from typing import Optional
 
 import pytest
@@ -46,7 +55,6 @@ except ImportError:  # pragma: no cover — dev machines w/o boto3 still collect
 
 PLATFORM_STACK_NAME = 'AgenticAI-D03-PlatformCoreStack'
 WORKLOAD_STACK_NAME = 'AgenticAI-D03-WorkloadAgentStack'
-BEDROCK_CALLER_ROLE_NAME = 'AgenticAI-D03-BedrockCaller'
 
 
 def _session_from_env(prefix: str, default_profile: str) -> Optional['boto3.session.Session']:
@@ -175,7 +183,7 @@ def assume_bedrock_caller(
     sts = workload_session.client('sts')
     workload_account_id = sts.get_caller_identity()['Account']
     session_name = f'workload-{workload_account_id}-{tenant_id}-{agent_id}'
-    role_arn = f'arn:aws:iam::{platform_account_id}:role/{BEDROCK_CALLER_ROLE_NAME}'
+    role_arn = f'arn:aws:iam::{platform_account_id}:role/AgenticAI-D03-{tenant_id}-{agent_id}-BedrockCaller'
 
     kwargs = {
         'RoleArn': role_arn,
@@ -292,3 +300,51 @@ def get_guardrail_id_and_version(platform_session, region: str) -> tuple:
     except ClientError:
         pass
     return gid, 'DRAFT'
+
+
+# ---------------------------------------------------------------------------
+# What pytest shows of the Agent Factory Portal live modules holds no account
+# id, token, password or caller key.
+# ---------------------------------------------------------------------------
+
+_PORTAL_LIVE_MODULES = 'test_agent_factory_portal'
+
+
+def _portal_live_redact():
+    """``redact`` of ``portal_live_support.py``, loaded by path (no test directory is on ``sys.path``)."""
+    module = sys.modules.get('portal_live_support')
+    if module is None or not hasattr(module, 'redact'):
+        spec = importlib.util.spec_from_file_location(
+            'portal_live_support', Path(__file__).with_name('portal_live_support.py')
+        )
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+    return module.redact
+
+
+def _redact_report(report) -> None:
+    """Replace account ids, tokens, passwords and caller keys in what a report will print."""
+    redact = _portal_live_redact()
+    longrepr = report.longrepr
+    if isinstance(longrepr, tuple):
+        # A skip: (path, line, reason). The terminal unpacks it, so it stays a tuple.
+        report.longrepr = tuple(redact(part) if isinstance(part, str) else part for part in longrepr)
+    elif longrepr is not None:
+        text = str(longrepr)
+        if redact(text) != text:
+            report.longrepr = redact(text)
+    report.sections = [(name, redact(content)) for name, content in report.sections]
+
+
+@pytest.hookimpl(hookwrapper=True)
+def pytest_runtest_makereport(item, call):
+    outcome = yield
+    if _PORTAL_LIVE_MODULES in item.nodeid:
+        _redact_report(outcome.get_result())
+
+
+@pytest.hookimpl(hookwrapper=True)
+def pytest_make_collect_report(collector):
+    outcome = yield
+    if _PORTAL_LIVE_MODULES in collector.nodeid:
+        _redact_report(outcome.get_result())

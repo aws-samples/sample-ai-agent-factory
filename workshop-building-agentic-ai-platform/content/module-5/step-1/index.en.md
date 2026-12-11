@@ -14,7 +14,8 @@ Your platform team — Workshop Studio, when it provisioned this account — cre
 Every AgentCore span, from the Runtime, the Gateway and Memory, reaches CloudWatch only when the account's trace destination is CloudWatch Logs. Workshop Studio enabled this when it deployed `workshop-agentcore-stack`, because the change takes about 10 minutes to apply. Check it rather than trusting it:
 
 :::code{showCopyAction=true showLineNumbers=false language=bash}
-REGION=$(aws configure get region)
+REGION="${AWS_REGION:-${AWS_DEFAULT_REGION:-$(aws configure get region 2>/dev/null || true)}}"
+[ -n "$REGION" ] || { echo "Set AWS_REGION or configure a default AWS Region" >&2; exit 1; }
 ACCOUNT_ID=$(aws sts get-caller-identity --query Account --output text)
 
 aws xray get-trace-segment-destination --region $REGION
@@ -53,7 +54,7 @@ All three lines should print an ARN ending in `-workshop`. An empty line means t
 
 ### Step 3: Verify the domain, the space and your grants
 
-Workshop Studio provisioned the Omni foundation for you. `workshop-agentcore-stack`, the same stack that created the three Omni roles in Step 2 and switched Transaction Search on in Step 1, created the account's **domain** (the sign-in boundary; its name becomes the sign-in host `https://ws-platform-<account-id>.cloudwatch-omni.global.app.aws`), the **space** for the workshop Region (where telemetry, dashboards and evaluations live, running as the space operator role) and the **Dataset integration** that forwards every log group and `aws/spans` into the Dataset. Access is the part that is easy to miss. Omni decides who may enter a space with **access grants**, never with IAM policies, and you work with two identities: the browser you are reading this in is signed in to the AWS console as `WSParticipantRole`, which `workshop-agentcore-stack` granted Space Admin, and this terminal and the notebooks run as the Code Editor's instance role, which the `code-editor` stack granted. Omni adds two grants of its own on top; the table below lists all four.
+Workshop Studio provisioned the Omni foundation for you. `workshop-agentcore-stack`, the same stack that created the three Omni roles in Step 2 and switched Transaction Search on in Step 1 (unless it was already active in your own account), created the account's **domain** (the sign-in boundary; its name becomes the sign-in host `https://ws-platform-<account-id>.cloudwatch-omni.global.app.aws`), the **space** for the workshop Region (where telemetry, dashboards and evaluations live, running as the space operator role) and the **Dataset integration** that forwards every log group and `aws/spans` into the Dataset. Access is the part that is easy to miss. Omni decides who may enter a space with **access grants**, never with IAM policies, and you work with two identities: the browser you are reading this in is signed in to the AWS console as `WSParticipantRole`, which `workshop-agentcore-stack` granted Space Admin, and this terminal and the notebooks run as the Code Editor's instance role, which the `code-editor` stack granted. Omni adds two grants of its own on top; the table below lists all four.
 
 Read the stack's outputs and confirm every piece is `ACTIVE`:
 
@@ -119,7 +120,7 @@ aws cloudwatchomni list-access-grants --domain-id $DOMAIN_ID --space-id $SPACE_I
 
 ### Step 4: Save the identifiers for the next steps
 
-Later pages re-derive the IDs with `list-domains` and `list-spaces`, so nothing depends on this shell staying open. For convenience in this terminal:
+The next page reads the domain ID from the stack output again, and later pages `source` the file this block writes, so nothing depends on this shell staying open:
 
 :::code{showCopyAction=true showLineNumbers=false language=bash}
 cat > ~/.workshop-omni.env <<EOF

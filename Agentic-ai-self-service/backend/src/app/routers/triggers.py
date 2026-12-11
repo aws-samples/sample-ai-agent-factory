@@ -69,7 +69,7 @@ from app.services.gateway_deployer import (
     _validate_outbound_url,
 )
 from app.services.production_safety import is_production_like_environment
-from app.services.rbac import require_scopes
+from app.services.rbac import SCOPE_ADMIN, caller_scopes, require_scopes
 from app.services.runtime_target_context import (
     resolve_owned_deployment_runtime_target,
 )
@@ -192,6 +192,11 @@ def _validate_pattern(pattern: dict, *, trigger_type: str | None = None) -> dict
                 detail='S3 trigger patterns must set source to ["aws.s3"]',
             )
     return pattern
+
+
+def _shared_event_admin(request: Request) -> bool:
+    """Shared account event sources are an administrator-managed integration."""
+    return SCOPE_ADMIN in caller_scopes(request)
 
 
 def _validate_webhook_out_url(url: str) -> str:
@@ -464,6 +469,7 @@ async def create_trigger(
     body: CreateTriggerRequest,
     response: Response,
     caller_sub: str = Depends(get_caller_sub),
+    shared_event_admin: bool = Depends(_shared_event_admin),
 ) -> TriggerResponse:
     """Provision a trigger on the caller's runtime.
 
@@ -497,6 +503,11 @@ async def create_trigger(
             raise HTTPException(status_code=400, detail="schedule is required for cron triggers")
         schedule = _validate_cron(body.schedule)
     elif body.type in (TYPE_EVENTBRIDGE, TYPE_S3):
+        if shared_event_admin is not True:
+            raise HTTPException(
+                status_code=403,
+                detail="Shared account event subscriptions require an organization administrator",
+            )
         if body.pattern is None:
             raise HTTPException(
                 status_code=400,
@@ -587,6 +598,7 @@ async def create_trigger(
             status=STATUS_PROVISIONING,
             schedule=schedule,
             pattern=pattern,
+            event_source_authorized=body.type in (TYPE_EVENTBRIDGE, TYPE_S3),
             webhook_secret_ref=webhook_secret_ref,
             webhook_out_url=webhook_out_url,
             provisioning_token=provisioning_token,

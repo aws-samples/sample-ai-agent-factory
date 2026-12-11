@@ -29,6 +29,7 @@ Until Gap 2E wires Cognito-group-backed orgs, every caller is in
 
 from __future__ import annotations
 
+import functools
 import logging
 import re
 from typing import Literal
@@ -37,6 +38,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, Field
 
 from app.services.auth import assert_owner, get_caller_sub
+from app.services.owned_slug import EntryOwnershipConflict, owner_slug
 from app.services.prompt_library_store import (
     DEFAULT_ORG_ID,
     MAX_BODY_LEN,
@@ -48,6 +50,17 @@ from app.services.prompt_library_store import (
 from app.services.rbac import require_scopes
 
 logger = logging.getLogger(__name__)
+
+
+def _prompt_write_errors(handler):
+    @functools.wraps(handler)
+    async def _wrapped(*args, **kwargs):
+        try:
+            return await handler(*args, **kwargs)
+        except EntryOwnershipConflict as exc:
+            raise HTTPException(status_code=409, detail="The prompt changed. Reload it before editing.") from exc
+
+    return _wrapped
 
 
 def _validate_prompt_name(name: str) -> str:
@@ -216,7 +229,10 @@ async def create_prompt(
     existing = store.get(org_id, slug)
     if existing is not None and existing.owner_sub != caller_sub:
         # Collision with another owner — disambiguate with a sub-derived suffix.
-        slug = f"{base_slug}-{caller_sub[:6]}"[:128]
+        slug = owner_slug(base_slug, caller_sub)
+        existing = store.get(org_id, slug)
+        if existing is not None and existing.owner_sub != caller_sub:
+            raise HTTPException(status_code=409, detail="Prompt name is already in use.")
 
     from datetime import datetime, timezone
 
@@ -239,7 +255,10 @@ async def create_prompt(
         versions=[initial],
         default_version_id=version_id,
     )
-    store.put(entry)
+    try:
+        store.put(entry, expected_entry=existing)
+    except EntryOwnershipConflict as exc:
+        raise HTTPException(status_code=409, detail="Prompt name is already in use.") from exc
     return PromptEntryResponse.from_entry(entry, caller_sub)
 
 
@@ -286,6 +305,7 @@ async def get_prompt(
 
 
 @router.put("/{name}", response_model=PromptEntryResponse, dependencies=[Depends(require_scopes("prompt:write"))])
+@_prompt_write_errors
 async def update_prompt(
     name: str,
     body: UpdatePromptRequest,
@@ -302,13 +322,14 @@ async def update_prompt(
     updates = {k: v for k, v in body.model_dump(exclude_none=True).items()}
     if not updates:
         return PromptEntryResponse.from_entry(entry, caller_sub)
-    updated = store.update(org_id, name, updates)
+    updated = store.update(org_id, name, updates, expected_entry=entry)
     if updated is None:
         raise HTTPException(status_code=404, detail="Not found")
     return PromptEntryResponse.from_entry(updated, caller_sub)
 
 
 @router.delete("/{name}", dependencies=[Depends(require_scopes("prompt:write"))])
+@_prompt_write_errors
 async def delete_prompt(
     name: str,
     caller_sub: str = Depends(get_caller_sub),
@@ -322,7 +343,9 @@ async def delete_prompt(
     assert_owner(entry.owner_sub, caller_sub)  # 404 on mismatch
     # F-34: a delete that did not happen is not a 200 (see routers/registry.delete_entry).
     try:
-        store.delete(org_id, name)
+        store.delete(org_id, name, expected_entry=entry)
+    except EntryOwnershipConflict:
+        raise
     except HTTPException:
         raise
     except Exception as exc:  # noqa: BLE001
@@ -334,6 +357,7 @@ async def delete_prompt(
 @router.post(
     "/{name}/versions", response_model=AddVersionResponse, dependencies=[Depends(require_scopes("prompt:write"))]
 )
+@_prompt_write_errors
 async def add_prompt_version(
     name: str,
     body: AddPromptVersionRequest,
@@ -346,7 +370,7 @@ async def add_prompt_version(
     if entry is None:
         raise HTTPException(status_code=404, detail="Not found")
     assert_owner(entry.owner_sub, caller_sub)  # 404 on mismatch
-    version_id = store.add_version(org_id, name, body.body, caller_sub)
+    version_id = store.add_version(org_id, name, body.body, caller_sub, expected_entry=entry)
     if version_id is None:
         raise HTTPException(status_code=404, detail="Not found")
     updated = store.get(org_id, name)
@@ -362,6 +386,7 @@ async def add_prompt_version(
     response_model=PromoteResponse,
     dependencies=[Depends(require_scopes("prompt:write"))],
 )
+@_prompt_write_errors
 async def promote_prompt_version(
     name: str,
     version_id: str,
@@ -374,7 +399,7 @@ async def promote_prompt_version(
     if entry is None:
         raise HTTPException(status_code=404, detail="Not found")
     assert_owner(entry.owner_sub, caller_sub)  # 404 on mismatch
-    ok = store.promote(org_id, name, version_id)
+    ok = store.promote(org_id, name, version_id, expected_entry=entry)
     if not ok:
         # The prompt exists + the caller owns it, so the only failure is an
         # unknown version_id → 409 (mirror versions.py promote 409 pattern).

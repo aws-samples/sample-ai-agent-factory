@@ -10,7 +10,12 @@ resources to exist) whether the boundaries behave as documented:
   boundary and only the AWS-managed Omni policies, and every other hub role
   only with the blueprint boundary, which it can never remove;
 * the management role changes an OU or SCP only when it carries the OrgStack's
-  CloudFormation stack-name tag.
+  CloudFormation stack-name tag;
+* the portal's execution role manages one Amazon EventBridge rule, the
+  schedule of the cost collector, and that rule can be pointed only at
+  functions of the portal stack;
+* the portal's execution role manages the three roles of the governed
+  decisions and hands them to AWS Lambda and to no other service.
 
 Every context key a statement conditions on is supplied explicitly, so a result
 never depends on the simulator's treatment of a missing key.
@@ -282,6 +287,127 @@ def test_audit_role_touches_only_the_hubs_own_space_dashboards_and_rule(audit_do
     rule_actions = ["observabilityadmin:CreateCentralizationRuleForOrganization", "observabilityadmin:UpdateCentralizationRuleForOrganization", "observabilityadmin:DeleteCentralizationRuleForOrganization"]
     assert set(decisions(audit_document, rule_actions, [rule]).values()) == {"allowed"}
     assert set(decisions(audit_document, rule_actions, [other_rule]).values()) == {"implicitDeny"}
+
+
+PLATFORM = "111111111111"
+PORTAL_RULE = f"arn:aws:events:{REGION}:{PLATFORM}:rule/AgenticAI-AgentFactoryPortalCost-nonprod"
+PORTAL_FUNCTION = f"arn:aws:lambda:{REGION}:{PLATFORM}:function:AgenticAI-AgentFactoryPor-CostCollectorFunction1A2-AbCdEfGhIjKl"
+OTHER_FUNCTION = f"arn:aws:lambda:{REGION}:{PLATFORM}:function:someone-elses-function"
+
+
+def targets(*arns: str) -> list[dict]:
+    """The targets of one PutTargets request, as the multi-valued key Amazon EventBridge sets."""
+    return [{"ContextKeyName": "events:TargetArn", "ContextKeyValues": list(arns), "ContextKeyType": "stringList"}]
+
+
+@pytest.fixture(scope="module")
+def portal_extension_document() -> str:
+    return render("portal-extension", "--account-id", PLATFORM, "--region", REGION)
+
+
+def test_portal_role_manages_only_the_schedule_of_the_cost_collector(portal_extension_document: str) -> None:
+    schedule = [
+        "events:PutRule",
+        "events:DescribeRule",
+        "events:DeleteRule",
+        "events:RemoveTargets",
+        "events:ListTargetsByRule",
+        "events:TagResource",
+        "events:UntagResource",
+        "events:ListTagsForResource",
+    ]
+    for rule in (PORTAL_RULE, PORTAL_RULE.replace("-nonprod", "-prod")):
+        assert set(decisions(portal_extension_document, schedule, [rule]).values()) == {"allowed"}
+    # Another rule of the account, and the portal's own rule name in another Region or account.
+    for rule in (
+        f"arn:aws:events:{REGION}:{PLATFORM}:rule/agenticai-chargeback-nonprod",
+        PORTAL_RULE.replace(REGION, "us-east-1"),
+        PORTAL_RULE.replace(PLATFORM, "222222222222"),
+    ):
+        assert set(decisions(portal_extension_document, schedule, [rule]).values()) == {"implicitDeny"}
+    # It cannot pause or start the schedule, put an event on a bus, or open the bus to an account.
+    others = ["events:EnableRule", "events:DisableRule", "events:PutEvents", "events:PutPermission", "events:ListRules"]
+    assert set(decisions(portal_extension_document, others, [PORTAL_RULE], targets(PORTAL_FUNCTION)).values()) == {"implicitDeny"}
+
+
+def test_portal_schedule_invokes_only_functions_of_the_portal_stack(portal_extension_document: str) -> None:
+    put = ["events:PutTargets"]
+    api = PORTAL_FUNCTION.replace("CostCollectorFunction1A2", "ApiHandler5E7490E8")
+    assert decisions(portal_extension_document, put, [PORTAL_RULE], targets(PORTAL_FUNCTION)) == {"events:PutTargets": "allowed"}
+    assert decisions(portal_extension_document, put, [PORTAL_RULE], targets(PORTAL_FUNCTION, api)) == {"events:PutTargets": "allowed"}
+    # Any target that is not a function of the portal stack refuses the whole request.
+    for refused in (
+        targets(OTHER_FUNCTION),
+        targets(PORTAL_FUNCTION, OTHER_FUNCTION),
+        targets(PORTAL_FUNCTION.replace(REGION, "us-east-1")),
+        targets(f"arn:aws:sqs:{REGION}:{PLATFORM}:AgenticAI-AgentFactoryPortal-nonprod-ActionsSweepQueue1A2B3C4D-AbCdEfGhIjKl"),
+    ):
+        assert decisions(portal_extension_document, put, [PORTAL_RULE], refused) == {"events:PutTargets": "implicitDeny"}
+    # A request that names no target is refused too (the Null condition), and so is a target of
+    # the portal on a rule that is not the portal's.
+    assert decisions(portal_extension_document, put, [PORTAL_RULE]) == {"events:PutTargets": "implicitDeny"}
+    other_rule = f"arn:aws:events:{REGION}:{PLATFORM}:rule/agenticai-chargeback-nonprod"
+    assert decisions(portal_extension_document, put, [other_rule], targets(PORTAL_FUNCTION)) == {"events:PutTargets": "implicitDeny"}
+
+
+GOVERNANCE_ROLES = [
+    f"arn:aws:iam::{PLATFORM}:role/{name}-{environment}"
+    for name in ("AgenticAI-PortalReleaseApprover", "AgenticAI-PortalProposer", "AgenticAI-PortalChangeApprover")
+    for environment in ("nonprod", "prod")
+]
+
+
+def passed_to(service: str) -> list[dict]:
+    return context(("iam:PassedToService", service))
+
+
+def test_portal_role_manages_and_passes_only_the_roles_of_the_governed_decisions(portal_extension_document: str) -> None:
+    lifecycle = [
+        "iam:CreateRole",
+        "iam:DeleteRole",
+        "iam:GetRole",
+        "iam:AttachRolePolicy",
+        "iam:DetachRolePolicy",
+        "iam:UpdateAssumeRolePolicy",
+        "iam:UpdateRole",
+        "iam:TagRole",
+        "iam:UntagRole",
+    ]
+    managed = decisions_per_resource(portal_extension_document, lifecycle, GOVERNANCE_ROLES)
+    assert len(managed) == len(lifecycle) * 6 and set(managed.values()) == {"allowed"}
+    # Handed to AWS Lambda, and to no other service.
+    passed = decisions_per_resource(portal_extension_document, ["iam:PassRole"], GOVERNANCE_ROLES, passed_to("lambda.amazonaws.com"))
+    assert set(passed.values()) == {"allowed"}
+    for service in ("events.amazonaws.com", "codepipeline.amazonaws.com", "cloudformation.amazonaws.com", "ec2.amazonaws.com"):
+        refused = decisions_per_resource(portal_extension_document, ["iam:PassRole"], GOVERNANCE_ROLES, passed_to(service))
+        assert set(refused.values()) == {"implicitDeny"}, service
+    # Twins: a role of a near name, the roles the first document names, a role of the Platform
+    # pipeline, and a governance role of another account.
+    others = [
+        f"arn:aws:iam::{PLATFORM}:role/AgenticAI-PortalRelease-nonprod",
+        f"arn:aws:iam::{PLATFORM}:role/AgenticAI-PortalReleaseApprover",
+        f"arn:aws:iam::{PLATFORM}:role/AgenticAI-PortalApi-nonprod",
+        f"arn:aws:iam::{PLATFORM}:role/AgenticAI-RegistryApprover-nonprod",
+        f"arn:aws:iam::{PLATFORM}:role/AgenticAI-Platform-PipelineDeploy",
+        "arn:aws:iam::222222222222:role/AgenticAI-PortalReleaseApprover-nonprod",
+    ]
+    out_of_reach = decisions_per_resource(
+        portal_extension_document, [*lifecycle, "iam:PassRole"], others, passed_to("lambda.amazonaws.com")
+    )
+    assert set(out_of_reach.values()) == {"implicitDeny"}
+    # The execution role gains nothing of a pipeline through this document, nor the data of a table.
+    pipeline = f"arn:aws:codepipeline:{REGION}:{PLATFORM}:agenticai-workload-ws1-travel-agent"
+    approval = decisions_per_resource(
+        portal_extension_document,
+        ["codepipeline:PutApprovalResult", "codepipeline:GetPipelineState", "codepipeline:StartPipelineExecution"],
+        [pipeline, f"{pipeline}/Prod/ProdApproval"],
+    )
+    assert set(approval.values()) == {"implicitDeny"}
+    # It cannot widen a governance role with a boundary change or assume one.
+    widened = decisions_per_resource(
+        portal_extension_document, ["iam:PutRolePermissionsBoundary", "iam:DeleteRolePermissionsBoundary", "sts:AssumeRole"], GOVERNANCE_ROLES[:1]
+    )
+    assert set(widened.values()) == {"implicitDeny"}
 
 
 def test_management_role_changes_only_the_org_stacks_scps(management_document: str) -> None:

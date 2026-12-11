@@ -1,0 +1,304 @@
+{
+  "proposal_id": "ws1.alpha-agent.20260115T100200Z-0000000000a2",
+  "tenant_id": "ws1",
+  "agent_id": "alpha-agent",
+  "kind": "policy_mode",
+  "change": {
+    "from": "LOG_ONLY",
+    "to": "ENFORCE"
+  },
+  "status": "approved",
+  "reason": "Enforce the policies of ws1 after the trial.",
+  "proposed_by_label": "proposer-of-ws1@example.com",
+  "proposed_by_role": "platform",
+  "proposed_at": "2026-01-15T10:02:00.000001Z",
+  "proposed_by_me": false,
+  "decided_by_label": "decider-of-ws1@example.com",
+  "decided_by_role": "platform",
+  "decided_at": "2026-01-15T10:02:00.000004Z",
+  "decision_reason": "The denials of ws1 are the test calls.",
+  "withdrawn_at": null,
+  "withdrawal_reason": null,
+  "check": {
+    "acknowledged": true,
+    "check_sha256": "04a8612252c175049ba2100ac596342559c1dceda6a6b5ad20ca45acc6cd6f6e",
+    "gateways": [
+      {
+        "check_sha256": "c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0",
+        "environment": "nonprod",
+        "gateway_id": "ws1-tools-0000000000",
+        "gateway_name": "ws1-tools",
+        "totals": {
+          "allow": 40,
+          "deny": 2,
+          "mismatch_errors": 0,
+          "no_determining_policy": 1
+        },
+        "verdict": "would_deny",
+        "warnings": []
+      }
+    ],
+    "totals": {
+      "allow": 40,
+      "deny": 2,
+      "mismatch_errors": 0,
+      "no_determining_policy": 1
+    },
+    "verdict": "would_deny",
+    "window": {
+      "days": 7,
+      "from": "2026-01-08T11:00:00Z",
+      "to": "2026-01-15T11:00:00Z"
+    }
+  },
+  "decision_check": {
+    "acknowledged": true,
+    "check_sha256": "04a8612252c175049ba2100ac596342559c1dceda6a6b5ad20ca45acc6cd6f6e",
+    "gateways": [
+      {
+        "check_sha256": "c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0",
+        "environment": "nonprod",
+        "gateway_id": "ws1-tools-0000000000",
+        "gateway_name": "ws1-tools",
+        "totals": {
+          "allow": 40,
+          "deny": 2,
+          "mismatch_errors": 0,
+          "no_determining_policy": 1
+        },
+        "verdict": "would_deny",
+        "warnings": []
+      }
+    ],
+    "totals": {
+      "allow": 40,
+      "deny": 2,
+      "mismatch_errors": 0,
+      "no_determining_policy": 1
+    },
+    "verdict": "would_deny",
+    "window": {
+      "days": 7,
+      "from": "2026-01-08T11:00:00Z",
+      "to": "2026-01-15T11:00:00Z"
+    }
+  },
+  "descriptor": {
+    "schema_version": "agenticai.portal-change-descriptor/1.0",
+    "proposal_id": "ws1.alpha-agent.20260115T100200Z-0000000000a2",
+    "kind": "policy_mode",
+    "tenant_id": "ws1",
+    "agent_id": "alpha-agent",
+    "environments": [
+      "nonprod"
+    ],
+    "change": {
+      "from": "LOG_ONLY",
+      "to": "ENFORCE"
+    },
+    "path": "changes/ws1/alpha-agent/20260115T100200Z-0000000000a2.json",
+    "applies_to": {
+      "context_key": "agenticai/gatewayPolicyEngineMode",
+      "expected_current_value": "LOG_ONLY",
+      "new_value": "ENFORCE"
+    },
+    "effect": "This file records a change that one person proposed and a second person approved in the Agent Factory Portal. It changes nothing by itself. It takes effect only when it is merged in the repository and the Workload pipeline of the Workstream has run with the new value.",
+    "where_the_pipeline_takes_the_value": [
+      "Today the Workload pipeline takes the policy mode from the CDK context value agenticai/gatewayPolicyEngineMode that its stack was deployed with: OFF when it is not set, and one value for both stages.",
+      "bin/agentic-ai-platform.ts reads it, and pipelines/workload-pipeline-stack.ts writes it into the Synth step as a --context argument.",
+      "No file of the repository sets it, so merging this file changes no run of the pipeline. The person who operates the pipeline deploys the Workload pipeline stack again with the new value, and the mode changes when the pipeline has then run."
+    ],
+    "proposed": {
+      "by_role": "platform",
+      "at": "2026-01-15T10:02:00.000001Z",
+      "reason": "Enforce the policies of ws1 after the trial.",
+      "request_id": "seeded-request-ws1-0003"
+    },
+    "approved": {
+      "by_role": "platform",
+      "at": "2026-01-15T10:02:00.000004Z",
+      "reason": "The denials of ws1 are the test calls.",
+      "request_id": "seeded-request-ws1-0004"
+    },
+    "promotion_check": {
+      "verdict": "would_deny",
+      "totals": {
+        "allow": 40,
+        "deny": 2,
+        "no_determining_policy": 1,
+        "mismatch_errors": 0
+      },
+      "window": {
+        "from": "2026-01-08T11:00:00Z",
+        "to": "2026-01-15T11:00:00Z",
+        "days": 7
+      },
+      "check_sha256": "04a8612252c175049ba2100ac596342559c1dceda6a6b5ad20ca45acc6cd6f6e",
+      "acknowledged": true
+    },
+    "checked": [
+      "Every Tool Gateway of the Workstream that the portal's reader found was in the mode this change starts from when the proposal was approved.",
+      "The promotion check of every Tool Gateway of the Workstream was read when the proposal was approved. Its counts are in promotion_check."
+    ],
+    "sha256": "c68ef2e772c6af7c1f3789ff9983ed62ae0770ac6fde403f00e0ac9dc6fcfe38"
+  },
+  "events": [
+    {
+      "event_id": "seeded-event-ws1-0007",
+      "request_id": "seeded-request-ws1-0004",
+      "at": "2026-01-15T10:02:00.000007Z",
+      "phase": "result",
+      "action": "proposal_approve",
+      "outcome": "allowed",
+      "reason": "The denials of ws1 are the test calls.",
+      "actor_subject": "decider-of-ws1",
+      "actor_label": "decider-of-ws1@example.com",
+      "actor_role": "platform",
+      "tenant_id": "ws1",
+      "record_id": null,
+      "record_name": null,
+      "document_sha256": null,
+      "status_before": "proposed",
+      "status_after": "approved",
+      "next_review_by": null,
+      "attested_at": null,
+      "agent_id": "alpha-agent",
+      "runtime_arn": null,
+      "sessions_found": null,
+      "sessions_stopped": null,
+      "sessions_failed": null,
+      "sweeps_scheduled": null,
+      "sweeps_scheduled_numbers": null,
+      "sweeps_wanted": null,
+      "sweep": null,
+      "sessions_not_active": null,
+      "duration_ms": null,
+      "detail": null,
+      "pipeline_name": null,
+      "execution_id": null,
+      "approval_action": null,
+      "evidence_sha256": null,
+      "evidence_attested": null,
+      "proposal_id": "ws1.alpha-agent.20260115T100200Z-0000000000a2",
+      "proposed_by": "proposer-of-ws1"
+    },
+    {
+      "event_id": "seeded-event-ws1-0006",
+      "request_id": "seeded-request-ws1-0004",
+      "at": "2026-01-15T10:02:00.000005Z",
+      "phase": "intent",
+      "action": "proposal_approve",
+      "outcome": "allowed",
+      "reason": "approval of a change of the policy mode by a second person; held: PRO-01-P, PRO-02-P, PRO-03-P, PRO-08-P, PRO-05-P",
+      "actor_subject": "decider-of-ws1",
+      "actor_label": "decider-of-ws1@example.com",
+      "actor_role": "platform",
+      "tenant_id": "ws1",
+      "record_id": null,
+      "record_name": null,
+      "document_sha256": null,
+      "status_before": "proposed",
+      "status_after": null,
+      "next_review_by": null,
+      "attested_at": null,
+      "agent_id": "alpha-agent",
+      "runtime_arn": null,
+      "sessions_found": null,
+      "sessions_stopped": null,
+      "sessions_failed": null,
+      "sweeps_scheduled": null,
+      "sweeps_scheduled_numbers": null,
+      "sweeps_wanted": null,
+      "sweep": null,
+      "sessions_not_active": null,
+      "duration_ms": null,
+      "detail": null,
+      "pipeline_name": null,
+      "execution_id": null,
+      "approval_action": null,
+      "evidence_sha256": null,
+      "evidence_attested": null,
+      "proposal_id": "ws1.alpha-agent.20260115T100200Z-0000000000a2",
+      "proposed_by": "proposer-of-ws1"
+    },
+    {
+      "event_id": "seeded-event-ws1-0005",
+      "request_id": "seeded-request-ws1-0003",
+      "at": "2026-01-15T10:02:00.000003Z",
+      "phase": "result",
+      "action": "proposal_create",
+      "outcome": "allowed",
+      "reason": "Enforce the policies of ws1 after the trial.",
+      "actor_subject": "proposer-of-ws1",
+      "actor_label": "proposer-of-ws1@example.com",
+      "actor_role": "platform",
+      "tenant_id": "ws1",
+      "record_id": null,
+      "record_name": null,
+      "document_sha256": null,
+      "status_before": null,
+      "status_after": "proposed",
+      "next_review_by": null,
+      "attested_at": null,
+      "agent_id": "alpha-agent",
+      "runtime_arn": null,
+      "sessions_found": null,
+      "sessions_stopped": null,
+      "sessions_failed": null,
+      "sweeps_scheduled": null,
+      "sweeps_scheduled_numbers": null,
+      "sweeps_wanted": null,
+      "sweep": null,
+      "sessions_not_active": null,
+      "duration_ms": null,
+      "detail": null,
+      "pipeline_name": null,
+      "execution_id": null,
+      "approval_action": null,
+      "evidence_sha256": null,
+      "evidence_attested": null,
+      "proposal_id": "ws1.alpha-agent.20260115T100200Z-0000000000a2",
+      "proposed_by": null
+    },
+    {
+      "event_id": "seeded-event-ws1-0004",
+      "request_id": "seeded-request-ws1-0003",
+      "at": "2026-01-15T10:02:00.000002Z",
+      "phase": "intent",
+      "action": "proposal_create",
+      "outcome": "allowed",
+      "reason": "proposal of a change of the policy mode; held: PRO-01-P, PRO-02-P, PRO-06-P, PRO-08-P, PRO-05-P",
+      "actor_subject": "proposer-of-ws1",
+      "actor_label": "proposer-of-ws1@example.com",
+      "actor_role": "platform",
+      "tenant_id": "ws1",
+      "record_id": null,
+      "record_name": null,
+      "document_sha256": null,
+      "status_before": null,
+      "status_after": null,
+      "next_review_by": null,
+      "attested_at": null,
+      "agent_id": "alpha-agent",
+      "runtime_arn": null,
+      "sessions_found": null,
+      "sessions_stopped": null,
+      "sessions_failed": null,
+      "sweeps_scheduled": null,
+      "sweeps_scheduled_numbers": null,
+      "sweeps_wanted": null,
+      "sweep": null,
+      "sessions_not_active": null,
+      "duration_ms": null,
+      "detail": null,
+      "pipeline_name": null,
+      "execution_id": null,
+      "approval_action": null,
+      "evidence_sha256": null,
+      "evidence_attested": null,
+      "proposal_id": "ws1.alpha-agent.20260115T100200Z-0000000000a2",
+      "proposed_by": null
+    }
+  ],
+  "events_truncated": false
+}

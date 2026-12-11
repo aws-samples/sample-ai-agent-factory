@@ -1,0 +1,114 @@
+[
+  {
+    "proposal_id": "ws1.alpha-agent.20260115T100400Z-0000000000a4",
+    "tenant_id": "ws1",
+    "agent_id": "alpha-agent",
+    "kind": "policy_mode",
+    "change": {
+      "from": "ENFORCE",
+      "to": "LOG_ONLY"
+    },
+    "status": "withdrawn",
+    "reason": "Return ws1 to logging while the policies are reworked.",
+    "proposed_by_label": "proposer-of-ws1@example.com",
+    "proposed_by_role": "platform",
+    "proposed_at": "2026-01-15T10:04:00.000001Z",
+    "proposed_by_me": false,
+    "decided_by_label": null,
+    "decided_by_role": null,
+    "decided_at": null,
+    "decision_reason": null,
+    "withdrawn_at": "2026-01-15T10:04:00.000005Z",
+    "withdrawal_reason": "The policies of ws1 were fixed.",
+    "check": null,
+    "decision_check": null,
+    "descriptor": null,
+    "events": null,
+    "events_truncated": false
+  },
+  {
+    "proposal_id": "ws1.alpha-agent.20260115T100300Z-0000000000a3",
+    "tenant_id": "ws1",
+    "agent_id": "alpha-agent",
+    "kind": "tool_subscription",
+    "change": {
+      "add": [],
+      "remove": [
+        "tool-echo"
+      ]
+    },
+    "status": "rejected",
+    "reason": "The agents of ws1 no longer call the first tool.",
+    "proposed_by_label": "proposer-of-ws1@example.com",
+    "proposed_by_role": "platform",
+    "proposed_at": "2026-01-15T10:03:00.000001Z",
+    "proposed_by_me": false,
+    "decided_by_label": "decider-of-ws1@example.com",
+    "decided_by_role": "platform",
+    "decided_at": "2026-01-15T10:03:00.000004Z",
+    "decision_reason": "An agent of ws1 still calls it.",
+    "withdrawn_at": null,
+    "withdrawal_reason": null,
+    "check": null,
+    "decision_check": null,
+    "descriptor": null,
+    "events": null,
+    "events_truncated": false
+  },
+  {
+    "proposal_id": "ws1.alpha-agent.20260115T100200Z-0000000000a2",
+    "tenant_id": "ws1",
+    "agent_id": "alpha-agent",
+    "kind": "policy_mode",
+    "change": {
+      "from": "LOG_ONLY",
+      "to": "ENFORCE"
+    },
+    "status": "approved",
+    "reason": "Enforce the policies of ws1 after the trial.",
+    "proposed_by_label": "proposer-of-ws1@example.com",
+    "proposed_by_role": "platform",
+    "proposed_at": "2026-01-15T10:02:00.000001Z",
+    "proposed_by_me": false,
+    "decided_by_label": "decider-of-ws1@example.com",
+    "decided_by_role": "platform",
+    "decided_at": "2026-01-15T10:02:00.000004Z",
+    "decision_reason": "The denials of ws1 are the test calls.",
+    "withdrawn_at": null,
+    "withdrawal_reason": null,
+    "check": null,
+    "decision_check": null,
+    "descriptor": null,
+    "events": null,
+    "events_truncated": false
+  },
+  {
+    "proposal_id": "ws1.alpha-agent.20260115T100100Z-0000000000a1",
+    "tenant_id": "ws1",
+    "agent_id": "alpha-agent",
+    "kind": "tool_subscription",
+    "change": {
+      "add": [
+        "tool-hidden"
+      ],
+      "remove": []
+    },
+    "status": "proposed",
+    "reason": "The agents of ws1 need the second tool.",
+    "proposed_by_label": "proposer-of-ws1@example.com",
+    "proposed_by_role": "platform",
+    "proposed_at": "2026-01-15T10:01:00.000001Z",
+    "proposed_by_me": false,
+    "decided_by_label": null,
+    "decided_by_role": null,
+    "decided_at": null,
+    "decision_reason": null,
+    "withdrawn_at": null,
+    "withdrawal_reason": null,
+    "check": null,
+    "decision_check": null,
+    "descriptor": null,
+    "events": null,
+    "events_truncated": false
+  }
+]

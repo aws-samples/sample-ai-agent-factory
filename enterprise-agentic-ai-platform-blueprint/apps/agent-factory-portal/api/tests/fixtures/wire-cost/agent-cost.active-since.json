@@ -1,0 +1,159 @@
+{
+  "agent_id": "recBeta00001",
+  "state": "ok",
+  "detail": "Billed cost that carries agent-id=beta-agent and tenant-id=ws2 in this account, as the collector last read it. The cost allocation tag(s) agent-id, tenant-id became active on 2026-11-29: cost that was billed before that day carries none of their values.",
+  "collected_at": "2026-11-30T09:00:00.000000Z",
+  "stale": false,
+  "tag": {
+    "key": "agent-id",
+    "value": "beta-agent"
+  },
+  "tenant_tag": {
+    "key": "tenant-id",
+    "value": "ws2"
+  },
+  "month": "2026-11",
+  "previous_month": "2026-10",
+  "month_to_date_usd": 8.5,
+  "previous_month_usd": 0.0,
+  "daily": [
+    {
+      "date": "2026-11-01",
+      "usd": 0.0
+    },
+    {
+      "date": "2026-11-02",
+      "usd": 0.0
+    },
+    {
+      "date": "2026-11-03",
+      "usd": 0.0
+    },
+    {
+      "date": "2026-11-04",
+      "usd": 0.0
+    },
+    {
+      "date": "2026-11-05",
+      "usd": 0.0
+    },
+    {
+      "date": "2026-11-06",
+      "usd": 0.0
+    },
+    {
+      "date": "2026-11-07",
+      "usd": 0.0
+    },
+    {
+      "date": "2026-11-08",
+      "usd": 0.0
+    },
+    {
+      "date": "2026-11-09",
+      "usd": 0.0
+    },
+    {
+      "date": "2026-11-10",
+      "usd": 0.0
+    },
+    {
+      "date": "2026-11-11",
+      "usd": 0.0
+    },
+    {
+      "date": "2026-11-12",
+      "usd": 0.0
+    },
+    {
+      "date": "2026-11-13",
+      "usd": 0.0
+    },
+    {
+      "date": "2026-11-14",
+      "usd": 0.0
+    },
+    {
+      "date": "2026-11-15",
+      "usd": 0.0
+    },
+    {
+      "date": "2026-11-16",
+      "usd": 0.0
+    },
+    {
+      "date": "2026-11-17",
+      "usd": 0.0
+    },
+    {
+      "date": "2026-11-18",
+      "usd": 0.0
+    },
+    {
+      "date": "2026-11-19",
+      "usd": 0.0
+    },
+    {
+      "date": "2026-11-20",
+      "usd": 0.0
+    },
+    {
+      "date": "2026-11-21",
+      "usd": 0.0
+    },
+    {
+      "date": "2026-11-22",
+      "usd": 0.0
+    },
+    {
+      "date": "2026-11-23",
+      "usd": 0.0
+    },
+    {
+      "date": "2026-11-24",
+      "usd": 0.0
+    },
+    {
+      "date": "2026-11-25",
+      "usd": 0.0
+    },
+    {
+      "date": "2026-11-26",
+      "usd": 0.0
+    },
+    {
+      "date": "2026-11-27",
+      "usd": 0.0
+    },
+    {
+      "date": "2026-11-28",
+      "usd": 0.0
+    },
+    {
+      "date": "2026-11-29",
+      "usd": 0.0
+    },
+    {
+      "date": "2026-11-30",
+      "usd": 8.5
+    }
+  ],
+  "budget": {
+    "name": "agenticai-prod-ws2",
+    "account_alias": "place-two",
+    "tenant_id": "ws2",
+    "environment": "prod",
+    "state": "not_found",
+    "error_code": null,
+    "limit_usd": null,
+    "actual_usd": null,
+    "forecast_usd": null,
+    "used_pct": null,
+    "filter_tag_key": null,
+    "filter_tag_status": null,
+    "note": "The account has no budget named agenticai-prod-ws2. The cell's Workload stack creates one when it is given a notification address."
+  },
+  "basis": "Billed cost (the unblended cost AWS Cost Explorer reports) of the resources in the account of this agent's Runtime that carry agent-id=beta-agent and tenant-id=ws2. Credits, refunds and tax are left out. What the agent uses in another account, such as an inference profile or a Tool Gateway in the Platform account, is not in this figure.",
+  "lag_note": "AWS Cost Explorer data can be up to 24 hours behind, and the figures of the current month are an estimate.",
+  "tag_shared_with": 0
+}

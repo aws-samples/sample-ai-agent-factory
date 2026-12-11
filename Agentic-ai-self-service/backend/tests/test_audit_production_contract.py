@@ -157,6 +157,30 @@ def test_production_audit_outage_blocks_route_before_mutation(monkeypatch):
     assert mutations == []
 
 
+@pytest.mark.parametrize("method", ["PUT", "DELETE"])
+def test_production_workspace_policy_audit_outage_blocks_mutation(monkeypatch, method):
+    monkeypatch.setenv("ENVIRONMENT", "prod")
+    fake = _FakeStore(fail_on=1)
+    monkeypatch.setattr(audit_middleware, "get_audit_store", lambda: fake)
+    mutations: list[str] = []
+    app = FastAPI()
+
+    @app.middleware("http")
+    async def _audit(request, call_next):
+        return await audit_http_request(request, call_next)
+
+    @app.api_route("/api/workspaces/{workspace_id}/policy", methods=["PUT", "DELETE"])
+    async def _write(workspace_id: str):
+        mutations.append(workspace_id)
+        return {"ok": True}
+
+    response = TestClient(app).request(method, "/api/workspaces/w-1/policy")
+
+    assert response.status_code == 503
+    assert mutations == []
+    assert fake.events == []
+
+
 def test_production_write_appends_correlated_attempt_and_outcome(monkeypatch):
     monkeypatch.setenv("ENVIRONMENT", "prod")
     fake = _FakeStore()
@@ -194,10 +218,27 @@ def test_development_audit_outage_does_not_break_iteration(monkeypatch):
         ("POST", "/api/runtimes/a/versions/v/promote", "agent.lifecycle.write"),
         ("DELETE", "/api/settings/vpc-profiles/p", "vpc.profile.write"),
         ("POST", "/hooks/r/t", "trigger.invoke"),
+        ("POST", "/api/specs/validate", "spec.write"),
+        ("POST", "/api/specs/f-1/compile", "spec.write"),
+        ("PUT", "/api/workspaces/w-1/policy", "workspace.policy.write"),
+        ("DELETE", "/api/workspaces/w-1/policy", "workspace.policy.write"),
     ],
 )
 def test_both_application_write_surfaces_are_classified(method, path, action):
     assert classify_action(method, path) == action
+
+
+@pytest.mark.parametrize(
+    "path",
+    ["/api/specs", "/api/specs/validate", "/api/workspaces", "/api/workspaces/w-1/policy"],
+)
+def test_spec_and_workspace_read_routes_are_not_classified(path):
+    assert classify_action("GET", path) is None
+
+
+@pytest.mark.parametrize("path", ["/api/specs-other", "/api/workspaces-foreign/w-1/policy"])
+def test_spec_and_workspace_route_prefixes_are_segment_bounded(path):
+    assert classify_action("PUT", path) is None
 
 
 def test_production_admin_read_never_fabricates_empty_audit(monkeypatch):

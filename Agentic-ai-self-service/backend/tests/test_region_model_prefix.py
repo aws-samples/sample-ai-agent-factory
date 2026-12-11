@@ -162,15 +162,14 @@ class TestGetModelIdEndToEnd:
 
         return _C()
 
-    def test_the_us_default_is_regionalized(self, monkeypatch):
-        """The hardcoded default is ``us.anthropic.claude-sonnet-5``; in
-        Frankfurt it must not reach the generated agent unchanged."""
+    def test_default_global_profile_is_preserved_in_frankfurt(self, monkeypatch):
+        """The verified global default must retain its explicit routing scope."""
         monkeypatch.setenv("APP_AWS_REGION", "eu-central-1")
-        assert _get_model_id(self._config()) == "eu.anthropic.claude-sonnet-5"
+        assert _get_model_id(self._config()) == "global.anthropic.claude-sonnet-4-6"
 
-    def test_us_east_1_is_unchanged(self, monkeypatch):
+    def test_default_global_profile_is_preserved_in_us_east_1(self, monkeypatch):
         monkeypatch.setenv("APP_AWS_REGION", "us-east-1")
-        assert _get_model_id(self._config()) == "us.anthropic.claude-sonnet-5"
+        assert _get_model_id(self._config()) == "global.anthropic.claude-sonnet-4-6"
 
     def test_injection_attempt_is_still_rejected(self, monkeypatch):
         """Regionalizing must not weaken ``_sanitize_identifier``."""
@@ -332,7 +331,7 @@ class TestRegionalizedDefaultsAcrossTheSweep:
         from app.services.model_catalog import _fallback_for
 
         assert [m["modelId"] for m in _fallback_for("eu-central-1")] == [
-            "eu.anthropic.claude-sonnet-5",
+            "global.anthropic.claude-sonnet-4-6",
             "eu.anthropic.claude-opus-4-8",
             "eu.anthropic.claude-haiku-4-5-20251001-v1:0",
         ]
@@ -342,7 +341,7 @@ class TestRegionalizedDefaultsAcrossTheSweep:
         from app.services import model_catalog
 
         model_catalog._fallback_for("eu-central-1")
-        assert model_catalog._FALLBACK[0]["modelId"] == "us.anthropic.claude-sonnet-5"
+        assert model_catalog._FALLBACK[0]["modelId"] == "global.anthropic.claude-sonnet-4-6"
 
     def test_generator_spec_runtime_node_is_repointed(self, monkeypatch):
         """The generator LLM emits ``us.`` in its examples; the spec is repaired."""
@@ -366,7 +365,7 @@ class TestRegionalizedDefaultsAcrossTheSweep:
             _validate_bedrock_model_id("us.anthropic.claude-3-5-sonnet-20241022-v2:0")
         # The rejected ID is echoed verbatim, so only assert on the suggestions.
         suggestions = str(exc.value).split("Use a current ID such as", 1)[1]
-        assert "eu.anthropic.claude-sonnet-5" in suggestions
+        assert "global.anthropic.claude-sonnet-4-6" in suggestions
         assert "us." not in suggestions
 
 

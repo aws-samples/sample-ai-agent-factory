@@ -29,6 +29,7 @@ export {
   GATEWAY_MODEL_PRICES,
   gatewayModelPrice,
   type GatewayModelPrice,
+  type GatewayModelServiceTier,
 } from "./gateway-model-pricing";
 export {
   GUARDRAIL_PROFILES,

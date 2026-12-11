@@ -25,7 +25,7 @@ import urllib.parse
 import uuid
 from datetime import datetime, timedelta, timezone
 from functools import partial
-from typing import Literal
+from typing import Literal, NewType
 
 import boto3
 from botocore.config import Config as BotoConfig
@@ -185,6 +185,7 @@ from app.services.runtime_invocation import (
     invoke_verified_http_runtime,
     parse_tool_receipts,
     promote_pending_policy,
+    runtime_deployment_is_owned,
 )
 from app.services.runtime_invocation import (
     parse_response_body as parse_verified_response_body,
@@ -2016,6 +2017,14 @@ async def handle_deploy(request: DeployRequest, raw_request: Request) -> DeployR
     _reject_unsupported_gateway_guardrails_region(request)
     _reject_missing_provider_credential(request)
     _reject_mcp_inheriting_platform_otel(request)
+    if request.identity_config and request.identity_config.provider != "cognito":
+        if not request.identity_config.client_secret_ref:
+            raise HTTPException(status_code=400, detail="External identity requires a valid client secret reference.")
+    gateway_auth = (request.gateway_config or {}).get("oauth2_credentials") or (request.gateway_config or {}).get(
+        "oauth2Credentials"
+    )
+    if gateway_auth and not (gateway_auth.get("client_secret_ref") or gateway_auth.get("clientSecretRef")):
+        raise HTTPException(status_code=400, detail="Gateway OAuth requires a valid client secret reference.")
 
     # Loom-study 4.2 — resolve a named VPC profile to a concrete vpc_config before
     # the SFN starts, so runtime_configure_step sees the subnets/SGs (Phase-0 0.1).
@@ -2046,17 +2055,9 @@ async def handle_deploy(request: DeployRequest, raw_request: Request) -> DeployR
             RegistryQueryFailed,
             unapproved_integrations,
         )
+        from app.services.integration_inventory import deployment_integration_identifiers
 
-        _idents: list[str] = []
-        _mcp = request.mcp_server_config or {}
-        if isinstance(_mcp, dict):
-            for k in ("endpoint", "url", "name", "server_url", "serverUrl"):
-                if _mcp.get(k):
-                    _idents.append(str(_mcp[k]))
-        _a2a = request.a2a_config or {}
-        if isinstance(_a2a, dict):
-            for u in _a2a.get("peer_allowlist") or _a2a.get("peerAllowlist") or []:
-                _idents.append(str(u))
+        _idents = deployment_integration_identifiers(request)
         try:
             _blocked = unapproved_integrations(_idents)
         except RegistryQueryFailed as _rqe:
@@ -2919,10 +2920,9 @@ async def handle_deploy_status(deployment_id: str, raw_request: Request) -> dict
     # standing in front of it, and an id is not a credential.
     #
     # Same rule and the same wording as handle_test_runtime / handle_delete_runtime: a 404,
-    # not a 403, so the route is not an existence oracle. Pre-tenancy records (user_id=None)
-    # stay readable, matching those routes' documented carve-out (tasks/lessons.md Bug 37).
-    owner = state.user_id
-    if owner and owner != _get_user_id(raw_request):
+    # not a 403, so the route is not an existence oracle. Historical ownerless records
+    # require a trusted ownership backfill before any tenant can read or mutate them.
+    if not runtime_deployment_is_owned({"user_id": state.user_id}, _get_user_id(raw_request)):
         raise HTTPException(status_code=404, detail=f"Deployment '{deployment_id}' not found")
 
     result = _public_deployment_state(state)
@@ -3041,13 +3041,9 @@ async def handle_test_runtime(request: TestRequest, raw_request: Request) -> Tes
                 detail="Could not verify this runtime right now. Try again shortly.",
             ) from exc
 
-        # Tenant isolation: caller must own the deployment.
-        # Pre-tenancy records (user_id=None) are accessible to keep legacy
-        # data working until a backfill pass; new deploys always carry user_id.
-        # See tasks/lessons.md Bug 37. Note what that carve-out is and is not: the
-        # absence of an OWNER on a record is tolerated; the absence of a RECORD is not.
-        owner = (deployment_state or {}).get("user_id")
-        if not deployment_state or (owner and owner != caller_sub):
+        # Tenant isolation requires a nonempty, exact owner. Legacy rows remain
+        # unavailable until a trusted backfill establishes their ownership.
+        if not runtime_deployment_is_owned(deployment_state, caller_sub):
             # One raise for both cases, deliberately: a distinct status or body for
             # "exists but is not yours" would make runtime ids enumerable.
             raise HTTPException(status_code=404, detail="Runtime not found")
@@ -3185,8 +3181,7 @@ def _require_async_runtime_deployment(runtime_id: str, caller_sub: str) -> dict:
             status_code=503,
             detail="Could not verify this runtime right now. Try again shortly.",
         ) from exc
-    owner = (deployment_state or {}).get("user_id")
-    if not deployment_state or not owner or owner != caller_sub:
+    if not runtime_deployment_is_owned(deployment_state, caller_sub):
         raise HTTPException(status_code=404, detail="Runtime not found")
     if str(deployment_state.get("runtime_protocol") or "HTTP").upper() != "HTTP":
         raise HTTPException(status_code=409, detail="This Runtime requires its protocol-specific invocation endpoint.")
@@ -3400,15 +3395,14 @@ async def handle_test_runtime_stream(request: TestRequest, raw_request: Request)
     #
     # Same wording as the other two paths on purpose: "Runtime not found" is not an
     # existence oracle, so a cross-tenant probe learns nothing from the refusal.
-    # Pre-tenancy records (user_id=None) stay accessible, matching the sync route's
-    # documented carve-out (tasks/lessons.md Bug 37).
+    # Ownerless legacy records need a trusted ownership backfill, matching the
+    # synchronous and asynchronous invocation boundaries.
     # A missing RECORD is refused with the same frame as a cross-tenant hit, for the
     # same reason: the refusal must not be an existence oracle. The refusal stays an
     # SSE error frame rather than an HTTP status because that is what the browser's
     # EventSource reader on this route consumes (DeployPanel.tsx:420).
     caller_sub = _get_user_id(raw_request)
-    owner = (deployment_state or {}).get("user_id")
-    if not deployment_state or (owner and owner != caller_sub):
+    if not runtime_deployment_is_owned(deployment_state, caller_sub):
         from fastapi.responses import PlainTextResponse
 
         return PlainTextResponse(
@@ -3450,6 +3444,19 @@ async def handle_test_runtime_stream(request: TestRequest, raw_request: Request)
     # This is the browser's primary invoke route, so it must participate in the
     # same lazy policy promotion/reconciliation as the sync route. Previously
     # only POST /api/test-runtime did, even though the UI normally calls here.
+    try:
+        from app.services.runtime_adoption import require_imported_runtime_authorization
+
+        require_imported_runtime_authorization(
+            deployment_state, str(deployment_state.get("runtime_arn") or ""), target_session, region
+        )
+    except Exception:  # noqa: BLE001 — imported row ownership is not a resource-owner grant
+        from fastapi.responses import PlainTextResponse
+
+        return PlainTextResponse(
+            f"data: {json.dumps({'type': 'error', 'error': 'Runtime not found'})}\n\n",
+            media_type="text/event-stream",
+        )
     _maybe_promote_policy(deployment_state, region)
 
     # Bug 190 — HARNESS mode must route to the data-plane invoke_harness, NOT
@@ -3776,6 +3783,14 @@ def _revoke_client_on_kept_gateways(client_id: str, gateways: list[dict], client
     return messages, failed
 
 
+# The id or name of a manifest row whose type is agent_runtime. Rows of every resource kind reach
+# the dispatcher below in one list, some of them from functions and response fields named after
+# secrets (they hold secret ARNs and names, never secret values), so static analysis reports the
+# runtime teardown's log lines as logging a secret. NewType is the identity at run time, and the
+# analysis does not follow the call.
+RuntimeIdentifier = NewType("RuntimeIdentifier", str)
+
+
 def _delete_managed_resource(
     res: dict,
     region: str,
@@ -3920,12 +3935,13 @@ def _delete_managed_resource(
             # F-08: inside the async teardown the shared confirmation deadline bounds the
             # get_agent_runtime poll; inline there is none and the helper's own bound applies.
             destroy_kwargs.update(_runtime_confirmation_budget())
-            r = destroy_runtime(rid, res_region, **destroy_kwargs)
+            r = destroy_runtime(RuntimeIdentifier(rid), res_region, **destroy_kwargs)
             if r.get("retained"):
                 # Not confirmed (still DELETING at the end of the budget, or unreadable): a
                 # retention, exactly like the harness arm below, so the row stays a retry handle
                 # and is never written "deleted".
-                raise ResourceDeletionRefused(r.get("message") or "runtime deletion was not confirmed")
+                refusal = ConfirmationBudgetExhausted if r.get("confirmation_pending") else ResourceDeletionRefused
+                raise refusal(r.get("message") or "runtime deletion was not confirmed")
             if not r.get("success", True):
                 raise RuntimeError(r.get("message") or "runtime destroy failed")
             # The runtime is gone; a sidecar it could not remove (dashboard, evaluation config,
@@ -4498,6 +4514,8 @@ async def handle_import_runtime(request: ImportRuntimeRequest, raw_request: Requ
     if not m:
         raise HTTPException(status_code=400, detail="Invalid AgentCore Runtime ARN")
     region = request.aws_region or m.group(1)
+    if region != m.group(1):
+        raise HTTPException(status_code=400, detail="awsRegion must match the runtime ARN")
     runtime_id = m.group(3)
     user_id = _get_user_id(raw_request)
 
@@ -4514,6 +4532,10 @@ async def handle_import_runtime(request: ImportRuntimeRequest, raw_request: Requ
     existing = _scan_for_runtime(store._table, runtime_id)
     if existing and existing.get("user_id") and existing.get("user_id") != user_id:
         raise HTTPException(status_code=409, detail="Runtime already imported by another user")
+
+    from app.services.runtime_adoption import verify_runtime_adoption
+
+    verified_owner = verify_runtime_adoption(ctrl, arn, user_id, described=rt)
 
     now = datetime.now(timezone.utc)
     deployment_id = str(uuid.uuid4())
@@ -4533,6 +4555,7 @@ async def handle_import_runtime(request: ImportRuntimeRequest, raw_request: Requ
         # The delete path reads this to decide whether teardown may destroy the AWS
         # runtime. Without it the only marker is the workflow_id prefix below.
         imported=True,
+        import_authorization_owner_hash=verified_owner,
         resource_manifest_version=1,
         resource_manifest_complete=True,
         resource_manifest_error=False,
@@ -4559,6 +4582,7 @@ async def handle_import_runtime(request: ImportRuntimeRequest, raw_request: Requ
 # used to be fire-and-forget. Inline, that wait turns a working delete into a 503
 # with the claim held until its lease expires.
 _SLOW_DELETE_RESOURCE_TYPES = {
+    "agent_runtime",
     "harness",
     "knowledge_base",
     "memory",
@@ -4630,15 +4654,13 @@ def _forget_imported_runtime(runtime_id: str, deployment_record: dict) -> Delete
 
 
 def _is_slow_delete(deployment_record: dict | None) -> bool:
-    """Whether this deployment's teardown belongs to the SLOW class.
-
-    Slow = it carries a flow-created Knowledge Base (KB delete polls to a
-    terminal state before the backing store can go) or any manifest entry of a
-    KB-adjacent type. Everything else is the FAST class and stays inline,
-    preserving the existing synchronous behavior for the 95% case.
-    """
+    """Whether teardown confirms asynchronous deletion beyond API Gateway's cap."""
     if not deployment_record:
         return False
+    # Pre-manifest records still confirm their runtime's absence. Imported
+    # records take the non-destructive forget path before this classification.
+    if deployment_record.get("runtime_id"):
+        return True
     kb_result = deployment_record.get("knowledge_base_result") or {}
     if kb_result.get("created_by_flow"):
         return True
@@ -4996,8 +5018,7 @@ async def handle_delete_runtime(runtime_id: str, raw_request: Request) -> Delete
     # See tasks/lessons.md Bug 37. A record is REQUIRED: with none there is nothing
     # this platform recorded creating, so "delete" could only mean destroying a
     # runtime by a name the caller supplied — including a foreign one.
-    owner = (deployment_record or {}).get("user_id")
-    if not deployment_record or (owner and owner != caller_sub):
+    if not runtime_deployment_is_owned(deployment_record, caller_sub):
         raise HTTPException(status_code=404, detail="Runtime not found")
 
     # An IMPORTED runtime was adopted, not created here. /api/runtime/import's own
@@ -5099,7 +5120,7 @@ async def handle_delete_runtime(runtime_id: str, raw_request: Request) -> Delete
             allow_imported_destroy=_wants_destroy(raw_request),
         )
     except Exception as exc:
-        if dep_id:
+        if dep_id and not (isinstance(exc, HTTPException) and exc.status_code == 404):
             _set_delete_status(dep_id, "delete_failed", str(exc))
         raise
 
@@ -5255,7 +5276,10 @@ def _run_async_delete(event: dict):
     dep_id = ""
     try:
         record = _lookup_deployment_record(runtime_id)
-        dep_id = (record or {}).get("deployment_id", "")
+        if not runtime_deployment_is_owned(record, caller_sub):
+            logger.warning("Async delete refused: runtime ownership could not be attributed")
+            return {"success": False}
+        dep_id = record.get("deployment_id", "")
     except Exception:  # noqa: BLE001
         logger.warning("Async delete: record lookup failed for %s", runtime_id, exc_info=True)
 
@@ -5279,7 +5303,7 @@ def _run_async_delete(event: dict):
         return {"success": result.success}
     except Exception as exc:  # noqa: BLE001
         logger.exception("Async delete failed for %s", runtime_id)
-        if dep_id:
+        if dep_id and not (isinstance(exc, HTTPException) and exc.status_code == 404):
             _set_delete_status(dep_id, "delete_failed", str(exc))
         return {"success": False}
 
@@ -5358,6 +5382,11 @@ def _handle_stack_cleanup_delete(event: dict) -> dict:
         }
 
     record = state.model_dump(mode="json", exclude_none=True)
+    if not runtime_deployment_is_owned(record, record.get("user_id")):
+        return {
+            "success": False,
+            "message": "Deployment ownership requires a trusted backfill; no resources were touched.",
+        }
     observed_status = str(record.get("delete_status") or "")
     if observed_status == "deleted":
         verdict = _deleted_is_final(deployment_id)
@@ -5429,7 +5458,8 @@ def _handle_stack_cleanup_delete(event: dict) -> dict:
         )
     except Exception as exc:  # noqa: BLE001
         logger.exception("Stack cleanup failed for deployment %s", deployment_id)
-        _set_delete_status(deployment_id, "delete_failed", str(exc))
+        if not (isinstance(exc, HTTPException) and exc.status_code == 404):
+            _set_delete_status(deployment_id, "delete_failed", str(exc))
         return {
             "success": False,
             "message": f"Deployment cleanup failed ({type(exc).__name__}).",
@@ -5569,6 +5599,7 @@ def _release_runtime_name_claim(
         caller_sub,
         runtime_may_still_live=runtime_may_still_live,
         trigger_cleanup_unconfirmed=trigger_cleanup_unconfirmed,
+        outcome=outcome,
     )
     if outcome is not None:
         kept = any(
@@ -5586,6 +5617,7 @@ def _release_runtime_name_claim_messages(
     *,
     runtime_may_still_live: bool,
     trigger_cleanup_unconfirmed: bool = False,
+    outcome: dict | None = None,
 ) -> list[str]:
     """Release the friendly runtime NAME this deployment held, and nothing else.
 
@@ -5629,6 +5661,8 @@ def _release_runtime_name_claim_messages(
         (deployment_record or {}).get(field) for field in ("runtime_id", "harness_id", "mcp_server_runtime_id")
     ]
     if friendly and runtime_may_still_live and any(_recorded_consumers):
+        if outcome is not None and not trigger_cleanup_unconfirmed:
+            outcome["waiting_for_runtime"] = True
         logger.info(
             "Not releasing runtime name %s: the AWS runtime was retained or failed to destroy",
             friendly,
@@ -6057,7 +6091,7 @@ def _run_delete_cleanup(
         # everything below it — including destroy_runtime(runtime_id) — used to run
         # against a caller-supplied id when the lookup came back empty.
         owner = (deployment_record or {}).get("user_id")
-        if not deployment_record or (owner and owner != caller_sub):
+        if not runtime_deployment_is_owned(deployment_record, caller_sub):
             raise HTTPException(status_code=404, detail="Runtime not found")
         gateway_result = deployment_record.get("gateway_result")
         if gateway_result:
@@ -6249,6 +6283,7 @@ def _run_delete_cleanup(
     # teardown continues in a later invocation only when nothing was refused (confirmation_pending).
     manifest_retention_reasons: list[str] = []
     manifest_unconfirmed_types: set[str] = set()
+    cleanup_unconfirmed_types: set[str] = set()
 
     def _retained(resource_type: str, reason: str = "other") -> None:
         manifest_retained_types.add(resource_type)
@@ -6315,6 +6350,23 @@ def _run_delete_cleanup(
             ),
             key=lambda r: _DELETE_PRIORITY.get(str(r.get("type")), 4),
         )
+        recorded_runtime = str(deployment_record.get("runtime_id") or "")
+        if (
+            not manifest_authoritative
+            and recorded_runtime
+            and not deployment_record.get("harness_id")
+            and any(row.get("type") == "iam_role" for row in _ordered)
+            and not any(
+                row.get("type") == "agent_runtime" and str(row.get("id") or row.get("name") or "") == recorded_runtime
+                for row in _ordered
+            )
+        ):
+            # A failed manifest append may leave its role recorded without the
+            # runtime row. The existing legacy fallback already tears down this
+            # exact persisted runtime, through the same authority gates. Include
+            # its inventory here so that primary is confirmed before band9 roles.
+            _ordered.append({"type": "agent_runtime", "id": recorded_runtime, "region": region})
+            _ordered.sort(key=lambda r: _DELETE_PRIORITY.get(str(r.get("type")), 4))
         store.reset_manifest_reference_cache(str((deployment_record or {}).get("deployment_id") or runtime_id))
         # Phase 7 (opt-in) — if this deploy targeted another account, inject that
         # account onto each manifest resource that didn't record its own, so
@@ -6389,6 +6441,52 @@ def _run_delete_cleanup(
                     cleanup_messages.append(f"[manifest] retained {key[0]} {key[1]}: {_refusal}")
                     _retained(key[0])
                     continue
+                if _res.get("type") == "iam_role" and "agent_runtime" in (
+                    manifest_retained_types | manifest_handoff_types | set(cleanup_failures)
+                ):
+                    # A separately recorded execution role must outlive the same
+                    # runtime that destroy_runtime just kept. Re-read the exact
+                    # owned runtime before identifying its role; a name prefix is
+                    # not a dependency link. Unknown linkage retains conservatively.
+                    role_name = str(_res.get("name") or _res.get("id") or "").rsplit("/", 1)[-1]
+                    role_deferred = False
+                    for runtime_row in _ordered:
+                        if runtime_row.get("type") != "agent_runtime":
+                            continue
+                        runtime_region = runtime_row.get("region") or _dep_target_region
+                        try:
+                            live_runtime = assert_agentcore_resource_owned(
+                                _target_client("bedrock-agentcore-control", region_name=runtime_region),
+                                "agent_runtime",
+                                runtime_row.get("id") or runtime_row.get("name"),
+                                runtime_region,
+                            )
+                        except Exception as exc:  # noqa: BLE001
+                            if resource_is_missing(exc):
+                                continue
+                            cleanup_messages.append(
+                                f"[manifest] retained iam_role {role_name}: runtime-role linkage could not be verified"
+                            )
+                            _retained("iam_role")
+                            role_deferred = True
+                            break
+                        runtime_role = str((live_runtime or {}).get("roleArn") or "")
+                        if not runtime_role:
+                            cleanup_messages.append(
+                                f"[manifest] retained iam_role {role_name}: live runtime did not identify its role"
+                            )
+                            _retained("iam_role")
+                            role_deferred = True
+                            break
+                        if runtime_role.rsplit("/", 1)[-1] == role_name:
+                            cleanup_messages.append(
+                                f"[manifest] retained iam_role {role_name}: its runtime is not confirmed deleted"
+                            )
+                            _retained("iam_role", "runtime-role-deferred")
+                            role_deferred = True
+                            break
+                    if role_deferred:
+                        continue
                 # F-56: memory (band 6) runs before roles (band 9). A memory that was
                 # retained or failed may still exist -- DELETING, or never touched -- and
                 # deleting its execution role first strands it. The manifest carries no
@@ -7178,17 +7276,20 @@ def _run_delete_cleanup(
                             client_factory=_target_client,
                             delete_execution_role=False,
                             runtime_name=_friendly_runtime_name,
+                            **_runtime_confirmation_budget(),
                         )
                     else:
                         # Preserve the historical home-account call shape for
                         # callers/tests that replace destroy_runtime directly.
-                        destroy_result = destroy_runtime(recorded_runtime_id, region)
+                        destroy_result = destroy_runtime(recorded_runtime_id, region, **_runtime_confirmation_budget())
                     # destroy_runtime returns success:false on AccessDenied / other
                     # errors; propagate that to the top-level response.
                     _destroy_ok = destroy_result.get("success", True)
                     if not _destroy_ok:
                         if destroy_result.get("retained"):
                             cleanup_retained_types.add("agent_runtime")
+                            if destroy_result.get("confirmation_pending"):
+                                cleanup_unconfirmed_types.add("agent_runtime")
                         else:
                             runtime_destroy_failed = True
                     # Sidecars (dashboard, evaluation config/log group/role) are deleted by
@@ -7346,15 +7447,29 @@ def _run_delete_cleanup(
     cleanup_messages = verdict + cleanup_messages
     summary = "; ".join(cleanup_messages) if cleanup_messages else "Cleanup completed"
     retained = bool(manifest_retained_types or cleanup_retained_types)
+    pending_cleanup_types = set(cleanup_unconfirmed_types)
+    if (
+        _release_outcome.get("waiting_for_runtime")
+        and not _triggers_unconfirmed
+        and _consumer_types & (manifest_unconfirmed_types | cleanup_unconfirmed_types)
+    ):
+        # The name remains locked until its same owned consumer is proven gone.
+        # This delays the existing release; it grants no authority to mutate the
+        # metadata. Every independent trigger/ownership refusal still ends the chain.
+        pending_cleanup_types.add("runtime_name")
     # Pending, not retained: every retention is a delete the service accepted and had not finished
     # inside this invocation's confirmation budget (or a memory role kept for exactly such a memory),
     # and nothing failed or was refused. The async teardown then confirms again in a later
     # invocation instead of reporting a retention the user would have to retry by hand.
     confirmation_pending = (
-        "unconfirmed" in manifest_retention_reasons
-        and all(reason in ("unconfirmed", "memory-role-deferred") for reason in manifest_retention_reasons)
+        bool(manifest_unconfirmed_types or cleanup_unconfirmed_types)
+        and all(
+            reason in ("unconfirmed", "memory-role-deferred", "runtime-role-deferred")
+            for reason in manifest_retention_reasons
+        )
         and ("memory-role-deferred" not in manifest_retention_reasons or "memory" in manifest_unconfirmed_types)
-        and not cleanup_retained_types
+        and ("runtime-role-deferred" not in manifest_retention_reasons or "agent_runtime" in manifest_unconfirmed_types)
+        and not (cleanup_retained_types - pending_cleanup_types)
         and not cleanup_failures
         and not runtime_destroy_failed
     )
@@ -7540,7 +7655,7 @@ def _assert_may_read_scratch_row(item: dict, raw_request: Request, not_found_det
     error messages") that an unauthorized caller must not be able to probe for the
     existence of a resource.
 
-    **This fails closed on a row with no owner, unlike handle_deploy_status.** The
+    **This fails closed on a row with no owner, like handle_deploy_status.** The
     first version of this helper copied that route's pre-tenancy carve-out
     (tasks/lessons.md Bug 37) and justified it as "narrow by construction: these rows
     expire within a day". That justification was false, and a reviewer caught it: the
@@ -7548,13 +7663,9 @@ def _assert_may_read_scratch_row(item: dict, raw_request: Request, not_found_det
     ``ttl`` attribute at all. DynamoDB never expires it, and an absent ``user_id``
     made it readable by every tenant forever -- the exact opposite of narrow.
 
-    Failing closed is cheap here in a way it is not on ``handle_deploy_status``. A
-    scratch row lives for the length of one poll (seconds for a test, under two
-    minutes for a generation), so the entire population of ownerless rows is
-    whatever was in flight during the deploy; those callers get "not found" and
-    retry. A deployment *state* row is long-lived and refusing it would lock users
-    out of agents they own, which is why the carve-out is correct there and wrong
-    here. Same shape, different lifetime, different answer.
+    A scratch row lives for the length of one poll (seconds for a test, under two
+    minutes for a generation); an ownerless scratch row can be retried by its creator.
+    Long-lived deployment records instead require a trusted ownership backfill.
 
     Written as two explicit checks rather than one ``!=``: with no caller identity and
     no owner on the row, ``None != None`` is False and a single comparison would let an

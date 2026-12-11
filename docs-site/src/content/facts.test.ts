@@ -5,7 +5,8 @@
  * exists in the repository, every `quote` is a verbatim substring of that file
  * (20 to 120 characters), and every `heading` is a real Markdown heading.
  * Also asserts that no content file contains an em-dash or any of the banned
- * phrases.
+ * phrases, and that the workflow that builds the site starts for every file
+ * the site cites or renders.
  */
 import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
@@ -13,6 +14,7 @@ import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
 
 import * as data from './data';
+import { docs } from './docs';
 import * as facts from './facts';
 import * as faq from './faq';
 import * as glossary from './glossary';
@@ -140,6 +142,56 @@ function markdownHeadings(text: string): string[] {
   return headings;
 }
 
+const PAGES_WORKFLOW = '.github/workflows/sample-agent-factory-pages.yml';
+
+/** Every content module, the per-project ones that projects/projects.test.ts checks included. */
+const EVERY_CONTENT_MODULE = import.meta.glob(['./*.ts', './projects/*.ts', '!./**/*.test.ts'], { eager: true });
+
+/** The `paths:` list of one trigger of a workflow, read as text: the items under its `    paths:` key. */
+function workflowPaths(workflow: string, trigger: 'push' | 'pull_request'): string[] {
+  const lines = workflow.split(/\r?\n/);
+  const start = lines.indexOf(`  ${trigger}:`);
+  const paths: string[] = [];
+  if (start === -1) return paths;
+  let inPaths = false;
+  for (const line of lines.slice(start + 1)) {
+    if (/^ {0,2}\S/.test(line)) break; // the next trigger, or the end of `on:`
+    if (/^ {4}\S/.test(line)) {
+      inPaths = /^ {4}paths:\s*$/.test(line);
+      continue;
+    }
+    if (!inPaths) continue;
+    const item = /^ {6}- (['"]?)(.+?)\1\s*$/.exec(line);
+    if (item) paths.push(item[2]);
+  }
+  return paths;
+}
+
+/**
+ * A `paths:` filter pattern as a regular expression, for the three forms the workflow uses: a double star
+ * before a slash matches any folders or none, a double star matches anything, a single star anything but a slash.
+ */
+function pathFilter(pattern: string): RegExp {
+  let source = '';
+  let index = 0;
+  while (index < pattern.length) {
+    if (pattern.startsWith('**/', index)) {
+      source += '(?:.*/)?';
+      index += 3;
+    } else if (pattern.startsWith('**', index)) {
+      source += '.*';
+      index += 2;
+    } else if (pattern[index] === '*') {
+      source += '[^/]*';
+      index += 1;
+    } else {
+      source += pattern[index].replace(/[.+?^${}()|[\]\\]/g, '\\$&');
+      index += 1;
+    }
+  }
+  return new RegExp(`^${source}$`);
+}
+
 describe('content sources', () => {
   it('collects at least one source from every module', () => {
     for (const name of Object.keys(MODULES)) {
@@ -212,10 +264,114 @@ describe('content sources', () => {
     }
   });
 
+  it('quickstart and matrix evidence, and every note on what stays behind, cite a file with a quote', () => {
+    let checked = 0;
+    const expectQuotedFile = (source: facts.Source, where: string): void => {
+      expect(source.file, `${where} cites no file`).toBeTruthy();
+      expect(source.quote, `${where} has no quote`).toBeTruthy();
+      checked += 1;
+    };
+
+    for (const quickstart of quickstarts.quickstarts) {
+      quickstart.steps.forEach((step, index) => {
+        for (const source of step.evidence ?? []) expectQuotedFile(source, `${quickstart.id} step ${index + 1} evidence`);
+      });
+      const remains = quickstart.teardown.remains;
+      if (!remains) continue;
+      expect(remains.text.trim(), `${quickstart.id} says nothing about what stays behind`).not.toBe('');
+      expect(remains.sources.length, `${quickstart.id} gives no source for what stays behind`).toBeGreaterThan(0);
+      for (const source of remains.sources) expectQuotedFile(source, `${quickstart.id} what stays behind`);
+    }
+
+    for (const row of [...matrix.capabilityMatrix, ...matrix.securityMatrix]) {
+      for (const [projectId, cell] of Object.entries(row.cells)) {
+        for (const source of cell.evidence ?? []) expectQuotedFile(source, `${row.name} / ${projectId} evidence`);
+      }
+    }
+
+    expect(checked).toBeGreaterThan(0);
+  });
+
+  it('the workflow that builds this site starts for every file the site cites or renders', () => {
+    const workflow = readRepoFile(PAGES_WORKFLOW);
+    const onPullRequest = workflowPaths(workflow, 'pull_request');
+    expect(onPullRequest.length, `${PAGES_WORKFLOW} has no pull_request.paths`).toBeGreaterThan(0);
+    expect(workflowPaths(workflow, 'push'), 'push.paths differs from pull_request.paths').toEqual(onPullRequest);
+    // Only the forms pathFilter reads: a negation, a question mark or a bracket would be matched wrongly.
+    for (const pattern of onPullRequest) expect(pattern, 'a pattern this test cannot read').toMatch(/^[\w./*-]+$/);
+
+    const cited: Located[] = [];
+    for (const [name, mod] of Object.entries(EVERY_CONTENT_MODULE)) collectPointers(mod, name, cited);
+    expect(cited.some(pointer => pointer.path.startsWith('./projects/')), 'the per-project modules are read').toBe(true);
+    expect(new Set(cited.map(pointer => pointer.file)).size).toBeGreaterThanOrEqual(new Set(pointers.map(p => p.file)).size);
+
+    const filters = onPullRequest.map(pathFilter);
+    const read = [...new Set([...cited.map(pointer => pointer.file), ...docs.map(doc => doc.sourcePath)])].sort();
+    const notMatched = read.filter(file => !filters.some(filter => filter.test(file)));
+    expect(notMatched, `no entry of pull_request.paths in ${PAGES_WORKFLOW} matches: ${notMatched.join(', ')}`).toEqual([]);
+  });
+
   it('the blueprint validated envelope lists the twelve README bullets', () => {
     expect(limitations.validated.blueprint).toHaveLength(12);
     for (const item of limitations.validated.blueprint) {
       expect(item.source.heading).toBe('Live-validated reference envelope');
+    }
+  });
+
+  it('the blueprint SCP list has one entry for each definition in the scps folder, and the site prints that count', () => {
+    const onDisk = readdirSync(join(REPO_ROOT, facts.BLUEPRINT_SCP_DIR))
+      .filter(name => /^scp-\d{2}-.+\.ts$/.test(name))
+      .sort();
+    expect(onDisk.length).toBeGreaterThan(0);
+    expect(facts.blueprintScps.map(scp => scp.file)).toEqual(onDisk.map(name => `${facts.BLUEPRINT_SCP_DIR}/${name}`));
+    expect(facts.blueprintScps.map(scp => scp.id)).toEqual(onDisk.map(name => `SCP-${name.slice(4, 6)}`));
+    // Every place that states how many the Blueprint ships states the length of that list.
+    const count = facts.blueprintScps.length;
+    expect(facts.facts.blueprint.iac.value).toContain(`${count} service control policies`);
+    expect(facts.facts.blueprint.authAndPolicy.value).toContain(`${count} SCPs`);
+    expect(data.projects.find(project => project.id === 'blueprint')?.highlights).toContain(
+      `AWS Organizations and ${count} SCPs`,
+    );
+    expect(tracks.sitePaths.find(path => path.id === 'evaluate-blueprint')?.whatYouGet).toContain(`${count} SCPs`);
+    expect(glossary.glossary.find(term => term.id === 'scp')?.definition).toContain(`The Blueprint ships ${count}`);
+    // The capability matrix counts the policies for the boundaries the README names, which are the
+    // first twelve: the two after them serve one purpose each, are opt-in, and carry a note.
+    const policy = matrix.capabilityMatrix.find(row => row.capabilityId === 'policy')?.cells.blueprint.text ?? '';
+    const boundary = facts.blueprintScps.filter(scp => scp.note === undefined);
+    expect(policy).toContain(`${boundary.length} SCPs for model, Region, Guardrail, Registry, Gateway and deployment boundaries`);
+    expect(boundary.map(scp => scp.id)).toEqual(facts.blueprintScps.slice(0, boundary.length).map(scp => scp.id));
+    // A policy that was validated attached once says so, with the README's line of that run behind it, and says
+    // what is still not proven, with the README's bullet behind that. It no longer says that the attachment is
+    // not validated, that the policy is not to be attached, or that a run was held or follows.
+    const guardNote = facts.blueprintScps.find(scp => scp.id === 'SCP-14')?.note;
+    expect(guardNote?.text).toMatch(/validated attached as a service control policy once, for 37 minutes 6 seconds, to one shared account/);
+    expect(guardNote?.text).toMatch(/Another Region, and an attachment that stays in an account with real tenant deployments, are not proven/);
+    expect(guardNote?.text).not.toMatch(/not validated live|attachment has not been validated|not to be attached|held before|follows/);
+    expect(guardNote?.sources.map(source => [source.heading, source.quote])).toEqual([
+      ['Agent Factory Portal envelope (opt-in)', 'the guard was attached once, for 37 minutes 6 seconds, to one shared account in `eu-west-1`'],
+      ['Outside the current envelope', 'Not proven: any other Region; how soon a new session is bound after an attachment'],
+    ]);
+    for (const scp of facts.blueprintScps) {
+      for (const source of scp.note?.sources ?? []) expect(source.quote, scp.id).toBeTruthy();
+    }
+  });
+
+  it('every README bullet about the Agent Factory Portal outside the envelope is a limitation, word for word', () => {
+    const readme = readRepoFile('enterprise-agentic-ai-platform-blueprint/README.md').split(/\r?\n/);
+    const start = readme.indexOf('### Outside the current envelope');
+    expect(start).toBeGreaterThan(-1);
+    const bullets: string[] = [];
+    for (const line of readme.slice(start + 1)) {
+      if (/^#{1,6} /.test(line)) break;
+      if (line.startsWith('- Agent Factory Portal')) bullets.push(line.slice(2));
+    }
+    const onSite = limitations.limitations.blueprint.filter(item => item.id.startsWith('blueprint-portal-'));
+    expect(bullets.length).toBeGreaterThan(0);
+    expect(onSite.map(item => item.text)).toEqual(bullets);
+    for (const item of onSite) {
+      expect(item.source.heading, item.id).toBe('Outside the current envelope');
+      expect(item.source.quote, item.id).toBeTruthy();
+      expect(item.text.startsWith(item.source.quote ?? ''), `${item.id} quotes the start of its bullet`).toBe(true);
     }
   });
 

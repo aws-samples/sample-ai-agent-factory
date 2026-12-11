@@ -312,23 +312,6 @@
       }
     },
     {
-      "Sid": "ServiceQuotasReadForStackPreflight",
-      "Effect": "Allow",
-      "Action": [
-        "servicequotas:GetServiceQuota"
-      ],
-      "Resource": "*",
-      "Condition": {
-        "StringEquals": {
-          "aws:RequestedRegion": [
-            "us-west-2",
-            "us-east-1",
-            "eu-west-1"
-          ]
-        }
-      }
-    },
-    {
       "Sid": "Route53CloudMapPrivateZones",
       "Effect": "Allow",
       "Action": [

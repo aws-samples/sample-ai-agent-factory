@@ -23,6 +23,16 @@ export interface QuickstartStep {
   hrefLabel?: string;
   /** Where the step comes from. */
   source: Source;
+  /** Additional sources that back the note; checked like any other source. */
+  evidence?: Source[];
+}
+
+/** What a project's own documents say is still in the account after its teardown procedure. */
+export interface QuickstartRemains {
+  /** Plain-language statement, no stronger than the cited text. */
+  text: string;
+  /** The text behind every part of the statement. */
+  sources: Source[];
 }
 
 /** Teardown instructions for a quickstart. */
@@ -33,6 +43,8 @@ export interface QuickstartTeardown {
   command?: string;
   /** Where the procedure comes from. */
   source: Source;
+  /** What stays in the account afterwards, where the project's documents say so. */
+  remains?: QuickstartRemains;
 }
 
 /** A complete quickstart path for a project. */
@@ -49,7 +61,7 @@ export interface Quickstart {
   expectedTime: Fact;
   /** Ordered steps. */
   steps: QuickstartStep[];
-  /** How to remove everything afterwards. */
+  /** How to tear the deployment down afterwards, and what the documents say stays behind. */
   teardown: QuickstartTeardown;
 }
 
@@ -57,7 +69,11 @@ const ROOT_README = 'README.md';
 const WORKSHOP_README = 'workshop-building-agentic-ai-platform/README.md';
 const WORKSHOP_EVENT_PAGE = 'workshop-building-agentic-ai-platform/content/introduction/getting-started/aws-event.en.md';
 const WORKSHOP_CLEANUP_PAGE = 'workshop-building-agentic-ai-platform/content/cleanup/index.en.md';
+const WORKSHOP_DATA_RECOVERY = 'workshop-building-agentic-ai-platform/docs/data-recovery.md';
+const WORKSHOP_DEPLOY_SCRIPT = 'workshop-building-agentic-ai-platform/deploy-cfn.sh';
+const WORKSHOP_MODULE4_CLEANUP_PAGE = 'workshop-building-agentic-ai-platform/content/module-4/cleanup/index.en.md';
 const SELF_SERVICE_README = 'Agentic-ai-self-service/README.md';
+const SELF_SERVICE_DATA_RECOVERY = 'Agentic-ai-self-service/docs/data-recovery.md';
 const GATEWAY_README = 'enterprise-mcp-governance-gateway/README.md';
 const BLUEPRINT_README = 'enterprise-agentic-ai-platform-blueprint/README.md';
 
@@ -107,12 +123,19 @@ export const quickstarts: Quickstart[] = [
       },
       {
         title: 'Open the workshop IDE from the Event outputs',
-        note: 'On the Event dashboard, find the row with stack name code-editor and open the URL value.',
+        note: 'On the Event dashboard, find the row with stack name code-editor and open the URL value. The IDE asks for a password: retrieve it from the secret that the IdePasswordSecretArn event output names, through authorized Secrets Manager access.',
         source: {
           file: WORKSHOP_EVENT_PAGE,
           heading: 'Open the workshop IDE',
           quote: 'find the row with stack name `code-editor`, and click the `URL` value',
         },
+        evidence: [
+          {
+            file: WORKSHOP_EVENT_PAGE,
+            heading: 'Sign in to the IDE',
+            quote: 'Retrieve the secret with authorized Secrets Manager access; paste its password field into code-server',
+          },
+        ],
       },
       {
         title: 'Start at Module 1 and pick a track',
@@ -159,12 +182,24 @@ export const quickstarts: Quickstart[] = [
       {
         title: 'Deploy all five stacks',
         command: './scripts/self-service-deploy.sh',
-        note: 'About 30 to 45 minutes. The script runs a preflight check, then prints the IDE URL and password at the end.',
+        note: 'About 30 to 45 minutes. The script runs a preflight check, then prints the IDE URL and the ARN of the secret that holds the IDE password. If VPC Block Public Access blocks ingress in the account, the preflight stops before provisioning; the --allow-cloudfront-origin-bpa-exclusions option creates exceptions for the public subnets of the Registry load balancer and of the IDE.',
         source: {
           file: WORKSHOP_README,
           heading: 'Quick start (self-paced)',
-          quote: '~30-45 min; prints the IDE URL + password at the end',
+          quote: '~30-45 min; prints the IDE URL and password secret ARN',
         },
+        evidence: [
+          {
+            file: WORKSHOP_README,
+            heading: 'Quick start (self-paced)',
+            quote: 'If account VPC Block Public Access blocks ingress, the preflight stops before provisioning.',
+          },
+          {
+            file: WORKSHOP_README,
+            heading: 'Quick start (self-paced)',
+            quote: 'Pass `--allow-cloudfront-origin-bpa-exclusions` to explicitly create exceptions for the Registry',
+          },
+        ],
       },
       {
         title: 'Verify the environment',
@@ -178,21 +213,77 @@ export const quickstarts: Quickstart[] = [
       },
       {
         title: 'Open the IDE and start at Module 1',
-        note: 'Sign in with the generated IdePassword. Run every module command inside the IDE terminal or notebooks, not on your laptop.',
+        note: 'Open the printed IDE URL, retrieve the password field of the secret that the IdePasswordSecretArn output names through authorized Secrets Manager access, and sign in. Run every module command inside the IDE terminal or notebooks, not on your laptop.',
         source: {
           file: WORKSHOP_README,
           heading: 'Quick start (self-paced)',
-          quote: 'sign in with the generated `IdePassword`',
+          quote: 'retrieve the password field from `IdePasswordSecretArn` through authorized Secrets Manager access',
         },
       },
     ],
     teardown: {
-      text: 'Tear everything down to stop charges.',
+      text: 'When you finish, tear the five stacks down with the destroy command. The command also deletes the Registry DocumentDB cluster with its records and automated backups; to keep the records, take a manual snapshot before the teardown.',
       command: './deploy-cfn.sh destroy',
       source: {
         file: WORKSHOP_README,
         heading: 'Delete everything',
         quote: './deploy-cfn.sh destroy',
+      },
+      remains: {
+        text: 'Of what the Registry stack retains when CloudFormation alone deletes it, the encryption key stays through a 30-day waiting period: the script deletes the DocumentDB cluster without a final snapshot, and its automated backups with it, deletes the two credential secrets and schedules the key for deletion in 30 days. A manual snapshot is not deleted with the cluster, and a snapshot whose key is deleted cannot be restored. For the Module 4 FAST stack, the Module 4 cleanup page says that the notebook 02-deploy-fast.ipynb marks five resources to be retained, which cdk destroy leaves in the account, and that the workshop data recovery document (docs/data-recovery.md) describes this retention. That document states that the feedback table has point-in-time recovery, deletion protection and a daily encrypted backup retained for 35 days, and that FAST Cognito users and AgentCore Memory remain retained when the stack is removed. It adds that these protections are applied by the notebook, and that a FAST stack deployed with the terminal commands has the point-in-time recovery and nothing else of them: no deletion protection and no backup, and its Cognito user pool and AgentCore Memory are deleted with the stack. After a deployment with the terminal commands, the page says, cdk destroy removes the AgentCore Runtime, Memory, Gateway, Cognito user pool and Amplify app; on either path, it says, CDK keeps four resources by default: two CloudWatch log groups of custom resource functions, an IAM role for API Gateway logging and the API Gateway account setting that points to it. The page also says that cdk destroy does not remove the three things cdk bootstrap created.',
+        sources: [
+          { file: WORKSHOP_DATA_RECOVERY, heading: 'Teardown', quote: 'protection off and deletes the cluster without a final snapshot, deletes the' },
+          { file: WORKSHOP_DATA_RECOVERY, heading: 'Teardown', quote: 'stack again, deletes the two credential secrets without a recovery window and' },
+          { file: WORKSHOP_DATA_RECOVERY, heading: 'Teardown', quote: 'schedules the encryption key for deletion in 30 days. The automated backups' },
+          { file: WORKSHOP_DATA_RECOVERY, heading: 'Teardown', quote: 'are deleted with the cluster and cannot be recovered. The script names each' },
+          { file: WORKSHOP_DATA_RECOVERY, heading: 'Teardown', quote: 'A manual snapshot is not deleted with the cluster. It is encrypted with the' },
+          { file: WORKSHOP_DATA_RECOVERY, heading: 'Teardown', quote: "cluster's key, and a snapshot whose key is deleted cannot be restored. To keep" },
+          { file: WORKSHOP_DEPLOY_SCRIPT, quote: '(deletion protection off, no final snapshot), the stack is deleted again, and' },
+          { file: WORKSHOP_DEPLOY_SCRIPT, quote: 'then the kept secrets are deleted and the kept key is scheduled for deletion.' },
+          {
+            file: WORKSHOP_MODULE4_CLEANUP_PAGE,
+            heading: 'What a notebook deployment keeps',
+            quote: 'The notebook `02-deploy-fast.ipynb` marks five resources to be retained when the stack is deleted',
+          },
+          {
+            file: WORKSHOP_MODULE4_CLEANUP_PAGE,
+            heading: 'What a notebook deployment keeps',
+            quote: '`docs/data-recovery.md` in the repository describes this retention and has a restore drill for the feedback table',
+          },
+          { file: WORKSHOP_DATA_RECOVERY, heading: 'Workshop data recovery', quote: 'credential secrets also remain retained. The FAST feedback table has PITR,' },
+          { file: WORKSHOP_DATA_RECOVERY, heading: 'Workshop data recovery', quote: 'deletion protection, and a daily encrypted backup retained for 35 days.' },
+          { file: WORKSHOP_DATA_RECOVERY, heading: 'Workshop data recovery', quote: 'FAST Cognito users and AgentCore Memory remain retained when the stack is' },
+          { file: WORKSHOP_DATA_RECOVERY, heading: 'Workshop data recovery', quote: 'The FAST protections above are applied by the notebook `02-deploy-fast.ipynb`' },
+          { file: WORKSHOP_DATA_RECOVERY, heading: 'Workshop data recovery', quote: 'A FAST stack deployed with the terminal commands of the' },
+          { file: WORKSHOP_DATA_RECOVERY, heading: 'Workshop data recovery', quote: 'Module 4 deploy page has PITR on the feedback table and nothing else of the' },
+          { file: WORKSHOP_DATA_RECOVERY, heading: 'Workshop data recovery', quote: 'above: no deletion protection, no backup and no backup alarm, and its Cognito' },
+          { file: WORKSHOP_DATA_RECOVERY, heading: 'Workshop data recovery', quote: 'user pool and AgentCore Memory are deleted with the stack.' },
+          {
+            file: WORKSHOP_MODULE4_CLEANUP_PAGE,
+            heading: 'Destroy the FAST CDK stack',
+            quote: 'removes the AgentCore Runtime, Memory, Gateway, Cognito User Pool, Amplify app',
+          },
+          {
+            file: WORKSHOP_MODULE4_CLEANUP_PAGE,
+            heading: 'Destroy the FAST CDK stack',
+            quote: 'all associated resources except four that CDK keeps by default on either path',
+          },
+          {
+            file: WORKSHOP_MODULE4_CLEANUP_PAGE,
+            heading: 'Destroy the FAST CDK stack',
+            quote: 'two CloudWatch log groups of custom resource functions, an IAM role for API Gateway logging',
+          },
+          {
+            file: WORKSHOP_MODULE4_CLEANUP_PAGE,
+            heading: 'Destroy the FAST CDK stack',
+            quote: 'the API Gateway account setting that points to it',
+          },
+          {
+            file: WORKSHOP_MODULE4_CLEANUP_PAGE,
+            heading: 'Optional: remove the CDK bootstrap resources',
+            quote: 'created three things that `cdk destroy` does **not** remove, because they are not part of the FAST stack',
+          },
+        ],
       },
     },
   },
@@ -244,6 +335,16 @@ export const quickstarts: Quickstart[] = [
         heading: 'Cleanup',
         quote: './scripts/cleanup.sh',
       },
+      remains: {
+        text: 'The data recovery document (docs/data-recovery.md) states that all platform tables keep point-in-time recovery, deletion protection and CloudFormation retention by default, also in environments named dev, and that the stack schedules daily backups into an encrypted retained vault. The disposable_tables=true CDK context option, for temporary dev, test, sandbox, preview or ephemeral fixtures, disables the table retention and protection and omits the backup plan.',
+        sources: [
+          { file: SELF_SERVICE_DATA_RECOVERY, quote: 'All platform tables keep PITR, deletion protection, and CloudFormation retention' },
+          { file: SELF_SERVICE_DATA_RECOVERY, quote: 'by default, including environments named `dev`. The stack schedules daily backups' },
+          { file: SELF_SERVICE_DATA_RECOVERY, quote: 'at 06:00 UTC into an encrypted retained vault. Daily recovery points expire after' },
+          { file: SELF_SERVICE_DATA_RECOVERY, quote: '`disposable_tables=true` is an explicit CDK context option for temporary' },
+          { file: SELF_SERVICE_DATA_RECOVERY, quote: 'retention/protection and omits the backup plan. Do not set it on a deployment' },
+        ],
+      },
     },
   },
 
@@ -278,12 +379,19 @@ export const quickstarts: Quickstart[] = [
       {
         title: '2. Create the demo users',
         command: 'bash scripts/seed-demo-users.sh',
-        note: 'CloudFormation cannot set a Cognito password, so a post-deploy script does it.',
+        note: 'CloudFormation cannot set a Cognito password, so a post-deploy script does it. The script generates an individual password for each user into its own Secrets Manager record.',
         source: {
           file: GATEWAY_README,
           heading: 'Quickstart',
           quote: '# 2. create the demo users (CloudFormation can\'t set a Cognito password)',
         },
+        evidence: [
+          {
+            file: GATEWAY_README,
+            heading: 'Identity & secrets',
+            quote: "Each local user's password is independently generated into an owner-bound Secrets",
+          },
+        ],
       },
       {
         title: '3. Mint a JWT as admin@example.com',
@@ -317,12 +425,21 @@ export const quickstarts: Quickstart[] = [
       },
     ],
     teardown: {
-      text: 'Disconnect the MCP client first. If you deployed the Atlassian connector, destroy its two stacks before the gateway stack. CloudWatch log groups are not removed by cdk destroy.',
+      text: 'Disconnect the MCP client first. If you deployed the Atlassian connector, destroy its two stacks before the gateway stack.',
       command: 'cd cdk\ncdk destroy EnterpriseMcpGatewayStack\ncd ..',
       source: {
         file: GATEWAY_README,
         heading: 'Teardown',
         quote: 'cdk destroy EnterpriseMcpGatewayStack',
+      },
+      remains: {
+        text: "CloudWatch log groups are not removed by cdk destroy. The seed and registration scripts generate each local user's password into its own Secrets Manager record; those records are outside CloudFormation, and the README says to remove the records tagged with the deleted pool's UserPoolId after teardown.",
+        sources: [
+          { file: GATEWAY_README, heading: 'Teardown', quote: 'CloudWatch log groups are NOT removed by `cdk destroy`.' },
+          { file: GATEWAY_README, heading: 'Teardown', quote: 'Individual credential records created by the registration helpers are outside' },
+          { file: GATEWAY_README, heading: 'Teardown', quote: "CloudFormation; remove the records tagged with the deleted pool's `UserPoolId`" },
+          { file: GATEWAY_README, heading: 'Identity & secrets', quote: "Each local user's password is independently generated into an owner-bound Secrets" },
+        ],
       },
     },
   },
@@ -393,7 +510,7 @@ export const quickstarts: Quickstart[] = [
       },
       {
         title: '6.5 Onboard a Workstream cell',
-        note: 'Resolve one Registry context file per environment, deploy the Workload pipeline root, complete the two-phase Gateway permission handoff, then approve GatewayPermissionReady.',
+        note: 'Resolve one Registry context file per environment, deploy the Workload pipeline root, complete the two-phase Gateway permission handoff, then approve GatewayPermissionReady. With agenticai/enablePipelineRuntimeMemory=true and agenticai/agentImageVariant=generated-agent the pipeline pauses at six manual approvals in all; the section lists them in the order an execution meets them.',
         href: blob(BLUEPRINT_README, '65-onboard-a-workstream-cell'),
         hrefLabel: 'README section 6.5, Onboard a Workstream cell',
         source: {
@@ -401,6 +518,13 @@ export const quickstarts: Quickstart[] = [
           heading: '6.5 Onboard a Workstream cell',
           quote: 'Resolve one non-secret Registry context file per environment:',
         },
+        evidence: [
+          {
+            file: BLUEPRINT_README,
+            heading: '6.5 Onboard a Workstream cell',
+            quote: 'the pipeline pauses at four more manual approvals, six in all. In the order an execution meets them:',
+          },
+        ],
       },
       {
         title: '6.6 Validation',

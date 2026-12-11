@@ -1,0 +1,86 @@
+# CI for the workshop-building-agentic-ai-platform sample: the deploy engine
+# (deploy-cfn.sh), the helper scripts and the checks on the Workshop's own files.
+#
+# It lives at the repository root because GitHub reads workflows only from there, and
+# the `paths:` filter keeps a change to one of the other samples from starting it.
+#
+# No job uses AWS credentials, deploys or deletes anything: the tests run the scripts
+# against stand-ins for `aws` and `yq` on PATH, which is what makes the workflow safe
+# on pull requests from forks. The walkthrough parity check and the S3 owner guards
+# run in the docs site's workflow (sample-agent-factory-pages.yml). The unit tests of
+# the module sources (source/module-2-llm-gateway, source/module-4a-tools-gateway)
+# need those modules' own dependencies and are not run here.
+#
+# To run the same checks on a workstation, type the `run:` lines from the Workshop's
+# folder. Python 3.13 is what the job uses.
+
+name: workshop-building-agentic-ai-platform CI
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "workshop-building-agentic-ai-platform/**"
+      - ".github/workflows/workshop-ci.yml"
+  pull_request:
+    paths:
+      - "workshop-building-agentic-ai-platform/**"
+      - ".github/workflows/workshop-ci.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  # pip otherwise ends every install by asking the index whether pip itself is current.
+  PIP_DISABLE_PIP_VERSION_CHECK: "1"
+
+defaults:
+  run:
+    shell: bash
+    working-directory: workshop-building-agentic-ai-platform
+
+jobs:
+  tests:
+    name: deploy engine and scripts
+    runs-on: ubuntu-latest
+    # The Tests step starts the deploy engine and the by-hand block of the cleanup page
+    # several hundred times, each against stand-ins. The limit is there for a run that
+    # hangs: it is not a target, and a slow runner must not fail the check.
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.13"
+      - name: Install the test tools
+        run: python -m pip install pytest==9.0.2 PyYAML==6.0.3
+      # The cleanup page says how to paste its by-hand block into zsh, the default shell of
+      # macOS. The tests paste it into every shell they find, so the job brings zsh.
+      - name: Install zsh
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends zsh
+          zsh --version
+      - name: Shell syntax
+        run: |
+          for script in deploy-cfn.sh scripts/*.sh; do
+            bash -n "$script"
+          done
+      # The seven participant policies exist twice (as files and inside code-editor.yaml).
+      - name: Participant policy parity
+        run: python scripts/verify-ide-policy-parity.py
+      # scripts/tests runs deploy-cfn.sh and the helper scripts against stand-ins;
+      # tests checks the validation helpers of Modules 4 and 5.
+      # WORKSHOP_TESTS_REQUIRE_ZSH: a run without zsh fails here and does not pass by
+      # skipping the zsh cases.
+      - name: Tests
+        env:
+          WORKSHOP_TESTS_REQUIRE_ZSH: "1"
+        run: python -m pytest scripts/tests tests -q

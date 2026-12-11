@@ -1,0 +1,8 @@
+{
+  "status": 409,
+  "body": {
+    "detail": "no production approval of this agent's pipeline waits for a decision; the pipeline is paused at the manual approval AgenticAI-ws1-alpha-agent-prod-ToolGateway.ProdToolGatewayPlanReview in stage Prod, which is answered in the pipeline and not in the portal (REL-02-N)",
+    "action": "release_approve",
+    "request_id": "00000000-0000-4000-8000-000000000002"
+  }
+}

@@ -340,6 +340,8 @@ def provision_trigger(
 
     if trigger.status != STATUS_PROVISIONING or not trigger.provisioning_token:
         raise TriggerProvisioningError("Only an owned provisioning row can create trigger resources")
+    if trigger.type in (TYPE_EVENTBRIDGE, TYPE_S3) and trigger.event_source_authorized is not True:
+        raise TriggerProvisioningError("Shared event source requires administrator authorization")
     validate_trigger_target_runtime_arn(trigger.target_runtime_arn)
 
     if trigger.type == TYPE_WEBHOOK:
@@ -674,6 +676,8 @@ def invoke_trigger(
 ) -> TriggerInvocation:
     """Invoke the exact deployment pinned by an active trigger."""
 
+    if trigger.type in (TYPE_EVENTBRIDGE, TYPE_S3) and trigger.event_source_authorized is not True:
+        raise TriggerDispatchError("Shared event source requires administrator authorization")
     deployment, arn_match, session = _deployment_for_trigger(trigger)
     delivery_id = _delivery_id(delivery_event)
     session_id = _session_id(trigger, delivery_id)

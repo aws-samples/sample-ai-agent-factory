@@ -78,7 +78,14 @@ def _mock_clients(iam: MagicMock, ctrl: MagicMock):
     )
 
 
-_IDENTITY = {"provider": "custom", "client_id": "abc", "discovery_url": "https://idp.example/.well-known/x"}
+# Secret staging is mocked at _create_external_oauth_config below; the input must
+# still pass the real deployment preflight before the IAM inventory under test.
+_IDENTITY = {
+    "provider": "custom",
+    "client_id": "abc",
+    "discovery_url": "https://idp.example/.well-known/x",
+    "client_secret_ref": "arn:aws:secretsmanager:us-east-1:123456789012:secret:agentcore-connector/test-owner/idp-abcdef",  # pragma: allowlist secret
+}
 
 
 def test_a_failure_before_the_role_step_reports_no_role():

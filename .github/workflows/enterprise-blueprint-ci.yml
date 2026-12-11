@@ -1,0 +1,228 @@
+# CI for the enterprise-agentic-ai-platform-blueprint sample: the CDK Blueprint and the
+# Agent Factory Portal that lives inside it (apps/agent-factory-portal).
+#
+# It lives at the repository root because GitHub reads workflows only from there, and
+# the `paths:` filter keeps a change to one of the other samples from starting it.
+#
+# No job uses AWS credentials, deploys or publishes anything: every test here runs on
+# source text, synthesized templates and local doubles of the services, which is what
+# makes the workflow safe on pull requests from forks.
+#
+# To run the same checks on a workstation, type the `run:` lines of a job from the
+# directory the job names. Node.js 22 and Python 3.13 are what the jobs use.
+
+name: enterprise-agentic-ai-platform-blueprint CI
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "enterprise-agentic-ai-platform-blueprint/**"
+      - ".github/workflows/enterprise-blueprint-ci.yml"
+  pull_request:
+    paths:
+      - "enterprise-agentic-ai-platform-blueprint/**"
+      - ".github/workflows/enterprise-blueprint-ci.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  # There are no credentials to find. Without this the SDK asks the instance metadata
+  # address for some each time a test builds a session, and waits for the answer.
+  AWS_EC2_METADATA_DISABLED: "true"
+  # pip otherwise ends every install by asking the index whether pip itself is current.
+  PIP_DISABLE_PIP_VERSION_CHECK: "1"
+
+defaults:
+  run:
+    shell: bash
+    working-directory: enterprise-agentic-ai-platform-blueprint
+
+jobs:
+  typecheck:
+    name: tsc and eslint
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: enterprise-agentic-ai-platform-blueprint/package-lock.json
+      - name: Install
+        run: npm ci
+      - name: Type check
+        run: npx tsc --noEmit -p .
+      - name: Lint
+        run: npm run lint
+
+  jest:
+    # 85 suites, about 2,000 tests. Jest splits them into shards by a hash of each
+    # suite's path, so the two halves are the same on every run. More shards would not
+    # make the slower one faster: tests/conformance/phase-1-org-stack.test.ts
+    # synthesizes the application many times, takes most of its shard's time on its
+    # own, and one suite cannot be split.
+    name: jest (shard ${{ matrix.shard }} of 2)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: enterprise-agentic-ai-platform-blueprint/package-lock.json
+      # Several conformance suites start `python3` on the Blueprint's scripts. They need
+      # the interpreter and its standard library, no package.
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.13"
+      - name: Install
+        run: npm ci
+      - name: jest
+        run: npx jest --shard=${{ matrix.shard }}/2 -w 2
+
+  python:
+    # The Blueprint's Python tests do not share one SDK. Three script folders require
+    # an exact boto3 and say so in their code: with any other version the gateway and
+    # runtime-memory spikes skip their main test modules whole, and the identity M2M
+    # spike fails its preflight test. So the folders run in four small environments,
+    # each with the pins of the folders it serves, and no test is skipped for its SDK.
+    name: pytest (${{ matrix.environment }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Everything that agrees on boto3 1.43.98, from requirements-test.txt.
+          - environment: sdk-1.43.98
+            install: -r requirements-test.txt
+            tests: >-
+              pipelines scripts packages blueprints
+              tests/adversarial tests/bootstrap tests/integration tests/scripts tests/smoke
+              --ignore=scripts/live-agentcore-gateway-spike
+              --ignore=scripts/live-agentcore-runtime-memory-spike
+              --ignore=scripts/live-agentcore-generated-agent-spike
+              --ignore=scripts/omni
+          # The two spikes that require boto3 1.43.97. The gateway spike's file names
+          # that SDK and the agent framework its verifier imports.
+          - environment: sdk-1.43.97
+            constraints: true
+            install: >-
+              pytest -r scripts/live-agentcore-gateway-spike/requirements.txt
+              -c "$RUNNER_TEMP/constraints.txt"
+            tests: scripts/live-agentcore-gateway-spike scripts/live-agentcore-runtime-memory-spike
+          # The generated agent's tests import what its image installs.
+          - environment: generated-agent
+            constraints: true
+            install: >-
+              pytest -r scripts/live-agentcore-generated-agent-spike/agent/requirements.txt
+              -c "$RUNNER_TEMP/constraints.txt"
+            tests: scripts/live-agentcore-generated-agent-spike
+          # scripts/omni is tested against the SDK's own model of CloudWatch Omni,
+          # which the SDK at 1.43.98 does not have yet. The portal API pins one that
+          # has it, so its requirements file is the one installed here.
+          - environment: portal-sdk
+            install: -r apps/agent-factory-portal/api/requirements-dev.txt
+            tests: scripts/omni
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.13"
+      # The two folder files name the SDK and the agent framework and leave some eighty
+      # more packages to the resolver. Their versions are taken from two committed
+      # files instead, so that nothing here moves on its own: requirements-test.txt for
+      # the test runner, and the lock of the generated agent's image for the rest. The
+      # lock's hashes are of its arm64 wheels, so the versions are used here and the
+      # hashes are not. boto3, botocore, strands-agents and litellm, which the two
+      # folders pin differently, are left to each folder's own file.
+      - name: Constraints from the committed pins
+        if: matrix.constraints
+        run: |
+          grep -h -o -E '^[A-Za-z0-9._-]+==[^[:space:]]+' requirements-test.txt \
+              scripts/live-agentcore-generated-agent-spike/agent/requirements.lock \
+            | grep -v -i -E '^(boto3|botocore|strands-agents|litellm)==' \
+            | sort -u > "$RUNNER_TEMP/constraints.txt"
+          wc -l "$RUNNER_TEMP/constraints.txt"
+      - name: Install
+        run: python -m pip install ${{ matrix.install }}
+      # -rs lists every skipped test with its reason: the tests that need a deployed
+      # stack skip themselves here, and the log says which and why.
+      - name: pytest
+        run: python -m pytest -rs ${{ matrix.tests }}
+
+  portal-api:
+    name: portal API (pytest and ruff)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: enterprise-agentic-ai-platform-blueprint/apps/agent-factory-portal/api
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.13"
+      # tests/test_tool_access.py runs the Blueprint's permit compiler, a TypeScript
+      # file, on a Node.js that reads TypeScript (22.6 or later), and skips that check
+      # on any other. Nothing is installed with it.
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: "22"
+      - name: Install
+        run: python -m pip install -r requirements-dev.txt
+      # pyproject.toml already asks for the short report; a second -q here would take
+      # the last line, the one with the counts, out of the log.
+      - name: pytest
+        run: python -m pytest
+      - name: ruff
+        run: python -m ruff check .
+
+  portal-web:
+    name: portal web (vitest, tsc, eslint and build)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: enterprise-agentic-ai-platform-blueprint/apps/agent-factory-portal/web
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: enterprise-agentic-ai-platform-blueprint/apps/agent-factory-portal/web/package-lock.json
+      - name: Install
+        run: npm ci
+      - name: vitest
+        run: npx vitest run
+      - name: Type check
+        run: npx tsc -b --noEmit
+      - name: Lint
+        run: npx eslint .
+      - name: Build
+        run: npm run build
+
+  leak-scan:
+    # Fails on an AWS account id outside the documented placeholders, or a home
+    # directory path, in any file of the Blueprint that git tracks.
+    name: leak scan
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: scrub-security-leakage
+        run: bash scripts/scrub-security-leakage.sh

@@ -56,9 +56,9 @@ class Flow(BaseModel):
             return value
         # Raw write-only credentials (LiteLLM virtual key, MCP apiKey, OAuth clientSecret, connector
         # secretValue...) never persist: only their references may. See services.credential_scrub.
-        from app.services.credential_scrub import scrub_write_only_credentials
+        from app.services.credential_scrub import scrub_write_only_credentials, strip_invalid_identity_secret_references
 
-        normalized = dict(scrub_write_only_credentials(value))
+        normalized = dict(strip_invalid_identity_secret_references(scrub_write_only_credentials(value)))
         if "governance" in normalized:
             governance = DeploymentGovernanceV1.model_validate(normalized["governance"])
         else:

@@ -112,9 +112,10 @@ def test_hitl_only_canvas_routes_through_injection():
     assert "human_approval" in _agent_constructor_args(code)
 
 
-def test_no_hitl_no_injection():
+def test_no_optional_hitl_tool_still_installs_mandatory_policy_hook():
     code = generate_agent_code(config=_cfg(), tools=[], observability_enabled=False)
-    assert "def human_approval" not in code
+    assert "_APPROVAL_HOOKS" in _agent_constructor_args(code)
+    assert "human_approval" not in _agent_constructor_args(code)
 
 
 def _agent_constructor_args(code: str) -> str:

@@ -1,0 +1,8 @@
+{
+  "status": 403,
+  "body": {
+    "detail": "a proposal needs the developer, platform or security role; principal holds 'readonly' (PRO-01-N)",
+    "action": "proposal_create",
+    "request_id": "00000000-0000-4000-8000-000000000001"
+  }
+}

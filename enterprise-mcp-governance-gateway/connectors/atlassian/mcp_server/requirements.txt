@@ -1,3 +1,7 @@
 # MCP server runtime deps. FastMCP (in the `mcp` package) brings Starlette/uvicorn.
 # Pinned exactly for reproducible, scanner-friendly container builds.
-mcp==1.28.1
+mcp==1.30.0
+# Independent enterprise JWT verification and exact-gateway client discovery.
+PyJWT==2.15.1
+cryptography==50.0.2
+boto3==1.43.24
