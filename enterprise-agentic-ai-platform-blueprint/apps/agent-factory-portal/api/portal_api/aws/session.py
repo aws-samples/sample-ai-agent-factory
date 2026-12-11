@@ -27,12 +27,16 @@ allows, so a role that was given more by mistake is still held to it.
 from __future__ import annotations
 
 import datetime as dt
+import os
 import threading
+from collections.abc import Callable
+from time import monotonic, sleep
 from typing import Any
 
 import boto3
 from botocore.config import Config
 
+from portal_api.aws import deadline
 from portal_api.config import Cell
 
 BOTO_CONFIG = Config(
@@ -48,6 +52,8 @@ BOTO_CONFIG = Config(
 # that hangs would outlast the time the run keeps back. The next scheduled run is the retry.
 ONE_ATTEMPT_CONFIG = BOTO_CONFIG.merge(Config(retries={"total_max_attempts": 1, "mode": "standard"}))
 
+DASHBOARD_CONFIG = ONE_ATTEMPT_CONFIG.merge(Config(connect_timeout=1, read_timeout=2))
+
 _REFRESH_MARGIN = dt.timedelta(minutes=5)
 _SESSION_DURATION_SECONDS = 900
 # The role session name of each function that assumes a role in a cell. It is in every CloudTrail
@@ -61,6 +67,28 @@ SESSION_COST = "portal-cost"
 SESSION_PROPOSALS = "portal-proposals"
 
 
+def _registry_pacer(interval_seconds: float) -> Callable[..., None]:
+    lock = threading.Lock()
+    next_send = 0.0
+
+    def before_send(**_: Any) -> None:
+        nonlocal next_send
+        with lock:
+            delay = max(0.0, next_send - monotonic())
+            deadline.check(deadline.SEND_RESERVE + delay)
+            if delay:
+                sleep(delay)
+            next_send = monotonic() + interval_seconds
+
+    return before_send
+
+
+def _pace_registry_record_reads(client: Any, before_send: Callable[..., None]) -> None:
+    """Space SDK sends for GetRegistryRecord on both interactive and standard clients."""
+    service_id = client.meta.service_model.service_id.hyphenize()
+    client.meta.events.register(f"before-send.{service_id}.GetRegistryRecord", before_send)
+
+
 class AwsClients:
     """Creates and reuses boto3 clients for the platform account and for each cell."""
 
@@ -70,10 +98,12 @@ class AwsClients:
         home_region: str | None = None,
         session_name: str = SESSION_READER,
         assumed_config: Config | None = None,
+        registry_get_interval_ms: int = 0,
     ) -> None:
         self._session = session or boto3.session.Session()
         self._home_region = home_region
         self._session_name = session_name
+        self._registry_pacer = _registry_pacer(registry_get_interval_ms / 1000) if registry_get_interval_ms else None
         # How the clients that use an assumed role are made. The function's own clients, and the
         # request that assumes a role, always use ``BOTO_CONFIG``.
         self._assumed_config = assumed_config or BOTO_CONFIG
@@ -81,14 +111,36 @@ class AwsClients:
         self._clients: dict[tuple[Any, ...], Any] = {}
         self._cell_credentials: dict[tuple[Any, ...], tuple[dt.datetime, dict[str, str]]] = {}
 
+    def _client(self, service: str, region: str | None, config: Config, **credentials: str) -> Any:
+        bounded = deadline.active()
+        if bounded:
+            deadline.check(deadline.SEND_RESERVE)
+        client = self._session.client(
+            service, region_name=region, config=DASHBOARD_CONFIG if bounded else config, **credentials
+        )
+        if bounded:
+            client.meta.events.register_last("before-send", deadline.before_send)
+        return client
+
     def platform(self, service: str, region: str) -> Any:
-        key = ("platform", service, region)
+        key = ("platform", service, region, deadline.active())
         with self._lock:
             client = self._clients.get(key)
             if client is None:
-                client = self._session.client(service, region_name=region, config=BOTO_CONFIG)
+                client = self._client(service, region, BOTO_CONFIG)
+                if service == "agent-registry-control" and self._registry_pacer:
+                    _pace_registry_record_reads(client, self._registry_pacer)
                 self._clients[key] = client
             return client
+
+    def descriptor_cache(self) -> Any:
+        """The cache table is in the Lambda's Region. A slow cache must yield to the live registry."""
+        region = os.environ.get("AWS_REGION") or self._home_region
+        key = ("descriptor-cache", region, deadline.active())
+        with self._lock:
+            if key not in self._clients:
+                self._clients[key] = self._client("dynamodb", region, DASHBOARD_CONFIG)
+            return self._clients[key]
 
     def cell(self, cell: Cell, service: str) -> Any:
         """A client in the cell's account, through the cell's reader role."""
@@ -105,18 +157,18 @@ class AwsClients:
         """
         scope = (role_arn, external_id, region, session_policy)
         credentials = self._credentials_for(role_arn, external_id, region, session_policy)
-        key = ("cell", scope, service, credentials["AccessKeyId"])
+        key = ("cell", scope, service, deadline.active(), credentials["AccessKeyId"])
         with self._lock:
             client = self._clients.get(key)
             if client is None:
                 # Drop clients built on credentials that have since been rotated.
-                stale = [k for k in self._clients if k[:3] == ("cell", scope, service)]
+                stale = [k for k in self._clients if k[:4] == key[:4]]
                 for old in stale:
                     del self._clients[old]
-                client = self._session.client(
+                client = self._client(
                     service,
-                    region_name=region,
-                    config=self._assumed_config,
+                    region,
+                    self._assumed_config,
                     aws_access_key_id=credentials["AccessKeyId"],
                     aws_secret_access_key=credentials["SecretAccessKey"],
                     aws_session_token=credentials["SessionToken"],

@@ -787,7 +787,13 @@ interface EvalRun {
   started_by: string;                  // not displayed
   started_at: string;
   finished_at?: string | null;         // not displayed
-  status: 'running' | 'passed' | 'failed' | 'error';
+  status: 'running' | 'passed' | 'failed' | 'error' | 'not_observed' | 'unknown';
+  // CodePipeline-backed rows separate the pipeline and evaluation action status. A complete action
+  // history with no gate is not_observed; incomplete history or an unrecognized status is unknown.
+  // The optional region is that of the CodePipeline read. The web app can open the AWS execution
+  // timeline when it has a valid commercial region, pipeline name and matching execution ID.
+  pipeline?: { execution_id: string; pipeline_name?: string; pipeline_region?: string | null;
+               status: string; evaluation_gate_status?: string | null; trigger_type?: string | null } | null;
   config: EvalConfig;
   summary?: EvalRunSummary | null;
   gate?: { passed: boolean; reasons: string[] } | null;

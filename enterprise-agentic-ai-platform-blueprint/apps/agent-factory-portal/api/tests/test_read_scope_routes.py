@@ -19,14 +19,17 @@ from __future__ import annotations
 
 import json
 import re
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
 import pytest
+from botocore.exceptions import ClientError
 from fastapi.routing import APIRoute, iter_route_contexts
 
 from portal_api import deps
 from portal_api.app import API_PREFIX, create_app
+from portal_api.aws import registry
 from tests import read_scope_world as w
 from tests.fakes import control_finding, threat
 from tests.read_scope_world import ROUTE_SCOPE, World, all_urls, sample_urls
@@ -185,6 +188,55 @@ def _everything(world: World, claims: dict[str, str], skip: Any = None) -> str:
             # Not the address: it holds the id that was asked for, which is the caller's own words.
             parts.append(f"{status} {json.dumps(headers)} {body}")
     return "\n".join(parts)
+
+
+@pytest.mark.parametrize("claims", [w.PLATFORM, w.DEV1, w.READER0], ids=["fleet", "tenant", "no-tenants"])
+def test_dashboard_projects_one_inventory_even_with_the_cache_disabled(monkeypatch, claims):
+    world = World(monkeypatch, omni_in_place_one=True)
+    world.service.settings = replace(world.settings, cache_ttl_seconds=0)
+    registry_reads: list[str] = []
+    original = registry.list_records
+
+    def count(client, registry_id):
+        registry_reads.append(registry_id)
+        return original(client, registry_id)
+
+    monkeypatch.setattr(registry, "list_records", count)
+    status, dashboard = world.get("/fleet/dashboard", claims)
+    assert status == 200 and dashboard["errors"] == {}
+    assert registry_reads == [world.settings.registry_id]  # shared governance registry, paged once
+    for section, route in (
+        ("agents", "/agents"),
+        ("summary", "/fleet/summary"),
+        ("health", "/fleet/health"),
+        ("posture", "/fleet/posture"),
+        ("observed", "/omni/observed-services"),
+    ):
+        status, previous = world.get(route, claims)
+        assert status == 200 and _stable(dashboard[section]) == _stable(previous), section
+
+
+@pytest.mark.parametrize("claims", [w.PLATFORM, w.DEV1], ids=["fleet", "tenant"])
+@pytest.mark.parametrize("partial", [False, True], ids=["list-failed", "descriptor-failed"])
+def test_dashboard_retains_cell_health_and_recovers_after_a_registry_failure(world, monkeypatch, partial, claims):
+    world.service.settings = replace(world.settings, cache_ttl_seconds=60)
+    original = registry.list_records
+
+    def broken(client, registry_id):
+        if partial:
+            return [*original(client, registry_id), registry.UnreadRecord(recordId="hidden-record")]
+        raise ClientError({"Error": {"Code": "ThrottlingException", "Message": "private record"}}, "List")
+
+    monkeypatch.setattr(registry, "list_records", broken)
+    status, dashboard = world.get("/fleet/dashboard", claims)
+    assert status == 200 and dashboard["health"]["cells"]
+    assert all(cell["agent_ref"] is None for cell in dashboard["health"]["cells"])
+    assert set(dashboard["errors"]) == {"agents", "summary", "posture", "observed"}
+    assert all(dashboard[key] is None for key in dashboard["errors"])
+    assert "private record" not in str(dashboard) and "hidden-record" not in str(dashboard)
+    monkeypatch.setattr(registry, "list_records", original)
+    status, recovered = world.get("/fleet/dashboard", claims)
+    assert status == 200 and recovered["errors"] == {} and recovered["agents"]
 
 
 # --- 2. non-interference ---------------------------------------------------------------------------

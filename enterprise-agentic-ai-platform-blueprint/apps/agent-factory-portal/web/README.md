@@ -64,6 +64,13 @@ Release evidence view, each of which is rendered only when the flag is on.
 
 `/auth/callback` is the sign-in redirect target.
 
+Fleet reads the summary, agents, cell health, posture sources and the initial 24 hours of
+telemetry through `GET /fleet/dashboard`. These sections share one inventory read for the
+signed-in caller. Shared accounts load independently. Retrying a failed section uses a
+fresh dashboard response. Simultaneous retries share that request. Changing the telemetry
+window reads only the selected hours. When an older API
+does not serve the dashboard route, the page uses the existing routes for each section.
+
 ## Developer experience
 
 Three screens, offered to every role with the feature flag on or off. They read; none of

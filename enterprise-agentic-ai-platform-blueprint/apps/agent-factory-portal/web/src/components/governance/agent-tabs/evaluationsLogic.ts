@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // Derived from Agentic Governance Platform (Apache-2.0); modified for the Agent Factory Portal.
-import type { EvalRun, EvalRuns, EvalRunSummary } from '../../../api/client';
+import type { EvalRun, EvalRuns, EvalRunStatus, EvalRunSummary, ReleaseEvidence } from '../../../api/client';
 
 /** Pure view logic for release evidence: how an evaluation run and its gate are worded. */
 
@@ -61,6 +61,27 @@ export function checksText(summary: EvalRunSummary | null | undefined): string |
   return `${summary.checks_passed}/${total} checks passed`;
 }
 
+/** A link into the commercial AWS console for the exact execution the reader returned. */
+export function executionUrl(run: EvalRun): string | null {
+  const pipeline = run.pipeline;
+  if (!pipeline || pipeline.execution_id !== run.run_id) return null;
+  const { pipeline_name: name, pipeline_region: region, execution_id: id } = pipeline;
+  if (!name || !/^[A-Za-z0-9.@_-]{1,100}$/.test(name) || name === '.' || name === '..') return null;
+  if (!region || !/^(?:af|ap|ca|eu|il|me|mx|sa|us)-(?:central|north|northeast|northwest|south|southeast|southwest|east|west)-[1-9]\d*$/.test(region)) return null;
+  if (!/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(id)) return null;
+  return `https://console.aws.amazon.com/codesuite/codepipeline/pipelines/${encodeURIComponent(name)}/executions/${id}/timeline?region=${region}`;
+}
+
+export function recentRunFacts(run: EvalRun) {
+  const summary = run.summary;
+  return {
+    checks: summary ? `${summary.checks_passed} passed · ${summary.checks_failed} failed` : 'Not reported',
+    judges: summary ? Object.entries(summary.judge_means ?? {}) : [],
+    emptyJudges: summary?.judge_means ? 'None' : 'Not reported',
+    trigger: run.pipeline ? run.pipeline.trigger_type || 'Not reported' : run.trigger,
+  };
+}
+
 const fmt2 = (n: number) => n.toFixed(2);
 
 /** One line on the judges: the first one below the threshold, or the lowest passing mean. */
@@ -103,16 +124,59 @@ export interface GateCard {
   regressions: string[];
 }
 
+type EvaluationState = EvalRunStatus | 'not_configured';
+
+/** A pipeline's overall state never supplies an evaluation result. Older APIs expose both on a run. */
+export function evaluationState(run: EvalRun, evidence?: ReleaseEvidence | null): EvaluationState {
+  const pipeline = run.pipeline;
+  if (pipeline && pipeline.execution_id !== run.run_id) return 'unknown';
+  const sameEvidence = evidence?.execution_id === run.run_id &&
+    (!pipeline?.pipeline_name || !evidence.pipeline_name || evidence.pipeline_name === pipeline.pipeline_name);
+  const gate = sameEvidence ? evidence?.evaluation_gate : undefined;
+  if (gate?.in_pipeline === false) return 'not_configured';
+  if (sameEvidence && (!gate || gate.read === false)) return 'unknown';
+  if (gate && !gate.status) return gate.in_pipeline === true && gate.read === true ? 'not_observed' : 'unknown';
+  const action = gate ? gate.status : pipeline?.evaluation_gate_status;
+  switch (action) {
+    case 'Succeeded': return 'passed';
+    case 'Failed': return 'failed';
+    case 'InProgress': return 'running';
+    case 'Abandoned': return 'error';
+    default:
+      if (action) return 'unknown';
+      if (pipeline) return run.status === 'not_observed' ? 'not_observed' : 'unknown';
+      return run.status;
+  }
+}
+
+export const EVALUATION_LABEL: Record<EvaluationState, string> = {
+  passed: 'Passed', failed: 'Failed', error: 'Error', running: 'Running',
+  not_configured: 'No evaluation gate configured', not_observed: 'No evaluation recorded', unknown: 'Evaluation status unknown',
+};
+
 /** The release-gate summary for the current build. Only a run whose gate passed reads as passed. */
 export function gateCard(input: {
   currentBuild: string | null | undefined;
   currentRun: EvalRun | null | undefined;
   now: number;
+  evidence?: ReleaseEvidence | null;
 }): GateCard {
   const { currentBuild, currentRun: run, now } = input;
   const build = buildLabel(run ?? null, currentBuild);
   const withBuild = (facts: (string | null | undefined)[]) => [...facts, build].filter(Boolean) as string[];
-  if (!currentBuild) {
+  const state = run ? evaluationState(run, input.evidence) : undefined;
+  if (state === 'not_configured' || state === 'not_observed' || state === 'unknown') {
+    return {
+      state: 'none', headline: EVALUATION_LABEL[state], facts: withBuild([]),
+      detail: {
+        not_configured: 'This pipeline has no EvaluationGate action for this release.',
+        not_observed: 'The action history for this execution contains no evaluation result.',
+        unknown: 'The evaluation result could not be verified for this execution.',
+      }[state],
+      reasons: [], regressions: [],
+    };
+  }
+  if (!currentBuild && !run?.pipeline) {
     return {
       state: 'none',
       headline: 'No build to evaluate yet',
@@ -122,7 +186,7 @@ export function gateCard(input: {
       regressions: [],
     };
   }
-  if (!run || (run.status === 'running' && !isRunActive(run, now))) {
+  if (!run || (!run.pipeline && state === 'running' && !isRunActive(run, now))) {
     return {
       state: 'none',
       headline: run ? 'The last run stopped responding' : 'Not evaluated yet',
@@ -132,7 +196,7 @@ export function gateCard(input: {
       regressions: [],
     };
   }
-  if (run.status === 'running') {
+  if (state === 'running') {
     const n = run.item_count ?? 0;
     return {
       state: 'running',
@@ -146,14 +210,16 @@ export function gateCard(input: {
   const threshold = run.config?.gate?.judge_min_mean ?? 0;
   const facts = withBuild([checksText(run.summary), judgesText(run.summary, threshold)?.text]);
   const regressions = run.regressions ?? [];
-  if (run.gate?.passed) {
+  if (run.pipeline ? state === 'passed' : run.gate?.passed) {
     return { state: 'passed', headline: 'Release gate passed', facts, detail: null, reasons: [], regressions };
   }
   return {
     state: 'failed',
-    headline: run.status === 'error' ? 'The run errored before the gate could pass' : 'Release gate failed',
+    headline: state === 'error' ? 'The run errored before the gate could pass' : 'Release gate failed',
     facts,
-    detail: 'Promotion of this build is blocked until a run passes or an approver records an override.',
+    detail: run.pipeline
+      ? 'The portal requires a passing EvaluationGate to approve this execution.'
+      : 'Promotion of this build is blocked until a run passes or an approver records an override.',
     reasons: run.gate?.reasons ?? [],
     regressions,
   };

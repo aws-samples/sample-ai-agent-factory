@@ -1032,9 +1032,11 @@ describe("Phase 33 — the cost collector (Platform account, with agenticai/port
     for (const overrides of [{ environment: "prod" as const }, { retainData: true }]) {
       const kept = Template.fromStack(portal(CELLS, { cost: {}, governedActions: {}, agentRegistry: AGENT_REGISTRY, ...overrides }));
       const tables = ofType(kept, "AWS::DynamoDB::Table");
-      expect(tables).toHaveLength(2);
+      const caches = tables.filter(([id]) => id.startsWith("RegistryCacheDescriptors"));
+      expect(caches).toHaveLength(overrides.environment === "prod" ? 1 : 0);
+      expect(tables).toHaveLength(2 + caches.length);
       const [[, snapshot]] = tables.filter(([id]) => id.startsWith("CostSnapshots"));
-      const [[, audit]] = tables.filter(([id]) => !id.startsWith("CostSnapshots"));
+      const [[, audit]] = tables.filter(([id]) => id.startsWith("AuditTable"));
       expect([snapshot.DeletionPolicy, snapshot.Properties.DeletionProtectionEnabled]).toEqual(["Delete", undefined]);
       expect([audit.DeletionPolicy, audit.Properties.DeletionProtectionEnabled]).toEqual(["Retain", true]);
     }

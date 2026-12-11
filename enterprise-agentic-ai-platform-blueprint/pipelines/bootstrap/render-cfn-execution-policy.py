@@ -1671,7 +1671,9 @@ def portal_extension_policy(account: str, region: str) -> dict[str, Any]:
     execution role as a second managed policy. Statements for later portal
     features belong in this document too.
 
-    It holds three things.
+    It also grants the table handler permission to enable expiration on the
+    Registry descriptor cache. Both the cache refresh and the cost collector
+    use the scoped Portal schedule permissions below.
 
     The origin secret: the value Amazon CloudFront adds to every request it
     sends to the portal API, kept as generations of AWS Secrets Manager
@@ -1743,6 +1745,15 @@ def portal_extension_policy(account: str, region: str) -> dict[str, Any]:
                 "Effect": "Allow",
                 "Action": PORTAL_SCHEDULE_ACTIONS,
                 "Resource": rule,
+            },
+            {
+                "Sid": "ExpireRegistryDescriptors",
+                "Effect": "Allow",
+                "Action": "dynamodb:UpdateTimeToLive",
+                "Resource": [
+                    arn("dynamodb", region, account, f"table/AgenticAI-AgentFactoryPortal-{environment}-RegistryCacheDescriptors")
+                    for environment in ("nonprod", "prod")
+                ],
             },
             {
                 # What the schedule invokes. Without the condition a role that

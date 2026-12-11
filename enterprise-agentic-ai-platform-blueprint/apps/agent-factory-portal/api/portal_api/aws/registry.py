@@ -7,13 +7,22 @@ from __future__ import annotations
 import logging
 from typing import Any
 
+from portal_api.aws import registry_cache
 from portal_api.aws.parallel import pmap
 from portal_api.aws.session import error_code, paginate
 
 logger = logging.getLogger(__name__)
 
+# Bulk reads share the account's regional GetRegistryRecord quota with interactive
+# reads and other invocations. Keep their fan-out small and let the SDK retry.
+REGISTRY_READ_WORKERS = 2
 
-def list_records(client: Any, registry_id: str) -> list[dict[str, Any]]:
+
+class UnreadRecord(dict[str, Any]):
+    """A list summary whose full record could not be read."""
+
+
+def list_records(client: Any, registry_id: str, lookup: registry_cache.Lookup | None = None) -> list[dict[str, Any]]:
     """Every record in the registry, each with its descriptors.
 
     The list operation returns summaries without descriptors, so each record is
@@ -21,19 +30,23 @@ def list_records(client: Any, registry_id: str) -> list[dict[str, Any]]:
     """
     summaries = paginate(client, "list_registry_records", "registryRecords", registryId=registry_id)
 
-    def fetch(summary: dict[str, Any]) -> dict[str, Any]:
-        record = client.get_registry_record(registryId=registry_id, recordId=summary["recordId"])
-        record.pop("ResponseMetadata", None)
-        return record
+    if lookup is None:
+        records = get_records(client, registry_id, [s["recordId"] for s in summaries])
+    else:
+        records = cached_records(client, registry_id, summaries, lookup)
+    return [records.get(s["recordId"]) or UnreadRecord(s) for s in summaries]
 
-    records: list[dict[str, Any]] = []
-    for summary, result in zip(summaries, pmap(fetch, summaries), strict=True):
-        if isinstance(result, BaseException):
-            logger.warning("Registry record could not be read: %s", error_code(result))
-            records.append(summary)
-        else:
-            records.append(result)
-    return records
+
+def cached_records(
+    client: Any, registry_id: str, summaries: list[dict[str, Any]], lookup: registry_cache.Lookup
+) -> dict[str, dict[str, Any]]:
+    """A shared hit enriches only this live summary; a miss uses the authoritative Get operation."""
+    found = registry_cache.cached_details(lookup, registry_id, summaries)
+    missing = list(dict.fromkeys(s["recordId"] for s in summaries if s["recordId"] not in found))
+    lookup.reserve(len(missing))
+    if missing:
+        found.update(get_records(client, registry_id, missing))
+    return found
 
 
 def list_summaries(client: Any, registry_id: str) -> list[dict[str, Any]]:
@@ -50,7 +63,7 @@ def get_records(client: Any, registry_id: str, record_ids: list[str]) -> dict[st
         return record
 
     found: dict[str, dict[str, Any]] = {}
-    for record_id, result in zip(record_ids, pmap(fetch, record_ids), strict=True):
+    for record_id, result in zip(record_ids, pmap(fetch, record_ids, max_workers=REGISTRY_READ_WORKERS), strict=True):
         if isinstance(result, BaseException):
             logger.warning("Registry record could not be read: %s", error_code(result))
         else:

@@ -171,8 +171,8 @@ class EvidenceRelease(BaseModel):
     pipeline_name: str | None = None
     execution_id: str
     status: str  # the pipeline execution's status
-    evaluation_gate_result: str  # passed | failed | running | error (the gate did not run)
-    evaluation_gate_status: str | None = None  # the gate action's own status; null when it did not run
+    evaluation_gate_result: str  # passed | failed | running | error | not_observed | unknown
+    evaluation_gate_status: str | None = None  # the gate action's own status, when observed
     evaluation_gate_summary: str | None = None
     source_revision: str | None = None
     started_at: str

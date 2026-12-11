@@ -538,19 +538,19 @@ def test_agent_metrics_combines_cloudwatch_and_span_tokens():
 
 
 @pytest.mark.parametrize(
-    ("pipeline_status", "gate_status", "expected"),
+    ("gate_status", "gate_read", "expected"),
     [
-        ("Succeeded", "Succeeded", "passed"),
-        ("Failed", "Failed", "failed"),
-        ("InProgress", "InProgress", "running"),
-        ("InProgress", None, "running"),
-        ("Failed", None, "error"),
-        ("Superseded", None, "error"),
-        ("Failed", "Abandoned", "error"),
+        ("Succeeded", True, "passed"),
+        ("Failed", True, "failed"),
+        ("InProgress", True, "running"),
+        (None, True, "not_observed"),
+        (None, False, "unknown"),
+        ("Abandoned", True, "error"),
+        ("FutureStatus", True, "unknown"),
     ],
 )
-def test_run_status(pipeline_status, gate_status, expected):
-    assert release_mapper.run_status(pipeline_status, gate_status) == expected
+def test_run_status(gate_status, gate_read, expected):
+    assert release_mapper.run_status(gate_status, gate_read=gate_read) == expected
 
 
 def test_eval_runs_from_pipeline_executions():
@@ -589,7 +589,7 @@ def test_eval_runs_from_pipeline_executions():
     assert newest.status == "passed" and newest.gate.passed is True and newest.git_sha == "rev-2"
     assert "All thresholds met" in newest.gate.reasons
     assert newest.pipeline.evaluation_gate_status == "Succeeded"
-    assert oldest.status == "error" and oldest.gate.passed is False
+    assert oldest.status == "not_observed" and oldest.gate is None
     assert oldest.pipeline.trigger_type == "Webhook"
     assert "111111111111" not in oldest.model_dump_json()
     assert runs.current_run.run_id == "exec-2" and runs.current_build_tag == "rev-2"

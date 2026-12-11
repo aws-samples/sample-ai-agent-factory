@@ -603,6 +603,9 @@ export interface PortalApiProps {
   readonly ownerGroups?: readonly string[];
   /** Days without an invocation after which an agent is flagged inactive. */
   readonly inactiveDays?: number;
+  /** Optional minimum interval in milliseconds between GetRegistryRecord attempts in one reader. */
+  readonly registryGetIntervalMs?: number;
+  readonly registryCacheTable?: ITable;
   readonly cells: readonly PortalCell[];
   /**
    * Browser origins the functions accept (`PORTAL_ALLOWED_ORIGINS`). The web
@@ -750,6 +753,10 @@ export class PortalApi extends Construct {
   constructor(scope: Construct, id: string, props: PortalApiProps) {
     super(scope, id);
     const stack = Stack.of(this);
+    const registryInterval = props.registryGetIntervalMs ?? 0;
+    if (!Number.isInteger(registryInterval) || registryInterval < 0 || registryInterval > 1000) {
+      throw new Error("Portal API: registryGetIntervalMs must be a whole number between 0 and 1000.");
+    }
     if (props.allowedOrigins.length === 0) {
       throw new Error("Portal API: at least one allowed origin is required.");
     }
@@ -791,6 +798,13 @@ export class PortalApi extends Construct {
       description: "Agent Factory Portal API: read-only platform data plus its own log and trace writes.",
       roles: [this.role],
     });
+    if (props.registryCacheTable) {
+      policy.addStatements(new PolicyStatement({
+        sid: "ReadRegistryDescriptorCache",
+        actions: ["dynamodb:BatchGetItem"],
+        resources: [props.registryCacheTable.tableArn],
+      }));
+    }
     policy.addStatements(
       new PolicyStatement({
         sid: "PortalWriteOwnLogs",
@@ -1012,6 +1026,8 @@ export class PortalApi extends Construct {
         ...(props.discoveryRegistry ? { PORTAL_DISCOVERY_REGISTRY_ID: props.discoveryRegistry.id } : {}),
         ...(props.ownerGroups ? { PORTAL_OWNER_GROUPS: JSON.stringify(props.ownerGroups) } : {}),
         ...(props.inactiveDays ? { PORTAL_INACTIVE_DAYS: String(props.inactiveDays) } : {}),
+        ...(registryInterval ? { PORTAL_REGISTRY_GET_INTERVAL_MS: String(registryInterval) } : {}),
+        ...(props.registryCacheTable ? { PORTAL_REGISTRY_CACHE_TABLE: props.registryCacheTable.tableName } : {}),
         PORTAL_CELLS: stack.toJsonString(cellsEnv),
         PORTAL_IDENTITY_PROVIDER: props.identityProvider,
         // The function verifies the caller's token itself, as the action functions do: no

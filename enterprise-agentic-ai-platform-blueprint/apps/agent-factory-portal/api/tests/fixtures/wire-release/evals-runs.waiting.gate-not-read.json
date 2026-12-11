@@ -14,7 +14,7 @@
       "started_by": "pipeline",
       "started_at": "2026-11-30T09:00:07Z",
       "finished_at": null,
-      "status": "running",
+      "status": "unknown",
       "config": {
         "version": 1,
         "dataset": "",
@@ -34,6 +34,7 @@
       "regressions": [],
       "pipeline": {
         "pipeline_name": "agenticai-workload-ws1-alpha-agent",
+        "pipeline_region": "eu-west-1",
         "execution_id": "aaaaaaaa-1111-4111-8111-aaaaaaaaaaa1",
         "status": "InProgress",
         "source_revision": "0123456789abcdef0123456789abcdef01234567",
@@ -59,7 +60,7 @@
       "started_by": "pipeline",
       "started_at": "2026-11-30T09:00:01Z",
       "finished_at": "2026-11-30T09:09:01Z",
-      "status": "error",
+      "status": "unknown",
       "config": {
         "version": 1,
         "dataset": "",
@@ -75,15 +76,11 @@
         }
       },
       "summary": null,
-      "gate": {
-        "passed": false,
-        "reasons": [
-          "The evaluation gate did not run in this execution (pipeline status Succeeded)."
-        ]
-      },
+      "gate": null,
       "regressions": [],
       "pipeline": {
         "pipeline_name": "agenticai-workload-ws1-alpha-agent",
+        "pipeline_region": "eu-west-1",
         "execution_id": "aaaaaaaa-0000-4000-8000-aaaaaaaaaaa0",
         "status": "Succeeded",
         "source_revision": "0123456789abcdef0123456789abcdef01234567",
@@ -113,7 +110,7 @@
     "started_by": "pipeline",
     "started_at": "2026-11-30T09:00:07Z",
     "finished_at": null,
-    "status": "running",
+    "status": "unknown",
     "config": {
       "version": 1,
       "dataset": "",
@@ -133,6 +130,7 @@
     "regressions": [],
     "pipeline": {
       "pipeline_name": "agenticai-workload-ws1-alpha-agent",
+      "pipeline_region": "eu-west-1",
       "execution_id": "aaaaaaaa-1111-4111-8111-aaaaaaaaaaa1",
       "status": "InProgress",
       "source_revision": "0123456789abcdef0123456789abcdef01234567",

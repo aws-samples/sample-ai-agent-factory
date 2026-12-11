@@ -1,6 +1,7 @@
 // Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 // SPDX-License-Identifier: MIT-0
-import type { Agent, GovernanceGraph, UserTenant } from '../../../api/client';
+import type { AgentContext } from '../../../api/agentContexts';
+import type { GovernanceGraph, UserTenant } from '../../../api/client';
 import { agentContext, isContained } from '../inventory';
 import { resolveTenantName } from '../tenantUi';
 
@@ -12,7 +13,7 @@ import { resolveTenantName } from '../tenantUi';
  */
 export function enrichGraph(
   graph: GovernanceGraph,
-  agents: readonly Agent[] | null | undefined,
+  agents: readonly AgentContext[] | null | undefined,
   tenants?: UserTenant[] | null,
 ): GovernanceGraph {
   if (!agents || agents.length === 0) return graph;

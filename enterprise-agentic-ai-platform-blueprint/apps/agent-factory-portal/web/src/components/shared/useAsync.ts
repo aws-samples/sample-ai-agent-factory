@@ -25,7 +25,8 @@ interface Settled<T> {
 /**
  * Runs a read when the component mounts and whenever `deps` change. `deps` lists the inputs of
  * `load` and must hold only strings, numbers, booleans, null or undefined: they are compared by
- * their JSON form.
+ * their JSON form. The callback receives true after a reload, and a signal that aborts on
+ * unmount or when this read is superseded.
  *
  * Each run is identified by a request token. A result is stored with the token of the run that
  * produced it, and only the result of the current run is exposed, so a response that arrives
@@ -34,7 +35,7 @@ interface Settled<T> {
  * new one arrives, so the screen does not blank while it refreshes.
  */
 export function useAsync<T>(
-  load: () => Promise<T>,
+  load: (isRetry: boolean, signal: AbortSignal) => Promise<T>,
   deps: readonly (string | number | boolean | null | undefined)[],
   fallbackError: string,
   opts: { keepPreviousOnReload?: boolean } = {},
@@ -47,16 +48,16 @@ export function useAsync<T>(
   const [settled, setSettled] = useState<Settled<T> | null>(null);
 
   useEffect(() => {
-    let cancelled = false;
-    load()
+    const controller = new AbortController();
+    load(nonce > 0, controller.signal)
       .then((data) => {
-        if (!cancelled) setSettled({ request, inputs, data, error: null, cause: null });
+        if (!controller.signal.aborted) setSettled({ request, inputs, data, error: null, cause: null });
       })
       .catch((err: unknown) => {
-        if (!cancelled) setSettled({ request, inputs, data: null, error: errorMessage(err, fallbackError), cause: err });
+        if (!controller.signal.aborted) setSettled({ request, inputs, data: null, error: errorMessage(err, fallbackError), cause: err });
       });
     return () => {
-      cancelled = true;
+      controller.abort();
     };
     // `load` and `fallbackError` are read for the run that `request` identifies.
     // eslint-disable-next-line react-hooks/exhaustive-deps

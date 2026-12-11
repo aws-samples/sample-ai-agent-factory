@@ -72,6 +72,7 @@ import {
   PortalIdentityProvider,
   PortalOnboardingRepository,
   PortalOriginSecrets,
+  PortalRegistryCache,
   PortalReadScope,
   PortalRole,
   PortalWebHosting,
@@ -204,6 +205,10 @@ export interface AgentFactoryPortalStackProps extends StackProps {
   readonly ownerGroups?: readonly string[];
   /** Days without an invocation after which an agent is flagged inactive. */
   readonly inactiveDays?: number;
+  /** Optional spacing of GetRegistryRecord attempts in each read API execution environment. */
+  readonly registryGetIntervalMs?: number;
+  /** Share versioned Registry descriptors across readers. Enabled by default in production. */
+  readonly registryCache?: boolean;
   /**
    * Registry the portal reads and, with governed actions, writes agent
    * records to. Defaults to the Platform Registry of the environment
@@ -393,6 +398,8 @@ export class AgentFactoryPortalStack extends Stack {
       discoveryRegistry,
       ownerGroups,
       inactiveDays,
+      registryGetIntervalMs,
+      registryCache = environment === "prod",
       originSecretGeneration,
       dataClassificationTag,
       onboardingRepository,
@@ -537,6 +544,18 @@ export class AgentFactoryPortalStack extends Stack {
         })
       : undefined;
 
+    const descriptorCache = registryCache
+      ? new PortalRegistryCache(this, "RegistryCache", {
+          environment,
+          codePath: apiCodePath,
+          registryId,
+          registryArn,
+          agentRegistry,
+          discoveryRegistry,
+          logsKey,
+          alarmTopicArn,
+        })
+      : undefined;
     const api = new PortalApi(this, "Api", {
       environment,
       codePath: apiCodePath,
@@ -559,6 +578,8 @@ export class AgentFactoryPortalStack extends Stack {
       discoveryRegistry,
       ownerGroups,
       inactiveDays,
+      registryGetIntervalMs,
+      registryCacheTable: descriptorCache?.table,
       originSecrets: originSecrets.accepted,
       dataClassificationTag,
       costTable: billedCost?.table,

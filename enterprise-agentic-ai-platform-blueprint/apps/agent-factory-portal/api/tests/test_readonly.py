@@ -64,6 +64,7 @@ APPROVER_FILES = [
 
 # boto3 operation -> IAM action(s)
 READ_OPERATIONS = {
+    "batch_get_item": {"dynamodb:BatchGetItem"},
     "assume_role": {"sts:AssumeRole"},
     "list_registry_records": {"agent-registry:ListRegistryRecords"},
     "get_registry_record": {"agent-registry:GetRegistryRecord"},
@@ -256,7 +257,7 @@ MUTATING = re.compile(
     r"associate|disassociate|set|modify|remove|add|enable|disable|cancel|approve|reject|batch|transact)_"
 )
 # start_query starts a read-only Logs Insights query.
-READ_ONLY_EXCEPTIONS = {"start_query"}
+READ_ONLY_EXCEPTIONS = {"start_query", "batch_get_item"}
 CALL = re.compile(r"\bclient\.([a-z0-9_]+)\(")
 PAGINATED = re.compile(r"""(?:paginate\(\s*[a-z_.()"\s]*?,|get_paginator\()\s*"([a-z0-9_]+)\"""")
 OTHER_CALL = re.compile(r"\.(assume_role)\(")
@@ -792,9 +793,10 @@ def test_read_role_document_has_no_mutating_action():
     for action in set().union(*(documented(section) for section in sections)):
         name = action.split(":")[1]
         # ``budgets:ViewBudget`` is the action that authorizes the read of a budget (DescribeBudget).
-        assert name.startswith(("List", "Get", "Describe", "Query", "AssumeRole", "View")) or (
-            action == "logs:StartQuery"
-        ), action
+        assert name.startswith(("List", "Get", "Describe", "Query", "AssumeRole", "View")) or action in {
+            "logs:StartQuery",
+            "dynamodb:BatchGetItem",
+        }, action
 
 
 def test_read_routes_register_get_only():

@@ -1,17 +1,21 @@
 // SPDX-License-Identifier: Apache-2.0
 // Derived from Agentic Governance Platform (Apache-2.0); modified for the Agent Factory Portal.
 import { describe, expect, it } from 'vitest';
-import type { EvalRun } from '../../../api/client';
+import type { EvalRun, ReleaseEvidence } from '../../../api/client';
 import tabSrc from './EvaluationsTab.tsx?raw';
 import {
+  EVALUATION_LABEL,
   STALE_RUNNING_MS,
   buildLabel,
   checksText,
   currentBuild,
+  evaluationState,
+  executionUrl,
   gateCard,
   isRunActive,
   judgeLabel,
   judgesText,
+  recentRunFacts,
   runLabels,
   shortBuildTag,
   shortDigest,
@@ -139,6 +143,86 @@ describe('gateCard', () => {
   it('tolerates a run without a gate configuration', () => {
     const bare = run({ config: undefined as never, gate: { passed: true, reasons: [] } });
     expect(() => gateCard({ currentBuild: DIGEST, currentRun: bare, now: NOW })).not.toThrow();
+  });
+});
+
+describe('CodePipeline evaluation evidence', () => {
+  const pipeline = { execution_id: 'run-1', pipeline_name: 'workload', status: 'InProgress', evaluation_gate_status: null };
+  const absent: ReleaseEvidence = { execution_id: 'run-1', pipeline_name: 'workload', evaluation_gate: { in_pipeline: false } };
+
+  it('links only the reported execution on the commercial AWS Console', () => {
+    const id = 'cccccccc-3333-4333-8333-ccccccccccc3';
+    const source = { ...pipeline, execution_id: id, pipeline_name: 'workload-team.1', pipeline_region: 'eu-west-1' };
+    const item = run({ run_id: id, pipeline: source });
+    expect(executionUrl(item)).toBe(`https://console.aws.amazon.com/codesuite/codepipeline/pipelines/workload-team.1/executions/${id}/timeline?region=eu-west-1`);
+    for (const extra of [
+      { pipeline_name: '//othersite.example' }, { pipeline_name: '..' }, { pipeline_name: '%2F' }, { pipeline_name: '' },
+      { pipeline_region: 'cn-north-1' }, { pipeline_region: 'us-gov-west-1' }, { pipeline_region: 'eu-west-1#fragment' },
+      { pipeline_region: null }, { execution_id: 'aaaaaaaa-3333-4333-8333-ccccccccccc3' },
+    ]) {
+      expect(executionUrl({ ...item, pipeline: { ...source, ...extra } })).toBeNull();
+    }
+    expect(executionUrl(run({ pipeline }))).toBeNull();
+    expect(executionUrl(run())).toBeNull();
+    expect(tabSrc).toContain('Open execution in AWS CodePipeline');
+  });
+
+  it('distinguishes unreported checks and judges from zero and displays the service trigger', () => {
+    const item = run({ pipeline: { ...pipeline, trigger_type: 'StartPipelineExecution' }, summary: null, trigger: 'auto' });
+    expect(recentRunFacts(item)).toEqual({
+      checks: 'Not reported', judges: [], emptyJudges: 'Not reported', trigger: 'StartPipelineExecution',
+    });
+    expect(recentRunFacts({ ...item, pipeline }).trigger).toBe('Not reported');
+    const actual = recentRunFacts(run({ trigger: 'manual', summary: { items: 0, checks_passed: 0, checks_failed: 0, judge_means: {} } }));
+    expect(actual).toEqual({ checks: '0 passed · 0 failed', judges: [], emptyJudges: 'None', trigger: 'manual' });
+  });
+
+  it('describes the Portal approval rule on a failed pipeline gate', () => {
+    const failed = run({ status: 'failed', pipeline: { ...pipeline, evaluation_gate_status: 'Failed' } });
+    expect(gateCard({ currentBuild: DIGEST, currentRun: failed, now: NOW }).detail)
+      .toBe('The portal requires a passing EvaluationGate to approve this execution.');
+    expect(gateCard({ currentBuild: DIGEST, currentRun: { ...failed, pipeline: null, gate: null }, now: NOW }).detail).toContain('override');
+  });
+
+  it('shows a matching release with no configured gate in the current card and recent run', () => {
+    const legacy = run({ pipeline, status: 'running', gate: null });
+    expect(gateCard({ currentBuild: null, currentRun: legacy, now: NOW, evidence: absent }).headline).toBe('No evaluation gate configured');
+    expect(EVALUATION_LABEL[evaluationState(legacy, absent)]).toBe('No evaluation gate configured');
+    for (const evidence of [{ ...absent, execution_id: 'another' }, { ...absent, pipeline_name: 'another' }]) {
+      expect(evaluationState(legacy, evidence)).toBe('unknown');
+    }
+  });
+
+  it('keeps a pending or rejected execution without a recorded gate distinct from a failed or unreadable evaluation', () => {
+    for (const status of ['Failed', 'InProgress', 'Stopping', 'Succeeded']) {
+      const item = run({ pipeline: { ...pipeline, status }, status: 'not_observed', gate: null });
+      expect(gateCard({ currentBuild: DIGEST, currentRun: item, now: NOW }).headline).toBe('No evaluation recorded');
+      expect(EVALUATION_LABEL[evaluationState(item)]).toBe('No evaluation recorded');
+      expect(evaluationState({ ...item, status: 'unknown' })).toBe('unknown');
+      expect(evaluationState(item, { ...absent, evaluation_gate: { in_pipeline: true, read: false } })).toBe('unknown');
+    }
+  });
+
+  it('keeps the current decision evidence authoritative over an earlier successful read', () => {
+    const earlier = run({ pipeline: { ...pipeline, evaluation_gate_status: 'Succeeded' } });
+    for (const [gate, expected] of [
+      [{ in_pipeline: true, read: false }, 'unknown'],
+      [{ in_pipeline: true, read: true, status: null }, 'not_observed'],
+      [null, 'unknown'],
+    ] as const) {
+      const evidence = { ...absent, evaluation_gate: gate };
+      expect(evaluationState(earlier, evidence)).toBe(expected);
+      expect(gateCard({ currentRun: earlier, currentBuild: DIGEST, now: NOW, evidence }).headline)
+        .toBe(EVALUATION_LABEL[expected]);
+    }
+  });
+
+  it('uses the action status and accepts a long-running observed gate regardless of when its pipeline started', () => {
+    const item = run({ pipeline: { ...pipeline, evaluation_gate_status: 'InProgress' }, status: 'running', started_at: '2025-01-01', gate: null });
+    expect(gateCard({ currentBuild: DIGEST, currentRun: item, now: NOW }).state).toBe('running');
+    expect(evaluationState({ ...item, pipeline: { ...pipeline, evaluation_gate_status: 'Failed' } })).toBe('failed');
+    expect(evaluationState({ ...item, pipeline: { ...pipeline, evaluation_gate_status: 'Succeeded' } })).toBe('passed');
+    expect(evaluationState({ ...item, pipeline: { ...pipeline, execution_id: 'different', evaluation_gate_status: 'Succeeded' } })).toBe('unknown');
   });
 });
 

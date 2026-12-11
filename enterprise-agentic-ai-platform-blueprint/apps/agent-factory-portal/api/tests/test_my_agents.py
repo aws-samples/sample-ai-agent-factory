@@ -568,13 +568,62 @@ def test_a_failed_read_of_the_newest_execution_raises_and_the_release_evidence_k
     # Twin: without the failure it is read.
     fake.action_failures.clear()
     assert pipeline_reads.latest_execution(fake, "p")["gate"]["status"] == "Failed"
-    # The release evidence reads every recent execution and, as before, goes on without a gate it could not read.
+    # The release evidence still lists the execution, explicitly marking its gate history unreadable.
     fake.action_failures["c"] = client_error("ThrottlingException", "ListActionExecutions")
     listed = pipeline_reads.recent_executions(fake, "p")
+    assert [item["gate_read"] for item in listed] == [True, False]
     assert [(i["execution"]["pipelineExecutionId"], (i["gate"] or {}).get("status")) for i in listed] == [
         ("a", "Succeeded"),
         ("c", None),
     ]
+
+
+def test_recent_evaluation_history_binds_the_newest_retry_and_requires_complete_pages():
+    class Pages(list):
+        resume_token = None
+
+    class History:
+        def list_pipeline_executions(self, **kwargs):
+            return {"pipelineExecutionSummaries": [execution("this", status="Failed"), execution("empty")]}
+
+        def get_paginator(self, name):
+            return self
+
+        def paginate(self, pipelineName, filter, PaginationConfig):  # noqa: A002, N803
+            if filter["pipelineExecutionId"] == "empty":
+                return Pages([{"actionExecutionDetails": []}])
+            gate = {
+                "actionName": "EvaluationGate",
+                "pipelineExecutionId": "this",
+                "status": "InProgress",
+                "startTime": T0,
+            }
+            return Pages(
+                [
+                    {"actionExecutionDetails": [gate]},
+                    {
+                        "actionExecutionDetails": [
+                            dict(gate, status="Failed", startTime=T0 + dt.timedelta(minutes=3)),
+                            dict(
+                                gate,
+                                pipelineExecutionId="other",
+                                status="Succeeded",
+                                startTime=T0 + dt.timedelta(minutes=4),
+                            ),
+                        ]
+                    },
+                ]
+            )
+
+    def statuses():
+        items = pipeline_reads.recent_executions(History(), "workload")
+        from portal_api.mappers.release import eval_run
+
+        return [(eval_run("a", "prod", "workload", i).status, i["gate_read"]) for i in items]
+
+    assert statuses() == [("failed", True), ("not_observed", True)]
+    Pages.resume_token = "unread-continuation"
+    assert statuses() == [("unknown", False), ("unknown", False)]
 
 
 # --- 3. the bounds ----------------------------------------------------------------------------------------

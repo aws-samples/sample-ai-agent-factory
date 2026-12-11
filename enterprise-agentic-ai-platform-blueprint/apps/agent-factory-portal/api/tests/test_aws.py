@@ -5,11 +5,17 @@
 from __future__ import annotations
 
 import datetime as dt
+from threading import Barrier
+from unittest.mock import Mock
 
 import boto3
+import pytest
+from botocore import endpoint
+from botocore.awsrequest import AWSResponse
+from botocore.exceptions import ClientError, ConnectTimeoutError, ReadTimeoutError
 from botocore.stub import Stubber
 
-from portal_api.aws import agentcore, cloudwatch, guardrails, registry
+from portal_api.aws import agentcore, cloudwatch, deadline, guardrails, parallel, registry, session
 from portal_api.aws.cache import TTLCache
 from portal_api.aws.session import AwsClients, error_code
 from portal_api.config import load_settings
@@ -93,6 +99,44 @@ def test_registry_service_is_available_in_the_pinned_sdk():
     assert {"ListRegistryRecords", "GetRegistryRecord"} <= operations
 
 
+@pytest.mark.parametrize("interval", [0, 667])
+def test_reader_paces_registry_http_attempts_including_retries_only_for_get(monkeypatch, interval):
+    now = 100.0
+    attempts = []
+    responses = iter([429, 200, 200, 200, 200])
+
+    def advance(seconds):
+        nonlocal now
+        now += seconds
+
+    def respond(request, **_):
+        attempts.append(now)
+        status = next(responses)
+        raw = Mock()
+        raw.stream.return_value = [b"{}"]
+        return AWSResponse(
+            request.url, status, {"x-amzn-errortype": "ThrottlingException"} if status == 429 else {}, raw
+        )
+
+    monkeypatch.setattr(session, "monotonic", lambda: now)
+    monkeypatch.setattr(session, "sleep", advance)
+    clients = AwsClients(session=boto3.session.Session(region_name=REGION, **CREDS), registry_get_interval_ms=interval)
+    client = clients.platform("agent-registry-control", REGION)
+    assert clients.platform("agent-registry-control", REGION) is client
+    client.meta.events.register("before-send", respond)
+    # The standard SDK retry handler processes a real modeled 429. Skip only its random
+    # backoff, so the worst-case zero-backoff retry must still obey the portal's spacing.
+    monkeypatch.setattr(endpoint.time, "sleep", lambda _: None)
+    args = {"registryId": "REGISTRYID000001", "recordId": "recAAAAAAAAA1"}
+    client.get_registry_record(**args)
+    client.list_registry_records(registryId=args["registryId"])
+    client.get_registry_record(**args)
+    advance(10)
+    client.get_registry_record(**args)
+    step = interval / 1000
+    assert attempts == pytest.approx([100, 100 + step, 100 + step, 100 + 2 * step, 110 + 2 * step])
+
+
 def test_registry_list_records_paginates_and_fetches_descriptors():
     client = _client("agent-registry-control")
     arn = f"arn:aws:agent-registry:{REGION}:{PLATFORM_ACCOUNT}:registry/REGISTRYID000001"
@@ -140,6 +184,36 @@ def test_registry_list_records_paginates_and_fetches_descriptors():
     assert [r["recordId"] for r in records] == ["recAAAAAAAAA1", "recAAAAAAAAA2"]
     assert all(r["descriptors"]["custom"]["data"] for r in records)
     assert all("ResponseMetadata" not in r for r in records)
+
+
+@pytest.mark.parametrize("lookup", ["list_records", "get_records"])
+def test_bulk_registry_reads_use_two_workers_and_preserve_partial_results(monkeypatch, lookup):
+    ids = ["first", "second", "unreadable", "last"]
+    summaries = [{"recordId": record_id} for record_id in ids]
+    first_pair = Barrier(2, timeout=5)
+    pool = Mock(wraps=parallel.ThreadPoolExecutor)
+    monkeypatch.setattr(parallel, "ThreadPoolExecutor", pool)
+
+    def read(**params):
+        assert params["registryId"] == "registry"
+        record_id = params["recordId"]
+        if record_id in ids[:2]:
+            first_pair.wait()  # Both reads must be in flight together.
+        if record_id == "unreadable":
+            raise RuntimeError("unavailable")
+        return {"recordId": record_id, "name": record_id, "ResponseMetadata": {}}
+
+    client = FakeClient({"list_registry_records": [{"registryRecords": summaries}], "get_registry_record": read})
+    full = {i: {"recordId": i, "name": i} for i in ids if i != "unreadable"}
+    if lookup == "list_records":
+        records = registry.list_records(client, "registry")
+        assert records == [full.get(s["recordId"], s) for s in summaries]
+        assert [r["recordId"] for r in records if isinstance(r, registry.UnreadRecord)] == ["unreadable"]
+    else:
+        assert registry.get_records(client, "registry", ids) == full
+    assert pool.call_count == 1
+    assert pool.call_args.kwargs["max_workers"] == 2
+    assert sorted(params["recordId"] for name, params in client.calls if name == "get_registry_record") == sorted(ids)
 
 
 def test_describe_alarms_uses_the_prefix_and_both_alarm_types():
@@ -579,3 +653,49 @@ def test_an_attestation_is_written_with_a_put_the_sdk_accepts_and_replaces_only_
         else:
             raise AssertionError("a write that failed must not be reported as done")
         stub.assert_no_pending_responses()
+
+
+@pytest.mark.parametrize("timeout", [ConnectTimeoutError, ReadTimeoutError])
+def test_dashboard_policy_facts_retries_only_the_timed_out_read_once(timeout):
+    client = Mock()
+    client.get_resource_policy.side_effect = [timeout(endpoint_url="example"), {}]
+    with deadline.dashboard_budget(20):
+        assert agentcore.policy_facts(client, "runtime") == (False, False)
+    assert [c.kwargs for c in client.get_resource_policy.call_args_list] == [{"resourceArn": "runtime"}] * 2
+    assert [c[0] for c in client.mock_calls] == ["get_resource_policy"] * 2
+
+
+def test_dashboard_policy_facts_stays_unknown_on_two_timeouts_or_a_denied_read():
+    client = Mock()
+    client.get_resource_policy.side_effect = ReadTimeoutError(endpoint_url="example")
+    with deadline.dashboard_budget(20):
+        assert agentcore.policy_facts(client, "runtime") == (None, None)
+    assert client.get_resource_policy.call_count == 2
+    client.reset_mock()
+    client.get_resource_policy.side_effect = ClientError(
+        {"Error": {"Code": "AccessDeniedException"}}, "GetResourcePolicy"
+    )
+    with deadline.dashboard_budget(20):
+        assert agentcore.policy_facts(client, "runtime") == (None, None)
+    client.get_resource_policy.assert_called_once_with(resourceArn="runtime")
+
+
+def test_policy_read_does_not_retry_outside_dashboard_or_when_the_first_attempt_uses_its_budget(monkeypatch):
+    client = Mock()
+    client.get_resource_policy.side_effect = ReadTimeoutError(endpoint_url="example")
+    assert agentcore.policy_facts(client, "runtime") == (None, None)
+    client.get_resource_policy.assert_called_once_with(resourceArn="runtime")
+    client.reset_mock()
+    clock = Mock(return_value=100)
+    monkeypatch.setattr(deadline, "time", Mock(monotonic=clock))
+
+    def timeout(**_):
+        clock.return_value = 118
+        raise ReadTimeoutError(endpoint_url="example")
+
+    client.get_resource_policy.side_effect = timeout
+    with deadline.dashboard_budget(20):
+        assert agentcore.policy_facts(client, "runtime") == (None, None)
+        with pytest.raises(deadline.ReadDeadlineExceeded):
+            deadline.check()
+    client.get_resource_policy.assert_called_once_with(resourceArn="runtime")

@@ -60,7 +60,7 @@ from tests.release_fakes import (
     stack_actions,
     workload_stages,
 )
-from tests.test_release_read import BETA, PIPELINE_WS1, PIPELINE_WS2, Decider, reconfigure, runs
+from tests.test_release_read import BETA, PIPELINE_WS1, PIPELINE_WS2, Decider, assert_execution_reads, reconfigure, runs
 
 # --- the user pool's own group for an identity provider ------------------------------------------------------
 
@@ -267,11 +267,6 @@ def approval_in_state(world: World, pipeline: str, action: str = "ProdApproval")
     return next(found for found in prod["actionStates"] if found["actionName"] == action)["latestExecution"]
 
 
-def listings(world: World) -> list[dict[str, Any]]:
-    """Every list of the action executions of one execution that the release read asked for."""
-    return [a for o, a in world.pipelines.calls if o == "list_action_executions" and "PaginationConfig" in a]
-
-
 def test_since_when_an_approval_waits_is_the_start_of_its_action_execution(monkeypatch):
     world = World(monkeypatch, release=True)
     approval = world.pipelines.approval(PIPELINE_WS1)
@@ -286,7 +281,7 @@ def test_since_when_an_approval_waits_is_the_start_of_its_action_execution(monke
     # One list of the execution that waits, for the gate and the time together, and kept for every caller.
     for claims in (w.DEV1, w.PLATFORM, w.APPROVER1):
         assert runs(world, claims)["pending_approval"]["waiting_since"] == stamp(approval.started)
-    assert [call["filter"] for call in listings(world)] == [{"pipelineExecutionId": w.RELEASE_WAITING["ws1"]}]
+    assert_execution_reads(world, body, waiting=w.RELEASE_WAITING["ws1"])
     assert world.pipelines.operations().count("get_pipeline_state") == 1
     # The hash of the evidence is of the document with the time in it.
     assert body["release_evidence"]["evidence_sha256"] == release.evidence_sha256(body["release_evidence"])

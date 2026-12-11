@@ -1887,9 +1887,17 @@ describe("Phase 34 — the scoped CloudFormation execution policies hold what th
     const actions = [...portalDocument.Statement, ...extension.Statement].flatMap((statement) => [statement.Action].flat());
     expect(actions.filter((action) => action.startsWith("codepipeline:") || action.startsWith("agent-registry:"))).toEqual([]);
     expect(actions.filter((action) => /^dynamodb:(PutItem|Query|GetItem|Scan|DeleteItem|UpdateItem)$/.test(action))).toEqual([]);
-    // In the second document: IAM for the three roles, beside the secrets and the schedule.
-    const extensionActions = extension.Statement.flatMap((statement) => [statement.Action].flat());
-    expect(extensionActions.filter((action) => !/^(secretsmanager|events|iam):/.test(action))).toEqual([]);
+    // Only the descriptor cache tables can have their expiry configured. The extension has no other DynamoDB access.
+    const ttl = extension.Statement.filter((statement) => statement.Sid === "ExpireRegistryDescriptors");
+    expect(ttl).toEqual([{
+      Sid: "ExpireRegistryDescriptors",
+      Effect: "Allow",
+      Action: "dynamodb:UpdateTimeToLive",
+      Resource: ["nonprod", "prod"].map((environment) =>
+        `arn:aws:dynamodb:${REGION}:${PLATFORM}:table/AgenticAI-AgentFactoryPortal-${environment}-RegistryCacheDescriptors`),
+    }]);
+    const remainingActions = extension.Statement.filter((statement) => !ttl.includes(statement)).flatMap((statement) => [statement.Action].flat());
+    expect(remainingActions.filter((action) => !/^(secretsmanager|events|iam):/.test(action))).toEqual([]);
     const iam = extension.Statement.filter((statement) => [statement.Action].flat().some((action) => action.startsWith("iam:")));
     expect(iam.map((statement) => statement.Sid)).toEqual(["ManagePortalGovernanceRoles", "PassPortalGovernanceRolesToLambda"]);
     // No statement of it is on every resource but the one action that has no resource type.

@@ -17,3 +17,4 @@ export * from "./portal-fleet-reader-role-construct";
 export * from "./portal-identity-construct";
 export * from "./portal-origin-secret-construct";
 export * from "./portal-web-construct";
+export * from "./portal-registry-cache";

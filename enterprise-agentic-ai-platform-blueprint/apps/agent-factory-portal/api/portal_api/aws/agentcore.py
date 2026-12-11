@@ -7,9 +7,10 @@ from __future__ import annotations
 import logging
 from typing import Any
 
-from botocore.exceptions import ClientError
+from botocore.exceptions import ClientError, ConnectTimeoutError, ReadTimeoutError
 
 from portal_api import containment_policy
+from portal_api.aws import deadline
 from portal_api.aws.parallel import pmap
 from portal_api.aws.session import error_code, paginate
 
@@ -74,7 +75,15 @@ def policy_facts(client: Any, runtime_arn: str) -> tuple[bool | None, bool | Non
     that was read cannot be parsed.
     """
     try:
-        policy = resource_policy(client, runtime_arn)
+        try:
+            policy = resource_policy(client, runtime_arn)
+        except (ConnectTimeoutError, ReadTimeoutError):
+            # Interactive inventory uses a single SDK attempt. A transient socket timeout
+            # on this idempotent read can recover on a second send within the same deadline.
+            if not deadline.active():
+                raise
+            deadline.check(deadline.SEND_RESERVE)
+            policy = resource_policy(client, runtime_arn)
     except Exception as exc:  # noqa: BLE001 - unknown is reported as unknown
         logger.warning("Runtime resource policy could not be read: %s", error_code(exc))
         return None, None

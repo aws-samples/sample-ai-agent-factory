@@ -1,8 +1,8 @@
 // Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 // SPDX-License-Identifier: MIT-0
+import { readAgentContexts } from '../api/agentContexts';
 import { useMemo } from 'react';
 import { useNavigate, useParams } from 'react-router-dom';
-import { agentsApi } from '../api/client';
 import EvaluationsTab from './governance/agent-tabs/EvaluationsTab';
 import { agentContext, isContained } from './governance/inventory';
 import { resolveTenantName } from './governance/tenantUi';
@@ -19,7 +19,7 @@ export default function ReleaseEvidence() {
   const { agentId } = useParams();
   const navigate = useNavigate();
   const { user } = useUser();
-  const agents = useAsync(() => agentsApi.list(), [], 'Failed to load agents.');
+  const agents = useAsync((_, signal) => readAgentContexts(signal), [], 'Failed to load agents.');
   const sorted = useMemo(() => [...(agents.data ?? [])].sort((a, b) => a.name.localeCompare(b.name) || a.id.localeCompare(b.id)), [agents.data]);
 
   return (
@@ -55,13 +55,12 @@ export default function ReleaseEvidence() {
               })}
             </select>
           </div>
-          {agentId ? (
-            <EvaluationsTab key={agentId} agentId={agentId} />
-          ) : (
+          {!agentId && (
             <EmptyCard title="Select an agent" body="Choose an agent above to see the evidence recorded for its builds." />
           )}
         </>
       )}
+      {agentId && <EvaluationsTab key={agentId} agentId={agentId} />}
     </Page>
   );
 }

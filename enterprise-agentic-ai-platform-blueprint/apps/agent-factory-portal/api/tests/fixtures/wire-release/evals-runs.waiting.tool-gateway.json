@@ -14,7 +14,7 @@
       "started_by": "pipeline",
       "started_at": "2026-11-30T09:00:13Z",
       "finished_at": null,
-      "status": "running",
+      "status": "not_observed",
       "config": {
         "version": 1,
         "dataset": "",
@@ -34,6 +34,7 @@
       "regressions": [],
       "pipeline": {
         "pipeline_name": "agenticai-workload-ws2-beta-agent",
+        "pipeline_region": "eu-west-1",
         "execution_id": "ffffffff-5555-4555-8555-fffffffffff5",
         "status": "InProgress",
         "source_revision": "0123456789abcdef0123456789abcdef01234567",
@@ -63,7 +64,7 @@
     "started_by": "pipeline",
     "started_at": "2026-11-30T09:00:13Z",
     "finished_at": null,
-    "status": "running",
+    "status": "not_observed",
     "config": {
       "version": 1,
       "dataset": "",
@@ -83,6 +84,7 @@
     "regressions": [],
     "pipeline": {
       "pipeline_name": "agenticai-workload-ws2-beta-agent",
+      "pipeline_region": "eu-west-1",
       "execution_id": "ffffffff-5555-4555-8555-fffffffffff5",
       "status": "InProgress",
       "source_revision": "0123456789abcdef0123456789abcdef01234567",

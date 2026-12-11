@@ -6,6 +6,8 @@ import { agentsApi, fleetApi, omniApi } from '../api/client';
 import type { Agent, UserTenant } from '../api/client';
 import { attentionList, attentionTiles, gatewaysLine, partitionTiles, riskTiles, summaryNotes, type SummaryTile } from './fleetSummary';
 import { useUser } from '../contexts/UserContext';
+import { createFleetDashboardReader, fleetRetry, OversizedFleetSection } from './fleetDashboard';
+import FleetAgentDirectory from './FleetAgentDirectory';
 import { cellStateView, fleetTotals, sortCells } from './fleetHealth';
 import FleetPostureCard from './FleetPostureCard';
 import { DataNotes } from './governance/agent-tabs/ObsEmptyCard';
@@ -98,11 +100,19 @@ function AttentionRow({ agent, tenants }: { agent: Agent; tenants: UserTenant[] 
  */
 export default function Fleet() {
   const { user } = useUser();
-  const [hours, setHours] = useState(OBSERVED_WINDOWS[0].hours);
-  const summary = useAsync(() => fleetApi.summary(), [], 'Failed to load the fleet summary.');
-  const agents = useAsync(() => agentsApi.list(), [], 'Failed to load agents.');
-  const health = useAsync(() => fleetApi.health(), [], 'Failed to load fleet health.');
-  const observed = useAsync(() => omniApi.observedServices(hours), [hours], 'Failed to load the agents seen in telemetry.');
+  const [read] = useState(() => createFleetDashboardReader());
+  const [selectedHours, setHours] = useState<number | null>(null);
+  const hours = selectedHours ?? OBSERVED_WINDOWS[0].hours;
+  const summary = useAsync((retry) => read('summary', fleetApi.summary, retry), [], 'Failed to load the fleet summary.');
+  const agents = useAsync((retry) => read('agents', () => agentsApi.list(), retry), [], 'Failed to load agents.');
+  const health = useAsync((retry) => read('health', fleetApi.health, retry), [], 'Failed to load fleet health.');
+  const posture = useAsync((retry) => read('posture', fleetApi.posture, retry), [], 'Failed to load the posture sources.');
+  const observed = useAsync(
+    (retry) => selectedHours === null
+      ? read('observed', () => omniApi.observedServices(hours), retry)
+      : omniApi.observedServices(hours),
+    [selectedHours], 'Failed to load the agents seen in telemetry.',
+  );
 
   const agentById = useMemo(() => new Map((agents.data ?? []).map((a) => [a.id, a])), [agents.data]);
   const cells = useMemo(() => sortCells(health.data?.cells ?? []), [health.data]);
@@ -132,7 +142,7 @@ export default function Fleet() {
         {summary.loading ? (
           <Loading label="Loading the fleet summary…" />
         ) : summary.error ? (
-          <ErrorCard title="Couldn’t load the fleet summary" message={summary.error} onRetry={summary.reload} />
+          <ErrorCard title="Couldn’t load the fleet summary" message={summary.error} onRetry={fleetRetry(summary.cause, summary.reload)} />
         ) : (
           <>
             <DataNotes notes={summaryNotes(summary.data)} />
@@ -166,6 +176,8 @@ export default function Fleet() {
         <h2 id="fleet-attention" className="text-base font-semibold text-slate-900 mb-3">Needs attention</h2>
         {agents.loading ? (
           <Loading label="Loading…" />
+        ) : agents.cause instanceof OversizedFleetSection ? (
+          <FleetAgentDirectory fromFleet />
         ) : agents.error ? (
           <ErrorCard title="Couldn’t load agents" message={agents.error} onRetry={agents.reload} />
         ) : attention.total === 0 ? (
@@ -199,7 +211,7 @@ export default function Fleet() {
         {health.loading ? (
           <Loading label="Loading fleet health…" />
         ) : health.error ? (
-          <ErrorCard title="Couldn’t load fleet health" message={health.error} onRetry={health.reload} />
+          <ErrorCard title="Couldn’t load fleet health" message={health.error} onRetry={fleetRetry(health.cause, health.reload)} />
         ) : cells.length === 0 ? (
           <div className={`${CARD} p-6 text-sm text-slate-600`}>{scopeWording('noCells', healthScoped)}</div>
         ) : (
@@ -263,7 +275,7 @@ export default function Fleet() {
       </section>
 
       {/* Each reads on its own and is absent against an API that does not serve it. */}
-      <FleetPostureCard />
+      <FleetPostureCard posture={posture} />
       <SharedAccountsCard />
 
       <section aria-labelledby="fleet-observed">
@@ -293,7 +305,7 @@ export default function Fleet() {
         {observed.loading ? (
           <Loading label="Loading what is observed in telemetry…" />
         ) : observed.error ? (
-          <ErrorCard title="Couldn’t load what is observed in telemetry" message={observed.error} onRetry={observed.reload} />
+          <ErrorCard title="Couldn’t load what is observed in telemetry" message={observed.error} onRetry={fleetRetry(observed.cause, observed.reload)} />
         ) : (
           <>
             <DataNotes notes={observedProblems} />

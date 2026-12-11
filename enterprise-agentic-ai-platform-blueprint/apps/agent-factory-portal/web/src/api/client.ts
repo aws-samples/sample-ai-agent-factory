@@ -984,7 +984,7 @@ export interface EvalConfig {
   gate: { checks: 'all_pass'; judge_min_mean: number };
 }
 
-export type EvalRunStatus = 'running' | 'passed' | 'failed' | 'error';
+export type EvalRunStatus = 'running' | 'passed' | 'failed' | 'error' | 'not_observed' | 'unknown';
 
 export interface EvalRunSummary {
   items: number;
@@ -1008,6 +1008,15 @@ export interface EvalRun {
   started_at: string;
   finished_at?: string | null;
   status: EvalRunStatus;
+  /** Present for a CodePipeline execution. Its overall status is separate from the evaluation action. */
+  pipeline?: {
+    execution_id: string;
+    pipeline_name?: string | null;
+    pipeline_region?: string | null;
+    trigger_type?: string | null;
+    status: string;
+    evaluation_gate_status?: string | null;
+  } | null;
   config: EvalConfig;
   summary?: EvalRunSummary | null;
   gate?: { passed: boolean; reasons: string[] } | null;
@@ -1613,7 +1622,7 @@ export interface FleetSummary {
   omni_domains?: OmniDomain[] | null;
   /**
    * The agents at high or critical risk, at most 20. The fleet page does not read it: it builds
-   * its own list from `GET /agents` so that flagged agents at a lower level are listed too.
+   * its own list from the inventory so that flagged agents at a lower level are listed too.
    */
   needs_attention?: unknown[] | null;
   warnings?: string[] | null;
@@ -1691,7 +1700,32 @@ export interface SharedAccount {
   tenant_tag_guard?: TenantTagGuard | null;
 }
 
+export interface FleetDashboardSections {
+  summary: FleetSummary;
+  agents: Agent[];
+  health: FleetHealth;
+  posture: FleetPosture | FleetPostureAccount[];
+  observed: ObservedServices;
+}
+
+/** Each section is read for the same caller. An unavailable section carries an error and null data. */
+export type FleetDashboard = {
+  [Section in keyof FleetDashboardSections]: FleetDashboardSections[Section] | null;
+} & {
+  errors: Partial<Record<keyof FleetDashboardSections, string>>;
+  oversized_sections?: (keyof FleetDashboardSections)[];
+};
+
+export interface FleetAgentsPage {
+  items: { id: string; name: string }[];
+  next_after: string | null;
+  read_scope: ReadScope;
+}
+
 export const fleetApi = {
+  dashboard: async (): Promise<FleetDashboard> => (await client.get<FleetDashboard>('/fleet/dashboard')).data,
+  agentsPage: async (q: string, after: string, filters?: Partial<Record<'flag' | 'risk' | 'state' | 'lifecycle' | 'account', string>> & { mine?: boolean }): Promise<FleetAgentsPage> =>
+    (await client.get<FleetAgentsPage>('/fleet/agents-page', { params: { q, after, ...filters } })).data,
   health: async (): Promise<FleetHealth> => (await client.get<FleetHealth>('/fleet/health')).data,
   summary: async (): Promise<FleetSummary> => (await client.get<FleetSummary>('/fleet/summary')).data,
   /** Answers 404 on an API that does not serve it; the fleet page then shows no such section. */

@@ -5,11 +5,12 @@ blueprint's planes (developer experience, platform control, assurance and
 operations). It serves blueprint data in the response shapes the portal front
 end (`../web`) already uses.
 
-The bundle holds ten Lambda functions, each with an IAM role of its own:
+Each Lambda function in the bundle has its own IAM role.
 
 | Handler | Purpose |
 | --- | --- |
 | `handler.handler` | The read API. Every route is a `GET` |
+| `registry_cache_handler.handler` | Refreshes the private Fleet descriptor cache from the configured registries on a schedule. The read API can look up cached rows. Only the refresh function can write them. |
 | `registrar_handler.handler` | Create, update, submit and delete agent records |
 | `approver_handler.handler` | Approve or reject a submitted agent record; retire a record; attest its periodic review |
 | `containment_handler.handler` | Contain or release an agent's Runtime |
@@ -81,6 +82,7 @@ Run locally there is no authorizer, neither header is needed, and
 | `/principals/{id}`, `/governance-graph/principals/{id}` | Detail of an owner group that appears in the graph |
 | `/observability/settings`, `/observability/metrics` | CloudWatch back end marker; fleet metrics per agent |
 | `/guardrails`, `/guardrails/{id}` | Amazon Bedrock guardrails in the platform account. Filtered to those that carry the configured tag when one is set; otherwise all of them |
+| `/fleet/dashboard` | Initial Fleet view with `summary`, `agents`, `health`, `posture`, and the 24-hour `observed` telemetry from one caller-scoped inventory. An unavailable section is `null` with an entry in `errors`. Cell health can still be returned when registry reads fail. |
 | `/fleet/health` | Per cell: CloudWatch alarms by name prefix, reduced to `healthy`, `needs_attention`, `critical` or `no_data`. An unreachable cell is reported, not fatal |
 | `/fleet/summary` | Counts of agents by inventory state, lifecycle, risk level and flag, and of gateways by policy mode (`gateways_by_policy_mode`: `enforce`, `log_only`, `none`, and `unknown` for the gateways no reader read) |
 | `/fleet/posture` | For each account and Region of the cells the caller reads: whether the cell granted the posture reads, the state of each of five security services there, GuardDuty AI Protection, and two counts of GuardDuty findings. See [Security posture](#security-posture) |
@@ -1214,6 +1216,18 @@ A Runtime that names neither gets `GUARDRAIL_NOT_CONFIGURED`. The fact is
 unknown, and the rule silent, when the Runtime's configuration cannot be read.
 Only names and emptiness are looked at: no environment value is ever returned
 or logged.
+
+`GET /fleet/dashboard` returns up to five landing-page sections. Inventory-derived sections use one scoped snapshot. Cell health and the separate shared-accounts card have independent sources. The reader measures the escaped JSON body and reserves space for the Lambda proxy envelope. If a section would exceed the response budget, its value is `null`, `errors` explains the omission and `oversized_sections` names it. The response retains complete sections that fit, prioritizing cell health and totals.
+
+`GET /agents` returns the full scoped array when it fits and HTTP 413 when it exceeds the response budget. `GET /fleet/agents-page` serves up to 25 agent IDs and display names per page. Search by name or ID with `q`. The Agents view also supports its existing tenant, flag, risk, inventory state, lifecycle and account filters. Pass `next_after` as `after` with the same filters to read the next page. A `null` cursor ends the list. Each page evaluates current tenant scope and Registry membership.
+
+`GET /fleet/agent-contexts` serves up to 250 scoped agents per page for release selectors, MCP connections, the governance graph and observability. Each row contains the agent ID, name, tenant and account identifiers, account alias, ARN and containment state. It uses the same response budget and cursor convention. An agent's release evidence can be opened directly while the selector is loading or unavailable.
+
+`GET /fleet/agent-contexts` returns the fields used by the release selector, access graph, gateway connections and observability views: agent ID and name, tenant, account ID and alias, Runtime ARN and containment state. Each page reads the caller's current scope, returns up to 250 records in ID order and fits the buffered Lambda response limit. Pass `next_after` as `after` until it is `null`. A page whose inventory is temporarily unavailable returns 503. A single projected record that exceeds the transport limit returns 413. The release evidence for a selected agent can load independently of the selector.
+
+The Registry remains authoritative for membership and lifecycle status. On each inventory refresh the reader lists the configured registries and checks the current revision of each needed descriptor. A revision includes the Registry ARN, record ID, version, type, status and update time. Changing one makes the reader fetch the new revision. A previous decision or deleted registration cannot be restored by a cache hit.
+
+The scheduled function refreshes changed descriptors every 15 minutes in the table configured with `PORTAL_REGISTRY_CACHE_TABLE`. The reader uses batches of up to 100 keys across Lambda instances. Cached descriptor supplements expire after 24 hours. A few cache misses fall back to `GetRegistryRecord`. When a dashboard would need more than eight live record reads, it returns a retry message and independently available cell health. This also applies when a large working set cannot be served during a cache outage. The dashboard shares a 23-second read budget across its sources, reduced when the Lambda has less time left. Its SDK clients use one attempt per call, a one-second connection timeout and a two-second read timeout. When a Runtime policy read hits a connection or read timeout, the dashboard retries `GetResourcePolicy` once if the remaining budget covers another call. If that retry fails, the policy facts stay unknown. Remaining sections receive an explicit retry message when the budget runs out. Requests to the individual routes retain their live fallback. If the warming message persists, check the refresh Lambda’s Errors alarm and the time of the last `PORTAL_REGISTRY_CACHE_REFRESH_COMPLETE` marker. Skipped rows, failed reads or writes, and time-limited passes emit `PORTAL_REGISTRY_CACHE_REFRESH_INCOMPLETE`. The next run reuses rows stored by those passes. Large descriptor supplements use bounded compression. An unreadable or oversized item uses the same live-read fallback as a cache miss.
 
 `GET /fleet/summary` counts agents by inventory state, lifecycle and risk
 level, counts each flag (and for how many agents it is unknown), counts
@@ -4226,6 +4240,8 @@ a key while a page is open.
 | `PORTAL_MODEL_ALLOWLIST` | yes | JSON list of model ids, or of `{ modelId, provider?, regions?, status? }` |
 | `PORTAL_ALLOWED_ORIGINS` | no | JSON list of origins for CORS. Default: none. `*` is rejected |
 | `PORTAL_CACHE_TTL_SECONDS` | no | In-process cache lifetime for list reads. Default `30`, `0` disables |
+| `PORTAL_REGISTRY_CACHE_TABLE` | no | Private DynamoDB table in the Lambda Region for versioned Registry descriptors. The Portal stack configures its refresh function and grants the reader `BatchGetItem`. |
+| `PORTAL_REGISTRY_GET_INTERVAL_MS` | no | Minimum milliseconds between `GetRegistryRecord` attempts in one read Lambda environment, including SDK retries. Integer 0 to 1000, default `0` (no added delay). |
 | `PORTAL_LOG_LEVEL` | no | Default `INFO`. It sets the level of the portal's own log lines, in every function. The loggers of the AWS SDK are never set below `INFO`, whatever it says: at `DEBUG` the SDK writes whole requests and responses, among them the temporary credentials of an assumed role, the origin secret and the token of a pipeline approval (`portal_api/logging_setup.py`) |
 | `PORTAL_AUDIT_TABLE` | for history | Audit table name. Without it `/registrations/{record_id}/history` answers 500, `/registrations/{record_id}` omits the people fields, review attestations are not read (every review date is the registration's own), and the evidence document has no events |
 | `PORTAL_GROUP_TENANT_MAP` | while reads are scoped | JSON object, group or app role name to a list of tenant ids. It says what a `developer`, `approver` or `readonly` caller reads ([Read scope](#read-scope)), and lets `/users/me` report `registration_tenants`. `"*"` is allowed for a group mapped to `platform` or to `readonly`. Without it, those roles read nothing unless `PORTAL_READ_SCOPE` is `fleet`. The exact rules, which synthesis applies too, are under [The tenant map](#the-tenant-map) |

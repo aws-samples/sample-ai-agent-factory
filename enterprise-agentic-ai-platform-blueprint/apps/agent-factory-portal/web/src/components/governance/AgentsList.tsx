@@ -2,7 +2,8 @@
 // Derived from Agentic Governance Platform (Apache-2.0); modified for the Agent Factory Portal.
 import { useMemo, useState } from 'react';
 import { Link, useSearchParams } from 'react-router-dom';
-import { agentsApi } from '../../api/client';
+import { agentsApi, ApiRequestError } from '../../api/client';
+import FleetAgentDirectory from '../FleetAgentDirectory';
 import { safeStorage } from '../../api/authRetry';
 import type { ExportFormat } from '../../api/client';
 import { useUser } from '../../contexts/UserContext';
@@ -107,7 +108,7 @@ export function AgentsTable() {
   const narrowed = !!mine && onlyMine;
   // The list is rebuilt on every render; its content is what the rows depend on.
   const mineKey = (mine ?? []).join('|');
-  const { data, loading, error, reload } = useAsync(() => agentsApi.list(), [], 'Failed to load agents.');
+  const { data, loading, error, cause, reload } = useAsync(() => agentsApi.list(), [], 'Failed to load agents.');
   const agents = useMemo(() => data ?? [], [data]);
   const accounts = useMemo(() => accountOptions(agents), [agents]);
 
@@ -127,6 +128,23 @@ export function AgentsTable() {
 
   const filtered = search.trim() !== '' || hasFilters(filters);
 
+  const toggleMine = (checked: boolean) => {
+    setOnlyMine(checked);
+    if (checked) safeStorage.write(MY_TENANTS_KEY, '1');
+    else safeStorage.remove(MY_TENANTS_KEY);
+  };
+  if (cause instanceof ApiRequestError && cause.status === 413) {
+    return <>
+      {mine && <label className="inline-flex items-center gap-2 mb-3 text-sm">
+        <input type="checkbox" checked={onlyMine} onChange={(e) => toggleMine(e.target.checked)} /> My tenants
+      </label>}
+      {hasFilters(filters) && <p className="text-sm mb-3">
+        Showing agents matching {Object.entries(searchFromFilters(filters)).map(([key, value]) => `${key} “${value}”`).join(', ')}.{' '}
+        <button type="button" className="text-blue-700 underline" onClick={() => setSearchParams({}, { replace: true })}>Clear filters</button>
+      </p>}
+      <FleetAgentDirectory key={JSON.stringify([filters, narrowed])} filters={filters} mine={narrowed} />
+    </>;
+  }
   return (
     <>
       <div className={`${CARD} p-2.5 mb-3`}>
@@ -197,11 +215,7 @@ export function AgentsTable() {
                 type="checkbox"
                 className="h-4 w-4"
                 checked={onlyMine}
-                onChange={(e) => {
-                  setOnlyMine(e.target.checked);
-                  if (e.target.checked) safeStorage.write(MY_TENANTS_KEY, '1');
-                  else safeStorage.remove(MY_TENANTS_KEY);
-                }}
+                onChange={(e) => toggleMine(e.target.checked)}
               />
               My tenants
               <span className="sr-only">: show only the agents of {mine.join(', ')}</span>

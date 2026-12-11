@@ -331,6 +331,7 @@ class PipelineEvidence(BaseModel):
     """Portal addition: the pipeline execution a run row was derived from."""
 
     pipeline_name: str
+    pipeline_region: str | None = None
     execution_id: str
     status: str
     source_revision: str | None = None
@@ -356,7 +357,7 @@ class EvalRun(BaseModel):
     started_by: str = "pipeline"
     started_at: str
     finished_at: str | None = None
-    status: str  # "running" | "passed" | "failed" | "error"
+    status: str  # running | passed | failed | error | not_observed | unknown
     config: dict[str, Any] = Field(
         default_factory=lambda: {
             "version": 1,

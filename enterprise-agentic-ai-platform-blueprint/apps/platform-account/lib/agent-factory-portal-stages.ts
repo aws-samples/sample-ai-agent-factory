@@ -218,6 +218,13 @@ function positiveInteger(app: App, key: string): number | undefined {
   return value;
 }
 
+function registryGetInterval(app: App): number | undefined {
+  const raw = context(app, "agenticai/portalRegistryGetIntervalMs");
+  if (raw === undefined) return undefined;
+  const value = typeof raw === "number" ? raw : typeof raw === "string" && /^\d+$/.test(raw) ? Number(raw) : NaN;
+  return value; // The read API construct validates the range for both stage and direct callers.
+}
+
 /** A request limit of the edge web ACL: a whole number. The construct checks the range and the two against each other. */
 function rateLimitContext(app: App, key: string): number | undefined {
   const raw = context(app, key);
@@ -273,9 +280,10 @@ function originSecretGenerationContext(app: App): number {
  * A switch of a stage: true or false. Anything else stops synthesis, so a
  * value that only looks like "on" (`yes`, `1`, `TRUE`) is never a silent "off".
  */
-function switchContext(app: App, key: string): boolean {
+function switchContext(app: App, key: string, defaultValue = false): boolean {
   const raw = context(app, key);
-  if (raw === undefined || raw === false || raw === "false") return false;
+  if (raw === undefined) return defaultValue;
+  if (raw === false || raw === "false") return false;
   if (raw === true || raw === "true") return true;
   throw new Error(`Context ${key} must be true or false.`);
 }
@@ -609,6 +617,7 @@ export function addAgentFactoryPortalStage(
       const retain = context(app, "agenticai/portalRetainData");
       const cells = cellsContext(app, environment);
       const cost = costContext(app);
+      const registryCache = switchContext(app, "agenticai/portalRegistryCache", environment === "prod");
       // Off unless the deployment says true: the stack then has no role that can answer a
       // pipeline's approval.
       const releaseApproval = switchContext(app, "agenticai/portalReleaseApproval");
@@ -649,6 +658,7 @@ export function addAgentFactoryPortalStage(
             // collector existed would deploy cleanly and leave a schedule that fails at every run
             // and a cost page that never has a snapshot. Not asked for otherwise.
             ...(cost ? [PORTAL_COST_COLLECTOR_FILE] : []),
+            ...(registryCache ? ["registry_cache_handler.py"] : []),
             // The release approval function's entry point, with release approval. A bundle built
             // before it existed would deploy cleanly and leave two routes that answer every
             // decision with an error. Not asked for otherwise.
@@ -688,6 +698,8 @@ export function addAgentFactoryPortalStage(
         ),
         ownerGroups: optionalList(app, "agenticai/portalOwnerGroups"),
         inactiveDays: positiveInteger(app, "agenticai/portalInactiveDays"),
+        registryGetIntervalMs: registryGetInterval(app),
+        registryCache,
         originSecretGeneration,
         dataClassificationTag: dataClassificationTagContext(app),
         onboardingRepository: onboardingRepositoryContext(app),
