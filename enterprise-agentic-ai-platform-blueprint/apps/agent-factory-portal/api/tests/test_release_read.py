@@ -14,6 +14,7 @@ from __future__ import annotations
 import dataclasses
 import hashlib
 import json
+from collections import Counter
 from typing import Any
 
 import pytest
@@ -21,6 +22,7 @@ from mangum import Mangum
 
 from portal_api import release
 from portal_api.actions import app as actions_app
+from portal_api.aws.pipeline_state import MAX_ACTION_EXECUTIONS
 from portal_api.config import get_action_settings, load_action_settings
 from portal_api.mappers import release as release_mapper
 from portal_api.models.release import ReleaseApproval, ReleaseEvidence
@@ -335,6 +337,20 @@ BY_STEP = [action.rsplit(".", 1)[-1] for _stage, action in OTHER_APPROVALS]
 PAUSED_EXECUTION = "cccccccc-3333-4333-8333-ccccccccccc3"
 
 
+def assert_execution_reads(world: World, body: dict[str, Any], waiting: str | None = None) -> None:
+    # History reads each listed execution once. Only an actual pending production approval
+    # needs one additional read, shared by its gate, start time and deployment evidence.
+    expected = Counter(row["run_id"] for row in body["runs"])
+    if waiting is not None:
+        expected[waiting] += 1
+    calls = [args for op, args in world.pipelines.calls if op == "list_action_executions"]
+    assert Counter(args["filter"]["pipelineExecutionId"] for args in calls) == expected
+    assert all(
+        args["pipelineName"] == PIPELINE_WS1 and args["PaginationConfig"] == {"MaxItems": MAX_ACTION_EXECUTIONS}
+        for args in calls
+    )
+
+
 def paused(world: World, stage: str, action: str, execution_id: str = PAUSED_EXECUTION) -> str:
     """Give ws1 the pipeline of a generated agent, with one execution paused at a manual approval."""
     world.pipelines.add(PIPELINE_WS1, GENERATED)
@@ -367,12 +383,13 @@ def test_a_pause_at_a_step_the_portal_does_not_decide_is_said_with_its_stage_and
     assert body["runs"][0]["run_id"] == PAUSED_EXECUTION
     # One read of the pipeline's state said it. The action executions were not asked for on its account.
     assert world.pipelines.operations().count("get_pipeline_state") == 1
-    assert not [a for o, a in world.pipelines.calls if o == "list_action_executions" and "PaginationConfig" in a]
+    assert_execution_reads(world, body)
     assert set(world.pipelines.operations()) <= READS
     # The same for everyone who reads the agent, whatever their role. Nobody is offered a decision.
     for claims in (w.DEV1, w.READER1, w.SECURITY, w.PLATFORM, w.AUDITOR):
         assert runs(world, claims)["release_approval"] == body["release_approval"]
     assert world.pipelines.operations().count("get_pipeline_state") == 1
+    assert_execution_reads(world, body)
 
 
 @pytest.mark.parametrize(("stage", "action"), OTHER_APPROVALS[:3], ids=BY_STEP[:3])
@@ -661,8 +678,7 @@ def test_a_pipeline_without_a_gate_asks_for_the_attestation(world):
     }
     # A pipeline that has no gate is asked for the action executions of the execution that waits all
     # the same, once: they say when the approval began to wait. Nothing of them is taken for a gate.
-    asked = [a for o, a in world.pipelines.calls if o == "list_action_executions" and "PaginationConfig" in a]
-    assert [call["filter"] for call in asked] == [{"pipelineExecutionId": execution}]
+    assert_execution_reads(world, body, waiting=execution)
     assert body["pending_approval"]["waiting_since"] is not None and body["warnings"] == []
 
 

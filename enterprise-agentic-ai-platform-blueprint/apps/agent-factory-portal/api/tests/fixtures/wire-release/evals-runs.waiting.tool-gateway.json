@@ -14,7 +14,7 @@
       "started_by": "pipeline",
       "started_at": "2026-11-30T09:00:13Z",
       "finished_at": null,
-      "status": "running",
+      "status": "not_observed",
       "config": {
         "version": 1,
         "dataset": "",
@@ -63,7 +63,7 @@
     "started_by": "pipeline",
     "started_at": "2026-11-30T09:00:13Z",
     "finished_at": null,
-    "status": "running",
+    "status": "not_observed",
     "config": {
       "version": 1,
       "dataset": "",
