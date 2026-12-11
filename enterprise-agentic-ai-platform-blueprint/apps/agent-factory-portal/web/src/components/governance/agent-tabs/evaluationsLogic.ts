@@ -113,15 +113,16 @@ export function evaluationState(run: EvalRun, evidence?: ReleaseEvidence | null)
     (!pipeline?.pipeline_name || !evidence.pipeline_name || evidence.pipeline_name === pipeline.pipeline_name);
   const gate = sameEvidence ? evidence?.evaluation_gate : undefined;
   if (gate?.in_pipeline === false) return 'not_configured';
-  const action = gate?.read !== false && gate?.status ? gate.status : pipeline?.evaluation_gate_status;
+  if (sameEvidence && (!gate || gate.read === false)) return 'unknown';
+  if (gate && !gate.status) return gate.in_pipeline === true && gate.read === true ? 'not_observed' : 'unknown';
+  const action = gate ? gate.status : pipeline?.evaluation_gate_status;
   switch (action) {
     case 'Succeeded': return 'passed';
     case 'Failed': return 'failed';
     case 'InProgress': return 'running';
     case 'Abandoned': return 'error';
     default:
-      if (action || gate?.read === false) return 'unknown';
-      if (gate?.in_pipeline === true && gate.read === true) return 'not_observed';
+      if (action) return 'unknown';
       if (pipeline) return run.status === 'not_observed' ? 'not_observed' : 'unknown';
       return run.status;
   }

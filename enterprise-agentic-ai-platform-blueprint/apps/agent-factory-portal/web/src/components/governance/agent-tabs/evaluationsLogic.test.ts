@@ -167,6 +167,20 @@ describe('CodePipeline evaluation evidence', () => {
     }
   });
 
+  it('keeps the current decision evidence authoritative over an earlier successful read', () => {
+    const earlier = run({ pipeline: { ...pipeline, evaluation_gate_status: 'Succeeded' } });
+    for (const [gate, expected] of [
+      [{ in_pipeline: true, read: false }, 'unknown'],
+      [{ in_pipeline: true, read: true, status: null }, 'not_observed'],
+      [null, 'unknown'],
+    ] as const) {
+      const evidence = { ...absent, evaluation_gate: gate };
+      expect(evaluationState(earlier, evidence)).toBe(expected);
+      expect(gateCard({ currentRun: earlier, currentBuild: DIGEST, now: NOW, evidence }).headline)
+        .toBe(EVALUATION_LABEL[expected]);
+    }
+  });
+
   it('uses the action status and accepts a long-running observed gate regardless of when its pipeline started', () => {
     const item = run({ pipeline: { ...pipeline, evaluation_gate_status: 'InProgress' }, status: 'running', started_at: '2025-01-01', gate: null });
     expect(gateCard({ currentBuild: DIGEST, currentRun: item, now: NOW }).state).toBe('running');
