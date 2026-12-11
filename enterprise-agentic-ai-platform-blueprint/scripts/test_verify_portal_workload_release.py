@@ -1,0 +1,202 @@
+# Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
+# SPDX-License-Identifier: MIT-0
+"""Offline tests of the evidence required for a sandbox Workload release rehearsal."""
+
+from copy import deepcopy
+from dataclasses import replace
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+import sys
+
+import pytest
+
+sys.path.insert(0, str(Path(__file__).parent))
+import verify_portal_workload_release as verify
+
+PIPELINE = "agenticai-workload-rehearsal-demo"
+ACCOUNT = "123456789012"
+ROLE = f"arn:aws:iam::{ACCOUNT}:role/portal/ReleaseApprover"
+REQUEST = "00000000-1111-4444-8888-000000000001"
+SOURCE = "FrozenSource"
+START = datetime(2026, 1, 1, tzinfo=timezone.utc)
+
+
+class PipelineHistory:
+    def __init__(self, *, managed=False):
+        self.source = {
+            "name": SOURCE,
+            "configuration": {"S3Bucket": "archive", "S3ObjectKey": "source.zip"},
+            "outputArtifacts": [{"name": "source"}],
+            "actionTypeId": {"category": "Source", "provider": "S3"},
+        }
+        specs = [
+            ("EvaluationGate", "Test", "CodeBuild"),
+            ("ProdGatewayApproval", "Approval", "Manual"),
+            ("CanaryDeploy", "Build", "CodeBuild"),
+            ("CanarySoak", "Build", "CodeBuild"),
+            ("Demo.Deploy", "Deploy", "CloudFormation"),
+        ]
+        actions = [
+            {
+                "name": name,
+                "actionTypeId": {"category": category, "provider": provider},
+                "configuration": {},
+            }
+            for name, category, provider in specs
+        ]
+        actions[-1]["configuration"].update(ActionMode="CHANGE_SET_EXECUTE", StackName="Demo")
+        if managed:
+            actions[2]["configuration"]["EnvironmentVariables"] = (
+                '[{"name":"CANARY_PIPELINE_EXECUTION_ID","value":"binding"}]'
+            )
+        self.pipeline = {
+            "name": PIPELINE,
+            "version": 3,
+            "stages": [
+                {"name": "Source", "actions": [self.source]},
+                {"name": "Nonprod", "actions": []},
+                {"name": "Prod", "actions": actions},
+            ],
+        }
+        self.execution = {
+            "pipelineExecutionId": "run",
+            "pipelineName": PIPELINE,
+            "status": "Succeeded",
+            "pipelineVersion": 3,
+            "artifactRevisions": [{"name": "source", "revisionId": "immutable-version"}],
+        }
+        self.actions = [
+            {
+                "pipelineExecutionId": "run",
+                "startTime": START + timedelta(minutes=2 * i),
+                "lastUpdateTime": START + timedelta(minutes=2 * i + 1),
+                "status": "Succeeded",
+                "stageName": "Prod",
+                "actionName": spec["name"],
+                "input": {
+                    "actionTypeId": spec["actionTypeId"],
+                    "roleArn": f"arn:aws:iam::{ACCOUNT}:role/StackDeployment",
+                    "resolvedConfiguration": spec["configuration"],
+                },
+            }
+            for i, spec in enumerate(actions)
+        ]
+        self.approval = self.actions[1]
+        self.approval.update(
+            updatedBy=f"arn:aws:sts::{ACCOUNT}:assumed-role/ReleaseApprover/session",
+            output={
+                "executionResult": {
+                    "externalExecutionSummary": f"Agent Factory Portal request {REQUEST}; role security; test"
+                }
+            },
+        )
+
+    def get_pipeline_execution(self, **kwargs):
+        assert kwargs == {"pipelineName": PIPELINE, "pipelineExecutionId": "run"}
+        return {"pipelineExecution": self.execution}
+
+    def get_pipeline(self, **kwargs):
+        assert kwargs == {"name": PIPELINE, "version": 3}
+        return {"pipeline": self.pipeline}
+
+    def get_paginator(self, name):
+        assert name == "list_action_executions"
+        return self
+
+    def paginate(self, **kwargs):
+        assert kwargs == {"pipelineName": PIPELINE, "filter": {"pipelineExecutionId": "run"}}
+        return [
+            {"actionExecutionDetails": self.actions[:2]},
+            {"actionExecutionDetails": self.actions[2:]},
+        ]
+
+    def read(self):
+        return verify.workload_run(self, PIPELINE, "run", ROLE, "eu-west-1")
+
+
+def test_portal_release_and_exact_previous_source_restore():
+    release = PipelineHistory().read()
+    assert release.canary_ran and release.request_id == REQUEST
+    baseline = replace(
+        release,
+        execution_id="baseline",
+        source="previous",
+        started=START - timedelta(days=2),
+        ended=START - timedelta(days=1),
+    )
+    restore = replace(
+        release,
+        execution_id="restore",
+        source="previous",
+        request_id="other",
+        started=START + timedelta(days=1),
+        ended=START + timedelta(days=2),
+    )
+    verify.verify_restore(baseline, release, restore, ACCOUNT)
+    for field, value in [
+        ("source", release.source),
+        ("execution_id", "run"),
+        ("request_id", REQUEST),
+        ("targets", [("111111111111", "eu-west-1", "Demo")]),
+        ("started", START),
+    ]:
+        with pytest.raises(verify.EvidenceError):
+            verify.verify_restore(baseline, release, replace(restore, **{field: value}), ACCOUNT)
+    with pytest.raises(verify.EvidenceError, match="rehearsal account"):
+        verify.verify_restore(baseline, release, restore, "111111111111")
+
+
+def test_managed_canary_is_a_distinct_approval_path_and_role_is_exact():
+    cp = PipelineHistory(managed=True)
+    with pytest.raises(verify.EvidenceError, match="Receipt-protected"):
+        cp.read()
+    # A valid looking summary signed in a different account cannot count as a Portal decision.
+    cp.approval["updatedBy"] = "arn:aws:sts::111111111111:assumed-role/ReleaseApprover/session"
+    result = cp.read()
+    assert result.receipt_required and result.request_id is None
+    cp.approval["updatedBy"] = ROLE
+    cp.approval["output"]["executionResult"]["externalExecutionSummary"] = "Approved elsewhere"
+    with pytest.raises(verify.EvidenceError, match="request ID"):
+        cp.read()
+
+
+def test_fixture_partial_history_and_unordered_runs_fail():
+    for mutation in ("fixture", "prepare", "missing", "foreign", "out-of-order", "failed-retry"):
+        cp = PipelineHistory()
+        if mutation == "fixture":
+            cp.pipeline["stages"].pop(1)
+        elif mutation == "prepare":
+            cp.pipeline["stages"][-1]["actions"][-1]["configuration"]["ActionMode"] = (
+                "CHANGE_SET_REPLACE"
+            )
+        elif mutation == "missing":
+            cp.actions.pop()
+        elif mutation == "foreign":
+            cp.actions[-1]["pipelineExecutionId"] = "unrelated"
+        elif mutation == "out-of-order":
+            cp.actions[-1]["startTime"] = START
+        else:
+            last_try = deepcopy(cp.actions[-1])
+            last_try.update(startTime=START + timedelta(days=1), status="Failed")
+            cp.actions.append(last_try)
+        with pytest.raises(verify.EvidenceError):
+            cp.read()
+
+
+def test_revision_tracks_origin_and_rejects_mutable_sources():
+    cp = PipelineHistory()
+    original = cp.read().source
+    cp.source["configuration"]["S3ObjectKey"] = "different.zip"
+    assert cp.read().source != original
+    cp.execution["artifactRevisions"][0]["revisionId"] = "null"
+    with pytest.raises(verify.EvidenceError, match="immutable"):
+        cp.read()
+    cp.source.update(
+        actionTypeId={"category": "Source", "provider": "CodeStarSourceConnection"},
+        configuration={"ConnectionArn": "connection", "FullRepositoryId": "aws-samples/repo"},
+    )
+    cp.execution["artifactRevisions"][0]["revisionId"] = "main"
+    with pytest.raises(verify.EvidenceError, match="full commit"):
+        cp.read()
+    cp.execution["artifactRevisions"][0]["revisionId"] = "a" * 40
+    assert cp.read().source != original

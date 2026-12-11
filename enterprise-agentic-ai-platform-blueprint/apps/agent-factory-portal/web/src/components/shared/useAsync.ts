@@ -25,7 +25,7 @@ interface Settled<T> {
 /**
  * Runs a read when the component mounts and whenever `deps` change. `deps` lists the inputs of
  * `load` and must hold only strings, numbers, booleans, null or undefined: they are compared by
- * their JSON form.
+ * their JSON form. The callback receives true after the caller has requested a reload.
  *
  * Each run is identified by a request token. A result is stored with the token of the run that
  * produced it, and only the result of the current run is exposed, so a response that arrives
@@ -34,7 +34,7 @@ interface Settled<T> {
  * new one arrives, so the screen does not blank while it refreshes.
  */
 export function useAsync<T>(
-  load: () => Promise<T>,
+  load: (isRetry: boolean) => Promise<T>,
   deps: readonly (string | number | boolean | null | undefined)[],
   fallbackError: string,
   opts: { keepPreviousOnReload?: boolean } = {},
@@ -48,7 +48,7 @@ export function useAsync<T>(
 
   useEffect(() => {
     let cancelled = false;
-    load()
+    load(nonce > 0)
       .then((data) => {
         if (!cancelled) setSettled({ request, inputs, data, error: null, cause: null });
       })

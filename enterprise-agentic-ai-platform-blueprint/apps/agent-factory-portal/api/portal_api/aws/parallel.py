@@ -6,6 +6,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor
+from contextvars import copy_context
 
 MAX_WORKERS = 8
 
@@ -28,4 +29,6 @@ def pmap[T, R](fn: Callable[[T], R], items: Sequence[T], max_workers: int = MAX_
     if len(items) == 1:
         return [guarded(items[0])]
     with ThreadPoolExecutor(max_workers=min(max_workers, len(items)), thread_name_prefix="portal") as pool:
-        return list(pool.map(guarded, items))
+        # Each thread needs an independent Context sharing the current request's deadline.
+        work = [pool.submit(copy_context().run, guarded, item) for item in items]
+        return [task.result() for task in work]

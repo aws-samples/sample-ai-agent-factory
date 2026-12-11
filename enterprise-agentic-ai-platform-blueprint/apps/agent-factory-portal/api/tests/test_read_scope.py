@@ -553,6 +553,7 @@ SCOPED = {
     "promotion_check": ("x", 7),
     "graph": (),
     "principal": ("x",),
+    "fleet_dashboard": (None,),
     "fleet_health": (),
     "fleet_health_with_agents": (),
     "fleet_posture": (),

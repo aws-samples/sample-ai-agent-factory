@@ -34,7 +34,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from typing import Any
 
-from botocore.exceptions import ClientError
+from botocore.exceptions import BotoCoreError, ClientError
 
 from portal_api import (
     arns,
@@ -59,6 +59,7 @@ from portal_api.aws import (
     cloudwatch,
     cost_store,
     datastores,
+    deadline,
     guardrails,
     logs,
     omni,
@@ -67,6 +68,7 @@ from portal_api.aws import (
     pipelines,
     proposal_store,
     registry,
+    registry_cache,
 )
 from portal_api.aws import audit as audit_reader
 from portal_api.aws import posture as posture_reader
@@ -94,6 +96,7 @@ from portal_api.mappers.agents import AgentEntry, Runtime
 from portal_api.mappers.common import arn_parts, arn_resource_id, now_iso, now_precise, parse_instant
 from portal_api.mappers.mcp import GatewayEntry
 from portal_api.models.cost import AgentCost, CostSummary
+from portal_api.models.dashboard import FleetDashboard
 from portal_api.models.evidence import AgentEvidence
 from portal_api.models.portal import (
     AgentAttention,
@@ -300,6 +303,8 @@ class Inventory:
     agents: list[AgentEntry] = field(default_factory=list)
     gateways: list[GatewayEntry] = field(default_factory=list)
     unreachable: dict[tuple[Any, ...], str] = field(default_factory=dict)
+    # A governance descriptor could not be read. Its record summary alone cannot identify its tenant.
+    incomplete_registry: bool = False
     # "disabled" (no discovery registry configured), "ok", or the error code when it could not be read.
     discovery: str = "disabled"
     # Review attestations by record id, newest first, and how reading them went: "disabled" (no
@@ -361,7 +366,11 @@ class PortalService:
         scope: ReadScope | None = None,
     ) -> None:
         self.settings = settings
-        self.clients = clients or AwsClients(home_region=settings.registry_region, session_name=SESSION_READER)
+        self.clients = clients or AwsClients(
+            home_region=settings.registry_region,
+            session_name=SESSION_READER,
+            registry_get_interval_ms=settings.registry_get_interval_ms,
+        )
         self.cache = cache or TTLCache()
         # Cache keys that are being loaded again whatever is cached (see ``_reading_afresh``).
         self._afresh: frozenset[Any] = frozenset()
@@ -370,6 +379,7 @@ class PortalService:
         self._reloads = _ReloadLimiter(clock)
         # What this service reads for. None: bound to no caller, and it serves no scoped read.
         self._scope = scope
+        self._dashboard_lookup: registry_cache.Lookup | None = None
 
     # --- read scope ----------------------------------------------------------
 
@@ -429,6 +439,19 @@ class PortalService:
     def _registry_client(self) -> Any:
         return self.clients.platform("agent-registry-control", self.settings.registry_region)
 
+    def _registry_lookup(self) -> registry_cache.Lookup | None:
+        if self._dashboard_lookup is not None:
+            return self._dashboard_lookup
+        if not self.settings.registry_cache_table:
+            return None
+        return registry_cache.Lookup(self.clients.descriptor_cache(), self.settings.registry_cache_table)
+
+    def _registry_records(self, registry_id: str) -> list[dict[str, Any]]:
+        client, lookup = self._registry_client(), self._registry_lookup()
+        if lookup is None:
+            return registry.list_records(client, registry_id)
+        return registry.list_records(client, registry_id, lookup)
+
     def records(self) -> list[dict[str, Any]]:
         """Records of the platform registry (``PORTAL_REGISTRY_ID``): the tool records.
 
@@ -436,7 +459,7 @@ class PortalService:
         """
 
         def load() -> list[dict[str, Any]]:
-            return registry.list_records(self._registry_client(), self.settings.registry_id)
+            return self._registry_records(self.settings.registry_id)
 
         return self._cached(("registry-records", self.settings.registry_id), load)
 
@@ -453,7 +476,7 @@ class PortalService:
             return self.records()
 
         def load() -> list[dict[str, Any]]:
-            return registry.list_records(self._registry_client(), registry_id)
+            return self._registry_records(registry_id)
 
         return self._cached(("registry-records", registry_id), load)
 
@@ -470,9 +493,29 @@ class PortalService:
 
     def _fleet_inventory(self) -> Inventory:
         """The cached inventory of the whole fleet. Only ``inventory()`` and the fleet loaders read it."""
-        return self._cached("inventory", self._load_inventory)
+        return self._cached_inventory("inventory", self._load_inventory)
 
-    def _load_inventory(self) -> Inventory:
+    def _cached_inventory(self, key: str, load: Callable[[], Inventory]) -> Inventory:
+        ttl = self.settings.cache_ttl_seconds
+        return self.cache.get_or_load(
+            key, ttl, load, refresh=key in self._afresh, ttl_for=lambda inv: 0 if inv.incomplete_registry else ttl
+        )
+
+    def _dashboard_inventory(self) -> tuple[Inventory, frozenset[str]]:
+        """The visible snapshot and all known Runtime ARNs used to scope Omni telemetry."""
+        scope = self._require_scope()
+        if scope.all_tenants or not self.settings.discovery_registry_id:
+            snapshot = self._fleet_inventory()
+        else:
+            # Shared by tenant dashboards: this load never depends on which tenants the caller holds.
+            # Its summaries of out-of-cell detections must never populate the full inventory cache.
+            snapshot = self._cached_inventory(
+                "tenant-dashboard-inventory", lambda: self._load_inventory(tenant_dashboard=True)
+            )
+        known_arns = frozenset(entry.runtime_arn for entry in snapshot.agents if entry.runtime_arn)
+        return read_scope.filter_inventory(snapshot, scope, self.settings.cells), known_arns
+
+    def _load_inventory(self, *, tenant_dashboard: bool = False) -> Inventory:
         # Taken before anything is read, and the registry is read now and not from the cache: so
         # whatever was decided before this moment is in the inventory, and an event later than it
         # may not be. The evidence document relies on that.
@@ -506,7 +549,11 @@ class PortalService:
             snapshot = self._posture(cells, [agent_mapper.runtime_from_bundle(b, cells[0]) for b in runtime_bundles])
             return runtime_bundles, gateway_bundles, activity, snapshot
 
-        inventory = Inventory(assessed_at=assessed_at)
+        inventory = Inventory(
+            assessed_at=assessed_at,
+            incomplete_registry=any(isinstance(record, registry.UnreadRecord) for record in records)
+            or (separate and any(isinstance(record, registry.UnreadRecord) for record in agent_registry_records)),
+        )
         runtimes: dict[str, Runtime] = {}
         runtime_cells: dict[str, Cell | None] = {}
         scope_items = list(scopes.items())
@@ -540,7 +587,14 @@ class PortalService:
         # that carries the id of a listed gateway under another ARN must not take its place, in
         # the list or under ``/mcp-servers/{id}``. What a reader read stands.
         listed_gateway_ids = {gateway.server.id for gateway in inventory.gateways}
-        for detection in self._detections(inventory, set(runtimes), read_gateway_arns):
+        # A registration may link to an out-of-cell gateway. Its scoped reference still
+        # carries the gateway's protocol and authorizer, so read these gateways in full.
+        linked_gateways = (
+            {arn for record in agent_records if (arn := registry_mapper.agent_governance(record).gateway_arn)}
+            if tenant_dashboard
+            else None
+        )
+        for detection in self._detections(inventory, set(runtimes), read_gateway_arns, linked_gateways):
             if detection.kind == "gateway":
                 gateway_arns.add(detection.arn)
                 gateway_id = arn_resource_id(detection.arn) or detection.arn
@@ -811,7 +865,11 @@ class PortalService:
         return mcp_mapper.READER_UNREACHABLE if cell.scope in inventory.unreachable else mcp_mapper.READER_NOT_LISTED
 
     def _detections(
-        self, inventory: Inventory, known_runtime_arns: set[str], known_gateway_arns: set[str] = frozenset()
+        self,
+        inventory: Inventory,
+        known_runtime_arns: set[str],
+        known_gateway_arns: set[str],
+        linked_gateways: set[str] | None = None,
     ) -> list[discovery_mapper.Detection]:
         """What the discovery registry detected. Its absence or failure never fails the inventory."""
         registry_id = self.settings.discovery_registry_id
@@ -824,19 +882,31 @@ class PortalService:
             # Summaries name the source. The authorizer (and, for a gateway, the protocol) of a
             # resource that no cell reader saw is in the full record, so only those are fetched.
             known = {"runtime": known_runtime_arns, "gateway": known_gateway_arns}
+            # Tenant scopes can see no Runtime details outside configured cells. Gateway
+            # references are the one exception. Keep *all* summaries for scope decisions,
+            # ARN collisions, and exclusion of other agents' telemetry.
             wanted = [
-                d.record_id for d in found if d.arn not in known[d.kind] and d.record_id and d.authorizer_type is None
+                d.record_id
+                for d in found
+                if d.arn not in known[d.kind]
+                and d.record_id
+                and d.authorizer_type is None
+                and (linked_gateways is None or d.arn in linked_gateways or self._access_cell(d.arn) is not None)
             ]
             if wanted:
-                detailed = {
-                    d.arn: d
-                    for d in discovery_mapper.detections(
-                        list(registry.get_records(client, registry_id, wanted).values())
-                    )
-                }
+                lookup = self._registry_lookup()
+                if lookup is None:
+                    records = registry.get_records(client, registry_id, wanted)
+                else:
+                    wanted_ids = set(wanted)
+                    requested = [s for s in summaries if s.get("recordId") in wanted_ids]
+                    records = registry.cached_records(client, registry_id, requested, lookup)
+                detailed = {d.arn: d for d in discovery_mapper.detections(list(records.values()))}
                 found = [detailed.get(d.arn, d) for d in found]
             inventory.discovery = "ok"
             return found
+        except registry_cache.CacheWarming:
+            raise  # the dashboard must return an explicit retryable state
         except Exception as exc:  # noqa: BLE001 - the cell readers still cover the configured cells
             inventory.discovery = error_code(exc)
             logger.warning("Discovery registry could not be read: %s", inventory.discovery)
@@ -2122,12 +2192,18 @@ class PortalService:
 
         Best effort: health is still returned if the registry or a cell cannot be read.
         """
-        fleet = self.fleet_health().model_copy(deep=True)
+        fleet = self.fleet_health()
         try:
-            refs = {entry.cell.key: entry.agent.id for entry in reversed(self.agents()) if entry.cell is not None}
+            agents = self.agents()
         except Exception as exc:  # noqa: BLE001 - enrichment only
             logger.warning("Agents could not be read for fleet health links: %s", error_code(exc))
             return fleet
+        return self._health_with_links(fleet, agents)
+
+    @staticmethod
+    def _health_with_links(fleet: FleetHealth, agents: list[AgentEntry]) -> FleetHealth:
+        fleet = fleet.model_copy(deep=True)
+        refs = {entry.cell.key: entry.agent.id for entry in reversed(agents) if entry.cell is not None}
         for cell in fleet.cells:
             cell.agent_ref = refs.get(f"{cell.tenant_id}/{cell.agent_id}/{cell.environment}")
         return fleet
@@ -2187,8 +2263,10 @@ class PortalService:
         appears or goes, and no number of a row may change with what the
         caller does not read.
         """
+        return self._posture_from_inventory(self.inventory())
+
+    def _posture_from_inventory(self, inventory: Inventory) -> FleetPosture:
         scope = self._require_scope()
-        inventory = self.inventory()
         places: dict[tuple[str, str], list[Cell]] = {}
         for cell in self.settings.cells:
             places.setdefault((cell.account_id, cell.region), []).append(cell)
@@ -2306,7 +2384,7 @@ class PortalService:
         """
         scope = self._require_scope()
         result = []
-        for record in registry.list_records(self._registry_client(), self.settings.effective_agent_registry_id):
+        for record in self._registry_records(self.settings.effective_agent_registry_id):
             document = registration_helpers.agent_document(record)
             if document is None:
                 continue
@@ -2561,10 +2639,71 @@ class PortalService:
 
     # --- fleet summary and export --------------------------------------------
 
+    def fleet_dashboard(
+        self, own_account_id: str | None, seconds: float = deadline.DASHBOARD_SECONDS
+    ) -> FleetDashboard:
+        """Build the initial Fleet page from one caller-scoped inventory, even with caching disabled."""
+        self._require_scope()
+        result = FleetDashboard()
+        with deadline.dashboard_budget(seconds):
+            try:
+                self._dashboard_sections(result, own_account_id)
+            except deadline.ReadDeadlineExceeded:
+                # Preserve only sections that finished before the request ran out of time.
+                for section in ("health", "agents", "summary", "posture", "observed"):
+                    if getattr(result, section) is None:
+                        result.errors[section] = "Fleet data took too long to read. Retry the page."
+        return result
+
+    def _dashboard_sections(self, result: FleetDashboard, own_account_id: str | None) -> None:
+        deadline.check()
+        try:
+            health = self.fleet_health()
+            deadline.check()
+            result.health = health
+        except (ClientError, BotoCoreError) as exc:
+            logger.warning("Dashboard cell health could not be read: %s", error_code(exc))
+            result.errors["health"] = "Cell health could not be read."
+        unavailable = "The registry inventory could not be read in full."
+        try:
+            # The bound view is request-local. Sharing this allowance across all configured
+            # registries bounds upstream reads, including when the cache table is unavailable.
+            self._dashboard_lookup = self._registry_lookup()
+            if self._dashboard_lookup is not None:
+                self._dashboard_lookup.remaining_reads = 8
+            snapshot = self._dashboard_inventory()
+            deadline.check()
+        except registry_cache.CacheWarming:
+            snapshot = None
+            unavailable = "The registry inventory is warming. Retry after the next cache refresh."
+        except (ClientError, BotoCoreError) as exc:
+            logger.warning("Dashboard inventory could not be read: %s", error_code(exc))
+            snapshot = None
+        finally:
+            self._dashboard_lookup = None
+        if snapshot is None or snapshot[0].incomplete_registry:
+            # Health is independent. Everything else needs a trustworthy inventory, including
+            # Omni's exclusion of telemetry for agents outside the caller's scope.
+            for section in ("agents", "summary", "posture", "observed"):
+                result.errors[section] = unavailable
+            return
+
+        inventory, _ = snapshot
+        result.agents = [entry.agent for entry in inventory.agents]
+        result.summary = self._summary_from_inventory(inventory)
+        result.posture = self._posture_from_inventory(inventory)
+        if result.health is not None:
+            result.health = self._health_with_links(result.health, inventory.agents)
+        observed = self._observed_services(None, own_account_id, 24, snapshot)
+        deadline.check()
+        result.observed = observed
+
     def fleet_summary(self) -> FleetSummary:
         """Counts of what the caller reads. Nothing here counts, or hints at, what the scope leaves out."""
+        return self._summary_from_inventory(self.inventory())
+
+    def _summary_from_inventory(self, inventory: Inventory) -> FleetSummary:
         scope = self._require_scope()
-        inventory = self.inventory()
         # A reference is a gateway of another tenant: it is shown, and it is not one of the caller's.
         gateways = [gateway for gateway in inventory.gateways if not gateway.reference]
         summary = FleetSummary(
@@ -2637,6 +2776,8 @@ class PortalService:
     def _coverage_warnings(inventory: Inventory) -> list[str]:
         """What to say when a source of the inventory was not read, so agents can be missing from it."""
         warnings = []
+        if inventory.incomplete_registry:
+            warnings.append("Some registry records could not be read. Inventory data may be incomplete.")
         if inventory.unreachable:
             warnings.append(f"{len(inventory.unreachable)} cell account(s) could not be read.")
         if inventory.withheld:
@@ -2680,6 +2821,15 @@ class PortalService:
         does not read, and a node with no Runtime ARN, are shown to fleet
         readers only.
         """
+        return self._observed_services(cell_key, own_account_id, hours)
+
+    def _observed_services(
+        self,
+        cell_key: str | None,
+        own_account_id: str | None,
+        hours: int,
+        snapshot: tuple[Inventory, frozenset[str]] | None = None,
+    ) -> ObservedServices:
         scope = self._require_scope()
         end = dt.datetime.now(dt.UTC)
         start = end - dt.timedelta(hours=hours)
@@ -2689,6 +2839,15 @@ class PortalService:
             cells = [c for c in cells if c.key == cell_key or c.key.rsplit("/", 1)[0] == cell_key]
             if not cells:
                 raise NotFound("Cell not found")
+        if snapshot is None:
+            inventory = self.inventory()
+            fleet_arns = (
+                frozenset()
+                if scope.all_tenants
+                else frozenset(e.runtime_arn for e in self._fleet_inventory().agents if e.runtime_arn)
+            )
+        else:
+            inventory, fleet_arns = snapshot
         known = {
             entry.runtime_arn: omni_mapper.KnownAgent(
                 agent_id=entry.agent.id,
@@ -2696,13 +2855,9 @@ class PortalService:
                 detected=entry.runtime is not None,
                 inventory_state=entry.agent.inventory_state,
             )
-            for entry in self.inventory().agents
+            for entry in inventory.agents
             if entry.runtime_arn
         }
-        # Only to recognise a node of an agent the caller does not read: nothing of it is returned.
-        fleet_arns = (
-            set() if scope.all_tenants else {e.runtime_arn for e in self._fleet_inventory().agents if e.runtime_arn}
-        )
 
         def shown(service: ObservedService) -> bool:
             if scope.all_tenants or service.matched_agent_id is not None:

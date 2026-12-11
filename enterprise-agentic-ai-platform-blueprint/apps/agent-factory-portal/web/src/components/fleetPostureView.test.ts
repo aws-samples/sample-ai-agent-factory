@@ -268,8 +268,9 @@ describe('the "Posture sources" section of the fleet page', () => {
     expect(cardSrc).toContain('<ErrorCard title="Couldn’t load the posture sources" message={error} onRetry={reload} />');
   });
 
-  it('only reads: one request, and no control of its own', () => {
-    expect([...cardSrc.matchAll(/(\w+Api)\.(\w+)\(/g)].map((m) => `${m[1]}.${m[2]}`)).toEqual(['fleetApi.posture']);
+  it('takes its read from the fleet page and has no control of its own', () => {
+    expect(cardSrc).not.toMatch(/\w+Api\.\w+\(/);
+    expect(fleetSrc).toContain("read('posture', fleetApi.posture, retry)");
     expect(cardSrc.match(/<(a|button|input|select|textarea|form|Link)\b/g)).toBeNull();
     expect(cardSrc).not.toMatch(/href=|onClick=|https?:\/\//);
   });
@@ -292,8 +293,8 @@ describe('the "Posture sources" section of the fleet page', () => {
   it('is mounted once on the fleet page, with the shared accounts after it', () => {
     expect(fleetSrc.match(/<FleetPostureCard\b/g)).toHaveLength(1);
     expect(fleetSrc.match(/<SharedAccountsCard\b/g)).toHaveLength(1);
-    expect(fleetSrc.indexOf('<FleetPostureCard />')).toBeGreaterThan(fleetSrc.indexOf('aria-labelledby="fleet-health-heading"'));
-    expect(fleetSrc.indexOf('<FleetPostureCard />')).toBeLessThan(fleetSrc.indexOf('<SharedAccountsCard />'));
+    expect(fleetSrc.indexOf('<FleetPostureCard posture={posture} />')).toBeGreaterThan(fleetSrc.indexOf('aria-labelledby="fleet-health-heading"'));
+    expect(fleetSrc.indexOf('<FleetPostureCard posture={posture} />')).toBeLessThan(fleetSrc.indexOf('<SharedAccountsCard />'));
     expect(fleetSrc.indexOf('<SharedAccountsCard />')).toBeLessThan(fleetSrc.indexOf('aria-labelledby="fleet-observed"'));
   });
 

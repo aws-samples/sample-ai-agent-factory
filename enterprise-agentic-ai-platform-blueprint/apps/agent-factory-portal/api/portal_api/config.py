@@ -186,6 +186,8 @@ class Settings:
     # the header-based identity; inside AWS Lambda it is always set, or the configuration is refused.
     token: TokenSettings | None = None
     extra: Mapping[str, Any] = field(default_factory=dict)
+    registry_get_interval_ms: int = 0
+    registry_cache_table: str | None = None
 
     @property
     def effective_agent_registry_id(self) -> str:
@@ -455,6 +457,13 @@ def load_settings(env: Mapping[str, str] | None = None) -> Settings:
     if not 0 <= ttl <= 3600:
         raise ConfigError("PORTAL_CACHE_TTL_SECONDS must be between 0 and 3600")
 
+    try:
+        registry_get_interval_ms = int(env.get("PORTAL_REGISTRY_GET_INTERVAL_MS", "0"))
+    except ValueError as exc:
+        raise ConfigError("PORTAL_REGISTRY_GET_INTERVAL_MS must be an integer") from exc
+    if not 0 <= registry_get_interval_ms <= 1000:
+        raise ConfigError("PORTAL_REGISTRY_GET_INTERVAL_MS must be between 0 and 1000")
+
     # The guardrail tag is optional: with no key, every guardrail in the account and Region is listed.
     tag_key = (env.get("PORTAL_GUARDRAIL_TAG_KEY") or "").strip()
     tag_value = (env.get("PORTAL_GUARDRAIL_TAG_VALUE") or "").strip()
@@ -475,6 +484,10 @@ def load_settings(env: Mapping[str, str] | None = None) -> Settings:
         model_allowlist=models,
         allowed_origins=tuple(origins),
         cache_ttl_seconds=ttl,
+        registry_get_interval_ms=registry_get_interval_ms,
+        registry_cache_table=_optional(
+            _TABLE_NAME, (env.get("PORTAL_REGISTRY_CACHE_TABLE") or "").strip(), "PORTAL_REGISTRY_CACHE_TABLE"
+        ),
         agent_registry_id=_optional(
             _SLUG, (env.get("PORTAL_AGENT_REGISTRY_ID") or "").strip(), "PORTAL_AGENT_REGISTRY_ID"
         ),
@@ -512,6 +525,8 @@ _CONFIG_KEYS = (
     "PORTAL_MODEL_ALLOWLIST",
     "PORTAL_ALLOWED_ORIGINS",
     "PORTAL_CACHE_TTL_SECONDS",
+    "PORTAL_REGISTRY_GET_INTERVAL_MS",
+    "PORTAL_REGISTRY_CACHE_TABLE",
     "PORTAL_AUDIT_TABLE",
     "PORTAL_AGENT_REGISTRY_ID",
     "PORTAL_DISCOVERY_REGISTRY_ID",

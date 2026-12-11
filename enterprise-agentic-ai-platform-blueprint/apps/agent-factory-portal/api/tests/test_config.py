@@ -28,6 +28,8 @@ def test_valid_configuration_parses():
     assert settings.cells[0].effective_alarm_prefix == "agenticai-nonprod-ws1-travel-agent"
     assert settings.cells[1].effective_alarm_prefix == "custom-prefix-"
     assert settings.cache_ttl_seconds == 30
+    assert settings.registry_get_interval_ms == 0
+    assert load_settings({**BASE_ENV, "PORTAL_REGISTRY_GET_INTERVAL_MS": "667"}).registry_get_interval_ms == 667
     assert settings.allowed_origins == ("https://portal.example.com",)
     assert [m.provider for m in settings.model_allowlist] == ["anthropic", "amazon"]
     assert settings.model_allowlist[0].regions == ("eu-west-1",)
@@ -52,6 +54,9 @@ def test_missing_required_value_fails_closed(name):
         ("PORTAL_MODEL_ALLOWLIST", '{"a": 1}'),
         ("PORTAL_ALLOWED_ORIGINS", '["*"]'),
         ("PORTAL_CACHE_TTL_SECONDS", "soon"),
+        ("PORTAL_REGISTRY_GET_INTERVAL_MS", "-1"),
+        ("PORTAL_REGISTRY_GET_INTERVAL_MS", "1001"),
+        ("PORTAL_REGISTRY_GET_INTERVAL_MS", "0.5"),
         ("PORTAL_REGISTRY_REGION", "eu west 1"),
     ],
 )

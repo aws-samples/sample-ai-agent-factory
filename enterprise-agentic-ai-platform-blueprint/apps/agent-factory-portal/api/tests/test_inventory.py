@@ -14,6 +14,7 @@ from portal_api import containment_policy
 from portal_api.aws import agentcore, registry
 from portal_api.config import load_settings
 from portal_api.mappers import discovery as discovery_mapper
+from portal_api.read_scope import ReadScope
 from tests.conftest import (
     BASE_ENV,
     CELL_ACCOUNT,
@@ -390,6 +391,45 @@ def test_a_runtime_outside_every_cell_is_detected_only_through_the_organization_
         "There is no reader in this agent's account, so its traces cannot be read."
     ]
     assert discovery.service.agent_mcp_grants("shadow_agent-QwErTy5678") == []
+
+
+@pytest.mark.parametrize("fleet_first", [False, True])
+def test_tenant_dashboard_keeps_references_and_known_arns_without_reading_unseen_resources(discovery, fleet_first):
+    gateway = OUTSIDE_ARN.replace("runtime/shadow_agent-QwErTy5678", "gateway/linked")
+    discovery.records = [agent_record(gatewayArn=gateway)]
+    discovery.summaries = [summary(gateway, "linked", "GATEWAY")]
+    discovery.full["linked"] = {
+        "recordId": "linked",
+        "provenance": [
+            {
+                "sourceId": gateway,
+                "sourceType": "AWS::BedrockAgentCore::Gateway",
+                "sourceDetails": {"agentcoreGateway": {"protocolType": "MCP", "authorizerType": "AWS_IAM"}},
+            }
+        ],
+    }
+    outside = {OUTSIDE_ARN + str(i): f"outside{i}" for i in range(100)}
+    for arn, record_id in outside.items():
+        discovery.summaries.append(summary(arn, record_id))
+        discovery.full[record_id] = full_record(arn, record_id, jwt=True)
+
+    tenant = discovery.service.for_scope(ReadScope(False, frozenset({"ws1"})))
+    if fleet_first:
+        discovery.service.inventory()
+        discovery.fetched.clear()
+    scoped, known = tenant._dashboard_inventory()
+    assert discovery.fetched == ["linked"]
+    assert known.issuperset(outside)
+    assert all(entry.runtime_arn not in outside for entry in scoped.agents)
+    (reference,) = [g.server for g in scoped.gateways if g.arn == gateway]
+    assert reference.reference and reference.authorizer_type == "AWS_IAM"
+    assert reference.protocol == "MCP"
+
+    full = discovery.service.inventory()
+    assert all(a.agent.inbound_authorizer == "CUSTOM_JWT" for a in full.agents if a.runtime_arn in outside)
+    ordinary = tenant.inventory()
+    assert [e.agent for e in scoped.agents] == [e.agent for e in ordinary.agents]
+    assert [g.server for g in scoped.gateways] == [g.server for g in ordinary.gateways]
 
 
 def test_a_detection_in_an_unknown_account_degrades_every_per_cell_read(discovery, monkeypatch):

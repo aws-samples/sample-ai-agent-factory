@@ -62,6 +62,7 @@ Region for every platform-account call is `PORTAL_REGISTRY_REGION`.
 | `sts:AssumeRole` | The `readerRoleArn` of each entry in `PORTAL_CELLS` (exact role ARNs, no wildcard) | Every endpoint that reads a cell: `/agents*`, `/mcp-servers*`, `/governance-graph`, `/principals/{id}`, `/observability/metrics`, `/fleet/health`, `/catalog/golden-paths`, `/me/agents` |
 | `agent-registry:ListRegistryRecords` | `arn:aws:agent-registry:REGION:PLATFORM:registry/<PORTAL_REGISTRY_ID>` and, when set, the registries named in `PORTAL_AGENT_REGISTRY_ID` and `PORTAL_DISCOVERY_REGISTRY_ID` | `/agents*`, `/mcp-servers*`, `/governance-graph`, `/principals/{id}`, `/observability/metrics`, `/catalog/tools`, `/catalog/golden-paths`, `/me/agents`, `/registrations`, `/registrations/{record_id}` |
 | `agent-registry:GetRegistryRecord` | `arn:aws:agent-registry:REGION:PLATFORM:registry/<PORTAL_REGISTRY_ID>/record/*` and, when set, the records of the registries named in `PORTAL_AGENT_REGISTRY_ID` and `PORTAL_DISCOVERY_REGISTRY_ID` | Same as `ListRegistryRecords` (the list operation does not return descriptors) |
+| `dynamodb:BatchGetItem` | The single table in `PORTAL_REGISTRY_CACHE_TABLE` | Reads descriptors matching current Registry revisions when the shared cache is enabled. |
 | `codepipeline:ListPipelineExecutions` | `arn:aws:codepipeline:REGION:PLATFORM:<pipelineName>` for each `pipelineName` in `PORTAL_CELLS` | `/agents/{id}/evals/runs`, `/me/agents` |
 | `codepipeline:ListActionExecutions` | Same pipeline ARNs | `/agents/{id}/evals/runs`, `/me/agents` (EvaluationGate action result) |
 | `dynamodb:Query` | `arn:aws:dynamodb:REGION:PLATFORM:table/AUDIT_TABLE` | `/registrations/{record_id}`, `/registrations/{record_id}/history`, `/agents/{id}/containment`, `/agents/{id}/evidence`; also every endpoint that returns agents (`/agents*`, `/agents/export`, `/fleet/summary`, `/governance-graph`, `/catalog/golden-paths`, `/me/agents`): two queries per inventory load read the latest review attestation of every record. With change proposals also `/proposals`, `/proposals/{proposal_id}` and `/proposals/{proposal_id}/descriptor`: the items of a proposal by their keys, the newest proposals of each Workstream the caller reads, and the events of one proposal. Without `PORTAL_CHANGE_PROPOSALS` none of these is asked |
@@ -1296,3 +1297,7 @@ deployed, holds no credential of any repository and opens no pull request.
   that waits. Such an approval changes nothing that is deployed. It yields
   a descriptor, and it counts for the rule of release approval that keeps
   the proposer of an approved change from approving its release (REL-03).
+
+## 17. Registry cache refresh role
+
+The scheduled refresh function reads the configured registries with `agent-registry:ListRegistryRecords` and `agent-registry:GetRegistryRecord`. It holds `dynamodb:BatchGetItem` and `dynamodb:PutItem` on its dedicated cache table, log permissions for its own log group, and X-Ray trace writes. The reader role can only read the cache. The refresh function has no Portal route.

@@ -1334,19 +1334,27 @@ def test_portal_cell_policy_covers_the_reads_a_cell_adds_to_its_reader_as_it_is(
     assert "iam:PassRole" not in all_actions(policy)
 
 
-def test_portal_extension_policy_holds_the_origin_secret_the_cost_schedule_the_governance_roles_and_nothing_else() -> None:
+def test_portal_extension_policy_scopes_secrets_schedules_registry_ttl_and_governance_roles() -> None:
     policy = _render_plain("portal-extension")
     statements = _by_sid(policy)
-    # Three features, two statements each: the origin secret (here), the schedule of the cost
-    # collector, and the roles of the governed decisions (the tests below).
     assert list(statements) == [
         "PortalOriginSecrets",
         "GenerateOriginSecret",
         "PortalSchedule",
+        "ExpireRegistryDescriptors",
         "PortalScheduleTargets",
         "ManagePortalGovernanceRoles",
         "PassPortalGovernanceRolesToLambda",
     ]
+    assert statements["ExpireRegistryDescriptors"] == {
+        "Sid": "ExpireRegistryDescriptors",
+        "Effect": "Allow",
+        "Action": "dynamodb:UpdateTimeToLive",
+        "Resource": [
+            f"arn:aws:dynamodb:{REGION}:{PLATFORM}:table/AgenticAI-AgentFactoryPortal-{environment}-RegistryCacheDescriptors"
+            for environment in ("nonprod", "prod")
+        ],
+    }
 
     secrets = statements["PortalOriginSecrets"]
     assert secrets["Effect"] == "Allow" and "Condition" not in secrets
@@ -1380,7 +1388,7 @@ def test_portal_extension_policy_holds_the_origin_secret_the_cost_schedule_the_g
     assert generate["Condition"] == {"StringEquals": {"aws:RequestedRegion": REGION}}
 
     every = all_actions(policy)
-    assert all(action.startswith(("secretsmanager:", "events:", "iam:")) for action in every)
+    assert all(action == "dynamodb:UpdateTimeToLive" or action.startswith(("secretsmanager:", "events:", "iam:")) for action in every)
     assert {action for action in every if action.startswith("secretsmanager:")} == {
         *secrets["Action"],
         "secretsmanager:GetRandomPassword",

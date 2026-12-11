@@ -1,11 +1,11 @@
 // Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 // SPDX-License-Identifier: MIT-0
-import { fleetApi, isNotFound } from '../api/client';
+import { isNotFound, type FleetPosture, type FleetPostureAccount } from '../api/client';
 import { useUser } from '../contexts/UserContext';
 import { POSTURE_SOURCES_NOTE, postureAccountRows } from './fleetPostureView';
 import { documentScoped, scopeWording } from './shared/readScope';
 import { Badge, CARD, ErrorCard } from './shared/ui';
-import { useAsync } from './shared/useAsync';
+import type { AsyncState } from './shared/useAsync';
 
 /**
  * "Posture sources" on the fleet page: for each account the portal reads, which security
@@ -14,9 +14,9 @@ import { useAsync } from './shared/useAsync';
  * The section is absent while it loads, against an API that does not serve it (404), and when
  * the answer lists no account. Any other failure is shown as one, never taken for no posture.
  */
-export default function FleetPostureCard() {
+export default function FleetPostureCard({ posture }: { posture: AsyncState<FleetPosture | FleetPostureAccount[]> }) {
   const { user } = useUser();
-  const { data, loading, error, cause, reload } = useAsync(() => fleetApi.posture(), [], 'Failed to load the posture sources.');
+  const { data, loading, error, cause, reload } = posture;
   if (loading || isNotFound(cause)) return null;
   // A document says what it covers; a bare list does not, and the profile stands in. The counts
   // of a scoped answer are counted among what the caller is shown, and are worded that way.

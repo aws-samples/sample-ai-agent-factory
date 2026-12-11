@@ -309,7 +309,7 @@ Build the two application bundles first, from a checkout of the blueprint (see `
 (cd apps/agent-factory-portal/web && npm ci && npm run build)
 ```
 
-`build.sh` takes two files from the blueprint around it and puts them in the package: the golden-path catalog (`blueprints/golden-paths.json`) and the statements of the tenant-tag guard (`packages/organizations/src/scps/scp-14-tenant-tag-guard.statements.json`). It stops when one is missing or breaks its contract. `GOLDEN_PATHS_FILE=<path>` ships another catalog and `GUARD_STATEMENTS_FILE=<path>` another statements file. The package holds the entry points of all ten functions. The portal stage asks for the entry point of every opt-in that is switched on, and stops on a package that was built before that function existed. The API functions and the web application must be of one build and go out in one update of the portal stack: the authorizer asks for a caller key that only the read function of the same build hands out.
+`build.sh` takes two files from the blueprint around it and puts them in the package: the golden-path catalog (`blueprints/golden-paths.json`) and the statements of the tenant-tag guard (`packages/organizations/src/scps/scp-14-tenant-tag-guard.statements.json`). It stops when one is missing or breaks its contract. `GOLDEN_PATHS_FILE=<path>` ships another catalog and `GUARD_STATEMENTS_FILE=<path>` another statements file. The package includes the entry points for every Portal Lambda function. The portal stage asks for the entry point of every opt-in that is switched on, and stops on a package that was built before that function existed. The API functions and the web application must be of one build and go out in one update of the portal stack: the authorizer asks for a caller key that only the read function of the same build hands out.
 
 1. Edge web ACL, in us-east-1, Platform account:
 
@@ -1068,6 +1068,8 @@ To go back, deploy the portal stage of the earlier release: the origin secrets a
 | `agenticai/portalDiscoveryRegistryId`, `agenticai/portalDiscoveryRegistryArn` | portal | The organization discovery Registry (outputs of the discovery-registry stage); adds organization-wide detection to the inventory |
 | `agenticai/portalOwnerGroups` | portal | The owner groups that exist (comma-separated). A registration whose owner group is not in the list is flagged. Without it, only a missing owner group is flagged |
 | `agenticai/portalInactiveDays` | portal | Days without an invocation before an agent is flagged inactive (default 30) |
+| `agenticai/portalRegistryGetIntervalMs` | portal | Optional minimum spacing (0 to 1000 ms) between `GetRegistryRecord` attempts, including retries, in each read Lambda environment. The default `0` adds no delay. For a small registry experiencing throttling across concurrent Fleet requests, `667` permits approximately 1.5 attempts/second per environment. Size the interval against the 29-second request timeout and the number of records fetched. |
+| `agenticai/portalRegistryCache` | portal | Defaults to `true` in production and `false` in nonproduction. Set `true` in a rehearsal to use the same read path. The stage creates a dedicated DynamoDB table, a scheduled refresh function and alarms for failures and prolonged lack of a complete refresh. Verify that the first refresh completes before opening the Fleet dashboard to users. |
 | `agenticai/portalCellAccountId`, `agenticai/portalExternalId` | fleet reader, containment, cost reader | The account the stage deploys in, and the external id its cells carry. The external reader stage takes `agenticai/portalCellAccountId` too |
 | `agenticai/portalSpansLogGroupNames` | fleet reader, containment | Span log groups |
 | `agenticai/portalPostureReads` | fleet reader | `true` adds the reads of the account's security services to the reader role (default: off). `true` or `false` and nothing else |
@@ -1215,6 +1217,12 @@ Only an enabled service says anything about an agent. In any other state it show
 
 **Shared accounts.** The fleet page lists each account that several tenants share, with its tenants and the state of the tenant-tag guard. See "Accounts shared by several tenants" under "Deploy".
 
+**Fleet reads and refresh.** The page opens one dashboard request for the agent list, totals, cell health, posture and observed services. These sections share the same inventory. The shared-account check has its own request. A section that cannot read its source displays an error and offers a retry. The other sections can still open.
+
+With the Registry cache enabled, the scheduled function reads the configured registries every 15 minutes. It stores descriptor fields in a private DynamoDB table for up to 24 hours. The reader lists current Registry records and uses a cached descriptor only when its version, status and update time still match. Deletions disappear on the next inventory read. Tenant filtering and the user's permissions are evaluated by the reader on each request.
+
+On first deployment, inspect the refresh function’s CloudWatch log for its `checked`, `stored`, `skipped` and `errors` counts. A later run should report previously stored revisions as `current`. Verify the Fleet page with a tenant-scoped reader and a fleet-wide reader. A large cold cache can temporarily make the inventory sections unavailable while the worker fills it. Configure `agenticai/portalAlarmTopicArn` to receive notifications for function errors and for four consecutive 15-minute periods without a completed refresh.
+
 ## Billed cost
 
 Two views, in a deployment with `agenticai/portalCost=true`. Both read the snapshot the cost collector stored. Neither causes a request to AWS Cost Explorer, changes a budget or activates a tag.
@@ -1311,6 +1319,26 @@ The stage and the step are the names the state of the pipeline gives. The portal
 On the build of commit `b54004e` this ran against a fixture pipeline that declares the mark and runs no canary: "Support envelope" says what was shown, and "Not validated live" what was not.
 
 The contract is `apps/agent-factory-portal/api/RELEASE_CONTRACT.md`.
+
+### Rehearse a release and restore on a sandbox Workload pipeline
+
+Use a dedicated Blueprint Workload pipeline with its `Nonprod` and `Prod` deployment stages, Registry roles, canary and any self-mutation confined to rehearsal resources. Confirm the target account, stack names and change sets in the pipeline before starting it. The nonproduction Portal can list pipelines that deploy to production accounts. Configure the rehearsal cell's `pipelineName`, enable `agenticai/portalReleaseApproval`, and use the deployed Portal and its normal approver sign-in. The fixture integration test continues to require a pipeline that deploys nothing.
+
+1. Deploy a known baseline revision through the sandbox pipeline. Keep the execution ID, the immutable source revision and one benign workload read that identifies the running baseline. For a gateway, use an agreed read-only tool or a versioned tool description. For a runtime, have the application return the deployed revision on a normal test invocation.
+2. Release a distinct revision that changes the result of this read. When the production gate is waiting, review the execution ID and evidence in **Release evidence**. For a Portal-approvable pipeline, approve through the Portal and retain its request ID. Complete the remaining sandbox change-set reviews as usual. Verify the changed workload result and retain the execution ID and observation.
+3. Start a fresh execution from the exact baseline source, review its evidence and approve the restoration through the Portal. Verify that the same workload read again returns the baseline result. Retain this new execution ID, observation and Portal request ID.
+4. From the Blueprint directory, check the three executions using credentials with `cloudformation:DescribeStacks`, `codepipeline:GetPipeline`, `codepipeline:GetPipelineExecution` and `codepipeline:ListActionExecutions`. The script requires Python and boto3. Save its JSON with the three workload observations.
+
+```sh
+python3 scripts/verify_portal_workload_release.py \
+  --region "$AWS_REGION" --portal-stack "$PORTAL_STACK" --pipeline "$REHEARSAL_PIPELINE" \
+  --release-execution "$RELEASE_EXECUTION" verify --baseline-execution "$BASELINE_EXECUTION" \
+  --restore-execution "$RESTORE_EXECUTION" --rehearsal-account "$REHEARSAL_TARGET_ACCOUNT"
+```
+
+The verifier reads the declaration for each execution's pipeline version and the complete action history. It checks each successful deployment, the authority and request ID of both Portal decisions, their order, and restoration of the same source to the same sandbox stacks. The saved workload observations establish whether the running service actually changed and recovered. An alarm-triggered canary rollback is a separate rehearsal covered in `docs/RUNTIME_CANARY.md`.
+
+With a managed receipt canary, follow the designated IAM approver and immutable receipt procedure in `docs/RUNTIME_CANARY.md`. The Portal shows the waiting approval with Approve disabled and allows rejection. To inspect a completed rollout on either pipeline type, use `inspect` in place of `verify` and omit its three arguments. Its JSON reports whether the pipeline required a receipt, whether the Portal role issued the decision and whether the canary steps ran.
 
 ## Change proposals
 

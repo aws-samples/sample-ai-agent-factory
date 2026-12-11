@@ -1613,7 +1613,7 @@ export interface FleetSummary {
   omni_domains?: OmniDomain[] | null;
   /**
    * The agents at high or critical risk, at most 20. The fleet page does not read it: it builds
-   * its own list from `GET /agents` so that flagged agents at a lower level are listed too.
+   * its own list from the inventory so that flagged agents at a lower level are listed too.
    */
   needs_attention?: unknown[] | null;
   warnings?: string[] | null;
@@ -1691,7 +1691,21 @@ export interface SharedAccount {
   tenant_tag_guard?: TenantTagGuard | null;
 }
 
+export interface FleetDashboardSections {
+  summary: FleetSummary;
+  agents: Agent[];
+  health: FleetHealth;
+  posture: FleetPosture | FleetPostureAccount[];
+  observed: ObservedServices;
+}
+
+/** Each section is read for the same caller. An unavailable section carries an error and null data. */
+export type FleetDashboard = {
+  [Section in keyof FleetDashboardSections]: FleetDashboardSections[Section] | null;
+} & { errors: Partial<Record<keyof FleetDashboardSections, string>> };
+
 export const fleetApi = {
+  dashboard: async (): Promise<FleetDashboard> => (await client.get<FleetDashboard>('/fleet/dashboard')).data,
   health: async (): Promise<FleetHealth> => (await client.get<FleetHealth>('/fleet/health')).data,
   summary: async (): Promise<FleetSummary> => (await client.get<FleetSummary>('/fleet/summary')).data,
   /** Answers 404 on an API that does not serve it; the fleet page then shows no such section. */

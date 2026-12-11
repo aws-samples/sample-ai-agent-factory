@@ -80,7 +80,7 @@ mkdir -p dist
   -r requirements.txt
 
 cp -R portal_api dist/portal_api
-cp handler.py registrar_handler.py approver_handler.py containment_handler.py sweep_handler.py authorizer_handler.py cost_handler.py release_approver_handler.py proposer_handler.py change_approver_handler.py dist/
+cp handler.py registry_cache_handler.py registrar_handler.py approver_handler.py containment_handler.py sweep_handler.py authorizer_handler.py cost_handler.py release_approver_handler.py proposer_handler.py change_approver_handler.py dist/
 mkdir -p dist/schemas
 cp schemas/*.json dist/schemas/
 mkdir -p dist/catalog

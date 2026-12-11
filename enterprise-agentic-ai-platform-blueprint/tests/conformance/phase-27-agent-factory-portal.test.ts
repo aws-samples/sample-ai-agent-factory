@@ -148,7 +148,7 @@ const apiCode = path.join(assets, "api");
 const webDist = path.join(assets, "web");
 fs.mkdirSync(apiCode);
 fs.mkdirSync(webDist);
-for (const name of ["handler.py", "authorizer_handler.py"]) {
+for (const name of ["handler.py", "authorizer_handler.py", "registry_cache_handler.py"]) {
   fs.writeFileSync(path.join(apiCode, name), "def handler(event, context):\n    return {}\n");
 }
 fs.writeFileSync(path.join(webDist, "index.html"), "<!doctype html><title>portal</title>\n");
@@ -1211,8 +1211,56 @@ const PORTAL_CONTEXT = {
 function portalFromContext(extra: Record<string, unknown>): Template {
   const app = new App({ context: { ...PORTAL_CONTEXT, ...extra } });
   expect(addAgentFactoryPortalStage(app, "agent-factory-portal", REGION)).toBe(true);
-  return Template.fromStack(app.node.findChild("AgenticAI-AgentFactoryPortal-nonprod") as Stack);
+  return Template.fromStack(app.node.findChild(`AgenticAI-AgentFactoryPortal-${app.node.tryGetContext("agenticai/portalEnvironment")}`) as Stack);
 }
+
+describe("Fleet Registry descriptor cache", () => {
+  it("separates scheduled refresh from read-only requests and expires old revisions", () => {
+    const stack = portalStack("cognito", { registryCache: true });
+    const template = Template.fromStack(stack);
+    template.hasResourceProperties("AWS::DynamoDB::Table", {
+      TableName: "AgenticAI-AgentFactoryPortal-nonprod-RegistryCacheDescriptors",
+      KeySchema: [{ AttributeName: "recordKey", KeyType: "HASH" }],
+      TimeToLiveSpecification: { AttributeName: "expiresAt", Enabled: true },
+      BillingMode: "PAY_PER_REQUEST",
+    });
+    template.hasResourceProperties("AWS::Lambda::Function", {
+      Handler: "registry_cache_handler.handler", Timeout: 900, ReservedConcurrentExecutions: 1,
+    });
+    template.hasResourceProperties("AWS::Events::Rule", { ScheduleExpression: "rate(15 minutes)" });
+    template.hasResourceProperties("AWS::Logs::MetricFilter", {
+      FilterPattern: '"PORTAL_REGISTRY_CACHE_REFRESH_COMPLETE"',
+    });
+    template.hasResourceProperties("AWS::CloudWatch::Alarm", {
+      MetricName: "CompleteRefreshes", DatapointsToAlarm: 4, EvaluationPeriods: 4,
+      Period: 900, TreatMissingData: "breaching",
+    });
+    const roles = template.findResources("AWS::IAM::Role");
+    const reader = Object.keys(roles).find(id => id.startsWith("ApiRole"))!;
+    const writer = Object.keys(roles).find(id => id.startsWith("RegistryCacheRole"))!;
+    expect(reader).toBeTruthy();
+    expect(writer).toBeTruthy();
+    const documents = (roleId: string) => Object.values(template.findResources("AWS::IAM::ManagedPolicy"))
+      .filter(resource => JSON.stringify(resource.Properties.Roles).includes(roleId))
+      .map(resource => JSON.stringify(resource.Properties.PolicyDocument)).join();
+    expect(documents(reader)).toContain("dynamodb:BatchGetItem");
+    expect(documents(reader)).not.toContain("dynamodb:PutItem");
+    expect(documents(writer)).toContain("dynamodb:PutItem");
+    expect(documents(writer)).not.toContain("sts:AssumeRole");
+    expect(nagErrors(stack)).toEqual([]);
+  });
+
+  it("passes the cache table only when enabled through the stage", () => {
+    const basic = { "agenticai/portalGroupTenantMap": JSON.stringify(TENANT_MAP) };
+    expect(readFunctionEnvironment(portalFromContext(basic)).PORTAL_REGISTRY_CACHE_TABLE).toBeUndefined();
+    expect(readFunctionEnvironment(portalFromContext({ ...basic, "agenticai/portalRegistryCache": true }))
+      .PORTAL_REGISTRY_CACHE_TABLE).toBeDefined();
+    const prod = { ...basic, "agenticai/portalEnvironment": "prod" };
+    expect(readFunctionEnvironment(portalFromContext(prod)).PORTAL_REGISTRY_CACHE_TABLE).toBeDefined();
+    expect(readFunctionEnvironment(portalFromContext({ ...prod, "agenticai/portalRegistryCache": false }))
+      .PORTAL_REGISTRY_CACHE_TABLE).toBeUndefined();
+  });
+});
 
 const TENANT_MAP_REQUIRED =
   "agenticai/portalGroupTenantMap is required while reads are scoped by tenant; pass it, or set agenticai/portalReadScope=fleet";
@@ -1268,6 +1316,17 @@ describe("Phase 27 — reads scoped by tenant", () => {
     );
     expect(withMap.PORTAL_READ_SCOPE).toBe("fleet");
     expect(JSON.parse(String(withMap.PORTAL_GROUP_TENANT_MAP))).toEqual(TENANT_MAP);
+  });
+
+  it("adds GetRegistryRecord pacing only when the deployment opts in", () => {
+    const fromContext = (extra: Record<string, unknown>) =>
+      readFunctionEnvironment(portalFromContext({ "agenticai/portalReadScope": "fleet", ...extra }));
+    const key = "agenticai/portalRegistryGetIntervalMs";
+    for (const extra of [{}, { [key]: 0 }]) expect(fromContext(extra).PORTAL_REGISTRY_GET_INTERVAL_MS).toBeUndefined();
+    expect(fromContext({ [key]: "667" }).PORTAL_REGISTRY_GET_INTERVAL_MS).toBe("667");
+    for (const invalid of [-1, 1001, "0.5", true]) {
+      expect(() => fromContext({ [key]: invalid })).toThrow(/registryGetIntervalMs/);
+    }
   });
 
   it("refuses a scope it does not know and a malformed tenant map", () => {
@@ -2693,7 +2752,9 @@ describe("Phase 27 — the API behind the distribution", () => {
     // The document also holds the schedule of the cost collector (phase 33) and the roles of
     // the governed decisions (phase 34), which are no secret's.
     const every = extension.Statement.flatMap((s) => (Array.isArray(s.Action) ? s.Action : [s.Action]));
-    expect(every.filter((action) => !action.startsWith("secretsmanager:")).every((action) => /^(events|iam):/.test(action))).toBe(true);
+    expect(every.filter((action) => !action.startsWith("secretsmanager:")).every(
+      (action) => action === "dynamodb:UpdateTimeToLive" || /^(events|iam):/.test(action),
+    )).toBe(true);
     const actions = every.filter((action) => action.startsWith("secretsmanager:"));
     expect(actions.sort()).toEqual([
       "secretsmanager:CreateSecret",

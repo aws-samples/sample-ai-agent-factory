@@ -4,13 +4,23 @@
 
 from __future__ import annotations
 
-from fastapi import APIRouter
+from fastapi import APIRouter, Request
 
+from portal_api.aws.deadline import DASHBOARD_SECONDS
 from portal_api.deps import CurrentPrincipal, Service
+from portal_api.models.dashboard import FleetDashboard
 from portal_api.models.portal import FleetHealth, FleetSummary
 from portal_api.models.posture import FleetPosture, SharedAccount
+from portal_api.routes.omni import own_account_id
 
 router = APIRouter(prefix="/fleet", tags=["fleet"])
+
+
+@router.get("/dashboard", response_model=FleetDashboard)
+def dashboard(request: Request, _: CurrentPrincipal, service: Service) -> FleetDashboard:
+    remaining = getattr(request.scope.get("aws.context"), "get_remaining_time_in_millis", None)
+    seconds = min(DASHBOARD_SECONDS, remaining() / 1000 - 2) if callable(remaining) else DASHBOARD_SECONDS
+    return service.fleet_dashboard(own_account_id(request), seconds)
 
 
 @router.get("/health", response_model=FleetHealth)

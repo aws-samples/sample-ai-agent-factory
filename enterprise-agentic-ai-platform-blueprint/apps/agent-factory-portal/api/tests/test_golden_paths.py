@@ -1364,6 +1364,7 @@ def test_the_documents_say_what_the_code_does():
 
 HANDLERS = (
     "handler.py",
+    "registry_cache_handler.py",
     "registrar_handler.py",
     "approver_handler.py",
     "containment_handler.py",

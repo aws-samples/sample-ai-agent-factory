@@ -9,6 +9,8 @@ import time
 from collections.abc import Callable, Hashable
 from typing import Any, TypeVar
 
+from portal_api.aws import deadline
+
 T = TypeVar("T")
 
 
@@ -48,6 +50,9 @@ class TTLCache:
                 if hit is not None and hit[0] > now:
                     return hit[1]
         value = loader()
+        # Some best-effort loaders translate read failures to partial models. A deadline-
+        # interrupted dashboard must never populate a cache shared with subsequent requests.
+        deadline.check()
         if ttl_seconds > 0 and ttl_for is not None:
             ttl_seconds = max(0.0, min(ttl_seconds, ttl_for(value)))
             if ttl_seconds <= 0:
