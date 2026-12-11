@@ -333,7 +333,7 @@ class FakePipelines:
         fake = self
 
         class Pages:
-            def paginate(self, pipelineName: str, filter: dict[str, str]) -> list[dict[str, Any]]:  # noqa: A002, N803
+            def paginate(self, pipelineName: str, filter: dict[str, str], **more: Any) -> list[dict[str, Any]]:  # noqa: A002, N803
                 execution_id = filter["pipelineExecutionId"]
                 fake.action_reads.append((pipelineName, execution_id))
                 if execution_id in fake.action_failures:

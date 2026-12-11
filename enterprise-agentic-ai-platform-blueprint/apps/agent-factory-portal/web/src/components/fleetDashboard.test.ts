@@ -1,9 +1,11 @@
 // Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 // SPDX-License-Identifier: MIT-0
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import client, { ApiRequestError, type FleetDashboard } from '../api/client';
-import { createFleetDashboardReader } from './fleetDashboard';
+import client, { ApiRequestError, fleetApi, type FleetDashboard } from '../api/client';
+import { createFleetDashboardReader, fleetRetry, OversizedFleetSection } from './fleetDashboard';
 import fleetSource from './Fleet.tsx?raw';
+import directorySource from './FleetAgentDirectory.tsx?raw';
+import inventorySource from './governance/AgentsList.tsx?raw';
 
 const snapshot: FleetDashboard = {
   summary: { agents_total: 0 },
@@ -18,6 +20,28 @@ const sections = ['summary', 'agents', 'health', 'posture', 'observed'] as const
 afterEach(() => vi.restoreAllMocks());
 
 describe('Fleet dashboard reads', () => {
+  it('retains healthy sections and offers the searchable directory instead of retrying oversized agent rows', async () => {
+    const get = vi.spyOn(client, 'get').mockResolvedValue({ data: {
+      ...snapshot, agents: null, oversized_sections: ['agents'], errors: { agents: 'Size limit' },
+    } });
+    const read = createFleetDashboardReader();
+    const standalone = vi.fn();
+    const cause = await read('agents', standalone, false).catch((error: unknown) => error);
+    expect(cause).toBeInstanceOf(OversizedFleetSection);
+    expect(fleetRetry(cause, standalone)).toBeUndefined();
+    expect(fleetRetry(new Error('Temporarily unavailable'), standalone)).toBe(standalone);
+    expect(await read('health', standalone, false)).toEqual(snapshot.health);
+    expect(get).toHaveBeenCalledTimes(1);
+    expect(standalone).not.toHaveBeenCalled();
+    expect(fleetSource).toContain('<FleetAgentDirectory fromFleet />');
+    expect(inventorySource).toContain('cause.status === 413');
+    expect(inventorySource).toContain('filters={filters} mine={narrowed}');
+    expect(directorySource).toContain('to={agentPath(agent.id)}');
+    get.mockResolvedValue({ data: { items: [{ id: 'last-agent', name: 'Last agent' }], next_after: null } });
+    const last = await fleetApi.agentsPage('last', 'previous-id');
+    expect(last.items[0].id).toBe('last-agent');
+    expect(get).toHaveBeenLastCalledWith('/fleet/agents-page', { params: { q: 'last', after: 'previous-id' } });
+  });
   it('makes one authenticated API client call for all five concurrent sections, including an overlapping read', async () => {
     const get = vi.spyOn(client, 'get').mockResolvedValue({ data: snapshot });
     const standalone = vi.fn(async () => { throw new Error('unexpected standalone read'); });

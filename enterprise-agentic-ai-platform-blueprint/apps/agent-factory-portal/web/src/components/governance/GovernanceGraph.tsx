@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // Derived from Agentic Governance Platform (Apache-2.0); modified for the Agent Factory Portal.
+import { readAgentContexts } from '../../api/agentContexts';
 import { useEffect, useMemo, useState, useCallback, useRef } from 'react';
 import {
   ReactFlow,
@@ -17,7 +18,7 @@ import {
 import type { Node, Edge } from '@xyflow/react';
 import '@xyflow/react/dist/style.css';
 
-import { agentsApi, governanceGraphApi } from '../../api/client';
+import { governanceGraphApi } from '../../api/client';
 import type { GovernanceGraph as GovernanceGraphData, GraphNode } from '../../api/client';
 import { toFlow, layout } from './graph/layout';
 import type { FlowNode, FlowEdge } from './graph/layout';
@@ -70,7 +71,7 @@ export default function GovernanceGraph() {
   const { data: rawGraph, loading, error, reload } = useAsync(() => governanceGraphApi.get(), [], 'Failed to load the access graph.');
   // Read only to mark contained agents and to tell two agents of one name apart; the graph
   // renders without it.
-  const agents = useAsync(() => agentsApi.list(), [], 'Failed to load agents.');
+  const agents = useAsync((_, signal) => readAgentContexts(signal), [], 'Failed to load agents.');
   const graph = useMemo(() => (rawGraph ? enrichGraph(rawGraph, agents.data, user?.tenants) : rawGraph), [rawGraph, agents.data, user?.tenants]);
   const [typeVisible, setTypeVisible] = useState<TypeVisibility>(ALL_VISIBLE);
   const [policyOnly, setPolicyOnly] = useState(false);

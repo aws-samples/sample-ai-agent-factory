@@ -52,6 +52,8 @@ ALL_DATA_PATHS = [
     "/agents",
     "/agents/export",
     "/fleet/dashboard",
+    "/fleet/agent-contexts",
+    "/fleet/agents-page",
     "/fleet/summary",
     "/agents/recAgent0001",
     "/agents/recAgent0001/runtime",

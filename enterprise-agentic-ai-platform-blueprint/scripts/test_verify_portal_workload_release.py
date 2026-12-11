@@ -137,6 +137,39 @@ class PipelineHistory:
         return verify.workload_run(self, PIPELINE, "run", ROLE, "eu-west-1")
 
 
+def test_preview_cannot_touch_the_same_physical_stack_as_release():
+    cp = PipelineHistory()
+    for spec in cp.pipeline["stages"][1]["actions"]:
+        spec["configuration"]["StackName"] = "ProdStack"
+    for row in cp.actions[:2]:
+        for config in ("configuration", "resolvedConfiguration"):
+            row["input"][config]["StackName"] = "ProdStack"
+    with pytest.raises(verify.EvidenceError, match="release stack"):
+        cp.read()
+
+
+@pytest.mark.parametrize("case", ["early", "late", "duplicate", "undeclared", "wrong-type"])
+def test_evaluation_gate_in_another_stage(case):
+    cp = PipelineHistory()
+    actions = cp.pipeline["stages"][2]["actions"]
+    spec = next(a for a in actions if a["name"] == "EvaluationGate")
+    row = next(r for r in cp.actions if r["actionName"] == "EvaluationGate")
+    if case != "duplicate":
+        actions.remove(spec)
+    if case != "undeclared":
+        cp.pipeline["stages"][1]["actions"].append(spec)
+    row["stageName"] = "Nonprod"
+    if case == "late":
+        row["lastUpdateTime"] = cp.approval["startTime"] + timedelta(seconds=1)
+    if case == "wrong-type":
+        spec["actionTypeId"] = row["input"]["actionTypeId"] = {"category": "Approval", "provider": "Manual"}
+    if case == "early":
+        assert cp.read().request_id == REQUEST
+    else:
+        with pytest.raises(verify.EvidenceError, match="[Ee]valuation"):
+            cp.read()
+
+
 def test_portal_release_and_exact_previous_source_restore():
     release = PipelineHistory().read()
     assert release.canary_ran and release.request_id == REQUEST

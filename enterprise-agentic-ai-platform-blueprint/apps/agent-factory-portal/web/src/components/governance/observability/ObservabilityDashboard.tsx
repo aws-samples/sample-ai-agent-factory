@@ -1,12 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
 // Derived from Agentic Governance Platform (Apache-2.0); modified for the Agent Factory Portal.
+import { readAgentContexts } from '../../../api/agentContexts';
 import { useMemo, useState } from 'react';
 import { Link } from 'react-router-dom';
 import {
   ResponsiveContainer, ComposedChart, Area, Line, XAxis, YAxis, CartesianGrid, Tooltip, Legend,
   PieChart, Pie, Cell,
 } from 'recharts';
-import { agentsApi, observabilityApi } from '../../../api/client';
+import { observabilityApi } from '../../../api/client';
 import type { MetricsScope } from '../../../api/client';
 import type { ScopeMetrics } from '../../../types';
 import { useUser } from '../../../contexts/UserContext';
@@ -52,7 +53,7 @@ export default function ObservabilityDashboard({ configured }: { configured: boo
   const costAvailable = metrics?.cost_available !== false;
   const notes = [...(costAvailable ? [] : [COST_UNAVAILABLE_NOTE]), ...(metrics?.warnings ?? [])];
   // Read only to mark contained agents in the table; the dashboard renders without it.
-  const agents = useAsync(() => agentsApi.list(), [], 'Failed to load agents.');
+  const agents = useAsync((_, signal) => readAgentContexts(signal), [], 'Failed to load agents.');
   const agentById = useMemo(() => new Map((agents.data ?? []).map((a) => [a.id, a])), [agents.data]);
   const series = useMemo(() => buildDashboardSeries(metrics, range), [metrics, range]);
 

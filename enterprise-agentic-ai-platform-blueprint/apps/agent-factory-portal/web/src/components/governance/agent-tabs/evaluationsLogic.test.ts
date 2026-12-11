@@ -1,13 +1,15 @@
 // SPDX-License-Identifier: Apache-2.0
 // Derived from Agentic Governance Platform (Apache-2.0); modified for the Agent Factory Portal.
 import { describe, expect, it } from 'vitest';
-import type { EvalRun } from '../../../api/client';
+import type { EvalRun, ReleaseEvidence } from '../../../api/client';
 import tabSrc from './EvaluationsTab.tsx?raw';
 import {
+  EVALUATION_LABEL,
   STALE_RUNNING_MS,
   buildLabel,
   checksText,
   currentBuild,
+  evaluationState,
   gateCard,
   isRunActive,
   judgeLabel,
@@ -139,6 +141,38 @@ describe('gateCard', () => {
   it('tolerates a run without a gate configuration', () => {
     const bare = run({ config: undefined as never, gate: { passed: true, reasons: [] } });
     expect(() => gateCard({ currentBuild: DIGEST, currentRun: bare, now: NOW })).not.toThrow();
+  });
+});
+
+describe('CodePipeline evaluation evidence', () => {
+  const pipeline = { execution_id: 'run-1', pipeline_name: 'workload', status: 'InProgress', evaluation_gate_status: null };
+  const absent: ReleaseEvidence = { execution_id: 'run-1', pipeline_name: 'workload', evaluation_gate: { in_pipeline: false } };
+
+  it('shows a matching release with no configured gate in the current card and recent run', () => {
+    const legacy = run({ pipeline, status: 'running', gate: null });
+    expect(gateCard({ currentBuild: null, currentRun: legacy, now: NOW, evidence: absent }).headline).toBe('No evaluation gate configured');
+    expect(EVALUATION_LABEL[evaluationState(legacy, absent)]).toBe('No evaluation gate configured');
+    for (const evidence of [{ ...absent, execution_id: 'another' }, { ...absent, pipeline_name: 'another' }]) {
+      expect(evaluationState(legacy, evidence)).toBe('unknown');
+    }
+  });
+
+  it('keeps a pending or rejected execution without a recorded gate distinct from a failed or unreadable evaluation', () => {
+    for (const status of ['Failed', 'InProgress', 'Stopping', 'Succeeded']) {
+      const item = run({ pipeline: { ...pipeline, status }, status: 'not_observed', gate: null });
+      expect(gateCard({ currentBuild: DIGEST, currentRun: item, now: NOW }).headline).toBe('No evaluation recorded');
+      expect(EVALUATION_LABEL[evaluationState(item)]).toBe('No evaluation recorded');
+      expect(evaluationState({ ...item, status: 'unknown' })).toBe('unknown');
+      expect(evaluationState(item, { ...absent, evaluation_gate: { in_pipeline: true, read: false } })).toBe('unknown');
+    }
+  });
+
+  it('uses the action status and accepts a long-running observed gate regardless of when its pipeline started', () => {
+    const item = run({ pipeline: { ...pipeline, evaluation_gate_status: 'InProgress' }, status: 'running', started_at: '2025-01-01', gate: null });
+    expect(gateCard({ currentBuild: DIGEST, currentRun: item, now: NOW }).state).toBe('running');
+    expect(evaluationState({ ...item, pipeline: { ...pipeline, evaluation_gate_status: 'Failed' } })).toBe('failed');
+    expect(evaluationState({ ...item, pipeline: { ...pipeline, evaluation_gate_status: 'Succeeded' } })).toBe('passed');
+    expect(evaluationState({ ...item, pipeline: { ...pipeline, execution_id: 'different', evaluation_gate_status: 'Succeeded' } })).toBe('unknown');
   });
 });
 

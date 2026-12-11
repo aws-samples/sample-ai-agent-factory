@@ -188,6 +188,11 @@ def deployment_targets(pipeline, history, completed, region, approval_start, rel
         {"Nonprod", release.APPROVAL_STAGE} <= {target[0] for target in executed},
         "A Workload rollout must execute change sets in both Nonprod and Prod",
     )
+    release_stacks = {target[1:4] for target in executed if target[0] == release.APPROVAL_STAGE}
+    require(
+        all(target[1:4] not in release_stacks for target in executed if target[0] != release.APPROVAL_STAGE),
+        "A release stack was also deployed by another stage",
+    )
     for target, row in executed.items():
         require(prepared[target]["lastUpdateTime"] <= row["startTime"], "A change set ran before preparation")
     # A change set can include the execution ID. Compare stage, account, Region and stack across runs.
@@ -257,8 +262,18 @@ def workload_run(cp, name, execution_id, role, region):
     approval = completed(release.APPROVAL_STAGE, approvals[0])
     request_id = portal_request(approval, role)
     require(not (receipt and request_id), "Receipt-protected release unexpectedly has a Portal approval")
-    if release.GATE_ACTION in actions:
-        gate = completed(release.APPROVAL_STAGE, release.GATE_ACTION)
+    gate_keys = [key for key in specs if key[1] == release.GATE_ACTION]
+    require(
+        len(gate_keys) <= 1 and set(gate_keys) == {key for key in history if key[1] == release.GATE_ACTION},
+        "Ambiguous or incomplete evaluation gate declaration and history",
+    )
+    if gate_keys:
+        gate = completed(*gate_keys[0])
+        gate_type = gate["input"]["actionTypeId"]
+        require(
+            gate_type["provider"] == "CodeBuild" and gate_type["category"] in ("Build", "Test"),
+            "Expected a Blueprint CodeBuild evaluation gate",
+        )
         require(gate["lastUpdateTime"] <= approval["startTime"], "Evaluation did not precede approval")
     present = {"CanaryDeploy", "CanarySoak"} & actions.keys()
     boundary = approval["lastUpdateTime"]

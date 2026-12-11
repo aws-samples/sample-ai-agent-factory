@@ -19,6 +19,7 @@ from portal_api.config import ConfigError, load_settings
 from portal_api.identity.provider import Principal
 from portal_api.mappers import agents as agent_mapper
 from portal_api.mappers.mcp import REFERENCE_NOTE, GatewayEntry
+from portal_api.models.dashboard import FleetAgentFilters
 from portal_api.models.portal import ReadScopeInfo
 from portal_api.models.wire import Agent, AgentGovernance, McpServer, McpTool
 from portal_api.read_scope import (
@@ -554,6 +555,8 @@ SCOPED = {
     "graph": (),
     "principal": ("x",),
     "fleet_dashboard": (None,),
+    "fleet_agent_contexts": ("", 23.0),
+    "fleet_agents_page": (FleetAgentFilters(), None, 23.0),
     "fleet_health": (),
     "fleet_health_with_agents": (),
     "fleet_posture": (),

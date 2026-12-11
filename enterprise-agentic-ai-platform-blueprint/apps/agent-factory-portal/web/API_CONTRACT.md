@@ -787,7 +787,10 @@ interface EvalRun {
   started_by: string;                  // not displayed
   started_at: string;
   finished_at?: string | null;         // not displayed
-  status: 'running' | 'passed' | 'failed' | 'error';
+  status: 'running' | 'passed' | 'failed' | 'error' | 'not_observed' | 'unknown';
+  // CodePipeline-backed rows separate the pipeline and evaluation action status. A complete action
+  // history with no gate is not_observed; incomplete history or an unrecognized status is unknown.
+  pipeline?: { execution_id: string; pipeline_name?: string; status: string; evaluation_gate_status?: string | null } | null;
   config: EvalConfig;
   summary?: EvalRunSummary | null;
   gate?: { passed: boolean; reasons: string[] } | null;

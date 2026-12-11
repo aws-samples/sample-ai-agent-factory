@@ -891,7 +891,8 @@ interface AgentEvidence {
     pipeline_name: string | null;
     execution_id: string;
     status: string;                     // the pipeline execution's status
-    evaluation_gate_result: "passed" | "failed" | "running" | "error";   // error: the gate did not run
+    evaluation_gate_result: "passed" | "failed" | "running" | "error" | "not_observed" | "unknown";
+    // not_observed: complete history contained no gate. unknown: the gate status could not be verified.
     evaluation_gate_status: string | null;
     evaluation_gate_summary: string | null;
     source_revision: string | null;

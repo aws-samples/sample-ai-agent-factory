@@ -263,9 +263,9 @@ describe('the "Posture sources" section of the fleet page', () => {
     expect(cardSrc.indexOf('if (loading || isNotFound(cause)) return null;')).toBeLessThan(cardSrc.indexOf('<section'));
   });
 
-  it('shows any other failure as one, with Retry: it is never taken for a missing feature', () => {
+  it('shows other failures and offers Retry for recoverable reads', () => {
     expect(cardSrc).toContain('const rows = error ? [] : postureAccountRows(data, scoped);');
-    expect(cardSrc).toContain('<ErrorCard title="Couldn’t load the posture sources" message={error} onRetry={reload} />');
+    expect(cardSrc).toContain('<ErrorCard title="Couldn’t load the posture sources" message={error} onRetry={fleetRetry(cause, reload)} />');
   });
 
   it('takes its read from the fleet page and has no control of its own', () => {

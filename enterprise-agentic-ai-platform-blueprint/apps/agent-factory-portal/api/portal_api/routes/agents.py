@@ -7,11 +7,12 @@ from __future__ import annotations
 import datetime as dt
 from typing import Annotated
 
-from fastapi import APIRouter, Query, Response
+from fastapi import APIRouter, HTTPException, Query, Response
 
 from portal_api import evidence as evidence_builder
 from portal_api import export
 from portal_api.deps import CurrentPrincipal, EntityId, Service
+from portal_api.models.dashboard import PROXY_BODY_BUDGET, agent_list_json
 from portal_api.models.portal import AgentToolAccess, ContainmentView
 from portal_api.models.posture import AgentDataAccess, AgentPosture
 from portal_api.models.wire import (
@@ -38,7 +39,7 @@ def list_agents(
     region: Annotated[str | None, Query(pattern=_FILTER)] = None,
     platform: Annotated[str | None, Query(pattern=_FILTER)] = None,
     tenant_id: Annotated[str | None, Query(pattern=_FILTER)] = None,
-) -> list[Agent]:
+) -> Response:
     agents = [entry.agent for entry in service.agents()]
     wanted = {
         "lifecycle_state": lifecycle_state,
@@ -50,7 +51,10 @@ def list_agents(
     for name, value in wanted.items():
         if value is not None:
             agents = [a for a in agents if getattr(a, name) == value]
-    return agents
+    body, size = agent_list_json(agents, PROXY_BODY_BUDGET)
+    if size > PROXY_BODY_BUDGET:
+        raise HTTPException(413, "This inventory exceeds the response size limit. Use the paged agent directory.")
+    return Response(body, media_type="application/json")
 
 
 @router.get("/export")

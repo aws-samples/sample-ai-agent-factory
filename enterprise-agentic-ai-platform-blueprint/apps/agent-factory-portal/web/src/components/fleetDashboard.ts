@@ -2,6 +2,12 @@
 // SPDX-License-Identifier: MIT-0
 import { fleetApi, isRouteNotServed, type FleetDashboard, type FleetDashboardSections } from '../api/client';
 
+export class OversizedFleetSection extends Error {}
+
+export function fleetRetry(cause: unknown, reload: () => void) {
+  return cause instanceof OversizedFleetSection ? undefined : reload;
+}
+
 /** Each visit to Fleet shares one inventory read among the cards. The result stays within that page. */
 export function createFleetDashboardReader() {
   let dashboard: Promise<FleetDashboard> | undefined;
@@ -29,6 +35,9 @@ export function createFleetDashboardReader() {
       throw error;
     }
     const value = result[section];
+    if (result.oversized_sections?.includes(section)) {
+      throw new OversizedFleetSection(result.errors?.[section] || 'This section exceeds the Fleet dashboard response size limit.');
+    }
     if (result.errors?.[section] || value == null) {
       throw new Error(result.errors?.[section] || `The fleet dashboard did not return ${section}.`);
     }

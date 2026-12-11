@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 // Derived from Agentic Governance Platform (Apache-2.0); modified for the Agent Factory Portal.
+import { readAgentContexts, type AgentContext } from '../../api/agentContexts';
 import { useMemo } from 'react';
 import { Link } from 'react-router-dom';
-import { agentsApi, mcpServersApi } from '../../api/client';
-import type { Agent, McpServer } from '../../api/client';
+import { mcpServersApi } from '../../api/client';
+import type { McpServer } from '../../api/client';
 import { ContainedBadge } from './InventoryBadges';
 import { agentContext } from './inventory';
 import { resolveTenantName } from './tenantUi';
@@ -17,10 +18,10 @@ export default function McpConnectedAgentsTab({ mcp }: { mcp: McpServer }) {
   const { user } = useUser();
   const grants = useAsync(() => mcpServersApi.connectedAgents(mcp.id), [mcp.id], 'Failed to load connected agents.');
   // Used only to turn a connection into a link; the table still renders if this read fails.
-  const agents = useAsync(() => agentsApi.list(), [], 'Failed to load agents.');
+  const agents = useAsync((_, signal) => readAgentContexts(signal), [], 'Failed to load agents.');
 
   const linkFor = useMemo(() => {
-    const byId = new Map<string, Agent>();
+    const byId = new Map<string, AgentContext>();
     for (const a of agents.data ?? []) byId.set(a.id, a);
     return (principalId: string) => byId.get(principalId) ?? null;
   }, [agents.data]);

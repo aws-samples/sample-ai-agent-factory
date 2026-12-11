@@ -2,14 +2,16 @@
 // Derived from Agentic Governance Platform (Apache-2.0); modified for the Agent Factory Portal.
 import { lazy, Suspense, useMemo, useState } from 'react';
 import { agentOpsApi, isNotFound } from '../../../api/client';
-import type { EvalRun, EvalRuns } from '../../../api/client';
+import type { EvalRuns } from '../../../api/client';
 import { useFeatures } from '../../../config/features';
 import { useAsync } from '../../shared/useAsync';
 import { maskAccountIds } from '../../shared/arnDisplay';
 import { formatDate } from '../../shared/ui';
 import {
+  EVALUATION_LABEL,
   NOTHING_READ,
   currentBuild,
+  evaluationState,
   explainsNoEvidence,
   gateCard,
   judgeLabel,
@@ -36,7 +38,7 @@ const GATE_DOT: Record<GateCardState, string> = {
   none: 'bg-slate-300',
 };
 
-const STATUS_CLS: Record<EvalRun['status'], string> = {
+const STATUS_CLS: Partial<Record<keyof typeof EVALUATION_LABEL, string>> = {
   passed: 'bg-emerald-50 text-emerald-700 border-emerald-200',
   failed: 'bg-amber-50 text-amber-700 border-amber-200',
   error: 'bg-amber-50 text-amber-700 border-amber-200',
@@ -133,7 +135,7 @@ export default function EvaluationsTab({ agentId }: { agentId: string }) {
     );
   }
 
-  const card = gateCard({ currentBuild: currentBuild(runs), currentRun: runs.current_run, now });
+  const card = gateCard({ currentBuild: currentBuild(runs), currentRun: runs.current_run, evidence: runs.release_evidence, now });
   const recent = (runs.runs ?? []).slice(0, RECENT);
   const overrides = (runs.overrides ?? []).slice(0, RECENT);
 
@@ -178,6 +180,7 @@ export default function EvaluationsTab({ agentId }: { agentId: string }) {
               </thead>
               <tbody>
                 {recent.map((run) => {
+                  const state = evaluationState(run, runs.release_evidence);
                   const judges = Object.entries(run.summary?.judge_means ?? {});
                   return (
                     <tr key={run.run_id} className="border-b border-slate-50 hover:bg-slate-50/40 align-top">
@@ -186,8 +189,8 @@ export default function EvaluationsTab({ agentId }: { agentId: string }) {
                       </td>
                       <td className="py-2.5 pl-4 text-slate-600">{run.stage || 'Not set'}</td>
                       <td className="py-2.5 pl-4">
-                        <span className={`inline-flex px-2 py-0.5 rounded-full border text-[11px] font-semibold capitalize ${STATUS_CLS[run.status] ?? STATUS_CLS.running}`}>
-                          {run.status}
+                        <span className={`inline-flex px-2 py-0.5 rounded-full border text-[11px] font-semibold capitalize ${STATUS_CLS[state] ?? STATUS_CLS.running}`}>
+                          {EVALUATION_LABEL[state]}
                         </span>
                       </td>
                       <td className="py-2.5 pl-4 text-slate-600 tabular-nums whitespace-nowrap">

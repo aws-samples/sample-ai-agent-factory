@@ -30,16 +30,13 @@ from portal_api.models.wire import EvalGate, EvalRun, EvalRuns, PipelineEvidence
 _GATE_STATUS = {"Succeeded": "passed", "Failed": "failed", "InProgress": "running", "Abandoned": "error"}
 
 
-def run_status(pipeline_status: str, gate_status: str | None) -> str:
-    """running | passed | failed | error.
-
-    The EvaluationGate action decides when it ran. When it did not, an
-    execution still in progress is ``running`` and anything else is ``error``:
-    the gate was never reached, so there is no verdict to report.
-    """
-    if gate_status is not None:
-        return _GATE_STATUS.get(gate_status, "error")
-    return "running" if pipeline_status in ("InProgress", "Stopping") else "error"
+def run_status(gate_status: str | None, *, gate_read: bool = True) -> str:
+    """Only the execution's own EvaluationGate action can supply a verdict or a running state."""
+    if not gate_read:
+        return "unknown"
+    if gate_status is None:
+        return "not_observed"
+    return _GATE_STATUS.get(gate_status, "unknown")
 
 
 def eval_run(agent_id: str, stage: str, pipeline_name: str, item: dict[str, Any]) -> EvalRun:
@@ -47,19 +44,21 @@ def eval_run(agent_id: str, stage: str, pipeline_name: str, item: dict[str, Any]
     gate = item.get("gate")
     pipeline_status = str(execution.get("status") or "Unknown")
     gate_status = text(gate.get("status")) if gate else None
-    status = run_status(pipeline_status, gate_status)
+    status = run_status(
+        gate_status, gate_read=item.get("gate_read", True) and (gate is None or gate_status is not None)
+    )
     revisions = execution.get("sourceRevisions") or []
     revision = revisions[0] if revisions else {}
     gate_output = ((gate or {}).get("output") or {}).get("executionResult") or {}
     terminal = pipeline_status not in ("InProgress", "Stopping")
 
-    if gate_status is None:
-        reasons = [f"The evaluation gate did not run in this execution (pipeline status {pipeline_status})."]
-    else:
+    verdict = None
+    if status in ("passed", "failed", "error"):
         reasons = [f"Evaluation gate {gate_status}."]
         summary = text(gate_output.get("externalExecutionSummary"))
         if summary:
             reasons.append(summary[:500])
+        verdict = EvalGate(passed=status == "passed", reasons=reasons)
 
     return EvalRun(
         run_id=str(execution["pipelineExecutionId"]),
@@ -69,7 +68,7 @@ def eval_run(agent_id: str, stage: str, pipeline_name: str, item: dict[str, Any]
         started_at=iso(execution.get("startTime")) or EPOCH_ISO,
         finished_at=iso(execution.get("lastUpdateTime")) if terminal else None,
         status=status,
-        gate=None if status == "running" else EvalGate(passed=status == "passed", reasons=reasons),
+        gate=verdict,
         pipeline=PipelineEvidence(
             pipeline_name=pipeline_name,
             execution_id=str(execution["pipelineExecutionId"]),

@@ -6,7 +6,8 @@ import { agentsApi, fleetApi, omniApi } from '../api/client';
 import type { Agent, UserTenant } from '../api/client';
 import { attentionList, attentionTiles, gatewaysLine, partitionTiles, riskTiles, summaryNotes, type SummaryTile } from './fleetSummary';
 import { useUser } from '../contexts/UserContext';
-import { createFleetDashboardReader } from './fleetDashboard';
+import { createFleetDashboardReader, fleetRetry, OversizedFleetSection } from './fleetDashboard';
+import FleetAgentDirectory from './FleetAgentDirectory';
 import { cellStateView, fleetTotals, sortCells } from './fleetHealth';
 import FleetPostureCard from './FleetPostureCard';
 import { DataNotes } from './governance/agent-tabs/ObsEmptyCard';
@@ -141,7 +142,7 @@ export default function Fleet() {
         {summary.loading ? (
           <Loading label="Loading the fleet summary…" />
         ) : summary.error ? (
-          <ErrorCard title="Couldn’t load the fleet summary" message={summary.error} onRetry={summary.reload} />
+          <ErrorCard title="Couldn’t load the fleet summary" message={summary.error} onRetry={fleetRetry(summary.cause, summary.reload)} />
         ) : (
           <>
             <DataNotes notes={summaryNotes(summary.data)} />
@@ -175,6 +176,8 @@ export default function Fleet() {
         <h2 id="fleet-attention" className="text-base font-semibold text-slate-900 mb-3">Needs attention</h2>
         {agents.loading ? (
           <Loading label="Loading…" />
+        ) : agents.cause instanceof OversizedFleetSection ? (
+          <FleetAgentDirectory fromFleet />
         ) : agents.error ? (
           <ErrorCard title="Couldn’t load agents" message={agents.error} onRetry={agents.reload} />
         ) : attention.total === 0 ? (
@@ -208,7 +211,7 @@ export default function Fleet() {
         {health.loading ? (
           <Loading label="Loading fleet health…" />
         ) : health.error ? (
-          <ErrorCard title="Couldn’t load fleet health" message={health.error} onRetry={health.reload} />
+          <ErrorCard title="Couldn’t load fleet health" message={health.error} onRetry={fleetRetry(health.cause, health.reload)} />
         ) : cells.length === 0 ? (
           <div className={`${CARD} p-6 text-sm text-slate-600`}>{scopeWording('noCells', healthScoped)}</div>
         ) : (
@@ -302,7 +305,7 @@ export default function Fleet() {
         {observed.loading ? (
           <Loading label="Loading what is observed in telemetry…" />
         ) : observed.error ? (
-          <ErrorCard title="Couldn’t load what is observed in telemetry" message={observed.error} onRetry={observed.reload} />
+          <ErrorCard title="Couldn’t load what is observed in telemetry" message={observed.error} onRetry={fleetRetry(observed.cause, observed.reload)} />
         ) : (
           <>
             <DataNotes notes={observedProblems} />

@@ -27,6 +27,7 @@ from __future__ import annotations
 import copy
 import dataclasses
 import datetime as dt
+import heapq
 import logging
 import time
 from collections.abc import Callable, Iterable, Iterator
@@ -95,8 +96,9 @@ from portal_api.mappers import tool_access as tool_access_mapper
 from portal_api.mappers.agents import AgentEntry, Runtime
 from portal_api.mappers.common import arn_parts, arn_resource_id, now_iso, now_precise, parse_instant
 from portal_api.mappers.mcp import GatewayEntry
+from portal_api.models import agent_contexts
 from portal_api.models.cost import AgentCost, CostSummary
-from portal_api.models.dashboard import FleetDashboard
+from portal_api.models.dashboard import FleetAgentFilters, FleetAgentLink, FleetAgentsPage, FleetDashboard
 from portal_api.models.evidence import AgentEvidence
 from portal_api.models.portal import (
     AgentAttention,
@@ -2639,6 +2641,58 @@ class PortalService:
 
     # --- fleet summary and export --------------------------------------------
 
+    def _bounded_dashboard_inventory(self) -> tuple[Inventory, frozenset[str]]:
+        try:
+            self._dashboard_lookup = self._registry_lookup()
+            if self._dashboard_lookup is not None:
+                self._dashboard_lookup.remaining_reads = 8
+            snapshot = self._dashboard_inventory()
+            deadline.check()
+            return snapshot
+        finally:
+            self._dashboard_lookup = None
+
+    def fleet_agent_contexts(self, after: str, seconds: float) -> agent_contexts.AgentContextsPage:
+        scope = self._require_scope()
+        with deadline.dashboard_budget(seconds):
+            inventory, _ = self._bounded_dashboard_inventory()
+            if inventory.incomplete_registry:
+                raise registry_cache.CacheWarming
+            page = agent_contexts.page_for((entry.agent for entry in inventory.agents), after, scope.info())
+            deadline.check()
+            return page
+
+    def fleet_agents_page(
+        self, filters: FleetAgentFilters, tenants: frozenset[str] | None, seconds: float
+    ) -> FleetAgentsPage:
+        """Small searchable detail links for an inventory that cannot travel in a single response."""
+        scope = self._require_scope()
+        with deadline.dashboard_budget(seconds):
+            inventory, _ = self._bounded_dashboard_inventory()
+            if inventory.incomplete_registry:
+                raise registry_cache.CacheWarming
+            term = filters.q.strip().casefold()
+            # Bound page construction, keep stable order if a cursor's agent is deleted and
+            # evaluate the search only over the same tenant-filtered inventory as the dashboard.
+            matches = (
+                entry.agent
+                for entry in inventory.agents
+                if entry.agent.id > filters.after
+                and (tenants is None or entry.agent.tenant_id in tenants)
+                and (term in entry.agent.name.casefold() or term in entry.agent.id.casefold())
+                and filters.matches(entry.agent)
+            )
+            rows = heapq.nsmallest(26, matches, key=lambda agent: agent.id)
+            deadline.check()
+            return FleetAgentsPage(
+                items=[
+                    FleetAgentLink(id=a.id, name=a.name if len(a.name) <= 256 else a.name[:255] + "…")
+                    for a in rows[:25]
+                ],
+                next_after=rows[24].id if len(rows) > 25 else None,
+                read_scope=scope.info(),
+            )
+
     def fleet_dashboard(
         self, own_account_id: str | None, seconds: float = deadline.DASHBOARD_SECONDS
     ) -> FleetDashboard:
@@ -2666,21 +2720,13 @@ class PortalService:
             result.errors["health"] = "Cell health could not be read."
         unavailable = "The registry inventory could not be read in full."
         try:
-            # The bound view is request-local. Sharing this allowance across all configured
-            # registries bounds upstream reads, including when the cache table is unavailable.
-            self._dashboard_lookup = self._registry_lookup()
-            if self._dashboard_lookup is not None:
-                self._dashboard_lookup.remaining_reads = 8
-            snapshot = self._dashboard_inventory()
-            deadline.check()
+            snapshot = self._bounded_dashboard_inventory()
         except registry_cache.CacheWarming:
             snapshot = None
             unavailable = "The registry inventory is warming. Retry after the next cache refresh."
         except (ClientError, BotoCoreError) as exc:
             logger.warning("Dashboard inventory could not be read: %s", error_code(exc))
             snapshot = None
-        finally:
-            self._dashboard_lookup = None
         if snapshot is None or snapshot[0].incomplete_registry:
             # Health is independent. Everything else needs a trustworthy inventory, including
             # Omni's exclusion of telemetry for agents outside the caller's scope.

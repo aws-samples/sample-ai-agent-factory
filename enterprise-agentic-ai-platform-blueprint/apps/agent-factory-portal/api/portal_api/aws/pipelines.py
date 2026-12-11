@@ -8,6 +8,7 @@ import datetime as dt
 from typing import Any
 
 from portal_api.aws.parallel import pmap
+from portal_api.aws.pipeline_state import MAX_ACTION_EXECUTIONS
 
 EVALUATION_GATE_ACTION = "EvaluationGate"
 
@@ -15,18 +16,30 @@ EVALUATION_GATE_ACTION = "EvaluationGate"
 def _evaluation_gate(client: Any, pipeline_name: str, execution_id: str) -> dict[str, Any] | None:
     """The EvaluationGate action of one execution, or ``None`` when it did not run in it."""
     paginator = client.get_paginator("list_action_executions")
-    pages = paginator.paginate(pipelineName=pipeline_name, filter={"pipelineExecutionId": execution_id})
+    pages = paginator.paginate(
+        pipelineName=pipeline_name,
+        filter={"pipelineExecutionId": execution_id},
+        PaginationConfig={"MaxItems": MAX_ACTION_EXECUTIONS},
+    )
+    newest = None
     for page in pages:
         for action in page.get("actionExecutionDetails") or []:
-            if action.get("actionName") == EVALUATION_GATE_ACTION:
-                return action
-    return None
+            if action.get("actionName") != EVALUATION_GATE_ACTION or action.get("pipelineExecutionId") not in (
+                None,
+                execution_id,
+            ):
+                continue
+            if newest is None or _started(action) > _started(newest):
+                newest = action
+    if getattr(pages, "resume_token", None) is not None:
+        raise ValueError("Incomplete pipeline action history")
+    return newest
 
 
 def recent_executions(client: Any, pipeline_name: str, limit: int = 10) -> list[dict[str, Any]]:
     """The newest executions of a pipeline, each with its EvaluationGate action when it ran.
 
-    Returns ``{"execution": summary, "gate": action execution detail or None}``.
+    The per-execution ``gate_read`` flag distinguishes an unreadable history from a complete list without a gate.
     """
     response = client.list_pipeline_executions(pipelineName=pipeline_name, maxResults=limit)
     summaries = response.get("pipelineExecutionSummaries") or []
@@ -36,7 +49,11 @@ def recent_executions(client: Any, pipeline_name: str, limit: int = 10) -> list[
 
     gates = pmap(gate_for, summaries, max_workers=4)
     return [
-        {"execution": summary, "gate": None if isinstance(gate, BaseException) else gate}
+        {
+            "execution": summary,
+            "gate": None if isinstance(gate, BaseException) else gate,
+            "gate_read": not isinstance(gate, BaseException),
+        }
         for summary, gate in zip(summaries, gates, strict=True)
     ]
 

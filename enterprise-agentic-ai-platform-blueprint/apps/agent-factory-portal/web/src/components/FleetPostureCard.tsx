@@ -5,6 +5,7 @@ import { useUser } from '../contexts/UserContext';
 import { POSTURE_SOURCES_NOTE, postureAccountRows } from './fleetPostureView';
 import { documentScoped, scopeWording } from './shared/readScope';
 import { Badge, CARD, ErrorCard } from './shared/ui';
+import { fleetRetry } from './fleetDashboard';
 import type { AsyncState } from './shared/useAsync';
 
 /**
@@ -31,7 +32,7 @@ export default function FleetPostureCard({ posture }: { posture: AsyncState<Flee
         {scopeWording('postureIntro', scoped)} {POSTURE_SOURCES_NOTE}
       </p>
       {error ? (
-        <ErrorCard title="Couldn’t load the posture sources" message={error} onRetry={reload} />
+        <ErrorCard title="Couldn’t load the posture sources" message={error} onRetry={fleetRetry(cause, reload)} />
       ) : (
         <ul className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-3">
           {rows.map((row) => (

@@ -822,6 +822,8 @@ ROUTE_SCOPE = {
     "/guardrails": "global",
     "/guardrails/{guardrail_id}": "global",
     "/fleet/dashboard": "tenant",
+    "/fleet/agent-contexts": "tenant",
+    "/fleet/agents-page": "tenant",
     "/fleet/health": "tenant",
     "/fleet/summary": "tenant",
     # A row for each account and Region that hosts a tenant the caller holds.
