@@ -34,6 +34,7 @@
       "regressions": [],
       "pipeline": {
         "pipeline_name": "agenticai-workload-ws1-alpha-agent",
+        "pipeline_region": "eu-west-1",
         "execution_id": "cccccccc-3333-4333-8333-ccccccccccc3",
         "status": "InProgress",
         "source_revision": "0123456789abcdef0123456789abcdef01234567",
@@ -83,6 +84,7 @@
     "regressions": [],
     "pipeline": {
       "pipeline_name": "agenticai-workload-ws1-alpha-agent",
+      "pipeline_region": "eu-west-1",
       "execution_id": "cccccccc-3333-4333-8333-ccccccccccc3",
       "status": "InProgress",
       "source_revision": "0123456789abcdef0123456789abcdef01234567",

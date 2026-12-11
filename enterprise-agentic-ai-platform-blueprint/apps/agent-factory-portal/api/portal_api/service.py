@@ -1768,7 +1768,9 @@ class PortalService:
             return pipelines.recent_executions(client, pipeline_name)
 
         items = self._cached(("pipeline-executions", pipeline_name), load)
-        return release_mapper.eval_runs(entry.agent.id, cell.environment, pipeline_name, items)
+        return release_mapper.eval_runs(
+            entry.agent.id, cell.environment, pipeline_name, items, pipeline_region=self.settings.registry_region
+        )
 
     # --- release approval ----------------------------------------------------
 

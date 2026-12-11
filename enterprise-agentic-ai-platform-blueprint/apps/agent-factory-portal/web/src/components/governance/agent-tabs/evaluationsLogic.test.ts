@@ -10,10 +10,12 @@ import {
   checksText,
   currentBuild,
   evaluationState,
+  executionUrl,
   gateCard,
   isRunActive,
   judgeLabel,
   judgesText,
+  recentRunFacts,
   runLabels,
   shortBuildTag,
   shortDigest,
@@ -147,6 +149,40 @@ describe('gateCard', () => {
 describe('CodePipeline evaluation evidence', () => {
   const pipeline = { execution_id: 'run-1', pipeline_name: 'workload', status: 'InProgress', evaluation_gate_status: null };
   const absent: ReleaseEvidence = { execution_id: 'run-1', pipeline_name: 'workload', evaluation_gate: { in_pipeline: false } };
+
+  it('links only the reported execution on the commercial AWS Console', () => {
+    const id = 'cccccccc-3333-4333-8333-ccccccccccc3';
+    const source = { ...pipeline, execution_id: id, pipeline_name: 'workload-team.1', pipeline_region: 'eu-west-1' };
+    const item = run({ run_id: id, pipeline: source });
+    expect(executionUrl(item)).toBe(`https://console.aws.amazon.com/codesuite/codepipeline/pipelines/workload-team.1/executions/${id}/timeline?region=eu-west-1`);
+    for (const extra of [
+      { pipeline_name: '//othersite.example' }, { pipeline_name: '..' }, { pipeline_name: '%2F' }, { pipeline_name: '' },
+      { pipeline_region: 'cn-north-1' }, { pipeline_region: 'us-gov-west-1' }, { pipeline_region: 'eu-west-1#fragment' },
+      { pipeline_region: null }, { execution_id: 'aaaaaaaa-3333-4333-8333-ccccccccccc3' },
+    ]) {
+      expect(executionUrl({ ...item, pipeline: { ...source, ...extra } })).toBeNull();
+    }
+    expect(executionUrl(run({ pipeline }))).toBeNull();
+    expect(executionUrl(run())).toBeNull();
+    expect(tabSrc).toContain('Open execution in AWS CodePipeline');
+  });
+
+  it('distinguishes unreported checks and judges from zero and displays the service trigger', () => {
+    const item = run({ pipeline: { ...pipeline, trigger_type: 'StartPipelineExecution' }, summary: null, trigger: 'auto' });
+    expect(recentRunFacts(item)).toEqual({
+      checks: 'Not reported', judges: [], emptyJudges: 'Not reported', trigger: 'StartPipelineExecution',
+    });
+    expect(recentRunFacts({ ...item, pipeline }).trigger).toBe('Not reported');
+    const actual = recentRunFacts(run({ trigger: 'manual', summary: { items: 0, checks_passed: 0, checks_failed: 0, judge_means: {} } }));
+    expect(actual).toEqual({ checks: '0 passed · 0 failed', judges: [], emptyJudges: 'None', trigger: 'manual' });
+  });
+
+  it('describes the Portal approval rule on a failed pipeline gate', () => {
+    const failed = run({ status: 'failed', pipeline: { ...pipeline, evaluation_gate_status: 'Failed' } });
+    expect(gateCard({ currentBuild: DIGEST, currentRun: failed, now: NOW }).detail)
+      .toBe('The portal requires a passing EvaluationGate to approve this execution.');
+    expect(gateCard({ currentBuild: DIGEST, currentRun: { ...failed, pipeline: null, gate: null }, now: NOW }).detail).toContain('override');
+  });
 
   it('shows a matching release with no configured gate in the current card and recent run', () => {
     const legacy = run({ pipeline, status: 'running', gate: null });

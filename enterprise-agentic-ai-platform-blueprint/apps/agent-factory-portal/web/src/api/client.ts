@@ -1012,6 +1012,8 @@ export interface EvalRun {
   pipeline?: {
     execution_id: string;
     pipeline_name?: string | null;
+    pipeline_region?: string | null;
+    trigger_type?: string | null;
     status: string;
     evaluation_gate_status?: string | null;
   } | null;

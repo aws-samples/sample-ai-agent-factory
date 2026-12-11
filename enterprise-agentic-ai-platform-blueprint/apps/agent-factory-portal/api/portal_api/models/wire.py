@@ -331,6 +331,7 @@ class PipelineEvidence(BaseModel):
     """Portal addition: the pipeline execution a run row was derived from."""
 
     pipeline_name: str
+    pipeline_region: str | None = None
     execution_id: str
     status: str
     source_revision: str | None = None

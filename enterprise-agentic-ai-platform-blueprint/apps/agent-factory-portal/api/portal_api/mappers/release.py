@@ -39,7 +39,9 @@ def run_status(gate_status: str | None, *, gate_read: bool = True) -> str:
     return _GATE_STATUS.get(gate_status, "unknown")
 
 
-def eval_run(agent_id: str, stage: str, pipeline_name: str, item: dict[str, Any]) -> EvalRun:
+def eval_run(
+    agent_id: str, stage: str, pipeline_name: str, item: dict[str, Any], *, pipeline_region: str | None = None
+) -> EvalRun:
     execution = item["execution"]
     gate = item.get("gate")
     pipeline_status = str(execution.get("status") or "Unknown")
@@ -71,6 +73,7 @@ def eval_run(agent_id: str, stage: str, pipeline_name: str, item: dict[str, Any]
         gate=verdict,
         pipeline=PipelineEvidence(
             pipeline_name=pipeline_name,
+            pipeline_region=pipeline_region,
             execution_id=str(execution["pipelineExecutionId"]),
             status=pipeline_status,
             source_revision=text(revision.get("revisionId")),
@@ -84,8 +87,10 @@ def eval_run(agent_id: str, stage: str, pipeline_name: str, item: dict[str, Any]
     )
 
 
-def eval_runs(agent_id: str, stage: str, pipeline_name: str, items: list[dict[str, Any]]) -> EvalRuns:
-    runs = [eval_run(agent_id, stage, pipeline_name, item) for item in items]
+def eval_runs(
+    agent_id: str, stage: str, pipeline_name: str, items: list[dict[str, Any]], *, pipeline_region: str | None = None
+) -> EvalRuns:
+    runs = [eval_run(agent_id, stage, pipeline_name, item, pipeline_region=pipeline_region) for item in items]
     runs.sort(key=lambda r: r.started_at, reverse=True)
     current = runs[0] if runs else None
     return EvalRuns(runs=runs, current_build_tag=current.git_sha if current else None, current_run=current)

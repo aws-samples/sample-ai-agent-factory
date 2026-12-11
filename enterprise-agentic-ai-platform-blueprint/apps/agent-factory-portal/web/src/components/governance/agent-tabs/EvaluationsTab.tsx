@@ -12,9 +12,11 @@ import {
   NOTHING_READ,
   currentBuild,
   evaluationState,
+  executionUrl,
   explainsNoEvidence,
   gateCard,
   judgeLabel,
+  recentRunFacts,
   runLabels,
   showsReleaseApproval,
   type GateCardState,
@@ -181,11 +183,17 @@ export default function EvaluationsTab({ agentId }: { agentId: string }) {
               <tbody>
                 {recent.map((run) => {
                   const state = evaluationState(run, runs.release_evidence);
-                  const judges = Object.entries(run.summary?.judge_means ?? {});
+                  const { checks, judges, emptyJudges, trigger } = recentRunFacts(run);
+                  const execution = executionUrl(run);
                   return (
                     <tr key={run.run_id} className="border-b border-slate-50 hover:bg-slate-50/40 align-top">
                       <td className="py-2.5 text-slate-700 whitespace-nowrap tabular-nums" title={`${run.run_id} · ${formatDate(run.started_at)}`}>
                         <time dateTime={run.started_at}>{labels.get(run.run_id) ?? 'Not set'}</time>
+                        {execution && (
+                          <a href={execution} target="_blank" rel="noopener noreferrer" className="block text-xs text-blue-700 underline">
+                            Open execution in AWS CodePipeline
+                          </a>
+                        )}
                       </td>
                       <td className="py-2.5 pl-4 text-slate-600">{run.stage || 'Not set'}</td>
                       <td className="py-2.5 pl-4">
@@ -194,18 +202,18 @@ export default function EvaluationsTab({ agentId }: { agentId: string }) {
                         </span>
                       </td>
                       <td className="py-2.5 pl-4 text-slate-600 tabular-nums whitespace-nowrap">
-                        {run.summary ? `${run.summary.checks_passed} passed · ${run.summary.checks_failed} failed` : 'None'}
+                        {checks}
                       </td>
                       <td className="py-2.5 pl-4 text-slate-600 tabular-nums">
                         {judges.length === 0
-                          ? 'None'
+                          ? emptyJudges
                           : judges.map(([id, m]) => (
                               <div key={id} className="whitespace-nowrap">
                                 {judgeLabel(id)} <span className="text-slate-900 font-medium">{m === null ? 'not scored' : m.toFixed(2)}</span>
                               </div>
                             ))}
                       </td>
-                      <td className="py-2.5 pl-4 text-slate-600 capitalize">{run.trigger}</td>
+                      <td className="py-2.5 pl-4 text-slate-600 capitalize">{trigger}</td>
                     </tr>
                   );
                 })}

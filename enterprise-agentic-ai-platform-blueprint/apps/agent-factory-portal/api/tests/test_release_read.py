@@ -146,6 +146,7 @@ def test_the_approval_that_waits_is_shown_with_the_cell_a_decision_names(world):
     }
     # The executions are listed as before, and the one that waits is among them.
     assert [run["run_id"] for run in body["runs"]] == [w.RELEASE_WAITING["ws1"], w.RELEASE_EARLIER["ws1"]]
+    assert all(run["pipeline"]["pipeline_region"] == world.settings.registry_region for run in body["runs"])
     assert body["warnings"] == []
 
 

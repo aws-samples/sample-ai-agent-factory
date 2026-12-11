@@ -61,6 +61,27 @@ export function checksText(summary: EvalRunSummary | null | undefined): string |
   return `${summary.checks_passed}/${total} checks passed`;
 }
 
+/** A link into the commercial AWS console for the exact execution the reader returned. */
+export function executionUrl(run: EvalRun): string | null {
+  const pipeline = run.pipeline;
+  if (!pipeline || pipeline.execution_id !== run.run_id) return null;
+  const { pipeline_name: name, pipeline_region: region, execution_id: id } = pipeline;
+  if (!name || !/^[A-Za-z0-9.@_-]{1,100}$/.test(name) || name === '.' || name === '..') return null;
+  if (!region || !/^(?:af|ap|ca|eu|il|me|mx|sa|us)-(?:central|north|northeast|northwest|south|southeast|southwest|east|west)-[1-9]\d*$/.test(region)) return null;
+  if (!/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(id)) return null;
+  return `https://console.aws.amazon.com/codesuite/codepipeline/pipelines/${encodeURIComponent(name)}/executions/${id}/timeline?region=${region}`;
+}
+
+export function recentRunFacts(run: EvalRun) {
+  const summary = run.summary;
+  return {
+    checks: summary ? `${summary.checks_passed} passed · ${summary.checks_failed} failed` : 'Not reported',
+    judges: summary ? Object.entries(summary.judge_means ?? {}) : [],
+    emptyJudges: summary?.judge_means ? 'None' : 'Not reported',
+    trigger: run.pipeline ? run.pipeline.trigger_type || 'Not reported' : run.trigger,
+  };
+}
+
 const fmt2 = (n: number) => n.toFixed(2);
 
 /** One line on the judges: the first one below the threshold, or the lowest passing mean. */
@@ -196,7 +217,9 @@ export function gateCard(input: {
     state: 'failed',
     headline: state === 'error' ? 'The run errored before the gate could pass' : 'Release gate failed',
     facts,
-    detail: 'Promotion of this build is blocked until a run passes or an approver records an override.',
+    detail: run.pipeline
+      ? 'The portal requires a passing EvaluationGate to approve this execution.'
+      : 'Promotion of this build is blocked until a run passes or an approver records an override.',
     reasons: run.gate?.reasons ?? [],
     regressions,
   };
