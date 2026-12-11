@@ -19,6 +19,20 @@ ROLE = f"arn:aws:iam::{ACCOUNT}:role/portal/ReleaseApprover"
 REQUEST = "00000000-1111-4444-8888-000000000001"
 SOURCE = "FrozenSource"
 START = datetime(2026, 1, 1, tzinfo=timezone.utc)
+DEPLOY_ROLE = f"arn:aws:iam::{ACCOUNT}:role/StackDeployment"
+
+
+def change_set(stage, mode):
+    return {
+        "name": f"{stage}.{mode}",
+        "actionTypeId": {"category": "Deploy", "provider": "CloudFormation"},
+        "roleArn": DEPLOY_ROLE,
+        "configuration": {
+            "ActionMode": mode,
+            "StackName": stage + "Stack",
+            "ChangeSetName": "PipelineChange",
+        },
+    }
 
 
 class PipelineHistory:
@@ -34,7 +48,6 @@ class PipelineHistory:
             ("ProdGatewayApproval", "Approval", "Manual"),
             ("CanaryDeploy", "Build", "CodeBuild"),
             ("CanarySoak", "Build", "CodeBuild"),
-            ("Demo.Deploy", "Deploy", "CloudFormation"),
         ]
         actions = [
             {
@@ -44,7 +57,9 @@ class PipelineHistory:
             }
             for name, category, provider in specs
         ]
-        actions[-1]["configuration"].update(ActionMode="CHANGE_SET_EXECUTE", StackName="Demo")
+        modes = ("CHANGE_SET_REPLACE", "CHANGE_SET_EXECUTE")
+        preview = [change_set("Nonprod", mode) for mode in modes]
+        actions.extend(change_set("Prod", mode) for mode in modes)
         if managed:
             actions[2]["configuration"]["EnvironmentVariables"] = (
                 '[{"name":"CANARY_PIPELINE_EXECUTION_ID","value":"binding"}]'
@@ -52,9 +67,10 @@ class PipelineHistory:
         self.pipeline = {
             "name": PIPELINE,
             "version": 3,
+            "roleArn": f"arn:aws:iam::{ACCOUNT}:role/Pipeline",
             "stages": [
                 {"name": "Source", "actions": [self.source]},
-                {"name": "Nonprod", "actions": []},
+                {"name": "Nonprod", "actions": preview},
                 {"name": "Prod", "actions": actions},
             ],
         }
@@ -71,17 +87,24 @@ class PipelineHistory:
                 "startTime": START + timedelta(minutes=2 * i),
                 "lastUpdateTime": START + timedelta(minutes=2 * i + 1),
                 "status": "Succeeded",
-                "stageName": "Prod",
+                "stageName": stage,
                 "actionName": spec["name"],
                 "input": {
                     "actionTypeId": spec["actionTypeId"],
-                    "roleArn": f"arn:aws:iam::{ACCOUNT}:role/StackDeployment",
-                    "resolvedConfiguration": spec["configuration"],
+                    "roleArn": spec.get("roleArn"),
+                    "configuration": deepcopy(spec["configuration"]),
+                    "resolvedConfiguration": deepcopy(spec["configuration"]),
                 },
             }
-            for i, spec in enumerate(actions)
+            for i, (stage, spec) in enumerate(
+                [
+                    (stage, spec)
+                    for stage, items in (("Nonprod", preview), ("Prod", actions))
+                    for spec in items
+                ]
+            )
         ]
-        self.approval = self.actions[1]
+        self.approval = next(a for a in self.actions if a["actionName"] == "ProdGatewayApproval")
         self.approval.update(
             updatedBy=f"arn:aws:sts::{ACCOUNT}:assumed-role/ReleaseApprover/session",
             output={
@@ -117,6 +140,10 @@ class PipelineHistory:
 def test_portal_release_and_exact_previous_source_restore():
     release = PipelineHistory().read()
     assert release.canary_ran and release.request_id == REQUEST
+    assert release.targets == [
+        ("Nonprod", ACCOUNT, "eu-west-1", "NonprodStack"),
+        ("Prod", ACCOUNT, "eu-west-1", "ProdStack"),
+    ]
     baseline = replace(
         release,
         execution_id="baseline",
@@ -137,13 +164,21 @@ def test_portal_release_and_exact_previous_source_restore():
         ("source", release.source),
         ("execution_id", "run"),
         ("request_id", REQUEST),
-        ("targets", [("111111111111", "eu-west-1", "Demo")]),
+        ("targets", [("Nonprod", "111111111111", "eu-west-1", "NonprodStack"), release.targets[1]]),
+        ("targets", [("Nonprod", ACCOUNT, "eu-west-1", "OtherPreview"), release.targets[1]]),
+        ("targets", [("Nonprod", ACCOUNT, "eu-north-1", "NonprodStack"), release.targets[1]]),
         ("started", START),
     ]:
         with pytest.raises(verify.EvidenceError):
             verify.verify_restore(baseline, release, replace(restore, **{field: value}), ACCOUNT)
     with pytest.raises(verify.EvidenceError, match="rehearsal account"):
         verify.verify_restore(baseline, release, restore, "111111111111")
+    # Even identical runs with a consistent preview outside the sandbox cannot certify a rehearsal.
+    targets = [("Nonprod", "111111111111", "eu-west-1", "NonprodStack"), release.targets[1]]
+    with pytest.raises(verify.EvidenceError, match="rehearsal account"):
+        verify.verify_restore(
+            *(replace(run, targets=targets) for run in (baseline, release, restore)), ACCOUNT
+        )
 
 
 def test_managed_canary_is_a_distinct_approval_path_and_role_is_exact():
@@ -166,9 +201,7 @@ def test_fixture_partial_history_and_unordered_runs_fail():
         if mutation == "fixture":
             cp.pipeline["stages"].pop(1)
         elif mutation == "prepare":
-            cp.pipeline["stages"][-1]["actions"][-1]["configuration"]["ActionMode"] = (
-                "CHANGE_SET_REPLACE"
-            )
+            cp.pipeline["stages"][-1]["actions"][-1]["configuration"]["ActionMode"] = "CHANGE_SET_REPLACE"
         elif mutation == "missing":
             cp.actions.pop()
         elif mutation == "foreign":
@@ -200,3 +233,48 @@ def test_revision_tracks_origin_and_rejects_mutable_sources():
         cp.read()
     cp.execution["artifactRevisions"][0]["revisionId"] = "a" * 40
     assert cp.read().source != original
+
+
+@pytest.mark.parametrize("mode", ["CREATE_UPDATE", "REPLACE_ON_FAILURE", "DELETE_ONLY", "UNKNOWN"])
+def test_extra_direct_deployment_is_never_ignored(mode):
+    cp = PipelineHistory()
+    cp.pipeline["stages"][-1]["actions"].append(change_set("Extra", mode))
+    with pytest.raises(verify.EvidenceError, match="Unsupported deployment"):
+        cp.read()
+
+
+@pytest.mark.parametrize(
+    "problem",
+    [
+        "missing-preview",
+        "no-history",
+        "different-change-set",
+        "wrong-role",
+        "order",
+        "unknown-deploy",
+        "changed-retry-target",
+    ],
+)
+def test_cannot_verify_unbound_preview(problem):
+    cp = PipelineHistory()
+    prepare, execute = cp.actions[:2]
+    if problem == "missing-preview":
+        cp.pipeline["stages"][1]["actions"].clear()
+        del cp.actions[:2]
+    elif problem == "no-history":
+        del cp.actions[1]
+    elif problem == "different-change-set":
+        execute["input"]["resolvedConfiguration"]["ChangeSetName"] = "AnotherChange"
+    elif problem == "wrong-role":
+        execute["input"]["roleArn"] = DEPLOY_ROLE.replace(ACCOUNT, "111111111111")
+    elif problem == "order":
+        prepare["lastUpdateTime"] = execute["startTime"] + timedelta(seconds=1)
+    elif problem == "unknown-deploy":
+        cp.actions.append({**execute, "actionName": "UnknownDeploy"})
+    else:
+        retry = deepcopy(execute)
+        retry["input"]["resolvedConfiguration"]["StackName"] = "AnotherStack"
+        retry["startTime"] -= timedelta(seconds=1)
+        cp.actions.append(retry)
+    with pytest.raises(verify.EvidenceError):
+        cp.read()

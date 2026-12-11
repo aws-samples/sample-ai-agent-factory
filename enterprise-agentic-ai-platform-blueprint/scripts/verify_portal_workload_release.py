@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import argparse
+from collections import defaultdict
 from dataclasses import dataclass
 from datetime import datetime
 import hashlib
@@ -88,7 +89,7 @@ class Run:
     execution_id: str
     version: int
     source: str
-    targets: list[tuple[str, str, str]]
+    targets: list[tuple[str, str, str, str]]
     receipt_required: bool
     request_id: str | None
     canary_ran: bool
@@ -101,10 +102,96 @@ class Run:
             "pipeline_version": self.version,
             "source_identity_sha256": self.source,
             "deployed_stacks": len(self.targets),
+            "deployment_stages": sorted({stage for stage, _, _, _ in self.targets}),
             "managed_receipt_required": self.receipt_required,
             "portal_approval_request_id": self.request_id,
             "canary_start_and_soak_succeeded": self.canary_ran,
         }
+
+
+def change_set_target(spec, row, pipeline_role, region):
+    """Bind an observed change set to its versioned declaration and action account."""
+    data = row["input"]
+    declared = spec["configuration"]
+    resolved = data["resolvedConfiguration"]
+    action_role = spec.get("roleArn") or pipeline_role
+    account = re.fullmatch(r"arn:[^:]+:iam::([0-9]{12}):role/.+", action_role)
+    require(
+        account
+        and data["actionTypeId"] == spec["actionTypeId"]
+        and data.get("configuration") == declared
+        and (data.get("roleArn") or pipeline_role) == action_role
+        and (data.get("region") or region) == (spec.get("region") or region)
+        and resolved.get("ActionMode") == declared["ActionMode"]
+        and all(
+            isinstance(declared.get(k), str)
+            and isinstance(resolved.get(k), str)
+            and re.fullmatch(r"[a-zA-Z][-a-zA-Z0-9]{0,127}", resolved[k])
+            and ("#{" in declared[k] or resolved[k] == declared[k])
+            for k in ("StackName", "ChangeSetName")
+        ),
+        "Unable to bind the CloudFormation change set to its declared workload target",
+    )
+    return (
+        row["stageName"],
+        account[1],
+        data.get("region") or region,
+        resolved["StackName"],
+        resolved["ChangeSetName"],
+    )
+
+
+def deployment_targets(pipeline, history, completed, region, approval_start, release_boundary):
+    """Verify every declared deploy action, including any RegistryRoles stage before the preview."""
+    prepared, executed = {}, {}
+    declared_keys = set()
+    for stage in pipeline["stages"]:
+        for spec in stage["actions"]:
+            kind = spec["actionTypeId"]
+            if kind["category"] != "Deploy":
+                continue
+            mode = spec["configuration"].get("ActionMode")
+            require(
+                kind["provider"] == "CloudFormation" and mode in ("CHANGE_SET_REPLACE", "CHANGE_SET_EXECUTE"),
+                "Unsupported deployment action or CloudFormation action mode",
+            )
+            key = (stage["name"], spec["name"])
+            declared_keys.add(key)
+            latest = completed(*key)
+            targets = {change_set_target(spec, row, pipeline["roleArn"], region) for row in history[key]}
+            require(len(targets) == 1, "A deployment retry changed its workload target")
+            target = targets.pop()
+            if stage["name"] == "Nonprod":
+                require(latest["lastUpdateTime"] <= approval_start, "Preview did not finish before approval")
+            if mode == "CHANGE_SET_EXECUTE" and stage["name"] == release.APPROVAL_STAGE:
+                require(
+                    all(release_boundary <= row["startTime"] for row in history[key]),
+                    "A deploy ran before completion of the approval or canary",
+                )
+            entries = prepared if mode == "CHANGE_SET_REPLACE" else executed
+            require(target not in entries, "Ambiguous change-set actions for a workload target")
+            entries[target] = latest
+    require(
+        declared_keys
+        == {
+            key
+            for key, rows in history.items()
+            if any(r["input"]["actionTypeId"]["category"] == "Deploy" for r in rows)
+        },
+        "Deployment history does not match the versioned declaration",
+    )
+    require(
+        prepared.keys() == executed.keys(),
+        "Each deployment needs a matching change-set preparation and execution",
+    )
+    require(
+        {"Nonprod", release.APPROVAL_STAGE} <= {target[0] for target in executed},
+        "A Workload rollout must execute change sets in both Nonprod and Prod",
+    )
+    for target, row in executed.items():
+        require(prepared[target]["lastUpdateTime"] <= row["startTime"], "A change set ran before preparation")
+    # A change set can include the execution ID. Compare stage, account, Region and stack across runs.
+    return sorted(target[:4] for target in executed)
 
 
 def workload_run(cp, name, execution_id, role, region):
@@ -151,56 +238,42 @@ def workload_run(cp, name, execution_id, role, region):
     starts = [r["startTime"] for r in rows]
     ends = [r["lastUpdateTime"] for r in rows]
 
-    def completed(action):
-        attempts = [
-            r for r in rows if r["stageName"] == release.APPROVAL_STAGE and r["actionName"] == action
-        ]
+    history = defaultdict(list)
+    specs = {(s["name"], a["name"]): a for s in pipeline["stages"] for a in s["actions"]}
+    for row in rows:
+        history[row["stageName"], row["actionName"]].append(row)
+
+    def completed(stage, action):
+        attempts = history.get((stage, action))
         require(attempts, f"Missing action history for {action}")
         latest = max(attempts, key=lambda r: r["startTime"])
         require(
             latest["status"] == "Succeeded"
-            and latest["input"]["actionTypeId"] == actions[action]["actionTypeId"],
+            and latest["input"]["actionTypeId"] == specs[stage, action]["actionTypeId"],
             f"The final {action} action did not succeed as declared",
         )
         return latest
 
-    approval = completed(approvals[0])
+    approval = completed(release.APPROVAL_STAGE, approvals[0])
     request_id = portal_request(approval, role)
     require(not (receipt and request_id), "Receipt-protected release unexpectedly has a Portal approval")
     if release.GATE_ACTION in actions:
-        gate = completed(release.GATE_ACTION)
+        gate = completed(release.APPROVAL_STAGE, release.GATE_ACTION)
         require(gate["lastUpdateTime"] <= approval["startTime"], "Evaluation did not precede approval")
     present = {"CanaryDeploy", "CanarySoak"} & actions.keys()
     boundary = approval["lastUpdateTime"]
     if present:
         require(len(present) == 2, "Only one of the two canary actions was declared")
         for action in ("CanaryDeploy", "CanarySoak"):
-            step = completed(action)
+            step = completed(release.APPROVAL_STAGE, action)
             require(boundary <= step["startTime"], f"{action} ran out of order")
             boundary = step["lastUpdateTime"]
-    targets = []
-    for action, spec in actions.items():
-        if (
-            spec["actionTypeId"]["provider"] != "CloudFormation"
-            or spec["configuration"]["ActionMode"] != "CHANGE_SET_EXECUTE"
-        ):
-            continue
-        row = completed(action)
-        require(boundary <= row["startTime"], "A deploy ran before completion of the approval or canary")
-        config = row["input"]["resolvedConfiguration"]
-        target_role = row["input"].get("roleArn") or pipeline["roleArn"]
-        role_match = re.fullmatch(r"arn:[^:]+:iam::([0-9]{12}):role/.+", target_role)
-        require(
-            role_match and config.get("ActionMode") == "CHANGE_SET_EXECUTE" and config.get("StackName"),
-            "Unable to bind the executed CloudFormation change set to a workload target",
-        )
-        targets.append((role_match[1], row["input"].get("region") or region, config["StackName"]))
-    require(targets, "A Workload rollout must execute at least one CloudFormation change set in Prod")
+    targets = deployment_targets(pipeline, history, completed, region, approval["startTime"], boundary)
     return Run(
         execution_id,
         version,
         artifact_identity(pipeline, execution),
-        sorted(targets),
+        targets,
         receipt,
         request_id,
         bool(present),
@@ -226,8 +299,8 @@ def verify_restore(baseline, release_run, restore, rehearsal_account):
     )
     require(
         baseline.targets == release_run.targets == restore.targets
-        and all(account == rehearsal_account for account, _, _ in baseline.targets),
-        "The deployed stacks, Regions and rehearsal account must match across all three runs",
+        and all(account == rehearsal_account for _, account, _, _ in baseline.targets),
+        "The deployment stages, stacks, Regions and rehearsal account must match across all three runs",
     )
 
 
