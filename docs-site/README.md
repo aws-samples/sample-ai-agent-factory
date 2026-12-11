@@ -167,3 +167,5 @@ npm run audit
 ## Assets
 
 The repository atlas SVG (`assets/repository-atlas-journey.svg`) is served from Vite's `publicDir` (the repository `assets/` folder). Every other image is imported from this repository and bundled.
+
+The picture at the top of the repository README (`readme/site-home.jpg`) is the first screen of the built Home page. It is not part of the site. After a change to that screen, run `npm run build && node scripts/readme-preview.mjs`: the script reads the page from `dist` through a local server, fixes the constellation's seed and reduces motion, so two runs on one build write the same file.

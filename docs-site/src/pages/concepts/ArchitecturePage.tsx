@@ -44,10 +44,10 @@ const ATLAS_ALT =
   'Agentic AI Factory Atlas: four complementary projects for enterprise agentic AI on AWS. In the centre sits a hub labelled Agent Factory Capabilities: LLM Gateway, Tool Gateway, Identity and Registry, Policy and Observability. Around it, four stages in order. Learn: Workshop, hands-on platform patterns. Build: Visual Workflow Platform, drag-and-drop agent builder. Govern: MCP Governance Gateway, per-tool-call authorization. Scale: Enterprise Blueprint, multi-account reference blueprint. A legend distinguishes the sequential journey path, a skip-ahead path, and the shared-capability links from each project to the hub. A footer reads: Each project is self-contained. Start anywhere based on your role and goals.';
 
 const CONCEPT_ALT =
-  'Enterprise Agent Factory operating model and governed flow: enterprise governance, people and ownership, an Agent Factory control plane, and repeatable isolated Workstream cells connected by software delivery, inference, tool, telemetry and governance flows.';
+  'Enterprise Agent Factory operating model and governed flow: enterprise governance, people and ownership, an Agent Factory control plane with its optional Agent Factory Portal, and repeatable isolated Workstream cells connected by software delivery, inference, tool, telemetry and governance flows.';
 
 const SERVICES_ALT =
-  'Enterprise Agent Factory AWS service-level reference architecture: Management, Security, Observability, Platform and repeatable Workstream accounts; the AWS services mapped to each capability; and numbered software delivery, identity, inference, tool and telemetry flows.';
+  'Enterprise Agent Factory AWS service-level reference architecture: Management, Security, Observability, Platform and repeatable Workstream accounts; the AWS services mapped to each capability; the opt-in Agent Factory Portal in the Platform account and its read path into a cell; and numbered software delivery, identity, inference, tool, telemetry and portal flows.';
 
 const WORKSHOP_ALT =
   'Workshop platform architecture: a multi-account AWS landing zone. An AWS Organization holds governance accounts (Management with Organizations, Control Tower and IAM Identity Center; Log Archive with organization CloudTrail, WORM S3 and Bedrock invocation logs; Audit with Security Hub, GuardDuty, Config, Inspector and CloudWatch OAM). A central Platform account hosts the auth boundary (API Gateway, WAF, Cognito), Bedrock AgentCore (Gateway, Registry, Cedar), the inference gateway (LiteLLM on ECS Fargate), and security and cost controls (Guardrails, CUR, KMS). Per-application Workload accounts run AgentCore services, agent blueprints, RAG and knowledge stores, and PrivateLink egress. A CI/CD pipeline runs from source through build and test, non-production deploy, an evaluation gate, a canary stage, production, and a teardown test.';
@@ -184,7 +184,7 @@ export function ArchitecturePage() {
             src={blueprintConcept}
             alt={CONCEPT_ALT}
             width={1840}
-            height={1330}
+            height={1380}
             caption={
               <>
                 <strong>Figure 1 (Blueprint).</strong> Enterprise operating model and governed flow. AWS labels
@@ -200,7 +200,7 @@ export function ArchitecturePage() {
             src={blueprintServices}
             alt={SERVICES_ALT}
             width={1920}
-            height={1470}
+            height={1680}
             caption={
               <>
                 <strong>Figure 2 (Blueprint).</strong> AWS service-level reference implementation. Account IDs are
