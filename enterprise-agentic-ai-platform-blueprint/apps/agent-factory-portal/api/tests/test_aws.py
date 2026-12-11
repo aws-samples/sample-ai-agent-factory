@@ -12,9 +12,10 @@ import boto3
 import pytest
 from botocore import endpoint
 from botocore.awsrequest import AWSResponse
+from botocore.exceptions import ClientError, ConnectTimeoutError, ReadTimeoutError
 from botocore.stub import Stubber
 
-from portal_api.aws import agentcore, cloudwatch, guardrails, parallel, registry, session
+from portal_api.aws import agentcore, cloudwatch, deadline, guardrails, parallel, registry, session
 from portal_api.aws.cache import TTLCache
 from portal_api.aws.session import AwsClients, error_code
 from portal_api.config import load_settings
@@ -652,3 +653,49 @@ def test_an_attestation_is_written_with_a_put_the_sdk_accepts_and_replaces_only_
         else:
             raise AssertionError("a write that failed must not be reported as done")
         stub.assert_no_pending_responses()
+
+
+@pytest.mark.parametrize("timeout", [ConnectTimeoutError, ReadTimeoutError])
+def test_dashboard_policy_facts_retries_only_the_timed_out_read_once(timeout):
+    client = Mock()
+    client.get_resource_policy.side_effect = [timeout(endpoint_url="example"), {}]
+    with deadline.dashboard_budget(20):
+        assert agentcore.policy_facts(client, "runtime") == (False, False)
+    assert [c.kwargs for c in client.get_resource_policy.call_args_list] == [{"resourceArn": "runtime"}] * 2
+    assert [c[0] for c in client.mock_calls] == ["get_resource_policy"] * 2
+
+
+def test_dashboard_policy_facts_stays_unknown_on_two_timeouts_or_a_denied_read():
+    client = Mock()
+    client.get_resource_policy.side_effect = ReadTimeoutError(endpoint_url="example")
+    with deadline.dashboard_budget(20):
+        assert agentcore.policy_facts(client, "runtime") == (None, None)
+    assert client.get_resource_policy.call_count == 2
+    client.reset_mock()
+    client.get_resource_policy.side_effect = ClientError(
+        {"Error": {"Code": "AccessDeniedException"}}, "GetResourcePolicy"
+    )
+    with deadline.dashboard_budget(20):
+        assert agentcore.policy_facts(client, "runtime") == (None, None)
+    client.get_resource_policy.assert_called_once_with(resourceArn="runtime")
+
+
+def test_policy_read_does_not_retry_outside_dashboard_or_when_the_first_attempt_uses_its_budget(monkeypatch):
+    client = Mock()
+    client.get_resource_policy.side_effect = ReadTimeoutError(endpoint_url="example")
+    assert agentcore.policy_facts(client, "runtime") == (None, None)
+    client.get_resource_policy.assert_called_once_with(resourceArn="runtime")
+    client.reset_mock()
+    clock = Mock(return_value=100)
+    monkeypatch.setattr(deadline, "time", Mock(monotonic=clock))
+
+    def timeout(**_):
+        clock.return_value = 118
+        raise ReadTimeoutError(endpoint_url="example")
+
+    client.get_resource_policy.side_effect = timeout
+    with deadline.dashboard_budget(20):
+        assert agentcore.policy_facts(client, "runtime") == (None, None)
+        with pytest.raises(deadline.ReadDeadlineExceeded):
+            deadline.check()
+    client.get_resource_policy.assert_called_once_with(resourceArn="runtime")
