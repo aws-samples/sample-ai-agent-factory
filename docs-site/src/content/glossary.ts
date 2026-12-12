@@ -7,6 +7,7 @@
  */
 import type { ProjectId } from './data';
 import type { Source } from './facts';
+import { BUILD_DAY_PATH, PATHS, SELF_CHECK_PATH } from '../paths';
 
 /** How one project uses a term. */
 export interface GlossaryMeaning {
@@ -32,10 +33,14 @@ export interface GlossaryTerm {
   seeAlso?: string[];
   /** Source for the general definition, when it is taken from the repository. */
   source?: Source;
+  /** For a term of this site: the page, or the part of one, where the site uses it. */
+  onSite?: { label: string; to: string };
 }
 
 const ROOT_README = 'README.md';
+const SITE_README = 'docs-site/README.md';
 const WORKSHOP_README = 'workshop-building-agentic-ai-platform/README.md';
+const WORKSHOP_GUIDE = 'workshop-building-agentic-ai-platform/content/index.en.md';
 const WORKSHOP_CONTENTSPEC = 'workshop-building-agentic-ai-platform/contentspec.yaml';
 const WORKSHOP_MODULE_3A = 'workshop-building-agentic-ai-platform/content/module-3a/index.en.md';
 const WORKSHOP_MODULE_3B = 'workshop-building-agentic-ai-platform/content/module-3b/index.en.md';
@@ -709,5 +714,57 @@ export const glossary: GlossaryTerm[] = [
       heading: 'The advisory escape hatch',
       quote: '`RBAC_ENFORCE=false ./scripts/deploy.sh` allows every request',
     },
+  },
+  {
+    id: 'route',
+    term: 'Route',
+    definition:
+      "One of three ways this site describes to reach the same capability contracts: keep the stack you have, a managed runtime with a gateway you already operate, or the whole platform on managed services. Each route names the project to start with. The routes are this site's reading. The contracts they share are the repository's.",
+    source: {
+      file: ROOT_README,
+      heading: 'Capability Architecture',
+      quote: 'Substitutes must preserve the security, identity, tenancy, lifecycle, and evidence contracts.',
+    },
+    seeAlso: ['capability-contract', 'support-envelope'],
+    onSite: { label: 'The three routes', to: `${PATHS.whichProject}#by-route` },
+  },
+  {
+    id: 'security-layer',
+    term: 'Security layer',
+    definition:
+      "A group of security controls on the Security page, in the order a call meets them: identity, access, content, network and data, evidence. The view by layer shows the same cells as the view by project, and under each layer what stays with you. The grouping is this site's reading. Every control under it is a project's own, with its source.",
+    source: {
+      file: SITE_README,
+      heading: 'Views of the same content, and the self-check',
+      quote: 'the Security page for the security controls (by project, by layer)',
+    },
+    seeAlso: ['readiness-self-check'],
+    onSite: { label: 'Security controls', to: `${PATHS.referenceSecurity}#controls` },
+  },
+  {
+    id: 'readiness-self-check',
+    term: 'Production readiness self-check',
+    definition:
+      "A list of statements on the Security page that a team ticks for its own platform, under three questions: production readiness, cost and governance. Each statement names the projects and the control behind it. The ticks are stored nowhere and sent nowhere. The list is this site's own, for a team's use: it has no levels and it grades nothing.",
+    source: {
+      file: SITE_README,
+      heading: 'Views of the same content, and the self-check',
+      quote: 'with no web storage, no cookie and no request',
+    },
+    seeAlso: ['security-layer'],
+    onSite: { label: 'Production readiness self-check', to: SELF_CHECK_PATH },
+  },
+  {
+    id: 'build-day',
+    term: 'Build day',
+    definition:
+      "The Workshop taken by a whole team in one day: its longest track, module by module, with a list for whoever runs the day. The build day is this site's proposal. Its modules, durations and costs are the Workshop's own.",
+    source: {
+      file: WORKSHOP_GUIDE,
+      heading: 'Choose your track',
+      quote: 'Modules 1 → 2 → 3a → 3b → 4 → 5 end-to-end | ~3.5–4.5 hrs',
+    },
+    seeAlso: ['fast-path', 'workshop-studio'],
+    onSite: { label: 'Run it as a build day', to: BUILD_DAY_PATH },
   },
 ];

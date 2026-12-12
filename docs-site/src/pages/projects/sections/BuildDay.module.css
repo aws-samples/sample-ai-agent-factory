@@ -1,0 +1,118 @@
+/* "Run it as a build day" on the Workshop page: the agenda beside the list for whoever runs the day. */
+
+/* One column on a phone and a tablet; the list stands beside the agenda on a wide window. */
+.day {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: var(--space-6);
+  align-items: start;
+}
+
+@media (min-width: 1024px) {
+  .day {
+    grid-template-columns: minmax(0, 3fr) minmax(0, 2fr);
+    gap: var(--space-8);
+  }
+}
+
+/* Two classes: the rule of the section for an h3 gives it a margin. */
+.day .partTitle {
+  margin: 0 0 var(--space-3);
+  font-size: var(--text-lg);
+}
+
+.agenda p {
+  margin: 0;
+}
+
+/* The name of a step, and beside it the time where the Workshop documents one. */
+.stepTitle {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: var(--space-1) var(--space-3);
+}
+
+.stepTime {
+  font-size: var(--text-sm);
+  font-weight: 400;
+  color: var(--color-text-secondary);
+}
+
+.links {
+  list-style: none;
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-1) var(--space-4);
+  margin: var(--space-2) 0 0;
+  padding: 0;
+  font-size: var(--text-sm);
+}
+
+.links a,
+.checkLink a,
+.note a,
+.shorter a {
+  display: inline-block;
+  min-height: var(--target-min);
+  text-decoration: underline;
+  text-underline-offset: 0.15em;
+}
+
+/* Where Module 5 comes from, and where the lines of the list come from. */
+.day .note {
+  margin: var(--space-4) 0 0;
+  font-size: var(--text-sm);
+  color: var(--color-text-secondary);
+  overflow-wrap: anywhere;
+}
+
+/* The list for whoever runs the day. */
+.checks {
+  display: flex;
+  flex-direction: column;
+}
+
+.checkList {
+  list-style: none;
+  display: grid;
+  gap: var(--space-4);
+  margin: 0;
+  padding: 0;
+}
+
+.check {
+  display: grid;
+  gap: var(--space-1);
+  padding-left: var(--space-3);
+  border-left: 3px solid var(--stage-learn-tint);
+}
+
+.check p {
+  margin: 0;
+}
+
+.check .checkTitle {
+  font-weight: 600;
+}
+
+.checkFact {
+  font-size: var(--text-sm);
+  line-height: 1.5;
+  color: var(--color-text-secondary);
+}
+
+.checkLink {
+  font-size: var(--text-sm);
+}
+
+/* The two durations, and the line for a team with less than a day. */
+.day + .durations {
+  max-width: 80ch;
+  margin-top: var(--space-6);
+}
+
+.durations + .shorter {
+  max-width: 80ch;
+  margin-top: var(--space-2);
+}

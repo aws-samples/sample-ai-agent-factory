@@ -411,7 +411,7 @@ export function getProjectById(id: string): Project | undefined {
 }
 
 /** Icon key for a persona card; the Home page maps it to a lucide icon. */
-export type PersonaIcon = 'server' | 'bot' | 'shield' | 'compass' | 'briefcase';
+export type PersonaIcon = 'server' | 'bot' | 'shield' | 'compass' | 'briefcase' | 'file-text';
 
 /** A reader role on the Home page and the one place that role should start. */
 export interface Persona {
@@ -421,7 +421,7 @@ export interface Persona {
   text: string;
   /** Visible text of the start link. */
   linkLabel: string;
-  /** Site route with a trailing slash. */
+  /** Site route with a trailing slash, or a part of such a page. */
   to: string;
   icon: PersonaIcon;
 }
@@ -461,5 +461,13 @@ export const personas: Persona[] = [
     linkLabel: 'Start with the support envelope',
     to: '/reference/support-envelope/',
     icon: 'briefcase',
+  },
+  {
+    role: 'Business sponsor',
+    text: 'Read the idea on one page before a team gets the time: the problem, the approach and what the samples are not.',
+    linkLabel: 'Start with the brief',
+    // The brief on the concept page (`BRIEF_PATH` in paths.ts; this file imports nothing, and a test holds the two equal).
+    to: '/concepts/agent-factory/#brief',
+    icon: 'file-text',
   },
 ];

@@ -507,9 +507,9 @@ test.describe('how an agent is governed and observed', () => {
     await page.goto(href(CONCEPT));
     const section = page.locator('section#governed');
     await expect(section.getByRole('heading', { level: 2 })).toHaveText('How an agent is governed and observed');
-    // The last section of the page.
+    // The last section on the platform. Only the brief, which sums the page up, comes after it.
     const order = await page.evaluate(() => Array.from(document.querySelectorAll('main section[id]'), (element) => element.id));
-    expect(order[order.length - 1]).toBe('governed');
+    expect(order.slice(-2)).toEqual(['governed', 'brief']);
 
     const steps = section.locator('[data-govern-path] > [data-step]');
     await expect(steps).toHaveCount(STEP_IDS.length);

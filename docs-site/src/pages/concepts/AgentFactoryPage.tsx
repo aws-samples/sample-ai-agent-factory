@@ -27,6 +27,7 @@ import { PATHS, projectPath, SELF_CHECK_PATH } from '../../paths';
 import { STAGE_ICONS } from '../../stage';
 import { useTicked } from '../reference/readinessStore';
 import { ScorePips } from '../reference/ScorePips';
+import { BriefSection } from './Brief';
 import { ConceptsNav } from './ConceptsNav';
 import { GovernPath } from './GovernPath';
 import { PlatformPicture } from './PlatformPicture';
@@ -159,7 +160,7 @@ export function AgentFactoryPage() {
     <div className={styles.page}>
       <PageMeta
         title="The Agent Factory"
-        description="What an Agent Factory is, where it sits in the larger picture, why the platform comes first, how this site groups the four projects, how each of the four projects actually ships an agent, and how an agent is governed and observed."
+        description="What an Agent Factory is, where it sits in the larger picture, why the platform comes first, how this site groups the four projects, how each of the four projects actually ships an agent, how an agent is governed and observed, and the idea on one page to print."
       />
       <PageHeader
         eyebrow="Concepts"
@@ -340,6 +341,8 @@ export function AgentFactoryPage() {
         <Section id="governed" title="How an agent is governed and observed" lead={governPathLead}>
           <GovernPath />
         </Section>
+
+        <BriefSection />
       </div>
     </div>
   );

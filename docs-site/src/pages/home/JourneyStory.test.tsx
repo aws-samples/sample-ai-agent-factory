@@ -45,6 +45,7 @@ describe('<JourneyStory>', () => {
 
   it('adds the sourced facts to the chapters they belong to, and to the sentence for screen readers', () => {
     const story = renderStory();
+    expect(within(story.querySelector('#story-learn') as HTMLElement).getByText('Also as a build day')).toBeInTheDocument();
     expect(within(story.querySelector('#story-build') as HTMLElement).getByText('Six templates')).toBeInTheDocument();
     expect(within(story.querySelector('#story-scale') as HTMLElement).getByText('Operate the fleet')).toBeInTheDocument();
     for (const stage of ['learn', 'govern'] as const) {
@@ -52,10 +53,14 @@ describe('<JourneyStory>', () => {
       expect(chapter).not.toHaveTextContent('Six templates');
       expect(chapter).not.toHaveTextContent('Operate the fleet');
     }
+    for (const stage of ['build', 'govern', 'scale'] as const) {
+      expect(story.querySelector(`#story-${stage}`) as HTMLElement).not.toHaveTextContent('Also as a build day');
+    }
     const sentence = Array.from(story.querySelectorAll('span')).find((span) =>
       span.textContent?.startsWith('The illustrations are conceptual, not live AWS resources.'),
     );
     expect(sentence).toBeDefined();
+    expect(sentence).toHaveTextContent('Platform & ML engineers, First deploy, Also as a build day');
     expect(sentence).toHaveTextContent('AI/ML engineers, First deploy, Six templates');
     expect(sentence).toHaveTextContent('Platform & security engineers, Multi-account, Operate the fleet.');
   });

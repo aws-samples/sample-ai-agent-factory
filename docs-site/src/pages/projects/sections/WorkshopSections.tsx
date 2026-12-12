@@ -20,6 +20,7 @@ import {
 } from '../../../content/projects/workshop-modules';
 import { workshopTracks } from '../../../content/tracks';
 import { PATHS } from '../../../paths';
+import { BuildDaySection } from './BuildDay';
 import { Section, Sources, TableCaption } from './shared';
 import styles from './ProjectSections.module.css';
 
@@ -42,7 +43,7 @@ export function WorkshopHero() {
   );
 }
 
-/** Tracks, modules and notebooks. The three track names are the workshop's own. */
+/** Tracks, modules, notebooks and the build day. The three track names are the workshop's own. */
 export function WorkshopSections() {
   return (
     <>
@@ -147,6 +148,8 @@ export function WorkshopSections() {
           </div>
         ))}
       </Section>
+
+      <BuildDaySection />
     </>
   );
 }

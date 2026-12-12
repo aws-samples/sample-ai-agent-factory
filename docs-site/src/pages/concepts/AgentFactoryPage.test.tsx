@@ -30,7 +30,7 @@ afterEach(() => {
 });
 
 describe('<AgentFactoryPage>', () => {
-  it('keeps its sections, with the platform questions straight after the concept and the governed path last', () => {
+  it('keeps its sections, with the platform questions straight after the concept, and ends with the brief', () => {
     const { container } = renderPage();
     expect(Array.from(container.querySelectorAll('section[id]')).map((section) => section.id)).toEqual([
       'concept',
@@ -39,6 +39,7 @@ describe('<AgentFactoryPage>', () => {
       'ships',
       'each-project',
       'governed',
+      'brief',
     ]);
     expect(Array.from(container.querySelectorAll('h2')).map((heading) => heading.textContent)).toEqual([
       'The Agent Factory concept',
@@ -47,6 +48,7 @@ describe('<AgentFactoryPage>', () => {
       'How an engineer ships an agent (Blueprint)',
       'How each project actually ships an agent',
       'How an agent is governed and observed',
+      'The idea on one page',
     ]);
   });
 

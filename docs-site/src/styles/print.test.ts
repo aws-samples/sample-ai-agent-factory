@@ -2,7 +2,7 @@ import { readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
-import { SELF_CHECK_ID } from '../paths';
+import { BRIEF_SHEET_ID, SELF_CHECK_ID } from '../paths';
 
 const DIR = dirname(fileURLToPath(import.meta.url));
 const css = readFileSync(join(DIR, 'print.css'), 'utf8').replace(/\/\*[\s\S]*?\*\//g, '');
@@ -36,6 +36,39 @@ describe('print stylesheet', () => {
     expect(css).toContain(`:not(:has(#${SELF_CHECK_ID}))`);
     expect(css).toContain(`:not(#${SELF_CHECK_ID})`);
     expect(css).toContain(`:not(#${SELF_CHECK_ID} *)`);
+  });
+
+  it('names the sheet that the Print button of the brief marks', () => {
+    // The same three exclusions as for the self-check: what holds the sheet, the sheet, what is inside it.
+    expect(css).toContain(`html[data-print='${BRIEF_SHEET_ID}']`);
+    expect(css).toContain(`:not(:has(#${BRIEF_SHEET_ID}))`);
+    expect(css).toContain(`:not(#${BRIEF_SHEET_ID})`);
+    expect(css).toContain(`:not(#${BRIEF_SHEET_ID} *)`);
+  });
+
+  it('prints the brief as a sheet: a size for paper, the label beside its text, no link that paper cannot follow', () => {
+    const rule = (selector: string): string => {
+      const start = css.indexOf(`${selector} {`);
+      expect(start, selector).toBeGreaterThan(-1);
+      return css.slice(start, css.indexOf('}', start));
+    };
+    // The root carries the size, which the spacing of the sheet follows, and the text of the sheet takes it over.
+    expect(rule(`html[data-print='${BRIEF_SHEET_ID}']`)).toMatch(/font-size:\s*10pt;/);
+    expect(rule(`html[data-print='${BRIEF_SHEET_ID}'] #${BRIEF_SHEET_ID}`)).toMatch(/font-size:\s*1rem;/);
+    // The attributes are the ones the component sets (Brief.test.tsx holds that side).
+    const row = rule(`html[data-print='${BRIEF_SHEET_ID}'] #${BRIEF_SHEET_ID} [data-brief-row]`);
+    expect(row).toMatch(/grid-template-columns:\s*[\d.]+rem minmax\(0, 1fr\);/);
+    expect(row).toMatch(/break-inside:\s*avoid;/);
+    expect(rule(`html[data-print='${BRIEF_SHEET_ID}'] #${BRIEF_SHEET_ID} [data-brief-rows]`)).toMatch(/gap:/);
+    expect(rule(`html[data-print='${BRIEF_SHEET_ID}'] #${BRIEF_SHEET_ID} [data-screen-only]`)).toMatch(/display:\s*none\s*!important;/);
+    // Plain paper, also where the browser prints backgrounds: neither the page nor the sheet keeps its own.
+    expect(rule(`html[data-print='${BRIEF_SHEET_ID}'] body`)).toMatch(/background:\s*none;/);
+    expect(rule(`html[data-print='${BRIEF_SHEET_ID}'] #${BRIEF_SHEET_ID}`)).toMatch(/background:\s*none;/);
+  });
+
+  it('has rules for the two parts that a Print button marks, and for nothing else', () => {
+    const marks = new Set(Array.from(css.matchAll(/html\[data-print='([^']+)'\]/g), (match) => match[1]));
+    expect([...marks].sort()).toEqual([BRIEF_SHEET_ID, SELF_CHECK_ID].sort());
   });
 
   it('changes nothing on a screen: every rule is for paper', () => {

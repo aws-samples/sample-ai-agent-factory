@@ -40,6 +40,8 @@ function groupAlphabetically(terms: readonly GlossaryTerm[]): LetterGroup[] {
 
 const GROUPS = groupAlphabetically(glossary);
 const TERMS_BY_ID = new Map(glossary.map((term) => [term.id, term]));
+/** The terms this site adds for its own pages, in the order of the page. */
+const SITE_TERMS = GROUPS.flatMap((group) => group.terms).filter((term) => term.onSite);
 const LETTER_ITEMS = GROUPS.map((group) => ({ label: group.letter, href: `#letter-${group.letter}` }));
 
 export function GlossaryPage() {
@@ -64,6 +66,16 @@ export function GlossaryPage() {
           than one role. Self-service is a product in one folder and a way of running the workshop in another. Where a
           project uses a term in its own way, that meaning is listed under the term with a link to the file it comes
           from.
+        </p>
+        <p className={styles.intro} data-site-terms>
+          Some terms are this site&apos;s own and not a project&apos;s:{' '}
+          {SITE_TERMS.map((term, index) => (
+            <span key={term.id}>
+              {index > 0 && ', '}
+              <a href={`#${term.id}`}>{term.term}</a>
+            </span>
+          ))}
+          . Each says so, and leads to the page that uses it.
         </p>
 
         <ChipNav label="Glossary letters" size="sm" sticky overflow="wrap" items={LETTER_ITEMS} className={styles.letterNav} />
@@ -110,6 +122,12 @@ export function GlossaryPage() {
                           );
                         })}
                       </ul>
+                    )}
+                    {term.onSite && (
+                      <p className={styles.seeAlso}>
+                        <span className={styles.seeAlsoLabel}>On this site: </span>
+                        <Link to={term.onSite.to}>{term.onSite.label}</Link>
+                      </p>
                     )}
                     {term.seeAlso && term.seeAlso.length > 0 && (
                       <p className={styles.seeAlso}>

@@ -103,7 +103,7 @@
   border-top: 1px solid var(--color-border);
 }
 
-/* Personas: five cards, one column, two from 640 px, three plus two from 1024 px */
+/* Personas: six cards, one column, two from 640 px, three from 1024 px */
 .personas {
   list-style: none;
   display: grid;
@@ -183,19 +183,7 @@
 
 @media (min-width: 1024px) {
   .personas {
-    grid-template-columns: repeat(6, minmax(0, 1fr));
-  }
-
-  .persona {
-    grid-column: span 2;
-  }
-
-  .persona:nth-child(4) {
-    grid-column: 2 / span 2;
-  }
-
-  .persona:nth-child(5) {
-    grid-column: 4 / span 2;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
   }
 }
 
