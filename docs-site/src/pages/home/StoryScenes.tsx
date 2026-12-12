@@ -1,18 +1,19 @@
 import type { JourneyStage } from '../../content/data';
+import { picture, pictureUses } from '../../content/platformPicture';
 import styles from './JourneyStory.module.css';
 
 const LABEL_PROPS = { textAnchor: 'middle' } as const;
 const GLOW_PROPS = { filter: 'url(#story-glow)' } as const;
 
-function SceneFrame({ children }: { children: React.ReactNode }) {
+/**
+ * The gradients and filters every scene refers to, once, in a drawing of no size. They are not kept
+ * inside a scene: a scene that is not displayed (the intro has one drawing per window width) would take
+ * its definitions with it.
+ */
+function SceneDefs() {
   return (
-    <svg className={styles.scene} viewBox="0 0 1000 760" fill="none" focusable="false" aria-hidden="true">
+    <svg className={styles.sceneDefs} width="0" height="0" focusable="false" aria-hidden="true">
       <defs>
-        <radialGradient id="story-core-gradient" cx="0" cy="0" r="1" gradientTransform="translate(450 320) rotate(50) scale(170)">
-          <stop className={styles.coreStopLight} />
-          <stop offset=".38" className={styles.coreStopMid} />
-          <stop offset="1" className={styles.coreStopDark} />
-        </radialGradient>
         <linearGradient id="story-layer-gradient" x1="0" y1="0" x2="1" y2="1">
           <stop className={styles.layerStopLight} />
           <stop offset="1" className={styles.layerStopDark} />
@@ -25,6 +26,25 @@ function SceneFrame({ children }: { children: React.ReactNode }) {
           <feDropShadow dx="0" dy="12" stdDeviation="18" className={styles.shadowColor} floodOpacity=".45" />
         </filter>
       </defs>
+    </svg>
+  );
+}
+
+function SceneFrame({ children, className, viewBox = '0 0 1000 760', preserveAspectRatio, drawing }: {
+  children: React.ReactNode; className?: string; viewBox?: string; preserveAspectRatio?: string;
+  /** Names the drawing where a scene has one per window width. */
+  drawing?: 'wide' | 'compact';
+}) {
+  return (
+    <svg
+      className={[styles.scene, className].filter(Boolean).join(' ')}
+      data-drawing={drawing}
+      viewBox={viewBox}
+      preserveAspectRatio={preserveAspectRatio}
+      fill="none"
+      focusable="false"
+      aria-hidden="true"
+    >
       {children}
     </svg>
   );
@@ -46,33 +66,91 @@ function Card({ x, y, width, height, title, subtitle, detail, tone = 'default' }
   );
 }
 
+/** Left edge of the three use cards in the wide drawing, and in the drawing for a narrow window. */
+const USE_X = [178, 436, 694];
+const COMPACT_USE_X = [24, 141, 258];
+
+/**
+ * The picture the site opens with: three ways an enterprise uses agents, the platform they land on
+ * (the part this repository implements), the data under it, and security around all of it. Every
+ * label comes from `platformPicture.ts`, which the concept page's figure reads too. A heading above
+ * the frame says what the picture shows; only the wide drawing has room for it.
+ *
+ * It is drawn twice. The labels of the wide drawing cannot be read once it is scaled to a phone, so a
+ * narrow window gets a drawing of its own. That one fills its box, which the stylesheet places under
+ * the chapter links and above the first line of the intro: its height is 258 of its 390 units.
+ */
 export function IntroScene() {
+  const { heading, security, platform, data } = picture;
   return (
-    <SceneFrame>
-      <g filter="url(#story-shadow)">
-        <rect className={styles.glass} x="280" y="40" width="600" height="152" rx="20" />
-        <text x="314" y="76" className={styles.sceneLabel}>THE AGENTIC AI FACTORY</text>
-        <circle className={styles.accentFill} cx="838" cy="70" r="5" {...GLOW_PROPS} />
-        <text x="314" y="122" className={styles.glassTitle}>Shared capabilities.</text>
-        <text x="314" y="155" className={styles.glassTitle}>Replaceable implementations.</text>
-      </g>
-      <path className={styles.accentStroke} d="M580 192V252L520 310" strokeWidth="1.5" />
-      <circle className={styles.accentFill} cx="580" cy="217" r="5" {...GLOW_PROPS} />
-      <g className={styles.dormantLinks} strokeDasharray="3 7"><path d="M520 310L270 368M520 310L770 368M490 385L360 548M550 385L680 548" /></g>
-      <circle className={styles.coreAmbient} cx="520" cy="360" r="104" />
-      <circle className={styles.core} cx="520" cy="360" r="68" {...GLOW_PROPS} />
-      <path className={styles.coreMark} d="M494 360H546M520 334V386" strokeWidth="2" />
-      <text x="520" y="454" {...LABEL_PROPS} className={styles.coreLabel}>AGENTCORE</text>
-      <g className={styles.dormantNodes}>
-        <circle cx="270" cy="368" r="33" /><circle cx="770" cy="368" r="33" />
-        <circle cx="360" cy="568" r="33" /><circle cx="680" cy="568" r="33" /><circle cx="520" cy="630" r="33" />
-      </g>
-      <path className={styles.dormantLinks} d="M520 428V597" strokeDasharray="3 7" />
-      <g {...LABEL_PROPS} className={styles.dormantLabels}>
-        <text x="270" y="424">LLM GATEWAY</text><text x="770" y="424">TOOL GATEWAY</text>
-        <text x="360" y="624">IDENTITY</text><text x="680" y="624">POLICY</text><text x="520" y="686">OBSERVABILITY</text>
-      </g>
-    </SceneFrame>
+    <>
+      <SceneFrame className={styles.sceneWide} drawing="wide">
+        <g filter="url(#story-shadow)">
+          <rect className={styles.glass} x="255" y="18" width="600" height="132" rx="20" />
+          <text x="289" y="52" className={styles.sceneLabel}>{heading.label.toUpperCase()}</text>
+          <circle className={styles.accentFill} cx="813" cy="48" r="5" {...GLOW_PROPS} />
+          {heading.lines.map((line, index) => (
+            <text key={line} x="289" y={94 + index * 33} className={styles.glassTitle}>{line}</text>
+          ))}
+        </g>
+        <path className={styles.accentStroke} d="M555 150V192" strokeDasharray="3 5" />
+        <rect className={styles.secureWrap} x="150" y="192" width="810" height="536" rx="26" />
+        <rect className={styles.secureTab} x="180" y="183" width="166" height="18" />
+        <text x="192" y="196" className={styles.secureLabel}>{security.label.toUpperCase()}</text>
+        {pictureUses.map((use, index) => {
+          const x = USE_X[index];
+          const center = x + 119;
+          return (
+            <g key={use.id}>
+              <rect className={styles.useCard} x={x} y="232" width="238" height="140" rx="16" filter="url(#story-shadow)" />
+              <text x={center} y="297" {...LABEL_PROPS} className={styles.useTitle}>{use.title}</text>
+              <text x={center} y="325" {...LABEL_PROPS} className={styles.cardDetail}>{use.agents.toUpperCase()}</text>
+              <path className={styles.accountLinks} d={`M${center} 372V424`} strokeWidth="1.5" />
+              <circle className={styles.accentFill} cx={center} cy="398" r="5" {...GLOW_PROPS} />
+            </g>
+          );
+        })}
+        <rect className={styles.platformBar} x="178" y="424" width="754" height="150" rx="20" filter="url(#story-shadow)" />
+        <text x="212" y="460" className={styles.platformKicker}>{platform.kicker.toUpperCase()}</text>
+        <text x="212" y="500" className={styles.platformTitle}>{platform.title}</text>
+        <text x="212" y="530" className={styles.code}>{platform.parts}</text>
+        <text x="212" y="554" className={styles.cardDetail}>{platform.promise.toUpperCase()}</text>
+        <rect className={styles.hereBadge} x="740" y="446" width="166" height="30" rx="15" />
+        <text x="823" y="466" {...LABEL_PROPS} className={styles.hereText}>{platform.here.toUpperCase()}</text>
+        <rect className={styles.dataBar} x="178" y="604" width="754" height="88" rx="16" />
+        <text x="212" y="640" className={styles.dataLabel}>{data.label.toUpperCase()}</text>
+        <text x="212" y="666" className={styles.code}>{data.line}</text>
+      </SceneFrame>
+
+      <SceneFrame className={styles.sceneCompact} drawing="compact" viewBox="0 50 390 258" preserveAspectRatio="xMidYMin meet">
+        <rect className={styles.secureWrap} x="12" y="62" width="366" height="238" rx="16" />
+        <rect className={styles.secureTab} x="26" y="55" width="118" height="14" />
+        <text x="33" y="65" className={`${styles.secureLabel} ${styles.compactTag}`}>{security.label.toUpperCase()}</text>
+        {pictureUses.map((use, index) => {
+          const x = COMPACT_USE_X[index];
+          const center = x + 54;
+          return (
+            <g key={use.id}>
+              <rect className={styles.useCard} x={x} y="82" width="108" height="62" rx="10" filter="url(#story-shadow)" />
+              {use.title.split(' ').map((word, line) => (
+                <text key={word} x={center} y={110 + line * 15} {...LABEL_PROPS} className={styles.compactTitle}>{word}</text>
+              ))}
+              <path className={styles.accountLinks} d={`M${center} 144V162`} strokeWidth="1.25" />
+              <circle className={styles.accentFill} cx={center} cy="153" r="3" />
+            </g>
+          );
+        })}
+        <rect className={styles.platformBar} x="24" y="162" width="342" height="74" rx="12" filter="url(#story-shadow)" />
+        <text x="38" y="181" className={`${styles.platformKicker} ${styles.compactTag}`}>{platform.kicker.toUpperCase()}</text>
+        <text x="38" y="204" className={styles.compactPlatform}>{platform.title}</text>
+        <text x="38" y="222" className={styles.compactCode}>{platform.parts}</text>
+        <rect className={styles.hereBadge} x="262" y="172" width="92" height="18" rx="9" />
+        <text x="308" y="184" {...LABEL_PROPS} className={`${styles.hereText} ${styles.compactTag}`}>{platform.here.toUpperCase()}</text>
+        <rect className={styles.dataBar} x="24" y="246" width="342" height="42" rx="10" />
+        <text x="38" y="263" className={`${styles.dataLabel} ${styles.compactTag}`}>{data.label.toUpperCase()}</text>
+        <text x="38" y="278" className={styles.compactCode}>{data.line}</text>
+      </SceneFrame>
+    </>
   );
 }
 
@@ -187,6 +265,7 @@ export function ScaleScene() {
 export function StoryScene({ stage, progress }: { stage: JourneyStage | 'intro'; progress: number }) {
   return (
     <div className={styles.scenes} data-scene={stage}>
+      <SceneDefs />
       <div className={styles.sceneLayer} data-active={stage === 'intro'}><IntroScene /></div>
       <div className={styles.sceneLayer} data-active={stage === 'learn'}><LearnScene progress={progress} /></div>
       <div className={styles.sceneLayer} data-active={stage === 'build'}><BuildScene /></div>

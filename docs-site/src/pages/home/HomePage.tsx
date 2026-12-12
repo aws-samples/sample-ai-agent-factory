@@ -1,6 +1,6 @@
 import { lazy, Suspense, useEffect, useState } from 'react';
 import { Link } from 'react-router-dom';
-import { ArrowRight, Bot, Briefcase, Coins, Compass, MapPin, Server, Shield, Timer, type LucideIcon } from 'lucide-react';
+import { ArrowRight, Bot, Briefcase, Coins, Compass, MapPin, Server, Shield, Signpost, Timer, type LucideIcon } from 'lucide-react';
 import { Button } from '../../components/Button';
 import { Callout } from '../../components/Callout';
 import { Card } from '../../components/Card';
@@ -8,10 +8,11 @@ import { ExternalLink } from '../../components/ExternalLink';
 
 import { SectionHeading } from '../../components/SectionHeading';
 import { StageBadge } from '../../components/StageBadge';
-import { FactStat } from '../../components/StatTile';
+import { FactStat, StatTile } from '../../components/StatTile';
 import { personas, projects, type PersonaIcon } from '../../content/data';
 import { FACT_LABELS, getFacts } from '../../content/facts';
 import { blob, REPO_URL } from '../../content/links';
+import { fitsWhen } from '../../content/platformPicture';
 import { PATHS, projectPath } from '../../paths';
 import { STAGE_ICONS } from '../../stage';
 import { CapabilityStack } from './CapabilityStack';
@@ -124,6 +125,8 @@ export function HomePage() {
                       icon={<Coins />}
                       noteMode="collapsed"
                     />
+                    {/* The situation the project fits: this site's reading, so it has no source link. */}
+                    <StatTile label="Fits when" value={fitsWhen[project.id]} icon={<Signpost />} />
                   </dl>
                 </Card>
               );
