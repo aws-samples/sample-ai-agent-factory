@@ -15,6 +15,28 @@ const SIDE_BY_SIDE_WINDOWS = [
 ];
 
 /**
+ * Windows in which the story's pause button shows beside the background's: the narrowest one, the two
+ * widths between which the background's button gains its words (the second is a common laptop size),
+ * one more laptop size, and the side-by-side windows above.
+ */
+const TWO_BUTTON_WINDOWS = [
+  { width: 821, height: 700 },
+  { width: 1279, height: 800 },
+  { width: 1280, height: 720 },
+  { width: 1366, height: 768 },
+  ...SIDE_BY_SIDE_WINDOWS,
+];
+
+/** From this width the background's button shows its words; below it, its icon alone. */
+const BACKGROUND_WORDS_FROM = 1280;
+
+/**
+ * With its words the background's button is as wide as they are in the reader's font: 161 px with one
+ * system font, 179 px with another. Its place must not rely on that, so it is also measured at this width.
+ */
+const WIDE_BACKGROUND_BUTTON = 210;
+
+/**
  * Windows of the stacked layout, as a browser has them on a phone or a small tablet. They are shorter
  * than the screens: the browser's bars take 100 to 180 px. 390 by 844 is the size of the mobile project.
  */
@@ -139,6 +161,69 @@ test.describe('home journey story', () => {
     await reduced.goto(href('/'));
     await expect(reduced.locator('section[data-story-stage]').first()).toHaveAttribute('data-story-motion', 'static');
     await context.close();
+  });
+
+  test('keeps the two pause buttons apart, and both clear of the chapter links', async ({ page, browser }) => {
+    test.skip((page.viewportSize()?.width ?? 0) <= STACKED_MAX_WIDTH, 'the stacked layout has no pause button for the story');
+    test.setTimeout(120_000);
+
+    type Box = { left: number; top: number; right: number; bottom: number };
+    /** How far two boxes are apart; negative when they meet. */
+    const apart = (a: Box, b: Box) =>
+      Math.max(Math.max(a.left, b.left) - Math.min(a.right, b.right), Math.max(a.top, b.top) - Math.min(a.bottom, b.bottom));
+
+    // Every window is measured before the test fails, so that one run names all of them.
+    const problems: string[] = [];
+    for (const viewport of TWO_BUTTON_WINDOWS) {
+      const context = await browser.newContext({ viewport });
+      const sized = await context.newPage();
+      await sized.goto(href('/'));
+      const pinned = sized.locator('[data-story-viewport]');
+      await expect(pinned.getByRole('button', { name: /^(Pause|Play) story animations$/ })).toBeVisible();
+      // The background is mounted after the first paint, so its button arrives a moment later.
+      const background = pinned.getByRole('button', { name: /^(Pause|Play) background$/ });
+      await expect(background).toBeVisible();
+      const words = viewport.width >= BACKGROUND_WORDS_FROM;
+      // Without its words the button is a square, whatever the font; its name is the same either way.
+      const own = await background.evaluate((button) => {
+        const box = button.getBoundingClientRect();
+        const icon = button.querySelector('svg')?.getBoundingClientRect();
+        return {
+          width: box.width,
+          // The icon at its size and inside the button: the words beside it must not squeeze it out.
+          icon: icon !== undefined && icon.width >= 12 && icon.left >= box.left && icon.right <= box.right,
+        };
+      });
+      if (words && own.width <= 100) problems.push(`the background's button is ${own.width} px wide at ${viewport.width} px, where it shows its words`);
+      if (!words && own.width > 32) problems.push(`the background's button is ${own.width} px wide at ${viewport.width} px, where it shows its icon alone`);
+      if (!own.icon) problems.push(`the background's button shows no icon at ${viewport.width} px`);
+      for (const width of words ? ['its own width', `a width of ${WIDE_BACKGROUND_BUTTON} px`] : ['its own width']) {
+        if (width !== 'its own width') {
+          await background.evaluate((button, wide) => {
+            (button as HTMLElement).style.minWidth = `${wide}px`;
+          }, WIDE_BACKGROUND_BUTTON);
+        }
+        const where = `${viewport.width} by ${viewport.height}, the background's button at ${width}`;
+        const boxes = await pinned.evaluate((element) => {
+          const box = (node: Element) => {
+            const rect = node.getBoundingClientRect();
+            return { left: rect.left, top: rect.top, right: rect.right, bottom: rect.bottom };
+          };
+          return { pinned: box(element), links: box(element.querySelector('nav')!), buttons: Array.from(element.querySelectorAll('button'), box) };
+        });
+        expect(boxes.buttons, `the buttons of the pinned screen at ${where}`).toHaveLength(2);
+        const [first, second] = boxes.buttons as [Box, Box];
+        if (apart(first, second) < 8) problems.push(`the two pause buttons are ${apart(first, second)} px apart at ${where}`);
+        for (const button of [first, second]) {
+          if (apart(button, boxes.links) < 8) problems.push(`a pause button is ${apart(button, boxes.links)} px from the chapter links at ${where}`);
+          const inside =
+            button.left >= boxes.pinned.left && button.right <= boxes.pinned.right && button.top >= boxes.pinned.top && button.bottom <= boxes.pinned.bottom;
+          if (!inside) problems.push(`a pause button is outside the pinned screen at ${where}`);
+        }
+      }
+      await context.close();
+    }
+    expect(problems).toEqual([]);
   });
 
   test('opens with the picture of the platform, in the drawing made for the window', async ({ page }) => {

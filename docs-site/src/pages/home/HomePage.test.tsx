@@ -1,8 +1,9 @@
 import { render, within } from '@testing-library/react';
 import { MemoryRouter } from 'react-router-dom';
 import { describe, expect, it } from 'vitest';
-import { projects } from '../../content/data';
+import { personas, projects } from '../../content/data';
 import { fitsWhen } from '../../content/platformPicture';
+import { PATHS } from '../../paths';
 import { HomePage } from './HomePage';
 
 function renderHome() {
@@ -34,5 +35,28 @@ describe('<HomePage> project tiles', () => {
       expect(fits.querySelectorAll('a')).toHaveLength(0);
       expect(fits.querySelectorAll('details')).toHaveLength(0);
     });
+  });
+});
+
+describe('<HomePage> roles', () => {
+  it('offers, under the role cards, the way in by situation', () => {
+    const home = renderHome();
+    const roles = home.querySelector('[aria-labelledby="personas-heading"]') as HTMLElement;
+    const cards = roles.querySelectorAll('li[data-card]');
+    expect(cards).toHaveLength(personas.length);
+    const link = within(roles).getByRole('link', { name: 'Start from your situation instead' });
+    expect(link).toHaveAttribute('href', `${PATHS.whichProject}#by-situation`);
+    // After the cards, so a reader who found a role is not sent away from it.
+    expect(cards[cards.length - 1].compareDocumentPosition(link)).toBe(Node.DOCUMENT_POSITION_FOLLOWING);
+  });
+});
+
+describe('<HomePage> shared capabilities', () => {
+  it('shows the capabilities by project and by route, with one stack', () => {
+    const home = renderHome();
+    const band = home.querySelector('[aria-labelledby="capabilities-heading"]') as HTMLElement;
+    expect(band.querySelectorAll('[data-capability-views]')).toHaveLength(1);
+    expect(band.querySelectorAll('[data-capability-stack]')).toHaveLength(1);
+    expect(band.querySelectorAll('[data-view="route"] [data-route-card]')).toHaveLength(3);
   });
 });

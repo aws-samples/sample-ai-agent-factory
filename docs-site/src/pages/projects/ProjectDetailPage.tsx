@@ -39,6 +39,7 @@ import { factIcon } from '../start/factIcons';
 import { EvidenceSection, WhatItIsSection } from './sections/CommonSections';
 import { getProjectExtras } from './sections/projectExtras';
 import { InlineMarkdown, Section, Sources } from './sections/shared';
+import { WhereItFitsSection } from './sections/WhereItFits';
 import styles from './ProjectDetailPage.module.css';
 
 /** Facts shown as tiles in the page header, built from the same objects as the At a glance table. */
@@ -155,6 +156,8 @@ export function ProjectDetailPage() {
 
       <div className="container">
         <div className={styles.body}>
+          <WhereItFitsSection projectId={id} />
+
           <WhatItIsSection projectId={id} />
 
           <Section id="status" title="Status">

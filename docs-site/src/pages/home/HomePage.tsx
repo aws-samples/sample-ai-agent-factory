@@ -15,7 +15,7 @@ import { blob, REPO_URL } from '../../content/links';
 import { fitsWhen } from '../../content/platformPicture';
 import { PATHS, projectPath } from '../../paths';
 import { STAGE_ICONS } from '../../stage';
-import { CapabilityStack } from './CapabilityStack';
+import { CapabilityViews } from './CapabilityViews';
 import { JourneyStory } from './JourneyStory';
 import styles from './HomePage.module.css';
 
@@ -157,10 +157,14 @@ export function HomePage() {
               );
             })}
           </ul>
+          {/* A role is one way in; the comparison page also starts from a situation. */}
+          <p className={styles.personasFoot}>
+            Not one of these roles? <Link to={`${PATHS.whichProject}#by-situation`}>Start from your situation instead</Link>.
+          </p>
         </div>
       </section>
 
-      {/* Capability stack */}
+      {/* Capability stack, by project or by route */}
       <section className={styles.band} aria-labelledby="capabilities-heading">
         <div className="container">
           <SectionHeading
@@ -170,7 +174,7 @@ export function HomePage() {
             align="center"
             lead="Every project draws on the same capability contracts; the implementations are replaceable."
           />
-          <CapabilityStack />
+          <CapabilityViews />
         </div>
       </section>
 

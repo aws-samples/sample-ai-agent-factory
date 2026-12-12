@@ -6,7 +6,7 @@
  * best-practice rules, colour contrast enabled (the default). Any violation fails.
  */
 import AxeBuilder from '@axe-core/playwright';
-import { expect, test, type Page } from '@playwright/test';
+import { expect, test, type Page, type TestInfo } from '@playwright/test';
 import { KNOWN_ROUTES, SITE_NAME, href, sweepRoutes } from './routes';
 
 type Violations = Awaited<ReturnType<AxeBuilder['analyze']>>['violations'];
@@ -62,6 +62,25 @@ test.describe('sitemap', () => {
   });
 });
 
+/** Runs axe on the page as it is now and fails on any violation, with the details attached. */
+async function expectNoViolations(page: Page, testInfo: TestInfo, route: string, state = '') {
+  const results = await new AxeBuilder({ page }).withTags(AXE_TAGS).analyze();
+  const where = state ? `${route} with ${state}` : route;
+
+  if (results.violations.length > 0) {
+    await testInfo.attach(`axe-violations-${testInfo.project.name}${where.replace(/[/ ]/g, '_')}.json`, {
+      body: JSON.stringify({ url: page.url(), viewport: page.viewportSize(), violations: summarise(results.violations) }, null, 2),
+      contentType: 'application/json',
+    });
+  }
+
+  const report = results.violations.map((violation) => {
+    const targets = violation.nodes.map((node) => node.target.join(' ')).join(' | ');
+    return `${violation.id} [${violation.impact}] ${violation.help}: ${targets}`;
+  });
+  expect(report, `axe violations on ${where} at ${testInfo.project.name} (details in the attached JSON)`).toEqual([]);
+}
+
 for (const route of routes) {
   test(`accessibility sweep ${route}`, async ({ page }, testInfo) => {
     await page.goto(href(route));
@@ -73,19 +92,42 @@ for (const route of routes) {
     await expect(page).toHaveTitle(new RegExp(SITE_NAME));
     await settleAnimations(page);
 
-    const results = await new AxeBuilder({ page }).withTags(AXE_TAGS).analyze();
+    await expectNoViolations(page, testInfo, route);
+  });
+}
 
-    if (results.violations.length > 0) {
-      await testInfo.attach(`axe-violations-${testInfo.project.name}${route.replace(/\//g, '_')}.json`, {
-        body: JSON.stringify({ url: page.url(), viewport: page.viewportSize(), violations: summarise(results.violations) }, null, 2),
-        contentType: 'application/json',
-      });
-    }
+/**
+ * States a page does not load in, so the sweep above never sees them: a view that the stylesheet
+ * shows only when its option is chosen, and answers inside closed disclosures. axe skips what is
+ * not rendered, so each state is opened first and then audited like a page.
+ */
+const STATES: ReadonlyArray<{ route: string; state: string; open: (page: Page) => Promise<void> }> = [
+  {
+    route: '/',
+    state: 'the shared capabilities by route',
+    open: async (page) => {
+      await page.locator('label[for="capability-view-route"]').click();
+      await expect(page.locator('[data-capability-views] [data-view="route"] [data-route-card]').first()).toBeVisible();
+    },
+  },
+  {
+    route: '/start/which-project/',
+    state: 'every situation open',
+    open: async (page) => {
+      const situations = page.locator('details[data-situation]');
+      await situations.evaluateAll((all) => all.forEach((details) => ((details as HTMLDetailsElement).open = true)));
+      await expect(situations.first().locator('dl')).toBeVisible();
+    },
+  },
+];
 
-    const report = results.violations.map((violation) => {
-      const targets = violation.nodes.map((node) => node.target.join(' ')).join(' | ');
-      return `${violation.id} [${violation.impact}] ${violation.help}: ${targets}`;
-    });
-    expect(report, `axe violations on ${route} at ${testInfo.project.name} (details in the attached JSON)`).toEqual([]);
+for (const { route, state, open } of STATES) {
+  test(`accessibility sweep ${route} with ${state}`, async ({ page }, testInfo) => {
+    await page.goto(href(route));
+    await expect(page.locator('h1')).toHaveCount(1);
+    await open(page);
+    await settleAnimations(page);
+
+    await expectNoViolations(page, testInfo, route, state);
   });
 }

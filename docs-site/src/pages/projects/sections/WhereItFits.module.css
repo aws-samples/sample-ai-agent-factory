@@ -1,0 +1,79 @@
+/* "Where it fits": three lines at the top of a project page, in one card. */
+.card {
+  display: grid;
+  gap: var(--space-4);
+  /* The rows below ask how wide the card is, not how wide the window is. */
+  container-type: inline-size;
+}
+
+/* The card spaces its own children: the section's rhythm for paragraphs and lists that follow
+   each other (Section.module.css) would add to the gap set here. The class is doubled so that
+   this rule outranks those. */
+.card.card > * {
+  margin: 0;
+}
+
+.rows {
+  display: grid;
+  gap: var(--space-4);
+}
+
+.row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: var(--space-1);
+}
+
+.row + .row {
+  padding-top: var(--space-4);
+  border-top: 1px solid var(--color-border);
+}
+
+.label {
+  font-size: var(--text-xs);
+  font-weight: 700;
+  letter-spacing: var(--label-tracking);
+  text-transform: uppercase;
+  color: var(--color-text-secondary);
+}
+
+.value {
+  min-width: 0;
+}
+
+.list {
+  list-style: none;
+  display: grid;
+  gap: var(--space-2);
+}
+
+.list a {
+  text-decoration: underline;
+  text-underline-offset: 0.15em;
+}
+
+/* Each line opens with what it is about: a route, a question, a project. */
+.list > li > a {
+  font-weight: 600;
+}
+
+/* What stands beside it: a role, the modules, the capabilities with their posture. */
+.aside {
+  color: var(--color-text-secondary);
+}
+
+.note {
+  padding-top: var(--space-3);
+  border-top: 1px solid var(--color-border);
+  font-size: var(--text-sm);
+  color: var(--color-text-secondary);
+}
+
+/* With room, the label sits beside its lines. */
+@container (min-width: 34rem) {
+  .row {
+    grid-template-columns: 11rem minmax(0, 1fr);
+    column-gap: var(--space-4);
+    align-items: baseline;
+  }
+}

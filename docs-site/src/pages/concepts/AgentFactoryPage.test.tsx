@@ -68,6 +68,8 @@ describe('<AgentFactoryPage>', () => {
     expect(section).toHaveTextContent(platformQuestionsNote);
     const cards = Array.from(section.querySelectorAll<HTMLElement>('[data-question]'));
     expect(cards.map((card) => card.dataset.question)).toEqual(platformQuestions.map((question) => question.id));
+    // The project pages link to a question by this id.
+    expect(cards.map((card) => card.id)).toEqual(platformQuestions.map((question) => `question-${question.id}`));
     cards.forEach((card, index) => {
       const question = platformQuestions[index];
       expect(card.tagName).toBe('LI');
