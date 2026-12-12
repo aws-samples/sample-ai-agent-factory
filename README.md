@@ -3,7 +3,7 @@
 Enterprise samples for building, governing, and operating **agentic AI on AWS** — centered on Amazon Bedrock and Amazon Bedrock AgentCore.
 **[Open the Journey documentation](https://aws-samples.github.io/sample-ai-agent-factory/)** — browsing requires no local setup or commands.
 
-[![The Home page of the documentation site: Agentic AI Factory, the journey Learn, Build, Govern, Scale, and the shared capabilities around Amazon Bedrock AgentCore](docs-site/readme/site-home.jpg)](https://aws-samples.github.io/sample-ai-agent-factory/)
+[![The Home page of the documentation site: Agentic AI Factory, the journey Learn, Build, Govern, Scale, and a drawing of where the platform sits: three kinds of agent work on one governed platform, over a data foundation, with security throughout](docs-site/readme/site-home.jpg)](https://aws-samples.github.io/sample-ai-agent-factory/)
 
 ## What This Is
 
