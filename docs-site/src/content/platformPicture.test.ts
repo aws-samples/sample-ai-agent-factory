@@ -8,8 +8,10 @@
  */
 import { describe, expect, it } from 'vitest';
 
+import { implementsCapability } from './adoptionRoutes';
 import { capabilities, getProjectByStage, projects, type JourneyStage, type ProjectId } from './data';
 import type { Source } from './facts';
+import { capabilityMatrix } from './matrix';
 import {
   conceptLead,
   fitsWhen,
@@ -170,6 +172,28 @@ describe('why the platform comes first', () => {
     expectQuoted(control.source, where);
     const folders = control.projectIds.map(folderOf);
     expect(folders.some((folder) => control.source.file?.startsWith(`${folder}/`)), `${where} cites ${control.source.file}`).toBe(true);
+  });
+
+  it('names, for each question, the capabilities of the matrix it is about', () => {
+    const known = new Set(capabilities.map((capability) => capability.id));
+    for (const question of platformQuestions) {
+      expect(question.capabilityIds.length, question.id).toBeGreaterThan(0);
+      expect(new Set(question.capabilityIds).size, `${question.id} repeats a capability`).toBe(question.capabilityIds.length);
+      for (const id of question.capabilityIds) expect(known.has(id), `${question.id} names unknown capability ${id}`).toBe(true);
+    }
+  });
+
+  it('puts under a question only controls of a project that implements one of its capabilities', () => {
+    // The cards and the project pages read the same questions, so the two cannot disagree: a project that
+    // shows a control under a question is also a project whose page says it answers that question.
+    for (const question of platformQuestions) {
+      const rows = capabilityMatrix.filter((row) => question.capabilityIds.includes(row.capabilityId));
+      expect(rows).toHaveLength(question.capabilityIds.length);
+      for (const control of question.controls) {
+        const shown = control.projectIds.some((projectId) => rows.some((row) => implementsCapability(row.cells[projectId])));
+        expect(shown, `${question.id}: ${control.text}`).toBe(true);
+      }
+    }
   });
 
   it('says so where a control has to be switched on', () => {

@@ -11,6 +11,7 @@ import { PATHS } from '../../paths';
 import { capabilityIcon } from './capabilityIcons';
 import { ConceptsNav } from './ConceptsNav';
 import { PostureLegend, PostureMatrix } from './PostureMatrix';
+import { RoutesSection } from './RoutesSection';
 import styles from './CapabilityContractsPage.module.css';
 
 const REPLACEMENT_CHECKLIST = [
@@ -27,7 +28,7 @@ export function CapabilityContractsPage() {
     <div className={styles.page}>
       <PageMeta
         title="Capability contracts"
-        description="The Agent Factory capabilities, the contract each one must preserve, the reference implementations in this repository, and how strongly each of the four projects delivers each capability."
+        description="The Agent Factory capabilities, the contract each one must preserve, the reference implementations in this repository, how strongly each of the four projects delivers each capability, and three routes to the same contracts with who runs each capability on each."
       />
       <PageHeader
         eyebrow="Concepts"
@@ -110,6 +111,8 @@ export function CapabilityContractsPage() {
           <PostureLegend />
           <PostureMatrix caption="Capability posture by project, with sources" rowHeader="Capability" rows={matrixRows} />
         </Section>
+
+        <RoutesSection />
 
         <Section id="replacing" title="Replacing an implementation">
           <Card variant="tinted" tint="amber" padding="lg" className={styles.tintedBox}>

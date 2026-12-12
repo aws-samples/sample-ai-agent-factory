@@ -1,0 +1,241 @@
+/* RoutesSection.module.css: "Three routes to the same contracts" on the capability contracts page */
+
+/* Three route cards */
+.routeGrid {
+  list-style: none;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: var(--space-4);
+}
+
+@media (min-width: 1100px) {
+  .routeGrid {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+}
+
+.routeCard {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+  scroll-margin-top: calc(var(--header-height) + var(--space-4));
+}
+
+/* The cards and the steps space their own children: the section's rhythm for a heading and for
+   paragraphs that follow each other (Section.module.css) would add to the gaps set here. */
+.routeGrid .routeCard > *,
+.ladder .ladderStep > * {
+  margin: 0;
+}
+
+.routeNumber {
+  font-size: var(--text-xs);
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--color-text-secondary);
+}
+
+.routeName {
+  font-size: 1.25rem;
+}
+
+.routeFits {
+  color: var(--color-text-secondary);
+}
+
+.routeFacts {
+  display: grid;
+  gap: var(--space-4);
+  padding-top: var(--space-4);
+  border-top: 1px solid var(--color-border);
+  font-size: 0.9375rem;
+}
+
+.routeFacts > div {
+  display: grid;
+  gap: var(--space-1);
+}
+
+.routeFacts dt {
+  font-size: var(--text-xs);
+  font-weight: 700;
+  letter-spacing: var(--label-tracking);
+  text-transform: uppercase;
+  color: var(--color-text-secondary);
+}
+
+.routeFacts dd {
+  min-width: 0;
+}
+
+/* Inside a fact, a paragraph follows the one before it closely. */
+.routeFacts dd > p + p {
+  margin-top: var(--space-1);
+}
+
+.routeProject,
+.ladderProject {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+  font-weight: 600;
+}
+
+/* Who runs each capability, per route */
+.tableLead {
+  max-width: 72ch;
+  color: var(--color-text-secondary);
+}
+
+.scrollHint {
+  margin: var(--space-3) 0 calc(-1 * var(--space-2));
+  font-size: var(--text-sm);
+  color: var(--color-text-secondary);
+}
+
+/* From 930px the table (56rem and its border) fits inside the page padding. At 929px it is one pixel
+   wider than its region, which the region does not count as scrolling (useIsScrollable), so the
+   hint goes with it. */
+@media (min-width: 929px) {
+  .scrollHint {
+    display: none;
+  }
+}
+
+/* Wide enough for a contract to stay on two lines; narrower windows scroll the table sideways. */
+.table {
+  min-width: 56rem;
+  font-size: 0.9375rem;
+}
+
+.caption {
+  text-align: left;
+  font-weight: 600;
+  padding: var(--space-3);
+  caption-side: top;
+}
+
+/* `.table .x` outranks ResponsiveTable's own `.table th` rule for backgrounds. */
+.table .rowHeader {
+  position: sticky;
+  left: 0;
+  z-index: 1;
+  min-width: 8.5rem;
+  background: var(--color-surface-sunken);
+  font-weight: 600;
+  box-shadow: 1px 0 0 var(--color-border);
+}
+
+/* Route columns: a 3 px rule on top in the stage hue of the project the route starts with. */
+.table .colHeader {
+  min-width: 9.5rem;
+  border-top: 3px solid var(--stage-tint, var(--color-border));
+}
+
+.table .contractHeader {
+  min-width: 18rem;
+  border-top: 3px solid var(--color-border);
+}
+
+.colHeader[data-stage='learn'] {
+  --stage-tint: var(--stage-learn-tint);
+}
+
+.colHeader[data-stage='build'] {
+  --stage-tint: var(--stage-build-tint);
+}
+
+.colHeader[data-stage='govern'] {
+  --stage-tint: var(--stage-govern-tint);
+}
+
+.colHeader[data-stage='scale'] {
+  --stage-tint: var(--stage-scale-tint);
+}
+
+/* A cell says who runs the capability in words. The mark beside the words is filled for the
+   sample and hollow for the reader, as on the route cards of "Which project fits?"; the cell of a
+   capability the reader runs is sunken, so a column reads at a glance without relying on a hue. */
+.cell {
+  background-color: var(--color-surface);
+}
+
+.cell[data-owner='reader'] {
+  background-color: var(--color-surface-sunken);
+  color: var(--color-text-secondary);
+}
+
+.cell[data-stage='learn'] {
+  --stage-color: var(--stage-learn);
+}
+
+.cell[data-stage='build'] {
+  --stage-color: var(--stage-build);
+}
+
+.cell[data-stage='govern'] {
+  --stage-color: var(--stage-govern);
+}
+
+.cell[data-stage='scale'] {
+  --stage-color: var(--stage-scale);
+}
+
+.owner {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  font-weight: 600;
+}
+
+.cell[data-owner='reader'] .owner {
+  font-weight: 400;
+}
+
+.posture {
+  margin-top: var(--space-1);
+}
+
+.contract {
+  color: var(--color-text-secondary);
+}
+
+/* One step further from each route */
+.ladderLead {
+  max-width: 72ch;
+  color: var(--color-text-secondary);
+}
+
+.ladder {
+  list-style: none;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: var(--space-4);
+  margin-top: var(--space-4);
+}
+
+@media (min-width: 900px) {
+  .ladder {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+}
+
+.ladderStep {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  font-size: 0.9375rem;
+}
+
+/* The project that shows the step sits at the foot of its card, whatever the card's height. */
+.ladder .ladderStep > .ladderProject {
+  margin-top: auto;
+  padding-top: var(--space-2);
+}
+
+.note {
+  max-width: 80ch;
+  margin-top: var(--space-8);
+}

@@ -175,7 +175,7 @@ export function JourneyStory({ backdrop }: { backdrop?: React.ReactNode }) {
         titleIsFull
       />
 
-      <div ref={viewportRef} className={styles.sticky} data-story-viewport><span className={styles.backgroundControl} />
+      <div ref={viewportRef} className={styles.sticky} data-story-viewport>
 
         <div className={styles.storyCaption}>{CAPTIONS[active]}</div>
         <div className={`${styles.sceneWrap} ${SCENE_PLACE[active] ?? ''}`}>

@@ -13,6 +13,7 @@ import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
 
+import * as adoptionRoutes from './adoptionRoutes';
 import * as data from './data';
 import { docs } from './docs';
 import * as facts from './facts';
@@ -29,6 +30,7 @@ const CONTENT_DIR = dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = resolve(CONTENT_DIR, '..', '..', '..');
 
 const MODULES: Record<string, unknown> = {
+  adoptionRoutes,
   data,
   facts,
   faq,

@@ -180,7 +180,15 @@ export function AgentFactoryPage() {
             {platformQuestions.map((question) => {
               const Icon = QUESTION_ICONS[question.id];
               return (
-                <Card as="li" key={question.id} stage={question.stage} reveal className={styles.question} data-question={question.id}>
+                <Card
+                  as="li"
+                  key={question.id}
+                  id={`question-${question.id}`}
+                  stage={question.stage}
+                  reveal
+                  className={styles.question}
+                  data-question={question.id}
+                >
                   <div className={styles.questionHead}>
                     <span className={styles.questionIcon} aria-hidden="true">
                       <Icon size={18} />

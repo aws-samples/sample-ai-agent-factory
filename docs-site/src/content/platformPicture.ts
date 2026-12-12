@@ -207,7 +207,13 @@ export const storyChapters: Record<JourneyStage, StoryChapterCopy> = {
       },
       { file: GATEWAY_README, quote: 'behind one MCP URL that an MCP client (e.g. Kiro) connects to.' },
     ],
-    facts: [],
+    facts: [
+      {
+        // Holds only while every route in adoptionRoutes.ts names the MCP Gateway; a test there says so.
+        label: 'On any route',
+        source: { file: GATEWAY_README, quote: 'behind one MCP URL that an MCP client (e.g. Kiro) connects to.' },
+      },
+    ],
   },
   scale: {
     caption: 'Scale · Built once, governed in one place',
@@ -273,6 +279,11 @@ export interface PlatformQuestion {
   title: string;
   /** Stage colour of the card. */
   stage: JourneyStage;
+  /**
+   * Ids of the capabilities in `data.ts` that the question is about. Framing, like `needs` above:
+   * a project page reads from it which questions the project has something to show for.
+   */
+  capabilityIds: string[];
   controls: PlatformControl[];
 }
 
@@ -288,6 +299,7 @@ export const platformQuestions: PlatformQuestion[] = [
     id: 'readiness',
     title: 'Production readiness',
     stage: 'scale',
+    capabilityIds: ['runtime', 'delivery'],
     controls: [
       {
         text: 'Change reaches production only through a pipeline',
@@ -323,6 +335,7 @@ export const platformQuestions: PlatformQuestion[] = [
     id: 'cost',
     title: 'Cost',
     stage: 'learn',
+    capabilityIds: ['llm-gateway', 'cost'],
     controls: [
       {
         text: 'Spend is attributed to an application, an agent and a tenant',
@@ -357,6 +370,7 @@ export const platformQuestions: PlatformQuestion[] = [
     id: 'governance',
     title: 'Governance',
     stage: 'govern',
+    capabilityIds: ['tool-gateway', 'registry', 'policy'],
     controls: [
       {
         text: 'A tool call is denied unless a policy allows it',

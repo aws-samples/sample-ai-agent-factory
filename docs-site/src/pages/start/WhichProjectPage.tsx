@@ -1,5 +1,5 @@
 import { Link } from 'react-router-dom';
-import { ArrowRight, Timer } from 'lucide-react';
+import { ArrowRight, Timer, Waypoints } from 'lucide-react';
 import { Card } from '../../components/Card';
 import { PageHeader } from '../../components/PageHeader';
 import { PageMeta } from '../../components/PageMeta';
@@ -13,6 +13,8 @@ import { FACT_KEYS, FACT_LABELS, getFacts, type ProjectFacts } from '../../conte
 import { getSitePath, roleGuidance, sitePaths, timeGuidance } from '../../content/tracks';
 import { PATHS, projectPath } from '../../paths';
 import { STAGE_ICONS } from '../../stage';
+import { ByRoute, RoutesServed } from './ByRoute';
+import { BySituation } from './BySituation';
 import { factIcon } from './factIcons';
 import { FactValue, SmallSource, StartNav } from './shared';
 import styles from './start.module.css';
@@ -41,6 +43,9 @@ const FACT_ROWS: ReadonlyArray<keyof ProjectFacts> = [
   ...PREFERRED_ORDER.filter(isFactKey),
   ...FACT_KEYS.filter((key) => !PREFERRED_ORDER.includes(key) && !NOT_IN_TABLE.includes(key)),
 ];
+
+/** Label of the row that says which of the three routes each project is on. */
+const ROUTES_SERVED_LABEL = 'Routes served';
 
 /** One column per project, with its facts resolved once. */
 const columns = projects.map((project) => ({ project, facts: getFacts(project.id) }));
@@ -87,6 +92,19 @@ function ComparisonTable() {
               <td key={project.id}>{project.bestFor}</td>
             ))}
           </tr>
+          <tr>
+            <th scope="row">
+              <span className={styles.rowLabel}>
+                <Waypoints size={14} aria-hidden="true" />
+                <span>{ROUTES_SERVED_LABEL}</span>
+              </span>
+            </th>
+            {columns.map(({ project }) => (
+              <td key={project.id}>
+                <RoutesServed projectId={project.id} />
+              </td>
+            ))}
+          </tr>
           {FACT_ROWS.map((key) => (
             <tr key={key}>
               <th scope="row">
@@ -126,6 +144,10 @@ function ComparisonCards() {
           <p className={styles.tileText}>
             <strong>Best for:</strong> {project.bestFor}
           </p>
+          <div className={styles.tileText}>
+            <strong>{ROUTES_SERVED_LABEL}:</strong>
+            <RoutesServed projectId={project.id} />
+          </div>
           <dl className={styles.compareFacts}>
             {FACT_ROWS.map((key) => (
               <FactStat
@@ -149,7 +171,7 @@ export function WhichProjectPage() {
     <>
       <PageMeta
         title="Which project fits?"
-        description="Compare the four Agentic AI Factory projects by stage, audience, validated regions, account topology, tooling, first deploy, hands-on time, cost, teardown and status, every value linked to its source."
+        description="Compare the four Agentic AI Factory projects by stage, audience, validated regions, account topology, tooling, first deploy, hands-on time, cost, teardown and status, every value linked to its source. Or start from your situation, or from the route that matches what you run today."
       />
       <PageHeader
         eyebrow="Start"
@@ -220,6 +242,10 @@ export function WhichProjectPage() {
             })}
           </ul>
         </Section>
+
+        <BySituation here={PATHS.whichProject} />
+
+        <ByRoute />
 
         <div className={`${styles.guidance} ${styles.twoCol}`}>
           <section aria-labelledby="role-heading">

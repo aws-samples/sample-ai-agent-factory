@@ -456,14 +456,48 @@
   pointer-events: none;
 }
 
-.backgroundControl :global([data-motion]) button {
-  position: absolute;
-  z-index: 5;
-  right: var(--page-padding-x);
-  bottom: 76px;
-  pointer-events: auto;
-  pointer-events: auto;
+/* The constellation is drawn into the pinned screen (the page header portals its backdrop there), so
+   its pause button arrives in the corner where the story has a pause button of its own, and the two
+   overlapped at every width from 821px to about 1400px. From the width at which the story's button
+   shows, the background's button sits in the same row, to the left of the story's button.
+
+   Its width follows the reader's font (161px with one system font, 179px with another), and up to
+   1279px the row has no room for that beside the chapter links. There it shows its icon alone, at
+   one fixed width; its words stay in the page as its name. From 1280px the links leave room for a
+   button of 220px, and the words show.
+
+   Nowhere else is free: above the row the button would lie on the chapter text of a short window,
+   and at the other end of the row it would meet the first screen's buttons.
+   Below 821px only the background's button is there, where the constellation puts it. */
+@media (min-width: 821px) {
+  .sticky > :global([data-motion]) > button {
+    z-index: 5;
+    /* The story's button is 11 letters of the monospace font and its padding, about 6.5rem, and 33px
+       high, 27px above the edge; this one is 32px high. */
+    right: calc(var(--page-padding-x) + 7.5rem);
+    bottom: 28px;
+  }
 }
+
+@media (min-width: 821px) and (max-width: 1279px) {
+  .sticky > :global([data-motion]) > button {
+    /* As wide as it is high. The gap pushes the words out of the box, which cuts them off: that holds
+       at any font size, also one the reader's browser enforces. Where a browser knows `clip`, the box
+       cannot be scrolled to the words either. */
+    justify-content: flex-start;
+    gap: 32px;
+    width: 32px;
+    padding: 0 0 0 8px;
+    overflow: hidden;
+    overflow: clip;
+  }
+
+  /* The words do not shrink, so the icon would: it keeps its width. */
+  .sticky > :global([data-motion]) > button > svg {
+    flex-shrink: 0;
+  }
+}
+
 @media (min-width: 1280px) {
   .chapterContent {
     width: min(35vw, 490px);
