@@ -1,0 +1,263 @@
+/* The production readiness self-check, under "Before production use" on the Security page. */
+.check {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: var(--space-4);
+  margin-top: var(--space-8);
+  scroll-margin-top: calc(var(--header-height) + var(--space-4));
+}
+
+.check .title {
+  margin: 0;
+}
+
+.lead {
+  max-width: 80ch;
+  margin: 0;
+}
+
+.note {
+  max-width: 80ch;
+  margin: 0;
+  padding: var(--space-3) var(--space-4);
+  border-left: 3px solid var(--stage-scale-tint);
+  border-radius: var(--radius-sm);
+  background: var(--tint-blue);
+  font-size: var(--text-sm);
+}
+
+/* Three groups side by side where there is room, one under the other on a narrow window. */
+.groups {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: var(--space-4);
+}
+
+@media (min-width: 1024px) {
+  .groups {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    align-items: start;
+  }
+}
+
+.group {
+  min-width: 0;
+  margin: 0;
+  padding: var(--space-4);
+  border: 1px solid var(--color-border);
+  border-top: 3px solid var(--group-tint, var(--color-border));
+  border-radius: var(--radius-lg);
+  background: var(--color-surface);
+}
+
+.group[data-question='readiness'] {
+  --group-tint: var(--stage-scale-tint);
+}
+
+.group[data-question='cost'] {
+  --group-tint: var(--stage-learn-tint);
+}
+
+.group[data-question='governance'] {
+  --group-tint: var(--stage-govern-tint);
+}
+
+.groupTitle {
+  padding: 0 var(--space-2);
+  font-size: var(--text-lg);
+  font-weight: 700;
+}
+
+.statements {
+  list-style: none;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: var(--space-4);
+  margin: var(--space-2) 0 0;
+  padding: 0;
+}
+
+.statement {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  gap: var(--space-3);
+  align-items: start;
+}
+
+.box {
+  width: 1.5rem;
+  height: 1.5rem;
+  margin: 0;
+  accent-color: var(--color-accent);
+  cursor: pointer;
+}
+
+.box:focus-visible {
+  outline: var(--focus-ring);
+  outline-offset: 2px;
+}
+
+.statementBody {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: var(--space-1);
+}
+
+.statementText {
+  font-weight: 600;
+  line-height: 1.4;
+  cursor: pointer;
+}
+
+/* Two classes, so that the spacing a Section gives to a paragraph after a paragraph does not apply. */
+.statementBody .where {
+  margin: 0;
+  font-size: var(--text-sm);
+  line-height: 1.5;
+  color: var(--color-text-secondary);
+  overflow-wrap: anywhere;
+}
+
+.where a,
+.nextWhere a {
+  text-decoration: underline;
+  text-underline-offset: 0.15em;
+}
+
+/* Shown only where no script runs: why there is no score. */
+.noScript {
+  max-width: 80ch;
+  margin: 0;
+  padding: var(--space-3) var(--space-4);
+  border-left: 3px solid var(--stage-learn-tint);
+  border-radius: var(--radius-sm);
+  background: var(--tint-amber);
+  font-size: var(--text-sm);
+}
+
+/* Without script nothing counts the ticks, so the result would stay at zero beside ticked boxes.
+   Two classes, so that the rule holds whatever the order of the rules for the result is. */
+@media (scripting: none) {
+  .check .result {
+    display: none;
+  }
+}
+
+/* The score, the three bars, what to take on next and the three actions. */
+.result {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: var(--space-4);
+  padding: var(--space-4) var(--space-5);
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-lg);
+  background: var(--color-surface-sunken);
+}
+
+.score {
+  margin: 0;
+  font-size: var(--text-lg);
+}
+
+.score strong {
+  font-variant-numeric: tabular-nums;
+}
+
+.bars {
+  list-style: none;
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(15rem, 100%), 1fr));
+  gap: var(--space-2) var(--space-5);
+  margin: 0;
+  padding: 0;
+}
+
+.bar {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  gap: var(--space-1) var(--space-3);
+}
+
+.barTitle {
+  font-weight: 600;
+}
+
+.barCount {
+  font-size: var(--text-sm);
+  font-variant-numeric: tabular-nums;
+  color: var(--color-text-secondary);
+}
+
+/* The pips sit under the title and the count, across the bar. */
+.pips {
+  grid-column: 1 / -1;
+  grid-row: 2;
+}
+
+.result .nextTitle {
+  margin: 0;
+  font-size: var(--text-base);
+}
+
+.nextList {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: var(--space-2);
+  margin: var(--space-2) 0 0;
+  padding-left: var(--space-6);
+}
+
+.nextWhere {
+  font-size: var(--text-sm);
+  color: var(--color-text-secondary);
+}
+
+.nextNone {
+  margin: var(--space-2) 0 0;
+}
+
+.actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-3);
+}
+
+.actions button:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+
+.manual {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: var(--space-2);
+  font-size: var(--text-sm);
+}
+
+.manual textarea {
+  width: 100%;
+  padding: var(--space-3);
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-md);
+  background: var(--color-surface);
+  color: var(--color-text-primary);
+  font-family: var(--font-mono);
+  font-size: var(--text-sm);
+  line-height: 1.5;
+  resize: vertical;
+}
+
+/* On paper: the list and the score, without the actions. */
+@media print {
+  .actions,
+  .manual {
+    display: none;
+  }
+
+  .group,
+  .result {
+    break-inside: avoid;
+  }
+}

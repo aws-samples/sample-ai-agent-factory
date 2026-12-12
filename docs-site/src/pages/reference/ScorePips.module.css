@@ -1,0 +1,27 @@
+/* A row of pips for "3 of 5": the self-check's bars, and the same count on the concept page. */
+.pips {
+  display: grid;
+  grid-auto-flow: column;
+  grid-auto-columns: minmax(0, 1fr);
+  gap: var(--space-1);
+}
+
+.pip {
+  height: 0.5rem;
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-pill);
+  background: var(--color-surface);
+}
+
+.pip[data-on] {
+  border-color: var(--color-accent);
+  background: var(--color-accent);
+}
+
+/* On paper a background is not printed by default: the filled pip keeps its fill. */
+@media print {
+  .pip[data-on] {
+    print-color-adjust: exact;
+    -webkit-print-color-adjust: exact;
+  }
+}

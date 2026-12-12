@@ -1,72 +1,7 @@
-/* The shared capabilities on Home, by project or by route. The stylesheet shows the view of the
-   checked radio button, so the switch needs no script. */
-.views {
-  display: grid;
-  gap: var(--space-5);
-}
-
-/* The switch: two options in one pill. */
-.switch {
-  position: relative;
-  justify-self: center;
-  display: inline-flex;
-  gap: var(--space-1);
-  min-width: 0;
-  padding: var(--space-1);
-  border: 1px solid var(--color-border);
-  border-radius: var(--radius-pill);
-  background: var(--color-surface);
-}
-
-.switchLabel {
-  display: inline-flex;
-  align-items: center;
-  min-height: 2.25rem;
-  padding: 0 var(--space-4);
-  border-radius: var(--radius-pill);
-  font-size: var(--text-sm);
-  font-weight: 600;
-  color: var(--color-text-secondary);
-  cursor: pointer;
-  transition:
-    background-color var(--transition-fast),
-    color var(--transition-fast);
-}
-
-.switchLabel:hover {
-  color: var(--color-text-primary);
-  background: var(--color-overlay-hover);
-}
-
-.switchInput:checked + .switchLabel {
-  background: var(--color-accent);
-  color: var(--color-on-accent);
-}
-
-.switchInput:focus-visible + .switchLabel {
-  outline: var(--focus-ring);
-  outline-offset: 2px;
-}
-
-/* One view at a time: the route view only while its option is checked. */
-.view[data-view='route'] {
-  display: none;
-}
-
-.views:has(.switchInput[value='route']:checked) .view[data-view='route'] {
+/* The route view of the shared capabilities on Home. The switch itself is ViewSwitch. */
+.routeView {
   display: grid;
   gap: var(--space-4);
-}
-
-.views:has(.switchInput[value='route']:checked) .view[data-view='project'] {
-  display: none;
-}
-
-/* A browser that does not know :has() keeps the view by project, and shows no switch that would do nothing. */
-@supports not selector(:has(*)) {
-  .switch {
-    display: none;
-  }
 }
 
 .routeLead {

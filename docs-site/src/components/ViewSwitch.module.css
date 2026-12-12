@@ -1,0 +1,76 @@
+/* Two or three views of the same content. The stylesheet shows the view of the checked radio
+   button, so the switch needs no script. */
+.views {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: var(--space-5);
+}
+
+/* The switch: its options in one pill. */
+.switch {
+  position: relative;
+  justify-self: start;
+  display: inline-flex;
+  gap: var(--space-1);
+  min-width: 0;
+  padding: var(--space-1);
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-pill);
+  background: var(--color-surface);
+}
+
+.views[data-align='center'] > .switch {
+  justify-self: center;
+}
+
+.label {
+  display: inline-flex;
+  align-items: center;
+  min-height: 2.25rem;
+  padding: 0 var(--space-4);
+  border-radius: var(--radius-pill);
+  font-size: var(--text-sm);
+  font-weight: 600;
+  color: var(--color-text-secondary);
+  cursor: pointer;
+  transition:
+    background-color var(--transition-fast),
+    color var(--transition-fast);
+}
+
+.label:hover {
+  color: var(--color-text-primary);
+  background: var(--color-overlay-hover);
+}
+
+.input:checked + .label {
+  background: var(--color-accent);
+  color: var(--color-on-accent);
+}
+
+.input:focus-visible + .label {
+  outline: var(--focus-ring);
+  outline-offset: 2px;
+}
+
+/* One view at a time: the first until another option is checked. The child combinators keep a
+   switch inside a view of another switch on its own. */
+.view:not([data-index='0']) {
+  display: none;
+}
+
+.views:has(> .switch > .input[data-index='1']:checked) > .view[data-index='1'],
+.views:has(> .switch > .input[data-index='2']:checked) > .view[data-index='2'] {
+  display: block;
+}
+
+.views:has(> .switch > .input:not([data-index='0']):checked) > .view[data-index='0'] {
+  display: none;
+}
+
+/* A browser that does not know :has() keeps the first view, and shows no switch that would do nothing. */
+@supports not selector(:has(*)) {
+  .switch {
+    display: none;
+  }
+}

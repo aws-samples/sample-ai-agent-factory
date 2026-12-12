@@ -388,6 +388,116 @@ describe('agent factory portal', () => {
   });
 });
 
+describe('agent factory portal: what it is for, its roles and the drawn views', () => {
+  const guide = readRepoFile(portal.PORTAL_GUIDE).split(/\r?\n/);
+
+  /** The cells of the rows of the table under a heading of the guide, without the two header rows. */
+  function tableUnder(heading: string): string[][] {
+    const start = guide.indexOf(`## ${heading}`);
+    expect(start, heading).toBeGreaterThan(-1);
+    const rows: string[][] = [];
+    for (let index = start + 1; index < guide.length && !guide[index].startsWith('## '); index += 1) {
+      const line = guide[index];
+      if (!line.startsWith('| ')) {
+        if (rows.length > 0) break;
+        continue;
+      }
+      rows.push(line.slice(2, -2).split(' | '));
+    }
+    return rows.slice(2);
+  }
+
+  it("lists the roles of the guide's table, in its order, each with its persona and what it reads", () => {
+    const rows = tableUnder('Personas and roles');
+    expect(rows.length).toBe(7);
+    expect(portal.portalRoles.map(role => [role.id, role.persona, role.reads])).toEqual(
+      rows.map(([role, persona, , reads]) => [role.replace(/`/g, ''), persona, reads.replace(/`/g, '')]),
+    );
+    for (const role of portal.portalRoles) {
+      expect(role.source.heading, role.id).toBe('Personas and roles');
+      expect(role.source.quote?.startsWith(`| \`${role.id}\` | ${role.persona} |`), role.id).toBe(true);
+    }
+  });
+
+  it('says what a role may decide only from a row of the guide that names the role', () => {
+    const labels = Object.keys(portal.PORTAL_OPT_IN_LABELS);
+    for (const role of portal.portalRoles) {
+      const optIns = role.decisions.map(decision => decision.optIn);
+      expect(new Set(optIns).size, role.id).toBe(optIns.length);
+      for (const decision of role.decisions) {
+        expect(labels, `${role.id} ${decision.optIn}`).toContain(decision.optIn);
+        expect(decision.text.endsWith('.'), `${role.id} ${decision.optIn}`).toBe(true);
+        expect(decision.sources.length, `${role.id} ${decision.optIn}`).toBeGreaterThan(0);
+        for (const source of decision.sources) {
+          expect(source.heading, `${role.id} ${decision.optIn}`).toBe('What each role may decide');
+          expect(source.quote, `${role.id} ${decision.optIn}`).toContain(`\`${role.id}\``);
+        }
+      }
+    }
+    // Two roles decide nothing with any opt-in, and the page says so instead of leaving a gap.
+    expect(portal.portalRoles.filter(role => role.decisions.length === 0).map(role => role.id)).toEqual(['finops', 'readonly']);
+    // Every opt-in gives at least one role a decision.
+    for (const optIn of labels) {
+      expect(portal.portalRoles.some(role => role.decisions.some(decision => decision.optIn === optIn)), optIn).toBe(true);
+    }
+  });
+
+  it('does not say that every role reads the whole fleet', () => {
+    const central = portal.portalRoles.filter(role => role.reads === 'The fleet');
+    expect(central.map(role => role.id)).toEqual(['platform', 'security', 'sre', 'finops']);
+    expect(portal.portalPurpose.text).toContain('the four central roles read the fleet');
+    expect(portal.portalPurpose.text).toContain('every other role reads the tenants its groups hold');
+    expect(portal.portalPurpose.text).not.toMatch(/\b(?:everyone|every role|anyone) (?:reads|sees)\b/i);
+  });
+
+  it('shows first three of the rules the full list carries, word for word', () => {
+    expect(new Set(portal.PORTAL_RULES_FIRST).size).toBe(3);
+    const first = portal.portalRulesFirst();
+    expect(first.map(rule => rule.id)).toEqual([...portal.PORTAL_RULES_FIRST]);
+    for (const rule of first) {
+      // The same object, so the two places cannot drift apart.
+      expect(portal.portalRules).toContain(rule);
+    }
+  });
+
+  it('draws three views from what the guide lists, and calls them illustrations', () => {
+    expect(portal.portalViews.map(view => view.id)).toEqual(['inventory', 'access', 'release']);
+    for (const view of portal.portalViews) {
+      expect(view.sources.length, view.id).toBeGreaterThan(0);
+      for (const source of view.sources) expect(source.quote, view.id).toBeTruthy();
+      expect(view.parts.length, view.id).toBeGreaterThan(0);
+      const names = view.parts.flatMap(part => part.lines.map(line => line.name));
+      expect(new Set(names).size, view.id).toBe(names.length);
+      for (const part of view.parts) expect(part.lines.length, `${view.id} ${part.title}`).toBeGreaterThan(0);
+    }
+    expect(portal.portalViewsNote).toMatch(/^Each drawing is an illustration\./);
+    expect(portal.portalViewsNote).toContain('is not a picture of a running portal');
+  });
+
+  it("names the states, the flags and the risk levels as the guide's inventory section does", () => {
+    const inventory = portal.portalViews.find(view => view.id === 'inventory');
+    const part = (title: string) => inventory?.parts.find(entry => entry.title === title);
+    const states = tableUnder('Inventory and risk level');
+    expect(part('State')?.lines.map(line => [line.name, line.meaning])).toEqual(states.map(([state, meaning]) => [state, meaning]));
+
+    const text = guide.join('\n');
+    const flags = /Each agent carries five flags, each true, false or unknown: ([^.]+)\./.exec(text)?.[1] ?? '';
+    // "ownerless (no owner group, or ...)": what stands in brackets explains a flag and is not one.
+    const flagNames = flags.replace(/ \([^)]*\)/g, '').split(', ');
+    expect(part('Flags')?.lines.map(line => line.name.toLowerCase())).toEqual(flagNames);
+    expect(flagNames).toHaveLength(5);
+
+    const levels = /The risk level \(([^)]+)\) is not a score\./.exec(text)?.[1] ?? '';
+    expect(part('Risk level')?.lines.map(line => line.name.toLowerCase())).toEqual(levels.split(', '));
+    // Short names stand side by side in the drawing; a line with a meaning does not.
+    for (const view of portal.portalViews) {
+      for (const entry of view.parts) {
+        if (entry.compact) expect(entry.lines.every(line => line.meaning === undefined), entry.title).toBe(true);
+      }
+    }
+  });
+});
+
 describe('gateway policies', () => {
   const policyDir = join(REPO_ROOT, gateway.GATEWAY_POLICIES_DIR);
   const cedarFiles = readdirSync(policyDir)

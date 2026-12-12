@@ -1,0 +1,235 @@
+/* The security controls by line of defence, on the Security page. */
+.layers {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: var(--space-5);
+}
+
+.lead {
+  max-width: 80ch;
+  color: var(--color-text-secondary);
+}
+
+/* The counts above the layers. The number is the definition, so it follows its term in the
+   markup and stands above it on the screen. */
+.tally {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(9.5rem, 100%), 1fr));
+  gap: var(--space-3);
+  margin: 0;
+}
+
+.tallyItem {
+  display: flex;
+  flex-direction: column-reverse;
+  justify-content: flex-end;
+  gap: var(--space-1);
+  padding: var(--space-3) var(--space-4);
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-md);
+  background: var(--color-surface);
+}
+
+.tallyItem dt {
+  font-size: var(--text-sm);
+  color: var(--color-text-secondary);
+}
+
+.tallyItem dd {
+  margin: 0;
+  font-size: var(--font-size-h3);
+  font-weight: 700;
+  line-height: 1.1;
+  font-variant-numeric: tabular-nums;
+}
+
+.list {
+  list-style: none;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: var(--space-4);
+  margin: 0;
+  padding: 0;
+}
+
+.layer {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: var(--space-4);
+}
+
+.layerHead {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--space-3);
+}
+
+.number {
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 2.25rem;
+  height: 2.25rem;
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-pill);
+  background: var(--color-surface-sunken);
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+}
+
+.layer .layerName {
+  margin: 0;
+  font-size: var(--font-size-h3);
+}
+
+.question {
+  margin: var(--space-1) 0 0;
+  color: var(--color-text-secondary);
+}
+
+.control {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: var(--space-2);
+}
+
+.layer .controlName {
+  margin: 0;
+  font-size: var(--text-sm);
+  font-weight: 700;
+  letter-spacing: var(--label-tracking);
+  text-transform: uppercase;
+  color: var(--color-text-secondary);
+}
+
+.cells {
+  list-style: none;
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(15rem, 100%), 1fr));
+  gap: var(--space-3);
+  margin: 0;
+  padding: 0;
+}
+
+/* One project's cell: tinted by posture as in the matrix, with the posture as text in the badge. */
+.cell {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  padding: var(--space-3);
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-md);
+  background-color: var(--cell-tint, var(--color-surface));
+  font-size: 0.9375rem;
+}
+
+.cell[data-posture='enforced'] {
+  --cell-tint: var(--tint-green);
+}
+
+.cell[data-posture='advisory'] {
+  --cell-tint: var(--tint-amber);
+}
+
+.cell[data-posture='illustrative'] {
+  --cell-tint: var(--tint-blue);
+}
+
+.cell[data-posture='outside-envelope'] {
+  --cell-tint: var(--tint-violet);
+}
+
+.cell[data-posture='not-applicable'] {
+  --cell-tint: var(--color-surface-sunken);
+}
+
+.cellHead {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  margin: 0;
+}
+
+.project {
+  font-weight: 700;
+  text-decoration: underline;
+  text-underline-offset: 0.15em;
+}
+
+.cellText {
+  margin: 0;
+  line-height: 1.5;
+}
+
+.cell .cellSources {
+  margin: 0;
+  font-size: 0.8125rem;
+  overflow-wrap: anywhere;
+}
+
+/* What the layer leaves with the reader. */
+.yours {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: var(--space-2);
+  padding: var(--space-3) var(--space-4);
+  border-left: 3px solid var(--stage-learn-tint);
+  border-radius: var(--radius-sm);
+  background: var(--tint-amber);
+}
+
+.layer .yoursTitle {
+  margin: 0;
+  font-size: var(--text-base);
+  color: var(--tint-heading-amber);
+}
+
+.limitations {
+  list-style: none;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: var(--space-2);
+  margin: 0;
+  padding: 0;
+}
+
+.limitations li {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: var(--space-1) var(--space-2);
+  line-height: 1.5;
+}
+
+.limitationProject {
+  font-size: var(--text-xs);
+  font-weight: 700;
+  letter-spacing: var(--label-tracking);
+  text-transform: uppercase;
+  color: var(--color-text-secondary);
+}
+
+.limitations a {
+  display: inline-block;
+  min-height: var(--target-min);
+  text-decoration: underline;
+  text-underline-offset: 0.15em;
+}
+
+.none {
+  margin: 0;
+  font-size: var(--text-sm);
+}
+
+.foot {
+  font-size: var(--text-sm);
+  color: var(--color-text-secondary);
+}
+
+.foot a {
+  text-decoration: underline;
+  text-underline-offset: 0.15em;
+}

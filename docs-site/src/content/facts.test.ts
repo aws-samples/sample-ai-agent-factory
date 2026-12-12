@@ -14,6 +14,7 @@ import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
 
 import * as adoptionRoutes from './adoptionRoutes';
+import * as costControls from './costControls';
 import * as data from './data';
 import { docs } from './docs';
 import * as facts from './facts';
@@ -31,6 +32,7 @@ const REPO_ROOT = resolve(CONTENT_DIR, '..', '..', '..');
 
 const MODULES: Record<string, unknown> = {
   adoptionRoutes,
+  costControls,
   data,
   facts,
   faq,

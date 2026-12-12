@@ -11,6 +11,7 @@ import { projects } from '../../content/data';
 import { FACT_LABELS, getFacts } from '../../content/facts';
 import { getQuickstarts } from '../../content/quickstarts';
 import { PATHS, projectPath } from '../../paths';
+import { COST_CONTROLS_ID, COST_LAYERS_ID, CostControlsSection, CostLayersSection } from './CostSections';
 import { JumpLinks, ProjectBadge, SmallSource, StartNav } from './shared';
 import styles from './start.module.css';
 
@@ -21,7 +22,7 @@ export function CostsAndCleanupPage() {
     <>
       <PageMeta
         title="Costs and cleanup"
-        description="What each Agentic AI Factory project costs to run as far as its README says, how to tear it down, and what its documents say stays behind, with source links."
+        description="Where cost sits when a platform is shared, each Agentic AI Factory project's cost controls, what each costs to run as far as its README says, how to tear it down, and what its documents say stays behind, with source links."
       />
       <PageHeader
         eyebrow="Start"
@@ -40,13 +41,20 @@ export function CostsAndCleanupPage() {
         </Callout>
 
         <JumpLinks
-          label="Costs and cleanup by project"
+          label="On this page"
           lead="Jump to:"
-          items={projects.map((project) => ({
-            id: project.id,
-            label: project.shortName,
-          }))}
+          items={[
+            { id: COST_LAYERS_ID, label: 'Where cost sits' },
+            { id: COST_CONTROLS_ID, label: 'Cost controls' },
+            ...projects.map((project) => ({
+              id: project.id,
+              label: project.shortName,
+            })),
+          ]}
         />
+
+        <CostLayersSection />
+        <CostControlsSection />
 
         {projects.map((project) => {
           const facts = getFacts(project.id);

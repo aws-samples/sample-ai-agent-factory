@@ -2,8 +2,9 @@ import { render, within } from '@testing-library/react';
 import { MemoryRouter } from 'react-router-dom';
 import { describe, expect, it } from 'vitest';
 import { personas, projects } from '../../content/data';
+import { blob } from '../../content/links';
 import { fitsWhen } from '../../content/platformPicture';
-import { PATHS } from '../../paths';
+import { PATHS, SELF_CHECK_PATH } from '../../paths';
 import { HomePage } from './HomePage';
 
 function renderHome() {
@@ -58,5 +59,27 @@ describe('<HomePage> shared capabilities', () => {
     expect(band.querySelectorAll('[data-capability-views]')).toHaveLength(1);
     expect(band.querySelectorAll('[data-capability-stack]')).toHaveLength(1);
     expect(band.querySelectorAll('[data-view="route"] [data-route-card]')).toHaveLength(3);
+  });
+});
+
+describe('<HomePage> before you deploy', () => {
+  it('ends the notice with four links: the costs, the support envelope, the self-check and the license', () => {
+    const home = renderHome();
+    const notice = within(home).getByRole('note', { name: 'Real resources, real costs' });
+    const links = within(notice).getAllByRole('link');
+    expect(links.map((link) => link.textContent)).toEqual([
+      'Costs and cleanup',
+      'Support envelope',
+      'Production readiness self-check',
+      'License (opens in new tab)',
+    ]);
+    expect(links.map((link) => link.getAttribute('href'))).toEqual([
+      PATHS.costsAndCleanup,
+      PATHS.referenceSupportEnvelope,
+      SELF_CHECK_PATH,
+      blob('LICENSE'),
+    ]);
+    // The self-check is a part of the Security page, so the link names the part.
+    expect(SELF_CHECK_PATH.startsWith(`${PATHS.referenceSecurity}#`)).toBe(true);
   });
 });

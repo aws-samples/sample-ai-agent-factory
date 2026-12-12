@@ -5,6 +5,7 @@ import { PageHeader } from '../../components/PageHeader';
 import { PageMeta } from '../../components/PageMeta';
 import { Section } from '../../components/Section';
 import { StageBadge } from '../../components/StageBadge';
+import { ViewSwitch } from '../../components/ViewSwitch';
 import { getProjectById, type ProjectId } from '../../content/data';
 import { docById, PROJECT_FOLDERS, type DocEntry } from '../../content/docs';
 import { blob, githubHeadingSlug, ISSUES_URL, VULN_REPORT_URL } from '../../content/links';
@@ -13,7 +14,9 @@ import { docLabel } from '../../docs/docModules';
 import { PATHS, projectPath, projectReadmePath } from '../../paths';
 import { STAGE_ICONS } from '../../stage';
 import { PostureLegend, PostureMatrix } from '../concepts/PostureMatrix';
+import { ReadinessCheck } from './ReadinessCheck';
 import { ReferenceNav } from './ReferenceNav';
+import { SecurityLayers } from './SecurityLayers';
 import styles from './SecurityPage.module.css';
 
 const PRODUCTION_CHECKLIST = [
@@ -105,7 +108,7 @@ export function SecurityPage() {
     <div className={styles.page}>
       <PageMeta
         title="Security"
-        description="Security controls by project across authentication, authorization, encryption, network, audit and guardrails, what to review before production use, where each project's security documentation lives, and how to report a vulnerability."
+        description="Security controls by project and by layer across authentication, authorization, encryption, network, audit and guardrails, what to review before production use with a self-check, where each project's security documentation lives, and how to report a vulnerability."
       />
       <PageHeader
         eyebrow="Reference"
@@ -118,12 +121,30 @@ export function SecurityPage() {
 
         <Section
           id="controls"
-          title="Security controls by project"
+          title="Security controls"
           flush
-          lead="Each cell states the control as the project ships it, with a link to the file that says so. Postures are coarse on purpose; read the cell text before relying on a control."
+          lead="Each cell states the control as the project ships it, with a link to the file that says so. Postures are coarse on purpose; read the cell text before relying on a control. Read the cells by project, or by layer in the order a call meets them."
         >
           <PostureLegend />
-          <PostureMatrix caption="Security control posture by project, with sources" rowHeader="Control" rows={matrixRows} />
+          <ViewSwitch
+            name="security-view"
+            legend="Show the security controls"
+            data-security-views
+            views={[
+              {
+                id: 'project',
+                label: 'By project',
+                content: (
+                  <PostureMatrix
+                    caption="Security control posture by project, with sources"
+                    rowHeader="Control"
+                    rows={matrixRows}
+                  />
+                ),
+              },
+              { id: 'layer', label: 'By layer', content: <SecurityLayers /> },
+            ]}
+          />
         </Section>
 
         <Section id="before-production" title="Before production use">
@@ -139,6 +160,7 @@ export function SecurityPage() {
               </li>
             </ul>
           </Card>
+          <ReadinessCheck />
         </Section>
 
         <Section

@@ -119,6 +119,43 @@ const STATES: ReadonlyArray<{ route: string; state: string; open: (page: Page) =
       await expect(situations.first().locator('dl')).toBeVisible();
     },
   },
+  {
+    route: '/reference/security/',
+    state: 'the security controls by layer',
+    open: async (page) => {
+      await page.locator('label[for="security-view-layer"]').click();
+      await expect(page.locator('[data-security-views] [data-view="layer"] [data-layer]').first()).toBeVisible();
+    },
+  },
+  {
+    route: '/reference/security/',
+    state: 'the self-check with ticks and its summary shown',
+    open: async (page) => {
+      const check = page.locator('#self-check');
+      for (const statement of ['readiness-pipeline', 'cost-budget', 'governance-policy', 'governance-audit']) {
+        await check.locator(`input[data-statement="${statement}"]`).check();
+      }
+      await expect(check.locator('[data-score]')).toHaveText('4 of 15');
+      // Without a clipboard the summary is shown to copy by hand: the state with the most on screen.
+      await page.evaluate(() => Object.defineProperty(navigator, 'clipboard', { configurable: true, value: undefined }));
+      await check.getByRole('button', { name: 'Copy summary' }).click();
+      await expect(check.locator('[data-self-check-manual] textarea')).toBeVisible();
+    },
+  },
+  {
+    route: '/reference/security/',
+    state: 'ticks carried to the three questions of the concept page',
+    open: async (page) => {
+      const check = page.locator('#self-check');
+      for (const statement of ['governance-policy', 'cost-budget']) {
+        await check.locator(`input[data-statement="${statement}"]`).check();
+      }
+      // A link of the site, so the ticks are still there on the page it opens.
+      await check.locator('a[href$="#question-governance"]').first().click();
+      await expect(page.locator('[data-question-score="governance"]')).toContainText('1 of 5');
+      await expect(page.locator('h1')).toHaveCount(1);
+    },
+  },
 ];
 
 for (const { route, state, open } of STATES) {
@@ -126,6 +163,10 @@ for (const { route, state, open } of STATES) {
     await page.goto(href(route));
     await expect(page.locator('h1')).toHaveCount(1);
     await open(page);
+    // Audited from the top of the page, like the sweep above. Opening a state can leave the page at a
+    // position where the sticky header covers half of a control, and axe then reports that control as
+    // too small a target: a finding about the position, not about the control.
+    await page.evaluate(() => window.scrollTo({ top: 0, left: 0, behavior: 'instant' }));
     await settleAnimations(page);
 
     await expectNoViolations(page, testInfo, route, state);

@@ -822,3 +822,446 @@ export const portalLimitsPointer = {
     },
   ] satisfies Source[],
 };
+
+/* ------------------------------------------------------------------ what it is for, the roles, three views */
+
+/** The small label above the section title. The Home story carries the same words for the Blueprint. */
+export const portalEyebrow = 'Operate the fleet';
+
+/**
+ * What the portal is for. It must not say that every role reads the whole fleet: by default the
+ * four central roles do, and every other role reads the tenants its groups hold.
+ */
+export const portalPurpose = {
+  text: 'It gives the people who operate a fleet one inventory of every agent in the organization, with its state, its owner and its risk level. What a person reads there depends on the role: by default the four central roles read the fleet, and every other role reads the tenants its groups hold.',
+  sources: [
+    {
+      file: PORTAL_GUIDE,
+      heading: 'Why it exists',
+      quote: 'One inventory of every agent in the organization with its state, owner and risk level',
+    },
+    {
+      file: PORTAL_GUIDE,
+      heading: 'What each role reads',
+      quote: 'the four central roles read the fleet, and every other role reads the tenants its groups hold',
+    },
+  ] satisfies Source[],
+};
+
+/**
+ * The three rules that keep central visibility from becoming central write access, by their ids in
+ * `portalRules`. The section shows them first; the full list below it stays as it is.
+ */
+export const PORTAL_RULES_FIRST = ['no-cell-mutation', 'descriptor-not-change', 'reading-wide-no-authority'] as const;
+
+export const portalRulesFirstTitle = 'Why reading everything changes nothing';
+
+/** The rules of `PORTAL_RULES_FIRST`, in that order. */
+export function portalRulesFirst(): PortalStatement[] {
+  return PORTAL_RULES_FIRST.map((id) => {
+    const rule = portalRules.find((entry) => entry.id === id);
+    if (!rule) throw new Error(`No portal rule with id "${id}"`);
+    return rule;
+  });
+}
+
+/** An opt-in of the portal that gives roles a decision. */
+export type PortalOptIn = 'governed-actions' | 'containment' | 'release-approval' | 'change-proposals';
+
+/** The name of each opt-in, as the guide's headings give it. */
+export const PORTAL_OPT_IN_LABELS: Record<PortalOptIn, string> = {
+  'governed-actions': 'Governed registration and approval',
+  containment: 'Incident containment',
+  'release-approval': 'Release approval',
+  'change-proposals': 'Change proposals',
+};
+
+/** What a role may decide where one opt-in is on. */
+export interface PortalDecision {
+  optIn: PortalOptIn;
+  /** The cells of the guide's table for the role, in words. */
+  text: string;
+  /** The row or rows of the guide's table. */
+  sources: Source[];
+}
+
+/** One role of the portal, as the guide's tables give it. */
+export interface PortalRole {
+  /** The role's name in the portal. */
+  id: 'platform' | 'security' | 'sre' | 'finops' | 'approver' | 'developer' | 'readonly';
+  /** The persona the guide names for the role. */
+  persona: string;
+  /** What the role reads by default, in the guide's words. */
+  reads: string;
+  /** The role's row in the guide's table of roles. */
+  source: Source;
+  /** What the role may decide, one entry for each opt-in that gives it a decision. Empty when none does. */
+  decisions: PortalDecision[];
+}
+
+const ROLES_HEADING = 'Personas and roles';
+const DECIDE_HEADING = 'What each role may decide';
+const FLEET = 'The fleet';
+const OWN_TENANTS = "The tenants of the caller's groups";
+
+const ROW_REGISTRAR_AND_APPROVER: Source = {
+  file: PORTAL_GUIDE,
+  heading: DECIDE_HEADING,
+  quote: '| `platform` | yes | yes | every tenant |',
+};
+const ROW_REGISTRAR: Source = {
+  file: PORTAL_GUIDE,
+  heading: DECIDE_HEADING,
+  quote: "| `developer` | yes | no | tenants of the user's groups |",
+};
+const ROW_APPROVER: Source = {
+  file: PORTAL_GUIDE,
+  heading: DECIDE_HEADING,
+  quote: "| `approver`, `security` | no | yes | tenants of the user's groups |",
+};
+const ROW_CONTAIN_AND_RELEASE: Source = {
+  file: PORTAL_GUIDE,
+  heading: DECIDE_HEADING,
+  quote: "| `security`, `platform` | yes | yes | Holds the agent's tenant (`platform` holds every tenant).",
+};
+const ROW_CONTAIN_ONLY: Source = {
+  file: PORTAL_GUIDE,
+  heading: DECIDE_HEADING,
+  quote: "| `sre` | yes | no | Holds the agent's tenant |",
+};
+const ROW_RELEASE_APPROVAL: Source = {
+  file: PORTAL_GUIDE,
+  heading: DECIDE_HEADING,
+  quote: '| `approver`, `security`, `platform` | yes | yes | Holds the tenant of every cell that names the pipeline',
+};
+const ROW_PROPOSE_POLICY_MODE: Source = {
+  file: PORTAL_GUIDE,
+  heading: DECIDE_HEADING,
+  quote: "| The policy mode of a Workstream's Tool Gateways | `security`, `platform` | `security`, `platform` |",
+};
+const ROW_PROPOSE_TOOLS: Source = {
+  file: PORTAL_GUIDE,
+  heading: DECIDE_HEADING,
+  quote: '| The tools a Workstream subscribes to | `developer`, `platform` | `approver`, `security`, `platform` |',
+};
+
+const CONTAINS_AND_RELEASES = 'Contains an agent and releases one. The person who contained an agent cannot release it.';
+const DECIDES_RELEASE = 'Approves or rejects a production release.';
+
+/** The seven roles, in the order of the guide's table. */
+export const portalRoles: PortalRole[] = [
+  {
+    id: 'platform',
+    persona: 'Platform engineering',
+    reads: FLEET,
+    source: {
+      file: PORTAL_GUIDE,
+      heading: ROLES_HEADING,
+      quote: '| `platform` | Platform engineering | `platform-engineering` | The fleet |',
+    },
+    decisions: [
+      {
+        optIn: 'governed-actions',
+        text: 'Registrar and approver of records, for every tenant.',
+        sources: [ROW_REGISTRAR_AND_APPROVER],
+      },
+      { optIn: 'containment', text: CONTAINS_AND_RELEASES, sources: [ROW_CONTAIN_AND_RELEASE] },
+      { optIn: 'release-approval', text: DECIDES_RELEASE, sources: [ROW_RELEASE_APPROVAL] },
+      {
+        optIn: 'change-proposals',
+        text: "Proposes and decides a change of a policy mode or of a Workstream's tools.",
+        sources: [ROW_PROPOSE_POLICY_MODE, ROW_PROPOSE_TOOLS],
+      },
+    ],
+  },
+  {
+    id: 'security',
+    persona: 'Security and risk',
+    reads: FLEET,
+    source: {
+      file: PORTAL_GUIDE,
+      heading: ROLES_HEADING,
+      quote: '| `security` | Security and risk | `security-and-risk` | The fleet |',
+    },
+    decisions: [
+      { optIn: 'governed-actions', text: 'Approver of records.', sources: [ROW_APPROVER] },
+      { optIn: 'containment', text: CONTAINS_AND_RELEASES, sources: [ROW_CONTAIN_AND_RELEASE] },
+      { optIn: 'release-approval', text: DECIDES_RELEASE, sources: [ROW_RELEASE_APPROVAL] },
+      {
+        optIn: 'change-proposals',
+        text: "Proposes and decides a change of a policy mode, and decides a change of a Workstream's tools.",
+        sources: [ROW_PROPOSE_POLICY_MODE, ROW_PROPOSE_TOOLS],
+      },
+    ],
+  },
+  {
+    id: 'sre',
+    persona: 'Platform SRE',
+    reads: FLEET,
+    source: {
+      file: PORTAL_GUIDE,
+      heading: ROLES_HEADING,
+      quote: '| `sre` | Platform SRE | `platform-sre` | The fleet |',
+    },
+    decisions: [
+      { optIn: 'containment', text: 'Contains an agent, and does not release one.', sources: [ROW_CONTAIN_ONLY] },
+    ],
+  },
+  {
+    id: 'finops',
+    persona: 'FinOps',
+    reads: FLEET,
+    source: {
+      file: PORTAL_GUIDE,
+      heading: ROLES_HEADING,
+      quote: '| `finops` | FinOps | `finops` | The fleet |',
+    },
+    decisions: [],
+  },
+  {
+    id: 'approver',
+    persona: 'Human approvers',
+    reads: OWN_TENANTS,
+    source: {
+      file: PORTAL_GUIDE,
+      heading: ROLES_HEADING,
+      quote: "| `approver` | Human approvers | `human-approvers` | The tenants of the caller's groups |",
+    },
+    decisions: [
+      { optIn: 'governed-actions', text: 'Approver of records.', sources: [ROW_APPROVER] },
+      { optIn: 'release-approval', text: DECIDES_RELEASE, sources: [ROW_RELEASE_APPROVAL] },
+      { optIn: 'change-proposals', text: "Decides a change of a Workstream's tools.", sources: [ROW_PROPOSE_TOOLS] },
+    ],
+  },
+  {
+    id: 'developer',
+    persona: 'Product and domain teams',
+    reads: OWN_TENANTS,
+    source: {
+      file: PORTAL_GUIDE,
+      heading: ROLES_HEADING,
+      quote: "| `developer` | Product and domain teams | `product-teams` | The tenants of the caller's groups |",
+    },
+    decisions: [
+      { optIn: 'governed-actions', text: 'Registrar of records.', sources: [ROW_REGISTRAR] },
+      { optIn: 'change-proposals', text: "Proposes a change of a Workstream's tools.", sources: [ROW_PROPOSE_TOOLS] },
+    ],
+  },
+  {
+    id: 'readonly',
+    persona: 'Read-only access',
+    reads: `${OWN_TENANTS}; the fleet for a group mapped to "*"`,
+    source: {
+      file: PORTAL_GUIDE,
+      heading: ROLES_HEADING,
+      quote: "| `readonly` | Read-only access | `portal-readonly` | The tenants of the caller's groups",
+    },
+    decisions: [],
+  },
+];
+
+/** What holds for every decision of every role. */
+export const portalRolesNote = {
+  text: 'A decision needs its opt-in, and it is for the tenants a caller holds. Where a second person has to decide, the person who registered, contained or proposed cannot be that person, whatever their role.',
+  sources: [
+    {
+      file: PORTAL_GUIDE,
+      heading: DECIDE_HEADING,
+      quote: 'With governed actions on, roles also carry authorities, for the tenants the tenant map gives their groups:',
+    },
+    {
+      file: PORTAL_GUIDE,
+      heading: DECIDE_HEADING,
+      quote: 'The person who made a proposal cannot decide it, whatever their role',
+    },
+  ] satisfies Source[],
+};
+
+/** One line of an illustrated view: a name and, where the guide gives one, what it means. */
+export interface PortalViewLine {
+  name: string;
+  meaning?: string;
+}
+
+/** One group of lines in an illustrated view. */
+export interface PortalViewPart {
+  title: string;
+  lines: PortalViewLine[];
+  /** A sentence under the lines. */
+  note?: string;
+  /** True when the lines are short names, drawn side by side. */
+  compact?: boolean;
+}
+
+/** A view of the portal, drawn from what the guide says it holds. */
+export interface PortalView {
+  id: 'inventory' | 'access' | 'release';
+  /** The guide's name of the view. */
+  title: string;
+  /** What the view is for, in one sentence. */
+  text: string;
+  parts: PortalViewPart[];
+  sources: Source[];
+}
+
+/** Under every drawing: what it is and what it is not. */
+export const portalViewsNote =
+  'Each drawing is an illustration. It lists what the view holds, in the words of the guide, and is not a picture of a running portal. What was validated of each view is in the envelope below.';
+
+export const portalViewsTitle = 'Three views, as the guide describes them';
+
+/** The three views the section draws. */
+export const portalViews: PortalView[] = [
+  {
+    id: 'inventory',
+    title: 'Inventory',
+    text: 'Every agent is in exactly one state, carries five flags and has a risk level that can be explained.',
+    parts: [
+      {
+        title: 'State',
+        lines: [
+          {
+            name: 'Registered and detected',
+            meaning: 'A registration exists and its Runtime is seen by a cell reader or by organization detection',
+          },
+          { name: 'Registered only', meaning: 'A registration exists and no source sees a Runtime for it' },
+          { name: 'Detected only', meaning: 'A Runtime exists and nobody registered it' },
+        ],
+      },
+      {
+        title: 'Flags',
+        compact: true,
+        lines: [
+          { name: 'Unmanaged' },
+          { name: 'Ownerless' },
+          { name: 'Review overdue' },
+          { name: 'Inactive' },
+          { name: 'Contained' },
+        ],
+        note: 'Each is true, false or unknown.',
+      },
+      {
+        title: 'Risk level',
+        compact: true,
+        lines: [{ name: 'Low' }, { name: 'Medium' }, { name: 'High' }, { name: 'Critical' }],
+        note: "The level is no score: every agent's page lists the reasons for it.",
+      },
+    ],
+    sources: [
+      {
+        file: PORTAL_GUIDE,
+        heading: 'Inventory and risk level',
+        quote: '| Registered and detected | A registration exists and its Runtime is seen by a cell reader or by organization detection',
+      },
+      {
+        file: PORTAL_GUIDE,
+        heading: 'Inventory and risk level',
+        quote: '| Registered only | A registration exists and no source sees a Runtime for it |',
+      },
+      {
+        file: PORTAL_GUIDE,
+        heading: 'Inventory and risk level',
+        quote: '| Detected only | A Runtime exists and nobody registered it |',
+      },
+      {
+        file: PORTAL_GUIDE,
+        heading: 'Inventory and risk level',
+        quote: 'Each agent carries five flags, each true, false or unknown: unmanaged (no approved registration), ownerless',
+      },
+      {
+        file: PORTAL_GUIDE,
+        heading: 'Inventory and risk level',
+        quote: "Every agent's page lists its reasons, so the level can always be explained.",
+      },
+    ],
+  },
+  {
+    id: 'access',
+    title: 'Access graph',
+    text: 'Who owns an agent, which Tool Gateways it is linked to, and what the policy engine of each decides for its calls.',
+    parts: [
+      {
+        title: 'From owner to tool',
+        lines: [
+          { name: 'Owner group', meaning: 'to agent' },
+          { name: 'Agent', meaning: 'to Tool Gateway' },
+          { name: 'Tool Gateway', meaning: 'with whether a policy engine is attached' },
+        ],
+      },
+      {
+        title: 'Effective access per tool',
+        lines: [
+          { name: 'What the policy engine decides for a call by this agent' },
+          { name: 'While the engine only logs: what it would decide if it enforced' },
+        ],
+        note: 'It is one layer of what decides a call. What could not be worked out reads "Not known", never "Denied".',
+      },
+    ],
+    sources: [
+      {
+        file: PORTAL_GUIDE,
+        heading: 'What the portal reads',
+        quote: '| Access graph | Owner group to agent, agent to Tool Gateway, with whether a policy engine is attached |',
+      },
+      {
+        file: PORTAL_GUIDE,
+        heading: 'Policy views',
+        quote: "what the gateway's policy engine decides for a call by this agent, and, while the engine only logs",
+      },
+      {
+        file: PORTAL_GUIDE,
+        heading: 'Policy views',
+        quote: 'What could not be worked out reads "Not known", never "Denied".',
+      },
+    ],
+  },
+  {
+    id: 'release',
+    title: 'Release evidence',
+    text: 'With release approval, the production approval that waits is answered beside the evidence of the release.',
+    parts: [
+      {
+        title: 'The approval that waits',
+        lines: [
+          { name: 'The action and its stage' },
+          { name: 'The pipeline' },
+          { name: 'The execution' },
+          { name: 'Since when it waits' },
+        ],
+      },
+      {
+        title: 'The evidence of the release',
+        lines: [
+          { name: 'The revision the execution releases' },
+          { name: 'The evaluation gate of that execution' },
+          { name: "The agent's registration, risk level and containment" },
+          { name: 'The changes approved for its Workstream during the past 30 days' },
+          { name: 'A list of what the evidence does not hold' },
+        ],
+        note: 'The evidence carries a SHA-256 of itself, which is recorded with the decision. Approve and Reject take a reason of 10 to 500 characters.',
+      },
+    ],
+    sources: [
+      {
+        file: PORTAL_GUIDE,
+        heading: 'Release approval',
+        quote: 'The approval that waits: the action and its stage, the pipeline, the execution, and since when it waits.',
+      },
+      {
+        file: PORTAL_GUIDE,
+        heading: 'Release approval',
+        quote: "the revision the execution releases, the evaluation gate of that execution, the agent's registration, risk level",
+      },
+      {
+        file: PORTAL_GUIDE,
+        heading: 'Release approval',
+        quote: 'it carries a SHA-256 of itself, which is recorded with the decision',
+      },
+      {
+        file: PORTAL_GUIDE,
+        heading: 'Release approval',
+        quote: 'Approve and Reject take a reason of 10 to 500 characters.',
+      },
+    ],
+  },
+];
