@@ -530,7 +530,9 @@ def write_drawio(scene: Scene) -> str:
     ET.SubElement(rootel, "mxCell", {"id": "1", "parent": "0"})
     for it in scene.items:
         if it["t"] == "rect":
-            style = f"rounded={1 if it['rx'] else 0};arcSize={min(50, int(it['rx'] * 4)) if it['rx'] else 0};fillColor={it['fill']};strokeColor={it['stroke']};strokeWidth={it['sw']};html=1;"
+            # Draw.io reads arcSize as a share of the shorter side unless absoluteArcSize=1; then it is twice the radius.
+            corner = f"rounded=1;absoluteArcSize=1;arcSize={2 * it['rx']:g};" if it["rx"] else "rounded=0;"
+            style = f"{corner}fillColor={it['fill']};strokeColor={it['stroke']};strokeWidth={it['sw']};html=1;"
             if it["dashed"]:
                 style += "dashed=1;"
             c = ET.SubElement(rootel, "mxCell", {"id": it["id"], "value": "", "style": style, "vertex": "1", "parent": "1"})

@@ -44,7 +44,7 @@ export function BlueprintHero() {
   return (
     <div>
       <div className={styles.heroFigure}>
-        <DocImage src={conceptSvg} alt={figure.alt} width={1840} height={1330} loading="eager" fetchPriority="high" />
+        <DocImage src={conceptSvg} alt={figure.alt} width={1840} height={1380} loading="eager" fetchPriority="high" />
       </div>
       <p className={styles.heroDownload}>
         <ExternalLink href={blob(figure.drawio)}>Download the editable .drawio source of Figure 1</ExternalLink>
@@ -221,7 +221,7 @@ export function BlueprintFigures() {
       src={servicesSvg}
       alt={figure.alt}
       width={1920}
-      height={1470}
+      height={1680}
       caption={
         <>
           {figure.caption} <SourceLink source={figure.sources[0]} />
