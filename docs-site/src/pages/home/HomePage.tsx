@@ -1,6 +1,19 @@
 import { lazy, Suspense, useEffect, useState } from 'react';
 import { Link } from 'react-router-dom';
-import { ArrowRight, Bot, Briefcase, Coins, Compass, MapPin, Server, Shield, Signpost, Timer, type LucideIcon } from 'lucide-react';
+import {
+  ArrowRight,
+  Bot,
+  Briefcase,
+  Coins,
+  Compass,
+  FileText,
+  MapPin,
+  Server,
+  Shield,
+  Signpost,
+  Timer,
+  type LucideIcon,
+} from 'lucide-react';
 import { Button } from '../../components/Button';
 import { Callout } from '../../components/Callout';
 import { Card } from '../../components/Card';
@@ -53,6 +66,7 @@ const PERSONA_ICONS: Record<PersonaIcon, LucideIcon> = {
   shield: Shield,
   compass: Compass,
   briefcase: Briefcase,
+  'file-text': FileText,
 };
 
 export function HomePage() {

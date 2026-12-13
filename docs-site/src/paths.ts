@@ -28,6 +28,21 @@ export function projectPath(projectId: string): string {
   return `/projects/${projectId}/`;
 }
 
+/** "Four ways to adopt" on Get started, and the phases inside it. */
+export const ADOPT_ID = 'adopt';
+export const ADOPT_PATH = `${PATHS.start}#${ADOPT_ID}`;
+export const ADOPT_PHASES_ID = 'phases';
+export const ADOPT_PHASES_PATH = `${PATHS.start}#${ADOPT_PHASES_ID}`;
+
+/** The brief on the concept page: its section, and the sheet inside it that its Print button prints. */
+export const BRIEF_ID = 'brief';
+export const BRIEF_PATH = `${PATHS.conceptsAgentFactory}#${BRIEF_ID}`;
+export const BRIEF_SHEET_ID = 'brief-sheet';
+
+/** The build day on the Workshop page. */
+export const BUILD_DAY_ID = 'build-day';
+export const BUILD_DAY_PATH = `${projectPath('workshop')}#${BUILD_DAY_ID}`;
+
 export function projectReadmePath(projectId: string): string {
   return `/projects/${projectId}/readme/`;
 }

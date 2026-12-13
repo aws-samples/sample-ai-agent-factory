@@ -19,6 +19,7 @@ import type { Source } from './facts';
 
 const ROOT_README = 'README.md';
 const WORKSHOP_README = 'workshop-building-agentic-ai-platform/README.md';
+const WORKSHOP_GUIDE = 'workshop-building-agentic-ai-platform/content/index.en.md';
 const WORKSHOP_MODULE_2 = 'workshop-building-agentic-ai-platform/content/module-2/index.en.md';
 const SELF_SERVICE_README = 'Agentic-ai-self-service/README.md';
 const SELF_SERVICE_REGISTRY = 'Agentic-ai-self-service/docs/REGISTRY_AND_RBAC.md';
@@ -164,7 +165,17 @@ export const storyChapters: Record<JourneyStage, StoryChapterCopy> = {
         quote: 'layer an AgentCore Tools Gateway on top for JWT auth, audit, and guardrails',
       },
     ],
-    facts: [],
+    facts: [
+      {
+        // The longest track fits into a day. The Workshop page has the agenda for it (`buildDay.ts`).
+        label: 'Also as a build day',
+        source: {
+          file: WORKSHOP_GUIDE,
+          heading: 'Choose your track',
+          quote: 'Modules 1 → 2 → 3a → 3b → 4 → 5 end-to-end | ~3.5–4.5 hrs',
+        },
+      },
+    ],
   },
   build: {
     caption: 'Build · Begin with what is approved',

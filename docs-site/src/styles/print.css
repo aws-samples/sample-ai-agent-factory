@@ -14,4 +14,56 @@
   html[data-print='self-check'] #self-check {
     margin: 0;
   }
+
+  /* The brief of the concept page: the sheet alone, from the first line of the paper. */
+  html[data-print='brief-sheet'] body *:not(:has(#brief-sheet)):not(#brief-sheet):not(#brief-sheet *) {
+    display: none !important;
+  }
+
+  /* What holds the sheet keeps no frame, no space of its own and no columns for what is left out. */
+  html[data-print='brief-sheet'] body :has(#brief-sheet) {
+    display: block !important;
+    margin: 0 !important;
+    padding: 0 !important;
+    border: 0 !important;
+  }
+
+  /* A size for paper, which is read closer than a screen. The spacing and the small print of the
+     sheet are in rem and follow the root; its text takes the same size. */
+  html[data-print='brief-sheet'] {
+    font-size: 10pt;
+  }
+
+  html[data-print='brief-sheet'] #brief-sheet {
+    margin: 0;
+    padding: 0;
+    border: 0;
+    box-shadow: none;
+    background: none;
+    font-size: 1rem;
+  }
+
+  /* Plain paper under and around the sheet, also where the reader has the browser print backgrounds. */
+  html[data-print='brief-sheet'] body {
+    background: none;
+  }
+
+  /* On paper the rows stand closer than on a screen, and a label stands beside its text whatever
+     the width between the margins is. So the seven rows, the foot and the address fit on one sheet
+     of A4 and of Letter. Should a longer brief ever need a second sheet, no row is cut in two. */
+  html[data-print='brief-sheet'] #brief-sheet [data-brief-rows] {
+    gap: 0.6rem;
+  }
+
+  html[data-print='brief-sheet'] #brief-sheet [data-brief-row] {
+    grid-template-columns: 8.5rem minmax(0, 1fr);
+    gap: 0 1rem;
+    padding-top: 0.6rem;
+    break-inside: avoid;
+  }
+
+  /* The links to other pages of the site are for the screen: paper cannot follow them. */
+  html[data-print='brief-sheet'] #brief-sheet [data-screen-only] {
+    display: none !important;
+  }
 }

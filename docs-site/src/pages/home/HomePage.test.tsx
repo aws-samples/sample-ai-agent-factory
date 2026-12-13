@@ -4,7 +4,7 @@ import { describe, expect, it } from 'vitest';
 import { personas, projects } from '../../content/data';
 import { blob } from '../../content/links';
 import { fitsWhen } from '../../content/platformPicture';
-import { PATHS, SELF_CHECK_PATH } from '../../paths';
+import { BRIEF_PATH, PATHS, SELF_CHECK_PATH } from '../../paths';
 import { HomePage } from './HomePage';
 
 function renderHome() {
@@ -49,6 +49,27 @@ describe('<HomePage> roles', () => {
     expect(link).toHaveAttribute('href', `${PATHS.whichProject}#by-situation`);
     // After the cards, so a reader who found a role is not sent away from it.
     expect(cards[cards.length - 1].compareDocumentPosition(link)).toBe(Node.DOCUMENT_POSITION_FOLLOWING);
+  });
+
+  it('shows six roles, each with an icon for the eye only and one link, and ends with whoever decides', () => {
+    const home = renderHome();
+    const roles = home.querySelector('[aria-labelledby="personas-heading"]') as HTMLElement;
+    const cards = Array.from(roles.querySelectorAll<HTMLElement>('li[data-card]'));
+    expect(cards).toHaveLength(6);
+    cards.forEach((card, index) => {
+      const persona = personas[index];
+      expect(within(card).getByRole('heading', { level: 3 })).toHaveTextContent(persona.role);
+      expect(card).toHaveTextContent(persona.text);
+      // An icon the page does not know would leave the card without one.
+      expect(card.querySelector('span[aria-hidden="true"] > svg'), persona.role).not.toBeNull();
+      const links = within(card).getAllByRole('link');
+      expect(links).toHaveLength(1);
+      expect(links[0]).toHaveTextContent(persona.linkLabel);
+      expect(links[0]).toHaveAttribute('href', persona.to);
+    });
+    const last = cards[cards.length - 1];
+    expect(within(last).getByRole('heading', { level: 3 })).toHaveTextContent('Business sponsor');
+    expect(within(last).getByRole('link', { name: 'Start with the brief' })).toHaveAttribute('href', BRIEF_PATH);
   });
 });
 

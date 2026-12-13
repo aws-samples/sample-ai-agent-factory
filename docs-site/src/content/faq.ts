@@ -5,6 +5,7 @@
 import type { ProjectId } from './data';
 import type { Source } from './facts';
 import { ISSUES_URL, VULN_REPORT_URL, WORKSHOP_URL, WORKSHOP_LINK_LABEL } from './links';
+import { ADOPT_PATH, BRIEF_PATH, BUILD_DAY_PATH, SELF_CHECK_PATH } from '../paths';
 
 /** An external link offered with an answer. */
 export interface FaqLink {
@@ -31,7 +32,9 @@ export interface FaqEntry {
 }
 
 const ROOT_README = 'README.md';
+const SITE_README = 'docs-site/README.md';
 const CONTRIBUTING = 'CONTRIBUTING.md';
+const WORKSHOP_GUIDE = 'workshop-building-agentic-ai-platform/content/index.en.md';
 const WORKSHOP_INTRO = 'workshop-building-agentic-ai-platform/content/introduction/index.en.md';
 const WORKSHOP_SELF_PACED_PAGE = 'workshop-building-agentic-ai-platform/content/introduction/getting-started/self-service.en.md';
 const SELF_SERVICE_README = 'Agentic-ai-self-service/README.md';
@@ -155,5 +158,58 @@ export const faq: FaqEntry[] = [
     ],
     projectIds: [],
     links: [{ label: 'AWS vulnerability reporting', href: VULN_REPORT_URL }],
+  },
+  {
+    id: 'adopt-with-a-team',
+    question: 'Does it take a partner, or AWS, to use these samples?',
+    answer:
+      'No. Each project is self-contained and can be adopted on its own, from its README. A team can also take the Workshop together in a day, work with a delivery partner, or send the one-page brief to its AWS team before a first conversation. The code is the same on every one of these ways.',
+    sources: [
+      {
+        file: ROOT_README,
+        heading: 'What This Is',
+        quote: 'Each project is self-contained with its own deployment instructions and can be adopted independently.',
+      },
+    ],
+    projectIds: [],
+    links: [
+      { label: 'Four ways to adopt', href: ADOPT_PATH },
+      { label: 'The idea on one page', href: BRIEF_PATH },
+    ],
+  },
+  {
+    id: 'workshop-build-day',
+    question: 'Can a team take the Workshop together in one day?',
+    answer:
+      "Yes. The Workshop's guide puts its longest track at about 3.5 to 4.5 hours of modules, so it fits into a day with breaks. The Workshop page has an agenda for such a day and a list for whoever runs it: the accounts, the Region, the deploy before the day, the cost and the teardown. At an AWS event the account is provided.",
+    sources: [
+      {
+        file: WORKSHOP_GUIDE,
+        heading: 'Choose your track',
+        quote: 'Modules 1 → 2 → 3a → 3b → 4 → 5 end-to-end | ~3.5–4.5 hrs',
+      },
+      {
+        file: WORKSHOP_GUIDE,
+        heading: 'AWS account requirements and costs',
+        quote: '**At an AWS Event:** An AWS account will be provided for you at no cost.',
+      },
+    ],
+    projectIds: ['workshop'],
+    links: [{ label: 'Run it as a build day', href: BUILD_DAY_PATH }],
+  },
+  {
+    id: 'self-check-answers',
+    question: 'Does the readiness self-check store or send my answers?',
+    answer:
+      "No. The ticks are kept in the memory of the page and nowhere else: no web storage, no cookie and no request. They last while you move between the pages of this site and are gone after a reload. The self-check is a list for a team's own use. It has no levels and it grades nothing.",
+    sources: [
+      {
+        file: SITE_README,
+        heading: 'Views of the same content, and the self-check',
+        quote: 'with no web storage, no cookie and no request',
+      },
+    ],
+    projectIds: [],
+    links: [{ label: 'Production readiness self-check', href: SELF_CHECK_PATH }],
   },
 ];

@@ -12,7 +12,8 @@ import { projects, type Project } from '../../content/data';
 import { factText, getFacts } from '../../content/facts';
 import { ISSUES_URL, REPO_URL, VULN_REPORT_URL } from '../../content/links';
 import { getQuickstarts, type Quickstart, type QuickstartStep } from '../../content/quickstarts';
-import { PATHS, projectPath } from '../../paths';
+import { ADOPT_ID, PATHS, projectPath } from '../../paths';
+import { AdoptWaysSection } from './AdoptWays';
 import { FactValue, JumpLinks, ProjectBadge, SmallSource, StartNav } from './shared';
 import styles from './start.module.css';
 
@@ -165,7 +166,7 @@ export function StartPage() {
     <>
       <PageMeta
         title="Getting started"
-        description="The first ten minutes with each of the four Agentic AI Factory projects on Amazon Bedrock AgentCore: clone, first steps and expected time, copied from the READMEs, with links to the full quickstarts."
+        description="The first ten minutes with each of the four Agentic AI Factory projects on Amazon Bedrock AgentCore: clone, first steps and expected time, copied from the READMEs, with links to the full quickstarts. Then four ways to adopt them with a team, in five phases."
       />
       <PageHeader
         eyebrow="Start"
@@ -184,7 +185,8 @@ export function StartPage() {
             <>
               Each section gives the clone and folder lines, the expected time and the first two steps of one project,
               then hands over to the project page for the rest.{' '}
-              <SmallSource source={ROOT_QUICK_START} context="the clone command" />
+              <SmallSource source={ROOT_QUICK_START} context="the clone command" /> With a team, see the{' '}
+              <a href={`#${ADOPT_ID}`}>four ways to adopt</a> further down.
             </>
           }
         >
@@ -201,6 +203,8 @@ export function StartPage() {
         {projects.map((project) => (
           <ProjectSection key={project.id} project={project} />
         ))}
+
+        <AdoptWaysSection />
 
         <Section id="support" title="Support and feedback">
           <ul className={styles.bulletList}>

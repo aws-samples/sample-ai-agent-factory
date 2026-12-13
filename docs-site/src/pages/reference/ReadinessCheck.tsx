@@ -3,6 +3,7 @@ import { Link } from 'react-router-dom';
 import { Button } from '../../components/Button';
 import { SITE_NAME } from '../../components/metaCollector';
 import { SmallSource } from '../../components/Sources';
+import { usePrintPart } from '../../components/usePrintPart';
 import { getProjectById } from '../../content/data';
 import { githubUrl } from '../../content/facts';
 import {
@@ -113,9 +114,6 @@ export function ReadinessCheck() {
   useEffect(
     () => () => {
       if (timer.current) clearTimeout(timer.current);
-      // The mark for the print stylesheet does not outlive the self-check: were a browser to send no
-      // `afterprint`, a print of the next page the reader opens would otherwise come out empty.
-      delete document.documentElement.dataset.print;
     },
     [],
   );
@@ -137,15 +135,8 @@ export function ReadinessCheck() {
     }
   };
 
-  const print = () => {
-    const page = document.documentElement;
-    page.dataset.print = SELF_CHECK_ID;
-    const done = () => {
-      delete page.dataset.print;
-    };
-    window.addEventListener('afterprint', done, { once: true });
-    window.print();
-  };
+  // Marks the self-check for the print stylesheet, prints, and takes the mark off again.
+  const print = usePrintPart(SELF_CHECK_ID);
 
   const keepPage = (event: FormEvent) => event.preventDefault();
 

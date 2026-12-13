@@ -10,6 +10,9 @@ import type { Source } from './facts';
 /** Public GitHub repository. */
 export const REPO_URL = 'https://github.com/aws-samples/sample-ai-agent-factory';
 
+/** The address of this site, as the root README gives it. */
+export const SITE_URL = 'https://aws-samples.github.io/sample-ai-agent-factory/';
+
 /** GitHub issue tracker for the repository. */
 export const ISSUES_URL = `${REPO_URL}/issues`;
 
