@@ -1,22 +1,22 @@
 # Dependency exceptions
 
 `npm audit --package-lock-only` is expected to report **one high-severity finding and
-nineteen moderate-severity ones** in this package, all of them recorded below, and
+twenty-three moderate-severity ones** in this package, all of them recorded below, and
 nothing critical. If you see anything beyond these entries, it is new and it is yours
 to fix.
 
 ```
-20 vulnerabilities (19 moderate, 1 high)
+24 vulnerabilities (23 moderate, 1 high)
 ```
 
-Last checked on 2026-12-04, against the advisories published by that day. `npm audit`
-counts every package that has an advisory or depends on one that has, so the twenty
-are seven advisories in three packages: `brace-expansion` (SEC-032), and `glob` and
+Last checked on 2026-12-12, against the advisories published by that day. `npm audit`
+counts every package that has an advisory or depends on one that has, so the twenty-four
+are eight advisories in three packages: `brace-expansion` (SEC-032), and `glob` and
 `minimatch` (the entry after it).
 
 Each exception records what was accepted, why it cannot be fixed here, what the
 real exposure is, and the condition that retires the exception. Review on every
-`aws-cdk-lib` bump and on every `jest` bump.
+`aws-cdk-lib` bump, on every `jest` bump and on every `eslint` bump.
 
 ---
 
@@ -111,24 +111,29 @@ every `cdk synth` fails with `You need at least CLI version ... to read this man
 
 ---
 
-## `glob` and `minimatch` in the test tooling and in the `aws-cdk-lib` bundle
+## `glob` and `minimatch` in the test and lint tooling and in the `aws-cdk-lib` bundle
 
 | | |
 |---|---|
 | **Status** | Accepted, no fix inside the declared version ranges |
-| **Advisories** | [GHSA-3g3m-2fjr-6pw4](https://github.com/advisories/GHSA-3g3m-2fjr-6pw4) (moderate, `glob` 9.0.0 and later, before 13.0.7: a cancelled walk goes on reading the file system)<br>[GHSA-qxr8-q827-836c](https://github.com/advisories/GHSA-qxr8-q827-836c) (moderate, `glob` 13.0.5 to 14.0.5: `ignore` patterns are expanded without the limit that applies to the pattern)<br>[GHSA-g3hv-75wg-m249](https://github.com/advisories/GHSA-g3hv-75wg-m249) (moderate, `minimatch` 7.0.0 and later, before 11.0.1: denial of service through amplified pattern parts)<br>[GHSA-c859-jr93-m5j4](https://github.com/advisories/GHSA-c859-jr93-m5j4) (moderate, `minimatch` 7.4.0 to 11.0.7: the output of `minimatch.escape()` can match more or less than the literal) |
-| **Installed** | `glob` 13.0.6 under `@jest/reporters`, `jest-config` and `jest-runtime` (jest 30.5.2)<br>`glob` 10.5.0 and `minimatch` 9.0.9 under `test-exclude` 7.0.2 (coverage instrumentation, reached through `ts-jest`)<br>`minimatch` 10.2.6 at the top level, used by those<br>`minimatch` 10.2.5 bundled inside `aws-cdk-lib` 2.272.0 |
-| **Accepted on** | 2026-12-04 |
+| **Advisories** | [GHSA-3g3m-2fjr-6pw4](https://github.com/advisories/GHSA-3g3m-2fjr-6pw4) (moderate, `glob` 9.0.0 and later, before 13.0.7: a cancelled walk goes on reading the file system)<br>[GHSA-qxr8-q827-836c](https://github.com/advisories/GHSA-qxr8-q827-836c) (moderate, `glob` 13.0.5 to 14.0.5: `ignore` patterns are expanded without the limit that applies to the pattern)<br>[GHSA-c6wh-w8c3-cv3g](https://github.com/advisories/GHSA-c6wh-w8c3-cv3g) (moderate, every `glob` up to 14.0.5, published on 2026-12-04: an absolute `ignore` pattern is not applied when the path of `root` or `cwd` holds braces)<br>[GHSA-g3hv-75wg-m249](https://github.com/advisories/GHSA-g3hv-75wg-m249) (moderate, `minimatch` 7.0.0 and later, before 11.0.1: denial of service through amplified pattern parts)<br>[GHSA-c859-jr93-m5j4](https://github.com/advisories/GHSA-c859-jr93-m5j4) (moderate, `minimatch` 7.4.0 to 11.0.7: the output of `minimatch.escape()` can match more or less than the literal) |
+| **Installed** | `glob` 13.0.6 under `@jest/reporters`, `jest-config` and `jest-runtime` (jest 30.5.2)<br>`glob` 10.5.0 and `minimatch` 9.0.9 under `test-exclude` 7.0.2 (coverage instrumentation, reached through `ts-jest`)<br>`glob` 7.2.3 at the top level, under `rimraf` 3.0.2: the cache of `eslint` 8.57.1 (`file-entry-cache` 6.0.1, `flat-cache` 3.2.0)<br>`minimatch` 10.2.6 at the top level, used by jest's `glob` and by `test-exclude`<br>`minimatch` 10.2.5 bundled inside `aws-cdk-lib` 2.272.0 |
+| **Accepted on** | 2026-12-04; the third `glob` advisory and the copy under `eslint` on 2026-12-12 |
 
 ### Why it cannot be fixed here
 
 - jest 30.5.2 is the latest release, and its packages require `glob ^13.0.6`. Every
-  `glob` 13 release from 13.0.5 on is inside the range of the second advisory, and the
-  releases outside both ranges are outside `^13`.
+  `glob` 13 release is inside the range of the third advisory, and the releases outside
+  all three ranges, 14.0.6 and later, are outside `^13`.
 - `test-exclude` 7.0.2 requires `glob ^10.4.1` and `minimatch ^10.2.2`, and jest's `glob`
   requires `minimatch ^10.2.2`. The fixed `minimatch` releases are 11.0.8 and later.
 - For these, `npm audit fix` offers only `--force`, which would install jest 30.4.2:
   a release below the declared `^30.5.2`.
+- `eslint` 8.57.1 is the last release of ESLint 8. Its `file-entry-cache ^6.0.1` requires
+  `flat-cache ^3.0.4`, that one `rimraf ^3.0.2`, and that one `glob ^7.1.3`. ESLint 9 and
+  ESLint 10 install neither `rimraf` nor `glob` (9.39.5 and 10.17.0, lock-only installs on
+  2026-12-12). For this copy `npm audit fix` offers only `--force` too, which would install
+  eslint 10.17.0: two majors above the declared `^8.57.0`.
 - An `overrides` entry could push a newer major of `glob` and of `minimatch` under jest.
   It was not added: the test runner would then run on majors that no jest release
   declares.
@@ -137,17 +142,24 @@ every `cdk synth` fails with `You need at least CLI version ... to read this man
 
 ### Actual exposure
 
-All of it is build-time. jest, its coverage instrumentation and the CDK library's asset
-discovery run on a developer machine or in the build pipeline, over this project's own
-patterns and its own file tree. Two of the advisories are denial of service through a
-pattern, one lets a cancelled directory walk go on, and one is a wrong match by
-`minimatch.escape()`. Whoever can supply the pattern can already change the build. No
-deployed resource runs this code.
+All of it is build-time. jest, its coverage instrumentation, the linter and the CDK
+library's asset discovery run on a developer machine or in the build pipeline, over this
+project's own patterns and its own file tree. Two of the advisories are denial of service
+through a pattern, one lets a cancelled directory walk go on, one leaves an absolute
+`ignore` pattern unapplied when the path of the working directory holds braces, and one
+is a wrong match by `minimatch.escape()`. Whoever can supply the pattern can already
+change the build. No deployed resource runs this code.
+
+The `glob` 7.2.3 under `rimraf` is loaded and not called: `flat-cache` 3.2.0 deletes its
+cache file with `rimraf(file, { glob: false })`, and `rimraf` 3.0.2 switches globbing off
+for that value.
 
 ### Retirement condition
 
 Clear the entries under jest when a jest release requires a `glob` later than 14.0.5 and
-a `minimatch` 11.0.8 or later, and the one in the bundle together with SEC-032. To check:
+a `minimatch` 11.0.8 or later, and the one in the bundle together with SEC-032. The copy
+under `eslint` leaves with a move to ESLint 9 or later, which is a change of its own.
+To check:
 
 ```bash
 npm view jest version

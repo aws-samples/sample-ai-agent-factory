@@ -60,6 +60,7 @@ The portal is built to the rules the blueprint publishes, and the conformance su
                 the CloudWatch Omni Context Graph of its own account,
                 service control policies of the accounts several tenants share (only with such an account),
                 the cost snapshot (with billed cost),
+                the Registry descriptors the refresh function stored (with the Registry cache),
                 the state of the pipelines the cells name (with release approval)
         assumes AgenticAI-PortalFleetReader-<env> in each cell
      AWS Lambda (registrar), (approver)        governed registration and approval  (opt-in)
@@ -77,6 +78,10 @@ The portal is built to the rules the blueprint publishes, and the conformance su
         run by a schedule, reached by no route; assumes AgenticAI-PortalCostReader-<env>
         in the accounts that granted it, and the billing tag reader of the management account
      Amazon EventBridge rule (the schedule), Amazon DynamoDB (the cost snapshot), one alarm   (with billed cost)
+     AWS Lambda (Registry cache refresh)       on by default in production, opt-in elsewhere
+        run by a schedule every 15 minutes, reached by no route; reads the configured registries
+        and keeps descriptor fields for up to 24 hours
+     Amazon EventBridge rule, Amazon DynamoDB (the descriptors), two alarms         (with the Registry cache)
      Amazon DynamoDB                           append-only audit trail
 
  Workstream cell account (one per cell)
@@ -372,7 +377,7 @@ Four rendered documents cover the portal's stages. Each is one managed policy on
 | Document | Account | Stages it covers | What the three opt-ins of this release changed in it |
 | --- | --- | --- | --- |
 | `portal` | Platform | `agent-factory-portal-edge`, `agent-factory-portal` | Nothing. It is 6,108 of the 6,144 characters a managed policy holds |
-| `portal-extension` | Platform, on the same role as `portal` | `agent-factory-portal` | It holds what the portal stack has needed since `portal` was full: the origin secrets, the schedule of the cost collector, and the roles of the release approval function and of the two proposal functions. Six statements, 2,140 characters |
+| `portal-extension` | Platform, on the same role as `portal` | `agent-factory-portal` | It holds what the portal stack has needed since `portal` was full: the origin secrets, the schedule of the cost collector, and the roles of the release approval function and of the two proposal functions. With the Registry cache, which came after that release, its schedule statement covers the refresh rule as well, and one more statement lets the stack set the time to live of the cache table. Seven statements, 2,460 characters |
 | `portal-cell` | Each account that deploys a role for the portal | `agent-factory-portal-fleet-reader`, `agent-factory-portal-containment`, `agent-factory-portal-external-reader`, `agent-factory-portal-cost-reader` | One more role name, `AgenticAI-PortalCostReader-*` |
 | `portal-billing` | Management (payer) | `agent-factory-portal-billing-reader` | New. It manages the billing tag reader role and nothing else, so the management account's execution role cannot create a fleet reader, a containment role or a cost reader there |
 
@@ -1454,7 +1459,7 @@ python3 scripts/agent_factory_portal_teardown.py ... --execute        # after re
 `scripts/residue_inventory.py --global` lists what remains, including the distribution, the web ACL and its IP sets, a secret of the portal that was left behind, and the Amazon EventBridge rules of the blueprint, so that a collector's schedule that was left behind shows.
 
 - A production approval that waits in a pipeline is not answered by removing the portal. Answer it in the AWS CodePipeline console.
-- The cost snapshot table is deleted with the portal stack in every environment. The audit trail, which holds the release decisions and the proposals beside the registration and containment histories, is kept on deletion in `prod`, or as `agenticai/portalRetainData` says.
+- The cost snapshot table and the table of the Registry cache are deleted with the portal stack in every environment. The audit trail, which holds the release decisions and the proposals beside the registration and containment histories, is kept on deletion in `prod`, or as `agenticai/portalRetainData` says.
 - The origin secrets are stack resources and are deleted with the portal stack. They are not kept for a recovery window, so their names are free for a redeployment.
 - An alarm topic deployed from the example is a stack of its own. Deploy the portal stage without `agenticai/portalAlarmTopicArn` first, then delete the topic's stack: a topic deleted while the alarms still name it leaves them without a working action.
 - A SAML application that was created for the portal in IAM Identity Center is removed in its console, as it was created there. Its assignments can be removed through the API.
@@ -1670,7 +1675,7 @@ Everything this release leaves open, in one place, by area. What has not been pr
 - **The account needs room for reserved concurrency:** 70 concurrent executions read-only, 80 with governed actions, 105 with containment, and then 2 more with release approval, 4 with change proposals and 1 with billed cost, which is 112 with everything on, beside the 100 that AWS Lambda keeps unreserved.
 - **The upgrade adds a custom attribute to an existing user pool**, in place. Amazon Cognito does not remove a custom attribute, so a rollback leaves it there, unused.
 - **The portal API and the tenant-tag guard are of one commit.** A portal of an earlier build reports an account that carries a newer guard as not found, and the reverse.
-- **The `portal` execution document is nearly full** (6,108 of the 6,144 characters a managed policy holds). What the portal stage needs beyond it goes into `portal-extension` (2,140 characters). That document holds no permission to update a secret in place: a release that changed the description of a kept secret would need the action added, and its update would fail without it. This was not tried.
+- **The `portal` execution document is nearly full** (6,108 of the 6,144 characters a managed policy holds). What the portal stage needs beyond it goes into `portal-extension` (2,460 characters). That document holds no permission to update a secret in place: a release that changed the description of a kept secret would need the action added, and its update would fail without it. This was not tried.
 - **The read function's role may query the whole audit table.** Its statement holds no condition on the partition, while the role of every action function is held to its own partitions. With release approval and change proposals the read function reads those histories under the same statement.
 - **The live checks of what a role may write are IAM's own evaluation.** For the release approver and for the two proposal functions the live modules ask IAM to evaluate the deployed role's policies. A write that the service refuses under such a role was not made: no person holds those roles.
 
@@ -1686,7 +1691,7 @@ The portal follows the blueprint's rule: the support claim stops at the tested b
 
 **Which build was validated.** The build this guide describes is the one made from commit `b54004e` of this repository. Its validation has three parts, on three builds. The final gate ran on the build of commit `dc8da49`: both application bundles were built from a clean checkout of that commit, and the deployed portal was updated to it through the scoped execution role. The build of commit `a946825` adds three things to that build: the statements of the tenant-tag guard as this guide shows them, the rule of the portal API that a Runtime or Tool Gateway whose tags hold the `tenant-id` key in more than one spelling names no tenant, and the reworded note of the fleet page on shared accounts. It was deployed over the build of `dc8da49` on 2026-12-01, from a clean checkout and through the scoped execution role, and the regression was repeated on it. The build of commit `b54004e` adds to it what the branch gained until 2026-12-05: the removal of twelve results of a code analysis, the report of a pause at a step the portal does not decide, the refusal of an approval that a pipeline takes only with a release receipt (REL-05), the fixes of a review of release approval, and further attempts of a status change that the registry answers with a conflict. It was deployed on 2026-12-05, from a clean checkout and through the scoped execution role, and the gate was run on it. Every line below names the commit whose build the run was made on. A run that was not repeated on `b54004e` is named as such, and it stands for `b54004e` only as far as the code it exercises did not change between the two commits: the groups below say what changed and what did not. A deployment made from a later commit is the validated build only as far as the portal's sources are unchanged since: from the blueprint's root, `git diff --stat b54004e HEAD -- apps/agent-factory-portal packages/agent-factory-portal packages/organizations/src apps/platform-account apps/workload-account pipelines/bootstrap` lists what changed. A README, a contract file or the list of IAM actions beside the sources is part of no bundle, so a change of such a file alone leaves the build as it was. The same holds for a change of comments alone. Commit `62b3fe2`, the next after `a946825`, was such a change: under those paths it changed six documents beside the API and the web application and the header comment of the module that renders the tenant-tag guard, and no line of code. The API and web bundles built from a clean checkout of it were byte for byte those of `a946825`.
 
-The validation environment: one Region, three accounts (the organization's management account, a Platform account that also hosts a cell, and one Workstream cell account in another organization), every stage deployed by operators through the scoped CloudFormation execution roles, Amazon Cognito sign-in for local users with TOTP and, on a second environment, workforce sign-in over SAML. The security services and the cost allocation tags were enabled in the validation accounts by their owner for this validation: the portal enables neither.
+The validation environment: one Region, three accounts (the organization's management account, a Platform account that also hosts a cell, and one Workstream cell account in another organization), every stage deployed by operators (the two Registry stages with operator credentials, the others through the scoped CloudFormation execution roles), Amazon Cognito sign-in for local users with TOTP and, on a second environment, workforce sign-in over SAML. The security services and the cost allocation tags were enabled in the validation accounts by their owner for this validation: the portal enables neither.
 
 ### Validated live
 
