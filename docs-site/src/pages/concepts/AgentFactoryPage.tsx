@@ -1,5 +1,7 @@
-import { Check, Coins, Gauge, ShieldCheck, type LucideIcon } from 'lucide-react';
+import { ArrowRight, Check, Coins, Gauge, ShieldCheck, type LucideIcon } from 'lucide-react';
+import { useMemo } from 'react';
 import { Link } from 'react-router-dom';
+import { Button } from '../../components/Button';
 import { Card } from '../../components/Card';
 import { NumberedSteps } from '../../components/NumberedSteps';
 import { PageHeader } from '../../components/PageHeader';
@@ -10,6 +12,7 @@ import { StageBadge } from '../../components/StageBadge';
 import { FactStat } from '../../components/StatTile';
 import { getProjectById, projects, type ProjectId } from '../../content/data';
 import { facts, type Fact, type Source } from '../../content/facts';
+import { governPathLead } from '../../content/governPath';
 import {
   conceptLead,
   platformQuestions,
@@ -19,9 +22,13 @@ import {
   readmeWhatThisIsSource,
   type PlatformQuestion,
 } from '../../content/platformPicture';
-import { PATHS, projectPath } from '../../paths';
+import { readinessScore, readinessTitle } from '../../content/readiness';
+import { PATHS, projectPath, SELF_CHECK_PATH } from '../../paths';
 import { STAGE_ICONS } from '../../stage';
+import { useTicked } from '../reference/readinessStore';
+import { ScorePips } from '../reference/ScorePips';
 import { ConceptsNav } from './ConceptsNav';
+import { GovernPath } from './GovernPath';
 import { PlatformPicture } from './PlatformPicture';
 import styles from './AgentFactoryPage.module.css';
 
@@ -143,11 +150,16 @@ const PROJECT_SHIPPING: ProjectShipping[] = [
 ];
 
 export function AgentFactoryPage() {
+  // What the reader ticked in the self-check during this visit. Nothing is ticked when the page is
+  // prerendered or loaded, so the count under a question appears only after a tick on the Security page.
+  const ticked = useTicked();
+  const score = useMemo(() => readinessScore(ticked), [ticked]);
+
   return (
     <div className={styles.page}>
       <PageMeta
         title="The Agent Factory"
-        description="What an Agent Factory is, where it sits in the larger picture, why the platform comes first, how this site groups the four projects, and how each of the four projects actually ships an agent."
+        description="What an Agent Factory is, where it sits in the larger picture, why the platform comes first, how this site groups the four projects, how each of the four projects actually ships an agent, and how an agent is governed and observed."
       />
       <PageHeader
         eyebrow="Concepts"
@@ -218,11 +230,28 @@ export function AgentFactoryPage() {
                       </li>
                     ))}
                   </ul>
+                  {score.ticked > 0 &&
+                    score.groups
+                      .filter((group) => group.questionId === question.id)
+                      .map((group) => (
+                        <p key={group.questionId} className={styles.questionScore} data-question-score={question.id}>
+                          <span>
+                            <Link to={SELF_CHECK_PATH}>Your self-check</Link>: {`${group.ticked} of ${group.total}`}
+                          </span>
+                          <ScorePips ticked={group.ticked} total={group.total} />
+                        </p>
+                      ))}
                 </Card>
               );
             })}
           </ul>
           <p className={styles.prose}>{platformQuestionsNote}</p>
+          <p className={styles.selfCheck}>
+            <span>To see where your own platform stands on the three questions, tick the statements of the self-check.</span>
+            <Button to={SELF_CHECK_PATH} variant="secondary" size="sm" iconEnd={<ArrowRight size={16} />}>
+              {readinessTitle}
+            </Button>
+          </p>
         </Section>
 
         <Section
@@ -306,6 +335,10 @@ export function AgentFactoryPage() {
             <SourceLink source={readmeWhatThisIsSource}>root README</SourceLink>). To pick one, use{' '}
             <Link to={PATHS.whichProject}>Which project is for me</Link>.
           </p>
+        </Section>
+
+        <Section id="governed" title="How an agent is governed and observed" lead={governPathLead}>
+          <GovernPath />
         </Section>
       </div>
     </div>

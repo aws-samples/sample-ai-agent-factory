@@ -47,7 +47,8 @@ Legacy hash URLs such as `/#/security` are handled by an inline script in `index
 - `src/routes.tsx` is the single route table. Hub pages are static imports; rendered Markdown pages use route `lazy` so the main bundle stays small.
 - `src/paths.ts` holds the canonical route constants (always with a trailing slash) and the legacy redirect map. Use them in `<Link to>`.
 - Every page renders exactly one `<PageMeta title description />` (`src/components/PageMeta.tsx`). The prerender reads it for the head tags; the client sets `document.title`.
-- `src/components/RouteChange.tsx` scrolls to the top, focuses `<main id="main-content">` and announces the new page title on navigation.
+- `src/components/RouteChange.tsx` scrolls to the top, focuses `<main id="main-content">` and announces the new page title on navigation. After a move to another page it scrolls to the fragment of the address, if there is one.
+- A link to a part of the page it is on is a plain `<a href="#id">`, not a `<Link>`: the browser scrolls to it, and the router does not scroll when the path stays the same. `tests/browser/control.spec.ts` checks every prerendered page for a link that names the path of its own page.
 
 ## Rendering repository Markdown
 
@@ -109,6 +110,7 @@ docs-site/
     vite-plugins/         virtual:repo-index
     pages/<section>/      Page components
     styles/tokens.css     Design tokens and global styles
+    styles/print.css      Printing one part of a page
     types/                Ambient declarations (*.md, virtual module, inert, build constants)
 ```
 
@@ -142,12 +144,19 @@ The Home hero band carries an ambient constellation drawn on a `<canvas>`: drift
 Every page is built from a small set of shared primitives in `src/components/`, and every colour comes from a semantic token in `src/styles/tokens.css`. That is what keeps the pages consistent and what makes the dark theme a token remap rather than a second stylesheet.
 
 - **Tokens.** Surfaces and roles (`--color-surface`, `--color-surface-sunken`, `--color-band`, `--color-link`, `--color-accent`, `--color-on-accent`, `--color-focus`, `--focus-ring`, `--color-overlay-hover`), text scale (`--text-xs` to `--text-lg`), `--label-tracking`, `--radius-pill`, `--shadow-card`. The raw palette (`--color-cloud`, `--color-mist`, `--color-midnight`) is for tokens.css only. Three breakpoints: 640, 1024 and 1280 px.
-- **Primitives.** `Button` (primary, secondary, ghost; renders a router link, an external link or a button), `Card` (plain, stage accent or tinted; `interactive` adds the hover lift, `reveal` the scroll rise), `SectionHeading` and `Section` (one heading rhythm, left or centred), `ChipNav` (section navigation, jump links, letter navigation), `NumberedSteps` (stage-coloured counters with an optional connector), `StatTile` and `FactStat` (a fact with its source and an optional collapsed caveat), `Sources`, `StageJourney` (the four stages as linked pills), `HeaderGlow` (the static gradient behind every page header).
+- **Primitives.** `Button` (primary, secondary, ghost; renders a router link, an external link or a button), `Card` (plain, stage accent or tinted; `interactive` adds the hover lift, `reveal` the scroll rise), `SectionHeading` and `Section` (one heading rhythm, left or centred), `ChipNav` (section navigation, jump links, letter navigation), `NumberedSteps` (stage-coloured counters with an optional connector), `StatTile` and `FactStat` (a fact with its source and an optional collapsed caveat), `Sources`, `StageJourney` (the four stages as linked pills), `HeaderGlow` (the static gradient behind every page header), `ViewSwitch` (two or three views of the same content, one at a time).
 - **Page headers.** `PageHeader` renders the single dark band per page: `align="center"` on Home, `variant="compact"` on document pages, a `hue` for the glow, and a `backdrop` slot (Home passes the constellation). Every route, including rendered READMEs and the 404 page, uses it, so every page has exactly one h1 inside one dark header.
 - **Dark theme.** `tokens.css` sets `color-scheme: light dark` and remaps the semantic tokens under `@media (prefers-color-scheme: dark)`. There is no toggle and nothing is stored: the site follows the operating system. `index.html` carries `color-scheme` and two `theme-color` metas, and `validate_static.py` checks the meta on every prerendered page.
 - **Design lint.** `src/styles/designLint.test.ts` scans every CSS module and fails on hex literals, the `white` keyword, `rgba(`, `999px`, raw palette backgrounds and button-like class names outside `Button.module.css`. Run it with `DESIGN_LINT=1 npm test`.
 - **Browser structure checks.** `tests/browser/structure.spec.ts` asserts one dark page header with the single h1 on every route, icon plus text in every posture cell, the text alternative behind the Home capability dots, and the doc-page progress bar. The `desktop-dark` and `mobile-dark` Playwright projects run the axe sweep, reflow and structure checks with the OS preference set to dark.
 - **Screenshots.** `SCREENSHOTS=1 SHOT_DIR=/tmp/shots npx playwright test screenshots` captures a curated route list in every project (light and dark, desktop and mobile) for review; the files are not a gate and are git-ignored.
+
+## Views of the same content, and the self-check
+
+- **Views.** `ViewSwitch` (`src/components/ViewSwitch.tsx`) is a group of radio buttons and a `:has()` rule that shows the view of the checked option. Every view is in the prerendered page, and the switch works before any script has run. Home uses it for the shared capabilities (by project, by route) and the Security page for the security controls (by project, by layer). The options have `autocomplete="off"`, so that a reload opens on the first view. A view that is not the first is hidden when the page loads: keep an `id` that a link points at out of it.
+- **Self-check.** `src/pages/reference/ReadinessCheck.tsx` renders the production readiness self-check from `src/content/readiness.ts`, where every statement names the sourced data it rests on. The ticks live in `src/pages/reference/readinessStore.ts`: module memory read with `useSyncExternalStore`, with no web storage, no cookie and no request. They last while the reader moves between pages of the site (the concept page reads the same store) and are gone after a reload; the form has `autocomplete="off"` so that a browser does not bring them back. Without script nothing can count the ticks, so the stylesheet leaves the result out under `@media (scripting: none)` and a `<noscript>` line says why.
+- **Print.** `src/styles/print.css` is the only stylesheet besides `tokens.css` that is not a CSS module, and every rule in it is inside `@media print`. The "Print" button of the self-check sets `data-print="self-check"` on the root element until the `afterprint` event; while it is set, everything outside the self-check is left out.
+- **Tests.** `tests/browser/control.spec.ts` checks the switch with and without script, that the ticks are counted, carried to the concept page and gone after a reload, that using the self-check stores nothing and makes no request, the copy with and without a clipboard, and what a print of the self-check leaves out. The accessibility sweep audits the layer view and the self-check with ticks in both colour schemes.
 
 ## Validation
 

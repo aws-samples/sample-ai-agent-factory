@@ -4,6 +4,7 @@ import { createBrowserRouter, matchRoutes } from 'react-router-dom';
 import { App } from './App';
 import { routes } from './routes';
 import './styles/tokens.css';
+import './styles/print.css';
 
 const basename = import.meta.env.BASE_URL.replace(/\/$/, '') || '/';
 

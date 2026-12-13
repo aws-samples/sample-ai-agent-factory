@@ -13,7 +13,7 @@ import { personas, projects, type PersonaIcon } from '../../content/data';
 import { FACT_LABELS, getFacts } from '../../content/facts';
 import { blob, REPO_URL } from '../../content/links';
 import { fitsWhen } from '../../content/platformPicture';
-import { PATHS, projectPath } from '../../paths';
+import { PATHS, projectPath, SELF_CHECK_PATH } from '../../paths';
 import { STAGE_ICONS } from '../../stage';
 import { CapabilityViews } from './CapabilityViews';
 import { JourneyStory } from './JourneyStory';
@@ -195,6 +195,9 @@ export function HomePage() {
                 </li>
                 <li>
                   <Link to={PATHS.referenceSupportEnvelope}>Support envelope</Link>
+                </li>
+                <li>
+                  <Link to={SELF_CHECK_PATH}>Production readiness self-check</Link>
                 </li>
                 <li>
                   <ExternalLink href={blob('LICENSE')}>License</ExternalLink>

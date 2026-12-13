@@ -27,14 +27,17 @@ import {
   PORTAL_EVIDENCE_DOC_IDS,
   PORTAL_GUIDE_DOC_ID,
   portalEnvelopeNote,
+  portalEyebrow,
   portalFacts,
   portalIntro,
   portalLimitsPointer,
   portalNotValidated,
+  portalPurpose,
   portalRules,
 } from '../../../content/projects/blueprint-portal';
 import { docLabel } from '../../../docs/docModules';
 import { projectReadmePath } from '../../../paths';
+import { PortalRoles, PortalRulesFirst, PortalViews } from './PortalOverview';
 import { Section, Sources, TableCaption } from './shared';
 import styles from './ProjectSections.module.css';
 
@@ -54,8 +57,10 @@ export function BlueprintHero() {
 }
 
 /**
- * The opt-in Agent Factory Portal: what it is, the envelope it was validated in,
- * the rules it keeps and what is not validated live. Every value links the
+ * The opt-in Agent Factory Portal: what it is and what it is for, the three rules
+ * that keep reading from becoming writing, its roles, three drawn views, the
+ * envelope it was validated in, the rules it keeps and what is not validated live.
+ * Every value links the
  * repository text behind it; the pages rendered from the guide and the evidence
  * records are linked at the end.
  */
@@ -63,13 +68,22 @@ function AgentFactoryPortalSection() {
   const guide = docById(PORTAL_GUIDE_DOC_ID);
   const records = PORTAL_EVIDENCE_DOC_IDS.map((id) => docById(id)).filter((doc): doc is DocEntry => doc !== undefined);
   return (
-    <Section id="agent-factory-portal" title="Agent Factory Portal (opt-in)">
+    <Section id="agent-factory-portal" title="Agent Factory Portal (opt-in)" eyebrow={portalEyebrow}>
       <p className={styles.prose}>
         {portalIntro.text} <SourceLink source={portalIntro.source} />
       </p>
       <p className={styles.prose}>
         {portalEnvelopeNote.text} <SourceLink source={portalEnvelopeNote.source} />
       </p>
+      <p className={styles.prose}>
+        {portalPurpose.text} <Sources inline sources={portalPurpose.sources} />
+      </p>
+
+      <PortalRulesFirst />
+      <PortalRoles />
+      <PortalViews />
+
+      <h3>What was validated</h3>
       <FactsTable caption="Agent Factory Portal: validated envelope" rows={portalFacts} />
 
       <h3>Rules it keeps</h3>

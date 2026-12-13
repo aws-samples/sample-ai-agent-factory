@@ -20,6 +20,10 @@ export const PATHS = {
   contributing: '/contributing/',
 } as const;
 
+/** The self-check on the Security page: its fragment, and the address other pages link to. */
+export const SELF_CHECK_ID = 'self-check';
+export const SELF_CHECK_PATH = `${PATHS.referenceSecurity}#${SELF_CHECK_ID}`;
+
 export function projectPath(projectId: string): string {
   return `/projects/${projectId}/`;
 }

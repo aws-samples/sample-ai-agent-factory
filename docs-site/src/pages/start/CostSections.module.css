@@ -1,0 +1,149 @@
+/* The two sections on the Costs and cleanup page that stand before the sections by project. */
+.prose {
+  max-width: 72ch;
+  margin-top: var(--space-4);
+}
+
+.prose a,
+.note a,
+.controlTitle a {
+  text-decoration: underline;
+  text-underline-offset: 0.15em;
+}
+
+/* Where cost sits: the two layers side by side. */
+.layers {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(18rem, 100%), 1fr));
+  gap: var(--space-4);
+}
+
+.layer {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+}
+
+.layers .layerName {
+  margin: 0;
+  font-size: 1.25rem;
+}
+
+.carriedFor {
+  margin: 0;
+  font-size: var(--text-sm);
+  font-weight: 600;
+  color: var(--color-text-secondary);
+}
+
+.items {
+  display: grid;
+  gap: var(--space-1);
+  margin: 0;
+  padding-left: var(--space-5);
+}
+
+.layer .layerSource {
+  margin: auto 0 0;
+  padding-top: var(--space-2);
+  font-size: 0.8125rem;
+}
+
+/* Cost controls: one card for each project, as the Cost row of the matrix states it. */
+.controls {
+  list-style: none;
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(15rem, 100%), 1fr));
+  gap: var(--space-4);
+  margin: 0;
+  padding: 0;
+}
+
+.control {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+}
+
+.controlHead {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+}
+
+.controls .controlTitle {
+  margin: 0;
+  font-size: var(--text-lg);
+}
+
+.controlText {
+  margin: 0;
+  font-size: 0.9375rem;
+  line-height: 1.5;
+}
+
+.control .controlSource {
+  margin: auto 0 0;
+  font-size: 0.8125rem;
+  overflow-wrap: anywhere;
+}
+
+/* The link to the Cost row, under the cards. */
+.controls + .prose {
+  margin-top: var(--space-4);
+}
+
+/* The two notes under the cards. */
+.notes {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(20rem, 100%), 1fr));
+  gap: var(--space-4);
+  margin-top: var(--space-5);
+}
+
+.note {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+  font-size: 0.9375rem;
+}
+
+.note p {
+  margin: 0;
+}
+
+.notes .noteTitle {
+  margin: 0;
+  font-size: var(--text-lg);
+}
+
+.condition {
+  font-size: var(--text-sm);
+  font-weight: 600;
+  color: var(--color-text-secondary);
+}
+
+.limit {
+  padding: var(--space-3) var(--space-4);
+  border-left: 3px solid var(--stage-learn-tint);
+  border-radius: var(--radius-sm);
+  background: var(--tint-amber);
+  font-size: var(--text-sm);
+}
+
+.tornDown {
+  list-style: none;
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2) var(--space-4);
+  margin: 0;
+  padding: 0;
+  font-weight: 600;
+}
+
+.tornDown a {
+  display: inline-block;
+  min-height: var(--target-min);
+}

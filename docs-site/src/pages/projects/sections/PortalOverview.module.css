@@ -1,0 +1,211 @@
+/* What the Agent Factory Portal is for, on the Blueprint page: three rules first, the roles, three drawn views. */
+.small {
+  margin: 0;
+  font-size: 0.8125rem;
+  overflow-wrap: anywhere;
+}
+
+.note {
+  max-width: 80ch;
+  margin-top: var(--space-3);
+  font-size: var(--text-sm);
+  color: var(--color-text-secondary);
+}
+
+.note a {
+  text-decoration: underline;
+  text-underline-offset: 0.15em;
+}
+
+/* The three rules shown first. */
+.rules {
+  list-style: none;
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(16rem, 100%), 1fr));
+  gap: var(--space-4);
+  margin: var(--space-3) 0 0;
+  padding: 0;
+}
+
+.rule {
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  gap: var(--space-3);
+}
+
+.rule p {
+  margin: 0;
+}
+
+/* One card for each role. */
+.roles {
+  list-style: none;
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(17rem, 100%), 1fr));
+  gap: var(--space-3);
+  margin: var(--space-3) 0 0;
+  padding: 0;
+}
+
+.role {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+  font-size: 0.9375rem;
+}
+
+.roleHead {
+  display: grid;
+  gap: var(--space-1);
+}
+
+.roles .roleName {
+  margin: 0;
+  font-size: var(--text-base);
+}
+
+.persona {
+  margin: 0;
+  font-weight: 600;
+}
+
+.roleFacts {
+  display: grid;
+  gap: var(--space-2);
+  margin: 0;
+}
+
+.roleFacts dt {
+  font-size: var(--text-xs);
+  font-weight: 700;
+  letter-spacing: var(--label-tracking);
+  text-transform: uppercase;
+  color: var(--color-text-secondary);
+}
+
+.roleFacts dd {
+  margin: 0;
+  line-height: 1.5;
+}
+
+.decisions {
+  list-style: none;
+  display: grid;
+  gap: var(--space-2);
+  margin: 0;
+  padding: 0;
+}
+
+.optIn {
+  font-weight: 600;
+}
+
+.role .small {
+  margin-top: auto;
+}
+
+/* Three drawn views. The frame is a drawing of a panel, not a control: nothing in it can be pressed. */
+.views {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(18rem, 100%), 1fr));
+  gap: var(--space-4);
+  margin-top: var(--space-3);
+}
+
+.view {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+  margin: 0;
+}
+
+.frame {
+  flex: 1;
+  display: grid;
+  align-content: start;
+  gap: var(--space-3);
+  padding: var(--space-4);
+  border: 1px dashed var(--color-border);
+  border-radius: var(--radius-lg);
+  background: var(--color-surface-sunken);
+}
+
+.views .viewTitle {
+  margin: 0;
+  padding-bottom: var(--space-2);
+  border-bottom: 1px solid var(--color-border);
+  font-size: var(--text-base);
+}
+
+.part {
+  display: grid;
+  gap: var(--space-2);
+}
+
+.partTitle {
+  margin: 0;
+  font-size: var(--text-xs);
+  font-weight: 700;
+  letter-spacing: var(--label-tracking);
+  text-transform: uppercase;
+  color: var(--color-text-secondary);
+}
+
+.lines {
+  list-style: none;
+  display: grid;
+  gap: var(--space-1);
+  margin: 0;
+  padding: 0;
+  font-size: var(--text-sm);
+}
+
+.lines li {
+  display: grid;
+  gap: 2px;
+  padding: var(--space-2) var(--space-3);
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-sm);
+  background: var(--color-surface);
+}
+
+/* Short names stand side by side, as the chips of a list would. */
+.lines[data-compact] {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+}
+
+.lines[data-compact] li {
+  padding: var(--space-1) var(--space-3);
+  border-radius: var(--radius-pill);
+}
+
+.lineName {
+  font-weight: 600;
+}
+
+.lineMeaning {
+  font-size: 0.8125rem;
+  line-height: 1.4;
+  color: var(--color-text-secondary);
+}
+
+.partNote {
+  margin: 0;
+  font-size: 0.8125rem;
+  line-height: 1.4;
+  color: var(--color-text-secondary);
+}
+
+.caption {
+  font-size: var(--text-sm);
+  line-height: 1.5;
+  color: var(--color-text-secondary);
+}
+
+.caption a {
+  text-decoration: underline;
+  text-underline-offset: 0.15em;
+}

@@ -1,0 +1,17 @@
+/* Printing one part of a page.
+ *
+ * A "Print" button names the element to print in `data-print` on the root element and removes
+ * the attribute after the print. While it is set, everything that neither holds that element nor
+ * is inside it is left out, so the paper carries that part and no blank pages.
+ *
+ * A browser that does not know :has() drops the rule and prints the whole page.
+ */
+@media print {
+  html[data-print='self-check'] body *:not(:has(#self-check)):not(#self-check):not(#self-check *) {
+    display: none !important;
+  }
+
+  html[data-print='self-check'] #self-check {
+    margin: 0;
+  }
+}

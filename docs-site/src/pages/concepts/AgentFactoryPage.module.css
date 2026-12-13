@@ -77,6 +77,33 @@
   color: var(--color-text-secondary);
 }
 
+/* Under a question, once the reader ticked something in the self-check: how many of its statements. */
+.questionScore {
+  display: grid;
+  gap: var(--space-1);
+  margin: auto 0 0;
+  padding-top: var(--space-3);
+  border-top: 1px solid var(--color-border);
+  font-size: 0.8125rem;
+  font-variant-numeric: tabular-nums;
+  color: var(--color-text-secondary);
+}
+
+.questionScore a {
+  text-decoration: underline;
+  text-underline-offset: 0.15em;
+}
+
+/* The way from the three questions to the self-check. */
+.selfCheck {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-3) var(--space-4);
+  max-width: 72ch;
+  margin-top: var(--space-4);
+}
+
 /* How this site groups the four projects */
 .partsGrid {
   list-style: none;
