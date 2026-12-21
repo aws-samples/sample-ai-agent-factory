@@ -31,7 +31,7 @@ strands-agents==1.48.0
 # Native J scanning rejected 1.95.0 for CVE-2026-114612 /
 # GHSA-7hp6-4w63-5g45. The upstream advisory fixes this branch in 1.100.4;
 # retain the earlier GHSA-g5ff-637f-6q2m fix and require fresh native scans.
-litellm==1.100.4
+litellm==1.109.0
 # Preserve the SDK version installed by the previous native image build.
 openai==2.54.0
 # The Gateway dispatcher uses HTTPX directly; pin the reviewed native version.
