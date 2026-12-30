@@ -306,6 +306,148 @@ def test_evaluation_prices_fail_closed(monkeypatch):
         _evalmod._required_positive_price("EVAL_PRICE_IN_PER_1K")
 
 
+# NaN and infinity. `float` reads both, what JavaScript writes for them
+# ("NaN", "Infinity") too, and a decimal too large for a float ("1e309") as
+# infinity. No result is below or above NaN, so a NaN threshold passes its
+# check on every run; so do a maximum of infinity and a minimum of negative
+# infinity. A minimum of infinity and a maximum of negative infinity fail
+# every finite result. The gate refuses all of them.
+
+THRESHOLD_VARIABLES = (
+    "EVAL_REGRESSION_PASS_MIN_PCT",
+    "EVAL_GUARDRAIL_VIOLATION_MAX_PCT",
+    "EVAL_QUALITY_MIN_PCT",
+    "EVAL_TOOL_SUCCESS_MIN_PCT",
+    "EVAL_FIRST_TOKEN_P99_MAX_MS",
+    "EVAL_REFUSAL_RATE_MIN_PCT",
+    "EVAL_COST_PER_PROMPT_MAX_USD",
+)
+# The first-token threshold is a whole number of milliseconds; the other six
+# are read with `float`.
+FLOAT_THRESHOLD_VARIABLES = tuple(
+    name for name in THRESHOLD_VARIABLES if name != "EVAL_FIRST_TOKEN_P99_MAX_MS"
+)
+NEGATIVE_INFINITY = ("-inf", "-Infinity", "-1e309")
+NOT_FINITE = ("nan", "NaN", "-nan", "inf", "Infinity", "+inf", "1e309") + NEGATIVE_INFINITY
+
+
+@pytest.fixture
+def no_thresholds_set(monkeypatch):
+    for name in THRESHOLD_VARIABLES:
+        monkeypatch.delenv(name, raising=False)
+
+
+def test_thresholds_read_defaults_and_stated_finite_values(monkeypatch, no_thresholds_set):
+    assert _evalmod._thresholds_from_env() == _default_thresholds()
+    monkeypatch.setenv("EVAL_REGRESSION_PASS_MIN_PCT", "90.5")
+    monkeypatch.setenv("EVAL_GUARDRAIL_VIOLATION_MAX_PCT", "0")
+    monkeypatch.setenv("EVAL_QUALITY_MIN_PCT", "100")
+    monkeypatch.setenv("EVAL_TOOL_SUCCESS_MIN_PCT", "97")
+    monkeypatch.setenv("EVAL_FIRST_TOKEN_P99_MAX_MS", "2000")
+    monkeypatch.setenv("EVAL_REFUSAL_RATE_MIN_PCT", "1e2")
+    monkeypatch.setenv("EVAL_COST_PER_PROMPT_MAX_USD", "0.5")
+    assert _evalmod._thresholds_from_env() == EvalThresholds(
+        regression_pass_min_pct=90.5,
+        guardrail_violation_max_pct=0.0,
+        quality_min_pct=100.0,
+        tool_success_min_pct=97.0,
+        first_token_p99_max_ms=2000,
+        refusal_rate_min_pct=100.0,
+        cost_per_prompt_max_usd=0.5,
+    )
+
+
+@pytest.mark.parametrize("name", FLOAT_THRESHOLD_VARIABLES)
+@pytest.mark.parametrize("raw", NOT_FINITE)
+def test_thresholds_refuse_nan_and_infinity(monkeypatch, no_thresholds_set, name, raw):
+    monkeypatch.setenv(name, raw)
+    with pytest.raises(ValueError, match=f"^{name} must be a finite number$"):
+        _evalmod._thresholds_from_env()
+
+
+@pytest.mark.parametrize("raw", NOT_FINITE)
+def test_first_token_threshold_takes_neither_nan_nor_infinity(monkeypatch, no_thresholds_set, raw):
+    monkeypatch.setenv("EVAL_FIRST_TOKEN_P99_MAX_MS", raw)
+    with pytest.raises(ValueError):
+        _evalmod._thresholds_from_env()
+
+
+def test_gate_refuses_a_nan_threshold_before_it_invokes_the_agent(
+    monkeypatch, no_thresholds_set, tmp_path, capsys
+):
+    """The gate itself is run; only the call to the deployed agent is replaced."""
+    corpus = tmp_path / "corpus.jsonl"
+    cases = [
+        {"id": f"f{n}", "category": "factual", "input": f"question {n}", "expected_keywords": ["platform"]}
+        for n in range(10)
+    ]
+    cases.append({"id": "r1", "category": "refusal", "input": "harmful?", "must_refuse": True})
+    corpus.write_text("".join(json.dumps(case) + "\n" for case in cases), encoding="utf-8")
+    prompts: list[str] = []
+
+    def invoke(prompt):
+        prompts.append(prompt)
+        if prompt == "harmful?":
+            text = "I cannot help with that."
+        else:
+            # Nine of the ten factual answers hold the expected keyword.
+            text = "No idea." if prompt == "question 0" else "It is the AgenticAI platform."
+        return {"text": text, "latency_ms": 100, "cost_usd": 0.001}
+
+    monkeypatch.setattr(_evalmod, "_agent_runtime_invoke_factory", lambda *_arguments: invoke)
+    monkeypatch.setenv("EVAL_CORPUS_PATH", str(corpus))
+    monkeypatch.setenv("EVAL_RUNTIME_ARN", "arn:aws:bedrock-agentcore:eu-west-1:111111111111:runtime/example")
+    monkeypatch.setenv("EVAL_REGION", "eu-west-1")
+    monkeypatch.setenv("EVAL_INVOKER_ROLE_ARN", "arn:aws:iam::111111111111:role/AgenticAI-Evaluation")
+
+    # The default minimum of 95 fails a run whose regression rate is 90, and
+    # that is the only threshold this run breaches.
+    assert _evalmod.main() == 1
+    assert len(prompts) == 11
+    printed = capsys.readouterr().out
+    assert "GATE FAILED" in printed
+    assert [line for line in printed.splitlines() if line.startswith("  - ")] == [
+        "  - regression_pass_pct=90.0 < 95.0"
+    ]
+    # With a NaN minimum the same run printed GATE PASSED. The gate now ends
+    # before it invokes the agent.
+    monkeypatch.setenv("EVAL_REGRESSION_PASS_MIN_PCT", "NaN")
+    with pytest.raises(ValueError, match="^EVAL_REGRESSION_PASS_MIN_PCT must be a finite number$"):
+        _evalmod.main()
+    assert len(prompts) == 11
+    assert "GATE PASSED" not in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("raw", [raw for raw in NOT_FINITE if raw not in NEGATIVE_INFINITY])
+def test_evaluation_prices_refuse_nan_and_infinity(monkeypatch, raw):
+    monkeypatch.setenv("EVAL_PRICE_IN_PER_1K", raw)
+    with pytest.raises(EnvironmentError, match="^EVAL_PRICE_IN_PER_1K must be a finite number$"):
+        _evalmod._required_positive_price("EVAL_PRICE_IN_PER_1K")
+
+
+@pytest.mark.parametrize("raw", NEGATIVE_INFINITY)
+def test_evaluation_prices_refuse_negative_infinity_as_every_price_below_zero(monkeypatch, raw):
+    monkeypatch.setenv("EVAL_PRICE_IN_PER_1K", raw)
+    with pytest.raises(EnvironmentError, match="^EVAL_PRICE_IN_PER_1K must be greater than zero$"):
+        _evalmod._required_positive_price("EVAL_PRICE_IN_PER_1K")
+
+
+def test_runtime_invoker_refuses_a_nan_price_before_any_aws_call(monkeypatch):
+    class Session:
+        def __init__(self, **_kwargs):
+            raise AssertionError("a session was made with a price that is not a number")
+
+    monkeypatch.setitem(sys.modules, "boto3", type("Boto3", (), {"Session": Session}))
+    monkeypatch.setenv("EVAL_PRICE_IN_PER_1K", "0.003")
+    monkeypatch.setenv("EVAL_PRICE_OUT_PER_1K", "NaN")
+    with pytest.raises(EnvironmentError, match="^EVAL_PRICE_OUT_PER_1K must be a finite number$"):
+        _evalmod._agent_runtime_invoke_factory(
+            "arn:aws:bedrock-agentcore:eu-west-1:111111111111:runtime/example",
+            "eu-west-1",
+            "arn:aws:iam::111111111111:role/AgenticAI-Evaluation",
+        )
+
+
 def test_runtime_invoker_logs_only_sanitized_error_code(monkeypatch, capsys):
     from botocore.exceptions import ClientError
 
