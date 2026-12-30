@@ -1837,7 +1837,11 @@ exports.isComplete = async (event) => {
   const expectedArn = String(props.PolicyEngineArn || '');
   const response = await getGateway(gatewayIdentifier);
   if (response.status === 404) {
-    if (desiredMode === 'DETACHED') return { IsComplete: true };
+    // A Delete has no mode left to wait for once the Gateway is gone. The
+    // other delete-time steps of this stack already end on a missing Gateway.
+    if (desiredMode === 'DETACHED' || event.RequestType === 'Delete') {
+      return { IsComplete: true };
+    }
     throw new Error('Gateway disappeared before PolicyEngine mode converged');
   }
   if (response.status < 200 || response.status >= 300) {

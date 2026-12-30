@@ -1623,6 +1623,170 @@ describe("Phase 10 — R2 GA Registry subscription path", () => {
       "policyEngineConfiguration",
     );
   });
+
+  it("ends a delete-time mode check when the Gateway is already gone", async () => {
+    const { template } = synthRegistry({
+      policyEngineMode: "ENFORCE",
+      policyEngineIamRoleArns: [
+        `arn:aws:iam::${WORKLOAD_ACCOUNT_ID}:role/AgenticAI-D03-acme-primary-runtime`,
+      ],
+    });
+    const resources = template.toJSON().Resources as Record<string, any>;
+    const waiter = Object.values(resources).find(
+      (resource) =>
+        resource.Type === "AWS::Lambda::Function" &&
+        resource.Properties?.Description ===
+          "Waits for Gateway PolicyEngine and target readiness convergence.",
+    ) as any;
+    const engineArn =
+      "arn:aws:bedrock-agentcore:us-west-2:333333333333:policy-engine/AgenticAI_nonprod_acme_primary_pe-abcdefghij";
+    // The events carry the stack's own properties: every mode check of the
+    // template, with its two deploy-time values filled in.
+    const checks = new Map<string, Record<string, unknown>>();
+    for (const resource of Object.values(resources)) {
+      const properties = resource.Properties ?? {};
+      if (typeof properties.ExpectedMode !== "string") continue;
+      const key = [
+        properties.ExpectedMode,
+        properties.CheckOn,
+        properties.ManageAssociation === true ? "managed" : "check",
+      ].join("/");
+      expect(checks.has(key)).toBe(false);
+      checks.set(key, {
+        ...properties,
+        GatewayIdentifier: "gateway-123",
+        PolicyEngineArn: engineArn,
+      });
+    }
+    expect([...checks.keys()].sort()).toEqual([
+      "DETACHED/DELETE/check",
+      "ENFORCE/CREATE_UPDATE/check",
+      "LOG_ONLY/CREATE_UPDATE/check",
+      "LOG_ONLY/CREATE_UPDATE/managed",
+      "LOG_ONLY/DELETE/check",
+    ]);
+
+    const responses: Array<{ status: number; body: string }> = [];
+    const requests: Array<{ method: string; path: string }> = [];
+    const fakeHttps = {
+      request: (options: any, callback: (response: any) => void) => {
+        const request = new EventEmitter() as any;
+        request.write = () => undefined;
+        request.end = () => {
+          const next = responses.shift();
+          if (!next) throw new Error("unexpected HTTPS request");
+          requests.push({ method: options.method, path: options.path });
+          const response = new EventEmitter() as any;
+          response.statusCode = next.status;
+          callback(response);
+          response.emit("data", Buffer.from(next.body, "utf8"));
+          response.emit("end");
+        };
+        return request;
+      },
+    };
+    const exported: Record<string, any> = {};
+    runInNewContext(waiter.Properties.Code.ZipFile, {
+      exports: exported,
+      module: { exports: exported },
+      require: (name: string) => {
+        if (name === "https") return fakeHttps;
+        if (name === "crypto") return { createHash, createHmac };
+        throw new Error(`unexpected require: ${name}`);
+      },
+      process: {
+        env: {
+          AWS_REGION: "us-west-2",
+          AWS_ACCESS_KEY_ID: "test-access",
+          AWS_SECRET_ACCESS_KEY: "test-secret",
+          AWS_SESSION_TOKEN: "test-session",
+        },
+      },
+      Buffer,
+      Date,
+      JSON,
+      Promise,
+      encodeURIComponent,
+    });
+    const event = (requestType: string, key: string) => ({
+      RequestType: requestType,
+      ResourceProperties: checks.get(key),
+    });
+    const gone = {
+      status: 404,
+      body: JSON.stringify({ message: "Gateway not found" }),
+    };
+    const standing = (mode: string) => ({
+      status: 200,
+      body: JSON.stringify({
+        status: "READY",
+        policyEngineConfiguration: { arn: engineArn, mode },
+      }),
+    });
+
+    // A Delete over a Gateway that is gone: every check ends. The three that
+    // read the Gateway at a Delete read it once, and none writes.
+    for (const key of checks.keys()) {
+      if (key.endsWith("/managed") || key.includes("/DELETE/")) {
+        responses.push(gone);
+      }
+      await expect(exported.isComplete(event("Delete", key))).resolves.toEqual({
+        IsComplete: true,
+      });
+      expect(responses).toHaveLength(0);
+    }
+    // Three reads of the one Gateway. The handler writes the path without a
+    // final slash and the SDK's model of GetGateway writes it with one, so
+    // one final slash is left out of the comparison.
+    expect(
+      requests.map(({ method, path }) => ({
+        method,
+        path: path.replace(/\/$/, ""),
+      })),
+    ).toEqual([
+      { method: "GET", path: "/gateways/gateway-123" },
+      { method: "GET", path: "/gateways/gateway-123" },
+      { method: "GET", path: "/gateways/gateway-123" },
+    ]);
+
+    // Only a Delete ends so. A Create or an Update that finds no Gateway
+    // still fails.
+    for (const requestType of ["Create", "Update"]) {
+      for (const key of [
+        "ENFORCE/CREATE_UPDATE/check",
+        "LOG_ONLY/CREATE_UPDATE/check",
+        "LOG_ONLY/CREATE_UPDATE/managed",
+      ]) {
+        responses.push(gone);
+        await expect(
+          exported.isComplete(event(requestType, key)),
+        ).rejects.toThrow(
+          "Gateway disappeared before PolicyEngine mode converged",
+        );
+        expect(responses).toHaveLength(0);
+      }
+    }
+
+    // A Delete over a Gateway that stands is as before: the check asks again
+    // while the mode is not LOG_ONLY, ends once it is, and throws on a read
+    // that fails.
+    const rollbackReady = event("Delete", "LOG_ONLY/DELETE/check");
+    responses.push(standing("ENFORCE"));
+    await expect(exported.isComplete(rollbackReady)).resolves.toEqual({
+      IsComplete: false,
+    });
+    responses.push(standing("LOG_ONLY"));
+    await expect(exported.isComplete(rollbackReady)).resolves.toEqual({
+      IsComplete: true,
+    });
+    responses.push({ status: 500, body: "internal" });
+    await expect(exported.isComplete(rollbackReady)).rejects.toThrow(
+      "GetGateway HTTP 500: internal",
+    );
+    expect(responses).toHaveLength(0);
+    expect(requests.every(({ method }) => method === "GET")).toBe(true);
+  });
+
   it("renders the live-proven quoted group candidate for CUSTOM_JWT", () => {
     const context = gaRegistryContext(["tool-echo"]);
     (context.records[0].document.authorization as any).allowedGroups = [
