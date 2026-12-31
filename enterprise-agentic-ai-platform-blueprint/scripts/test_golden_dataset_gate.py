@@ -478,6 +478,59 @@ def test_replay_without_a_source_is_refused():
     assert mod.cmd_replay(args, mod.Clients(region=REGION)) == 2
 
 
+# ----------------------------------------------------------------------------------------------------
+# Thresholds that are not finite numbers: `gate` reads all seven through evaluation_gate.py
+# ----------------------------------------------------------------------------------------------------
+THRESHOLD_VARIABLES = (
+    "EVAL_REGRESSION_PASS_MIN_PCT", "EVAL_GUARDRAIL_VIOLATION_MAX_PCT", "EVAL_QUALITY_MIN_PCT", "EVAL_TOOL_SUCCESS_MIN_PCT",
+    "EVAL_FIRST_TOKEN_P99_MAX_MS", "EVAL_REFUSAL_RATE_MIN_PCT", "EVAL_COST_PER_PROMPT_MAX_USD",
+)
+
+
+class _NoClient:
+    """Stands in for Clients where the command must end before it asks for a client."""
+
+    def __getattr__(self, name):
+        raise AssertionError(f"the {name} client was asked for with a threshold that is not a finite number")
+
+
+# The cost ceiling is one the golden gate reads and does not judge.
+@pytest.mark.parametrize("name", ["EVAL_QUALITY_MIN_PCT", "EVAL_COST_PER_PROMPT_MAX_USD"])
+@pytest.mark.parametrize("raw", ["NaN", "Infinity"])
+def test_gate_refuses_a_threshold_that_is_not_finite_before_it_reads_the_dataset(monkeypatch, capsys, tmp_path, name, raw):
+    sessions = tmp_path / "sessions.json"
+    sessions.write_text(json.dumps({"g-1": SESSION}))
+    for variable in THRESHOLD_VARIABLES:
+        monkeypatch.delenv(variable, raising=False)
+    monkeypatch.setenv(name, raw)
+    monkeypatch.setattr(mod, "Clients", lambda **_kwargs: _NoClient())
+    argv = ["--region", REGION, "gate", "--dataset-id", "d", "--dataset-version", "1", "--sessions", str(sessions),
+            "--log-group", "/a", "--service-name", "svc", "--name", "golden_gate"]
+    assert mod.main(argv) == 2
+    assert capsys.readouterr().err == f"error: {name} must be a finite number\n"
+
+
+def test_replay_reads_no_threshold(monkeypatch, tmp_path):
+    # Only `gate` reads the thresholds, so the `replay` command invokes the agent whatever they
+    # are. The command is run through main(), the way the command line runs it.
+    monkeypatch.setenv("EVAL_QUALITY_MIN_PCT", "NaN")
+    scenarios = tmp_path / "scenarios.json"
+    scenarios.write_text(json.dumps({"scenarios": [{"scenario_id": "g-1", "turns": [{"input": "a"}]}]}))
+    calls = []
+
+    class FakeData:
+        def invoke_agent_runtime(self, **kwargs):
+            calls.append(kwargs)
+            return {"response": __import__("io").BytesIO(b'{"ok": true}')}
+
+    clients = mod.Clients
+    monkeypatch.setattr(mod, "Clients", lambda **kwargs: clients(**kwargs, _data=FakeData()))
+    argv = ["--region", REGION, "replay", "--scenarios", str(scenarios),
+            "--runtime-arn", f"arn:aws:bedrock-agentcore:{REGION}:{ACCOUNT}:runtime/r-1", "--out", str(tmp_path / "sessions.json")]
+    assert mod.main(argv) == 0
+    assert len(calls) == 1
+
+
 def test_wait_for_sessions_returns_once_every_session_has_its_turns_and_fails_closed_on_timeout(monkeypatch):
     seen = iter([
         {"cand-1": ["t1"]},                               # first poll: one of two turns
