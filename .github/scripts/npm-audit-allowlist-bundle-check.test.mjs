@@ -722,7 +722,9 @@ test("CLI arguments: --out is required and must lie outside the project; the pro
     assert.equal(spawnSync("git", ["init", "-q"], { cwd: app }).status, 0);
     assert.equal(projectKey(app), ".");
     await rejectsGate(main(argv(join(dir, "out"), "--now", "2027-01-01T00:00:00Z"), silent), /expired at/);
-    await rejectsGate(main(argv(join(dir, "out")), silent), /vite is not installed/);
+    // The sample entry of ALLOW_DOC has an end date, so every call that reaches the allowlist states its own
+    // present time; a call that reads the clock of the machine starts failing on that date.
+    await rejectsGate(main(argv(join(dir, "out"), "--now", "2026-11-18T12:00:00Z"), silent), /vite is not installed/);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -1107,7 +1109,7 @@ test("the CLI judges when reached through a symlinked file or directory, and a n
     writeFileSync(join(hang, "node_modules", "vite", "package.json"), JSON.stringify({ name: "vite", version: "0.0.0-hang", type: "module", exports: { ".": { import: "./index.js" }, "./package.json": "./package.json" } }));
     writeFileSync(join(hang, "node_modules", "vite", "index.js"), "await new Promise(() => {});\nexport const build = () => {};\n");
     assert.equal(spawnSync("git", ["init", "-q"], { cwd: hang }).status, 0);
-    const pending = spawnSync(process.execPath, [script, "--out", join(dir, "out"), "--project", hang, "--allowlist", join(dir, "allow.json")], { encoding: "utf8", timeout: 60_000 });
+    const pending = spawnSync(process.execPath, [script, "--out", join(dir, "out"), "--project", hang, "--allowlist", join(dir, "allow.json"), "--now", "2026-11-18T12:00:00Z"], { encoding: "utf8", timeout: 60_000 });
     assert.equal(pending.signal, null, "the process must exit by itself, not be killed by the test's timeout");
     assert.equal(pending.status, 1, `stdout: ${pending.stdout}\nstderr: ${pending.stderr}`);
     assert.doesNotMatch(pending.stdout, /PASS/);
